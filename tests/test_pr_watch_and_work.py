@@ -716,12 +716,27 @@ class PrWatchAndWorkIntegrationTests(unittest.TestCase):
             self.assertEqual(watch_calls, [105])
             mock_reflect.assert_not_called()
 
-            # 4) Scrubbed env strips host tokens/secrets
+            # 4) Scrubbed env strips host tokens/secrets & Linux bwrap keeps /tmp read-only (no --tmpfs /tmp overmount)
             with patch.dict(os.environ, {"GH_TOKEN": "t", "CUSTOM_API_KEY": "k", "SAFE_VAR": "ok"}):
                 chk_env = _build_scrubbed_env(kind="check")
                 self.assertNotIn("GH_TOKEN", chk_env)
                 self.assertNotIn("CUSTOM_API_KEY", chk_env)
                 self.assertEqual(chk_env.get("SAFE_VAR"), "ok")
+
+            from garden.pr_watch import _resolve_pr_sandbox_prefix
+
+            with (
+                patch("garden.pr_watch.platform.system", return_value="Linux"),
+                patch("garden.pr_watch._bwrap_usable", return_value=True),
+            ):
+                bwrap_prefix = _resolve_pr_sandbox_prefix(
+                    repo, base / "step-bwrap", allow_network=False
+                )
+            self.assertIsNotNone(bwrap_prefix)
+            assert bwrap_prefix is not None
+            self.assertEqual(bwrap_prefix[0], "bwrap")
+            self.assertIn("--unshare-net", bwrap_prefix)
+            self.assertNotIn("/tmp", bwrap_prefix)
 
             # 5) CLI argument validation
             bad_pw = run_cli("pr-watch", "0", "--target", str(repo))

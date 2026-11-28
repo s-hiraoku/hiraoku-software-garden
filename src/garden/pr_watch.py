@@ -1235,29 +1235,49 @@ def _seatbelt_escape(path: Path) -> str:
     return str(path).replace("\\", "\\\\").replace('"', '\\"')
 
 
-_BWRAP_OK_CACHE: bool | None = None
+_BWRAP_OK_CACHE: dict[bool, bool] = {}
 
 
-def _bwrap_usable() -> bool:
-    """Probe once whether bubblewrap can create user namespaces in this kernel/AppArmor environment."""
-    global _BWRAP_OK_CACHE
-    if _BWRAP_OK_CACHE is not None:
-        return _BWRAP_OK_CACHE
+def _bwrap_usable(*, allow_network: bool) -> bool:
+    """Probe once whether bubblewrap works in this kernel/AppArmor environment."""
+    if allow_network in _BWRAP_OK_CACHE:
+        return _BWRAP_OK_CACHE[allow_network]
     if platform.system() != "Linux" or not shutil.which("bwrap"):
-        _BWRAP_OK_CACHE = False
+        _BWRAP_OK_CACHE[allow_network] = False
         return False
+    probe_cmd = ["bwrap", "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc"]
+    if not allow_network:
+        probe_cmd.append("--unshare-net")
+    probe_cmd.extend(["--", "/bin/true"])
     try:
         probe = subprocess.run(
-            ["bwrap", "--ro-bind", "/", "/", "--", "/bin/true"],
+            probe_cmd,
             capture_output=True,
             text=True,
             timeout=5,
             check=False,
         )
-        _BWRAP_OK_CACHE = probe.returncode == 0
+        ok = probe.returncode == 0
     except (OSError, subprocess.TimeoutExpired):
-        _BWRAP_OK_CACHE = False
-    return _BWRAP_OK_CACHE
+        ok = False
+    _BWRAP_OK_CACHE[allow_network] = ok
+    return ok
+
+
+def _worktree_gitdir(wt_res: Path) -> Path | None:
+    git_file = wt_res / ".git"
+    if not git_file.is_file():
+        return None
+    try:
+        raw = git_file.read_text(encoding="utf-8").strip()
+        if raw.startswith("gitdir:"):
+            gd = Path(raw.split(":", 1)[1].strip())
+            if not gd.is_absolute():
+                gd = (wt_res / gd).resolve()
+            return gd
+    except OSError:
+        return None
+    return None
 
 
 def _resolve_pr_sandbox_prefix(
@@ -1280,6 +1300,7 @@ def _resolve_pr_sandbox_prefix(
     wt_res = worktree.resolve()
     step_res = step_dir.resolve()
     home_res = Path.home().resolve()
+    gd = _worktree_gitdir(wt_res)
 
     if platform.system() == "Darwin" and shutil.which("sandbox-exec"):
         write_allow_paths = [
@@ -1290,17 +1311,8 @@ def _resolve_pr_sandbox_prefix(
             Path("/var/folders"),
             Path("/private/var/folders"),
         ]
-        git_file = wt_res / ".git"
-        if git_file.is_file():
-            try:
-                raw = git_file.read_text(encoding="utf-8").strip()
-                if raw.startswith("gitdir:"):
-                    gd = Path(raw.split(":", 1)[1].strip())
-                    if not gd.is_absolute():
-                        gd = (wt_res / gd).resolve()
-                    write_allow_paths.append(gd)
-            except OSError:
-                pass
+        if gd is not None:
+            write_allow_paths.append(gd)
         if allow_network and adapter:
             for rel in _ADAPTER_HOME_WRITE_SUBDIRS.get(adapter, ()):
                 write_allow_paths.append(home_res / rel)
@@ -1323,8 +1335,12 @@ def _resolve_pr_sandbox_prefix(
         )
         return ("sandbox-exec", "-p", profile)
 
-    if _bwrap_usable():
-        # Mount --tmpfs /tmp BEFORE --bind worktree/step_dir so paths inside /tmp stay visible!
+    if _bwrap_usable(allow_network=allow_network):
+        # Root is mounted read-only (`--ro-bind / /`), so /tmp stays readable for
+        # executables/scripts while writes are restricted strictly to wt_res,
+        # step_res (including sandbox TMPDIR), and worktree gitdir.
+        sandbox_tmp = step_res / ".tmp"
+        sandbox_tmp.mkdir(parents=True, exist_ok=True)
         cmd = [
             "bwrap",
             "--ro-bind",
@@ -1334,15 +1350,18 @@ def _resolve_pr_sandbox_prefix(
             "/dev",
             "--proc",
             "/proc",
-            "--tmpfs",
-            "/tmp",
             "--bind",
             str(wt_res),
             str(wt_res),
             "--bind",
             str(step_res),
             str(step_res),
+            "--setenv",
+            "TMPDIR",
+            str(sandbox_tmp),
         ]
+        if gd is not None and gd.exists():
+            cmd.extend(["--bind", str(gd), str(gd)])
         if not allow_network:
             cmd.append("--unshare-net")
         for rel in _DENIED_HOME_SUBDIRS:
