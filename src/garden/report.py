@@ -108,11 +108,21 @@ def label_transition_for(run_data: dict[str, Any]) -> tuple[list[str], list[str]
     return add, remove
 
 
-def _ensure_managed_label(lbl: str, *, cwd: Path | None = None) -> None:
+def _with_repo(args: list[str], gh_repo: str | None) -> list[str]:
+    """Pin a `gh issue`/`gh label` command to `gh_repo` when it is known."""
+    return [*args, "-R", gh_repo] if gh_repo else list(args)
+
+
+def _ensure_managed_label(
+    lbl: str, *, cwd: Path | None = None, gh_repo: str | None = None
+) -> None:
     """Create a managed label with default styling if missing, preserving existing definitions."""
     color, desc = MANAGED_LABEL_SPECS.get(lbl, ("ededed", "Managed by Software Garden"))
     subprocess.run(
-        ["gh", "label", "create", lbl, "--color", color, "--description", desc],
+        _with_repo(
+            ["gh", "label", "create", lbl, "--color", color, "--description", desc],
+            gh_repo,
+        ),
         cwd=cwd,
         capture_output=True,
         text=True,
@@ -120,9 +130,11 @@ def _ensure_managed_label(lbl: str, *, cwd: Path | None = None) -> None:
     )
 
 
-def _fetch_attached_labels(issue_number: int, *, cwd: Path | None = None) -> set[str] | None:
+def _fetch_attached_labels(
+    issue_number: int, *, cwd: Path | None = None, gh_repo: str | None = None
+) -> set[str] | None:
     view_proc = subprocess.run(
-        ["gh", "issue", "view", str(issue_number), "--json", "labels"],
+        _with_repo(["gh", "issue", "view", str(issue_number), "--json", "labels"], gh_repo),
         cwd=cwd,
         capture_output=True,
         text=True,
@@ -141,14 +153,16 @@ def _fetch_attached_labels(issue_number: int, *, cwd: Path | None = None) -> set
     }
 
 
-def mark_github_running(issue_number: int, *, cwd: Path | None = None) -> dict[str, Any]:
+def mark_github_running(
+    issue_number: int, *, cwd: Path | None = None, gh_repo: str | None = None
+) -> dict[str, Any]:
     """Attach `garden:running` to a GitHub Issue or PR when a Garden run starts."""
     if issue_number <= 0:
         raise ValueError("issue_number must be a positive integer")
     lbl = "garden:running"
-    _ensure_managed_label(lbl, cwd=cwd)
+    _ensure_managed_label(lbl, cwd=cwd, gh_repo=gh_repo)
     add_proc = subprocess.run(
-        ["gh", "issue", "edit", str(issue_number), "--add-label", lbl],
+        _with_repo(["gh", "issue", "edit", str(issue_number), "--add-label", lbl], gh_repo),
         cwd=cwd,
         capture_output=True,
         text=True,
@@ -163,16 +177,18 @@ def mark_github_running(issue_number: int, *, cwd: Path | None = None) -> dict[s
     }
 
 
-def clear_github_running(issue_number: int, *, cwd: Path | None = None) -> dict[str, Any]:
+def clear_github_running(
+    issue_number: int, *, cwd: Path | None = None, gh_repo: str | None = None
+) -> dict[str, Any]:
     """Remove `garden:running` if attached (used when post_github_report is skipped)."""
     if issue_number <= 0:
         raise ValueError("issue_number must be a positive integer")
     lbl = "garden:running"
-    existing = _fetch_attached_labels(issue_number, cwd=cwd)
+    existing = _fetch_attached_labels(issue_number, cwd=cwd, gh_repo=gh_repo)
     if existing is not None and lbl not in existing:
         return {"issue": issue_number, "removed_labels": [], "label_warning": None}
     rem_proc = subprocess.run(
-        ["gh", "issue", "edit", str(issue_number), "--remove-label", lbl],
+        _with_repo(["gh", "issue", "edit", str(issue_number), "--remove-label", lbl], gh_repo),
         cwd=cwd,
         capture_output=True,
         text=True,
@@ -192,13 +208,14 @@ def post_github_report(
     issue_number: int,
     *,
     cwd: Path | None = None,
+    gh_repo: str | None = None,
 ) -> dict[str, Any]:
     data = load_run_data(run_dir)
     body = format_report(run_dir, fmt="md")
     add_labels, remove_labels = label_transition_for(data)
 
     comment_proc = subprocess.run(
-        ["gh", "issue", "comment", str(issue_number), "--body", body],
+        _with_repo(["gh", "issue", "comment", str(issue_number), "--body", body], gh_repo),
         cwd=cwd,
         capture_output=True,
         text=True,
@@ -212,7 +229,7 @@ def post_github_report(
     label_warnings: list[str] = []
     # Create missing managed labels with defaults without overwriting existing definitions
     for lbl in add_labels:
-        _ensure_managed_label(lbl, cwd=cwd)
+        _ensure_managed_label(lbl, cwd=cwd, gh_repo=gh_repo)
 
     actually_added: list[str] = []
     add_failed = False
@@ -221,7 +238,7 @@ def post_github_report(
         for lbl in add_labels:
             add_args.extend(["--add-label", lbl])
         add_proc = subprocess.run(
-            add_args,
+            _with_repo(add_args, gh_repo),
             cwd=cwd,
             capture_output=True,
             text=True,
@@ -236,7 +253,7 @@ def post_github_report(
     # Only remove attached managed labels if adding the target label succeeded
     actually_removed: list[str] = []
     if remove_labels and not add_failed:
-        existing_labels = _fetch_attached_labels(issue_number, cwd=cwd)
+        existing_labels = _fetch_attached_labels(issue_number, cwd=cwd, gh_repo=gh_repo)
         to_remove = (
             [lbl for lbl in remove_labels if lbl in existing_labels]
             if existing_labels is not None
@@ -247,7 +264,7 @@ def post_github_report(
             for lbl in to_remove:
                 rem_args.extend(["--remove-label", lbl])
             rem_proc = subprocess.run(
-                rem_args,
+                _with_repo(rem_args, gh_repo),
                 cwd=cwd,
                 capture_output=True,
                 text=True,

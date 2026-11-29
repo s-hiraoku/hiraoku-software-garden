@@ -10,11 +10,15 @@
 
 | ラベル | 役割 |
 | --- | --- |
-| `garden:ready` | ワーカーの着手対象。対象リポジトリの Write / Maintain / Admin 権限者が付与した Issue のみ対象になります |
+| `garden:ready` | ワーカーの着手対象。最後にこのラベルを付けた人が、対象リポジトリの Write / Maintain / Admin 権限者か、`--trusted-reviewer` で明示指定された人である Issue のみ対象になります。ボットアカウントが付けた場合はどちらの経路でも対象外です。権限は候補収集時と各 Issue の起動直前（キャッシュなしで再取得）の 2 回確認します |
 | `garden:priority` | 他の `garden:ready` Issue より優先して着手します（同一優先度内は作成日時・番号昇順） |
 | `garden:paused` | 一時停止。候補収集時および各 Issue の起動直前に再確認し、付いている Issue の新規着手をスキップします（すでに実行中の処理は中断しません） |
 | `garden:running` | 実行中ロック。`garden work` 開始時に付与され、終了時に解除されます |
 | `garden:needs-human` | 仕様判断・ガード違反・上限到達などで人対応待ち。付いている間は再着手しません |
+
+既存 PR の判定: 同じリポジトリの open PR が GitHub 上でその Issue にリンクしている（`closingIssuesReferences`）か、PR 本文にクローズキーワード（`Fixes #N`・`Closes owner/repo#N`・同リポジトリの Issue URL）で書かれている場合は「PR あり」として着手しません。本文の判定は既定ブランチ以外を向く PR（GitHub はリンクを作らない）にも適用します。重複作業を避けるための意図的な規則です。
+
+失敗時の保留: `garden work` が例外で失敗した Issue や、反映ゲートで PR 作成がブロックされた Issue は、`garden:ready` を残したまま一定時間（初回 15 分、連続失敗ごとに倍、最大 6 時間）次の着手候補から外します。ほかの Issue の優先順位はそのまま保たれます。この保留は常駐ループ内でのみ持ち越され、`--once` の起動ごとにはリセットされます。
 | `garden:pr-ready` | `garden pr-watch` が CI 緑・コンフリクトなし・未解決指摘ゼロ・GitHub マージ可能を確認した PR に付与します |
 
 ---
@@ -35,7 +39,7 @@ python3 garden.py worker --target ~/ghq/github.com/s-hiraoku/<repo> --once --max
 
 1. 対象リポジトリの承認ブランチ（既定 `main`）上の `.garden/garden.toml` に、具体的な `allowed_paths` を持つ `propose_pr` フローと `[agents.<name>]` が定義されていること（`observe_only` のままでは安全側停止します）。
 2. `garden doctor --target <repo> --strict-harness --skip-network` が通ること。
-3. `gh auth status` で対象リポジトリへのアクセス権があること。
+3. `gh auth status` で対象リポジトリへのアクセス権があること。あわせて GitHub CLI 2.48.0 以降であること（`gh api --slurp` を使います）。LaunchAgent は `PATH` が対話シェルと異なるため、plist の `PATH` で解決される `gh` について `env PATH="<plist の PATH>" gh --version` で確認してください。
 4. macOS では `pr-watch` が PR 側コードを実行するとき自動的に `sandbox-exec` と環境変数浄化（`GH_TOKEN`・`AWS_*` 等の除去）で隔離します。
 
 ---
@@ -112,6 +116,7 @@ launchctl bootout gui/$(id -u) ~/Library/LaunchAgents/com.hiraoku.garden-worker.
 ### 緊急停止
 
 - 特定の Issue だけを止めたい場合: GitHub 上でその Issue に `garden:paused` ラベルを付けます。`garden worker` は候補収集時だけでなく各 Issue の起動直前にも最新の状態・ラベルを再取得するため、`--max-issues 2` 以上で先行 Issue の実行中に後続 Issue へ `garden:paused` を付けた場合や、クローズ・`garden:ready` 解除を行った場合も新規着手をスキップします。なお、`garden:paused` はすでに実行中のエージェント処理までは中断しません。
+- ワーカーへの停止シグナル: `SIGINT` / `SIGTERM` を 1 回受けると、実行中の Issue は最後まで処理し、次の Issue には着手せずに終了します（`--once` でも同じです）。2 回目のシグナルで後片付けを行ったうえで直ちに中断します。
 - ワーカー全体や実行中の処理を直ちに止めたい場合: `launchctl bootout gui/$(id -u) ~/Library/LaunchAgents/com.hiraoku.garden-worker.plist` を実行します（必要に応じて実行中の `garden.py worker` プロセスも停止します）。
 
 ---

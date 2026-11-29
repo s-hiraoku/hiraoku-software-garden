@@ -419,19 +419,28 @@ def _set_pr_managed_label(
 
 
 def _fetch_user_repo_permission(
-    owner: str, repo: str, login: str, *, cwd: Path, cache: dict[str, str | None]
+    owner: str,
+    repo: str,
+    login: str,
+    *,
+    cwd: Path,
+    cache: dict[str, str | None],
+    hostname: str | None = None,
 ) -> str | None:
     key = login.strip().lower()
     if key in cache:
         return cache[key]
+    api_args = [
+        "api",
+        f"repos/{owner}/{repo}/collaborators/{login}/permission",
+        "--jq",
+        ".permission",
+    ]
+    if hostname:
+        api_args.extend(["--hostname", hostname])
     try:
         proc = _run_gh(
-            [
-                "api",
-                f"repos/{owner}/{repo}/collaborators/{login}/permission",
-                "--jq",
-                ".permission",
-            ],
+            api_args,
             cwd=cwd,
             timeout=15,
         )

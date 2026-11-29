@@ -980,6 +980,22 @@ def main(argv: list[str] | None = None) -> int:
                     f"verdict={item.get('verdict')} pr={item.get('pr_url') or '-'} "
                     f"watch={item.get('watch_status') or '-'}"
                 )
+            for item in worker_res.get("selected") or []:
+                print(
+                    f"  - selected [{item.get('repo')}] #{item.get('number')} "
+                    f"priority={'yes' if item.get('priority') else 'no'} {item.get('title') or ''}"
+                )
+            for err in worker_res.get("repo_errors") or []:
+                print(
+                    f"repo_error [{err.get('repo')}]: {err.get('error')}",
+                    file=sys.stderr,
+                )
+            for item in processed:
+                if item.get("error"):
+                    print(
+                        f"issue_error [{item.get('repo')}] #{item.get('issue_number')}: {item['error']}",
+                        file=sys.stderr,
+                    )
         return int(worker_res.get("exit_code", 0))
 
     parser.error(f"unknown action: {args.action}")
