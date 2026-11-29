@@ -659,6 +659,9 @@ class WorkerReviewFixTests(unittest.TestCase):
         def fake_events(args, *, cwd, gh_repo=None, timeout=30):
             num = int(args[1].split("/")[-2])
             actor = state["relabeled_by"] if num == 43 else "dev"
+            if num == 43 and state["relabeled_by"] == "outsider":
+                # The open-PR lookup breaks before #44's admission
+                state["links_ok"] = False
             payload = [[{"event": "labeled", "label": {"name": "garden:ready"}, "actor": {"login": actor, "type": "User"}}]]
             return subprocess.CompletedProcess(["gh"], 0, json.dumps(payload), "")
 
@@ -678,8 +681,6 @@ class WorkerReviewFixTests(unittest.TestCase):
             return {"verdict": "SATISFIED", "pr_number": 900, "pr_url": "u", "exit_code": 0}
 
         def fake_still_eligible(target, num, **kwargs):
-            if num == 44:
-                state["links_ok"] = False
             return True, "eligible", False
 
         with (
@@ -881,6 +882,68 @@ class WorkerReviewFixTests(unittest.TestCase):
         mock_work.assert_not_called()
         self.assertTrue(res["stop_requested"])
         self.assertIn({"repo": "app", "number": 85, "reason": "stop_requested"}, res["skipped_issues"])
+
+    def test_pause_applied_during_admission_lookups_prevents_launch(self):
+        live = {"state": "OPEN", "labels": [{"name": "garden:ready"}]}
+        order: list[str] = []
+
+        def fake_links(target):
+            order.append("links")
+            # Operator pauses (and later closes) the Issue while the slow PR scan runs
+            live["labels"] = [{"name": "garden:ready"}, {"name": "garden:paused"}]
+            return set(), True, None
+
+        def fake_auth(target, num, **kwargs):
+            order.append("auth")
+            return True, "ok", False
+
+        def fake_run_gh(args, *, cwd, gh_repo=None, timeout=30):
+            order.append("state")
+            self.assertEqual(args[:2], ["issue", "view"])
+            return subprocess.CompletedProcess(["gh"], 0, json.dumps(live), "")
+
+        from garden.worker import _admit_issue_for_launch
+
+        with (
+            patch("garden.worker._fetch_open_linked_issue_numbers", side_effect=fake_links),
+            patch("garden.worker._verify_ready_label_authorized", side_effect=fake_auth),
+            patch("garden.worker._run_gh", side_effect=fake_run_gh),
+        ):
+            ok, reason, is_err = _admit_issue_for_launch(
+                self.target,
+                86,
+                ready_label="garden:ready",
+                paused_label="garden:paused",
+                trusted_reviewers=frozenset(),
+                require_authorized_labeler=True,
+            )
+        self.assertFalse(ok)
+        self.assertFalse(is_err)
+        self.assertEqual(reason, "pre_exec_blocked_by_labels:garden:paused")
+        self.assertEqual(order, ["links", "auth", "state"])
+
+        # End to end: an Issue closed during admission lookups never reaches work_issue
+        live["labels"] = [{"name": "garden:ready"}]
+        auth_calls = {"n": 0}
+
+        def close_during_auth(*args, **kwargs):
+            auth_calls["n"] += 1
+            if auth_calls["n"] == 2:  # 1st = discovery, 2nd = live admission
+                live["state"] = "CLOSED"
+            return True, "ok", False
+
+        with (
+            patch("garden.worker._fetch_open_linked_issue_numbers", return_value=(set(), True, None)),
+            patch("garden.worker._fetch_ready_issues", return_value=([_issue(86, created="2026-11-01T00:00:00Z")], True, None)),
+            # The Issue is closed while the launch-time permission lookup is in flight
+            patch("garden.worker._verify_ready_label_authorized", side_effect=close_during_auth),
+            patch("garden.worker._run_gh", side_effect=fake_run_gh),
+            patch("garden.worker.work_issue") as mock_work,
+        ):
+            res = poll_worker_once([self.target])
+        mock_work.assert_not_called()
+        reasons = {s["number"]: s["reason"] for s in res["skipped_issues"]}
+        self.assertEqual(reasons[86], "pre_exec_state_closed")
 
     def test_once_mode_installs_graceful_signal_handlers(self):
         import signal as _signal

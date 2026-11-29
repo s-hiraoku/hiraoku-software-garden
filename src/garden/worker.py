@@ -688,19 +688,10 @@ def _admit_issue_for_launch(
 ) -> tuple[bool, str, bool]:
     """Live admission check run immediately before each `work_issue` launch.
 
-    Re-checks the Issue's state and labels, the open-PR links (a failed lookup is an
-    error, never "no links"), and the latest ready-label actor with a fresh,
-    uncached permission lookup. Returns `(admitted, reason, is_error)`.
+    Re-checks the open-PR links (a failed lookup is an error, never "no links"), the
+    latest ready-label actor with a fresh, uncached permission lookup, and finally
+    the Issue's live state and labels. Returns `(admitted, reason, is_error)`.
     """
-    still_ok, reason, is_error = _verify_issue_still_eligible(
-        target,
-        issue_number,
-        ready_label=ready_label,
-        paused_label=paused_label,
-    )
-    if not still_ok:
-        return False, reason, is_error
-
     linked, links_ok, links_err = _fetch_open_linked_issue_numbers(target)
     if not links_ok:
         return False, f"pre_exec_open_pr_scan_failed: {links_err}", True
@@ -717,6 +708,18 @@ def _admit_issue_for_launch(
         )
         if not auth_ok:
             return False, f"pre_exec_{auth_reason}", auth_is_error
+
+    # Issue state and labels are checked LAST: the slower lookups above (open-PR
+    # scan, permission) can take up to a minute, and a `garden:paused` label or a
+    # close applied meanwhile must still stop this launch.
+    still_ok, reason, is_error = _verify_issue_still_eligible(
+        target,
+        issue_number,
+        ready_label=ready_label,
+        paused_label=paused_label,
+    )
+    if not still_ok:
+        return False, reason, is_error
 
     return True, "admitted", False
 
