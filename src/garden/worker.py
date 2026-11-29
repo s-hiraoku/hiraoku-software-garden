@@ -1007,6 +1007,14 @@ def poll_worker_once(
                     }
                 )
             continue
+        # The admission lookups above can take a while; a stop requested meanwhile
+        # must still prevent this launch.
+        if should_stop is not None and should_stop():
+            stop_requested = True
+            skipped_issues.append(
+                {"repo": target.repo_id, "number": cand.number, "reason": "stop_requested"}
+            )
+            continue
         key = _failure_key(target, cand.number)
         try:
             work_res = work_issue(

@@ -862,6 +862,26 @@ class WorkerReviewFixTests(unittest.TestCase):
         self.assertTrue(res["stop_requested"])
         self.assertIn({"repo": "app", "number": 82, "reason": "stop_requested"}, res["skipped_issues"])
 
+    def test_stop_requested_during_admission_lookup_prevents_launch(self):
+        stop = {"flag": False}
+
+        def fake_admit(target, num, **kwargs):
+            # SIGTERM arrives while the admission lookups are in flight, and they succeed
+            stop["flag"] = True
+            return True, "admitted", False
+
+        with (
+            patch("garden.worker._fetch_open_linked_issue_numbers", return_value=(set(), True, None)),
+            patch("garden.worker._fetch_ready_issues", return_value=([_issue(85, created="2026-11-01T00:00:00Z")], True, None)),
+            patch("garden.worker._verify_ready_label_authorized", return_value=(True, "ok", False)),
+            patch("garden.worker._admit_issue_for_launch", side_effect=fake_admit),
+            patch("garden.worker.work_issue") as mock_work,
+        ):
+            res = poll_worker_once([self.target], should_stop=lambda: stop["flag"])
+        mock_work.assert_not_called()
+        self.assertTrue(res["stop_requested"])
+        self.assertIn({"repo": "app", "number": 85, "reason": "stop_requested"}, res["skipped_issues"])
+
     def test_once_mode_installs_graceful_signal_handlers(self):
         import signal as _signal
 
