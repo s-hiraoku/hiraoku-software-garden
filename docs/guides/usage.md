@@ -91,6 +91,7 @@ garden report path/to/your-repo/.garden/runs/<run_id>
 - 同じコミット、同じ承認済み仕様、同じ定義ですでに `SATISFIED` になっている場合は再実行を省きます（CI では `--check-github-markers` により Issue / PR の HTML マーカーも照合します）。やり直すときは `--force` を付けます。
 - `fix_and_retry` や実装ステップを含むフローでは `[agents.<名前>]` に `codex` / `claude` / `gemini` / `antigravity` / `custom` / `mock` の各アダプターを指定でき、エージェントの応答を `response.json` へ正規化したうえで事後ガードで変更範囲を検証します。
 - Issue 起票からマージ可能 PR までを 1 コマンドで実行する場合は `garden work --target path/to/your-repo --issue <番号>` を使います（実装・検証・PR 作成後に `garden pr-watch` で CI 失敗・コンフリクト・レビュー指摘を上限回数内で自動修正し、マージ可能になったら `garden:pr-ready` を付けて停止します。`auto_merge` 設定があっても `work` からは `propose_pr` を上限とし、最終マージは人が行います）。既存 PR の監視・自動修正だけを行う場合は `garden pr-watch <PR番号> --target path/to/your-repo` を使います（PR 側コードの実行は環境変数を浄化したうえで OS サンドボックスまたは `--sandbox-cmd` で隔離し、隔離手段のない環境では `--trust-pr-code` なしでは安全側停止します）。
+- GitHub Issue に `garden:ready` ラベルを付けて自動消化させたい場合は `garden worker` を使います（`--once` と macOS `launchd` による定期実行手順は [ローカル常駐ワーカー運用ガイド](worker-launchd.md) を参照してください）。
 
 | 判定 | 終了コード | 意味 |
 | --- | --- | --- |
