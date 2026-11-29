@@ -11,6 +11,7 @@
 | [Matt Pocock — Software Factory](cases/matt-pocock-software-factory.md) | 仕事とトリガーの定義、ランナー、人が判断する位置 |
 | [Anthropic — Claude Code Action](cases/anthropic.md) | GitHub のイベントから始めるレビュー、定期保守、仕事に応じた権限 |
 | [Warp — Warp Factories](cases/warp.md) | 対象リポジトリやエージェントの設定をコードで持つ考え方、実行結果からの改善 |
+| [Mastra — Mastra Factory](cases/mastra.md) | 工程ごとの承認、作業と PR レビューそれぞれのセッション、アプリの動作プレビュー |
 | [Lauren Tan — All Code Is Slop (Except Mine)](cases/lauren-tan.md) | コードと開発環境への投資、決定的なチェック、実際の挙動から得る証拠 |
 
 ## 仕様・検証・出荷の手法
