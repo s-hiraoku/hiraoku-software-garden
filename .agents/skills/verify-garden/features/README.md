@@ -36,8 +36,11 @@ Each feature file starts with an H1 title and one paragraph describing the user-
 
 ## Features
 
-- [Catalog list and check](./catalog-check.md) covers listing registered repositories, running registered checks, dirty tracking, and mismatched-remote rejection.
-- [Garden init and doctor](./garden-init-doctor.md) covers auto-detecting a CLI target repository, generating safe initial Garden files, and running the 7-point diagnostic check.
-- [Flow execution and verdicts](./flow-run-verdicts.md) covers deterministic `garden run` execution across `SATISFIED`, `UNSATISFIED`, `INCONCLUSIVE`, and `NEEDS_HUMAN` outcomes, Run Artifacts, and duplicate skipping.
-- [Agent fix loop and post-agent guard](./agent-fix-and-guard.md) covers `fix_and_retry` recovery in an isolated worktree, forbidden-path violation blocking, and `needs_spec_decision` escalation.
-- [Report rendering, feedback, and upgrade](./report-and-feedback.md) covers `garden report`, recording and summarizing human interventions (`garden feedback`), and planning template upgrades (`garden upgrade`).
+- [Catalog list, check, and register](./catalog-check.md) covers listing registered repositories, running registered checks, dirty tracking, mismatched-remote rejection, and registering new target repositories into a catalog.
+- [Garden init and doctor](./garden-init-doctor.md) covers auto-detecting a target repository template, generating safe initial Garden files (including `--with-standard-harness` and `--nursery-ref`), and running the 9-point (10 with approval-branch mismatch) diagnostic check.
+- [Flow execution and verdicts](./flow-run-verdicts.md) covers deterministic `garden run` execution across `SATISFIED`, `UNSATISFIED`, `INCONCLUSIVE`, and `NEEDS_HUMAN` outcomes, Run Artifacts, local and marker-based duplicate skipping, and offline `--issue-file` context injection.
+- [Agent fix loop and post-agent guard](./agent-fix-and-guard.md) covers `fix_and_retry` recovery in an isolated worktree, `verified_commit` retention, forbidden-path violation blocking, and `needs_spec_decision` escalation.
+- [Report rendering, feedback, and upgrade](./report-and-feedback.md) covers `garden report`, recording/updating/parsing/summarizing human interventions (`garden feedback`), and planning or applying template upgrades (`garden upgrade`).
+- [Harness setup and template release gate](./harness-and-templates.md) covers `garden harness guide`, dry-run `garden harness sync-pstack`, and the automated `garden template-gate` release verification.
+- [Fleet status, operational metrics, and spec-diff](./fleet-metrics-and-spec-diff.md) covers `garden metrics`, multi-Garden `garden status`, and `garden spec-diff` impact analysis.
+- [Reflect gate, single-Issue work, and PR/worker automation](./reflect-work-and-automation.md) covers dry-run `garden reflect`, offline `garden work --issue-file --dry-run`, and validation/boundary checks for `garden pr-watch` and `garden worker`.

@@ -1,6 +1,6 @@
 ---
 name: verify-garden
-description: "Drive and prove real user-facing behavior of the hiraoku-software-garden Nursery CLI (`garden.py`: list, check, init, doctor, upgrade, run, report, feedback) against isolated disposable Git target repositories and retain durable proof artifacts."
+description: "Drive and prove real user-facing behavior of the hiraoku-software-garden Nursery CLI (`garden.py`: list, check, register, init, doctor, harness, upgrade, run, report, reflect, pr-watch, work, worker, feedback, metrics, template-gate, status, spec-diff) against isolated disposable Git target repositories and retain durable proof artifacts."
 ---
 
 # Verify hiraoku-software-garden CLI
@@ -71,7 +71,7 @@ Proof standards:
 - Capture both the action and the resulting state: every `cli` invocation records the exact command array, exit code, stdout, stderr, and UTC timestamp in `$GARDEN_PROOF_DIR/<label>.json`.
 - Verify filesystem side effects alongside stdout by snapshotting generated artifacts (`run.json`, `summary.md`, `steps/`, `interventions/`, generated `.garden/garden.toml`) into `$GARDEN_PROOF_DIR` and inspecting them with a second read-only check.
 - Use `mock` agent scripts only at the production `Agent Adapter Protocol` boundary (`GARDEN_AGENT_REQUEST` / `GARDEN_AGENT_RESPONSE` / `GARDEN_WORKTREE`); never mock `guard.py` or `git`.
-- Never execute `garden report --post-github-issue` against a live repository during local verification; prove report formatting and label transitions locally via `garden report <run-dir> --format md|json` and state that live GitHub API posting was not exercised.
+- Never execute live GitHub/upstream mutating commands against real repositories during local verification (`garden report --post-github-issue`/`--mark-running`/`--clear-running`, `garden reflect --execute`, `garden harness sync-pstack --apply` against upstream, live `garden pr-watch`, live `garden work --issue`, or live `garden worker` polling). Prove the offline contracts locally and report live GitHub/network paths explicitly as `verified-unreachable` with their unmet prerequisite.
 
 ## Cleanup
 
