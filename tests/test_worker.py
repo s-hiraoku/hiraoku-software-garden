@@ -8,6 +8,8 @@ from unittest.mock import patch
 from garden.worker import (
     WorkerTarget,
     _acquire_worker_lock,
+    _fetch_ready_issues,
+    _verify_issue_still_eligible,
     _verify_ready_label_authorized,
     poll_worker_once,
     resolve_worker_targets,
@@ -271,6 +273,7 @@ class WorkerExecutionAndLockTests(unittest.TestCase):
                 patch("garden.worker._fetch_open_linked_issue_numbers", return_value=(set(), True, None)),
                 patch("garden.worker._fetch_ready_issues", return_value=(issues, True, None)),
                 patch("garden.worker._verify_ready_label_authorized", return_value=(True, "authorized:s-hiraoku(admin)")),
+                patch("garden.worker._verify_issue_still_eligible", return_value=(True, "eligible", False)),
                 patch(
                     "garden.worker.work_issue",
                     return_value={
@@ -301,3 +304,180 @@ class WorkerExecutionAndLockTests(unittest.TestCase):
             self.assertEqual(bad_max.returncode, 2)
             bad_wr = run_cli("worker", "--watch-max-rounds", "-1", "--once")
             self.assertEqual(bad_wr.returncode, 2)
+
+    def test_poll_worker_once_rechecks_live_state_before_each_issue_execution(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = init_target_repo(Path(tmp) / "app", remote="https://github.com/s-hiraoku/app.git")
+            target = WorkerTarget(
+                repo_id="app",
+                root=repo,
+                repo_identity="github.com/s-hiraoku/app",
+                gh_repo="s-hiraoku/app",
+            )
+            issues = [
+                {
+                    "number": 101,
+                    "title": "First issue",
+                    "url": "https://github.com/s-hiraoku/app/issues/101",
+                    "state": "OPEN",
+                    "createdAt": "2026-11-01T00:00:00Z",
+                    "labels": [{"name": "garden:ready"}],
+                },
+                {
+                    "number": 102,
+                    "title": "Paused while #101 runs",
+                    "url": "https://github.com/s-hiraoku/app/issues/102",
+                    "state": "OPEN",
+                    "createdAt": "2026-11-02T00:00:00Z",
+                    "labels": [{"name": "garden:ready"}],
+                },
+                {
+                    "number": 103,
+                    "title": "Closed while #101 runs",
+                    "url": "https://github.com/s-hiraoku/app/issues/103",
+                    "state": "OPEN",
+                    "createdAt": "2026-11-03T00:00:00Z",
+                    "labels": [{"name": "garden:ready"}],
+                },
+                {
+                    "number": 104,
+                    "title": "Unlabeled while #101 runs",
+                    "url": "https://github.com/s-hiraoku/app/issues/104",
+                    "state": "OPEN",
+                    "createdAt": "2026-11-04T00:00:00Z",
+                    "labels": [{"name": "garden:ready"}],
+                },
+            ]
+
+            live_states: dict[int, dict[str, object]] = {
+                101: {"state": "OPEN", "labels": [{"name": "garden:ready"}]},
+                102: {"state": "OPEN", "labels": [{"name": "garden:ready"}]},
+                103: {"state": "OPEN", "labels": [{"name": "garden:ready"}]},
+                104: {"state": "OPEN", "labels": [{"name": "garden:ready"}]},
+            }
+
+            def fake_run_gh(args, *, cwd, gh_repo=None, timeout=30):
+                self.assertEqual(args[:2], ["issue", "view"])
+                num = int(args[2])
+                return subprocess.CompletedProcess(
+                    ["gh", *args], 0, json.dumps(live_states[num]), ""
+                )
+
+            executed: list[int] = []
+
+            def fake_work_issue(root, *, issue_number, **kwargs):
+                executed.append(issue_number)
+                # While #101 executes, human pauses #102, closes #103, removes ready from #104
+                live_states[102] = {
+                    "state": "OPEN",
+                    "labels": [{"name": "garden:ready"}, {"name": "garden:paused"}],
+                }
+                live_states[103] = {
+                    "state": "CLOSED",
+                    "labels": [{"name": "garden:ready"}],
+                }
+                live_states[104] = {"state": "OPEN", "labels": []}
+                return {
+                    "verdict": "SATISFIED",
+                    "pr_number": 500,
+                    "pr_url": "https://github.com/s-hiraoku/app/pull/500",
+                    "watch": {"status": "merge_ready"},
+                    "exit_code": 0,
+                }
+
+            with (
+                patch("garden.worker._fetch_open_linked_issue_numbers", return_value=(set(), True, None)),
+                patch("garden.worker._fetch_ready_issues", return_value=(issues, True, None)),
+                patch("garden.worker._verify_ready_label_authorized", return_value=(True, "authorized:s-hiraoku(admin)")),
+                patch("garden.worker._run_gh", side_effect=fake_run_gh),
+                patch("garden.worker.work_issue", side_effect=fake_work_issue),
+                patch("garden.worker._remove_ready_label", return_value=None),
+            ):
+                res = poll_worker_once([target], max_issues=4, dry_run=False)
+
+            self.assertEqual(executed, [101])
+            self.assertEqual(res["exit_code"], 0)
+            self.assertEqual(len(res["processed"]), 1)
+            skip_by_num = {s["number"]: s["reason"] for s in res["skipped_issues"]}
+            self.assertEqual(skip_by_num[102], "pre_exec_blocked_by_labels:garden:paused")
+            self.assertEqual(skip_by_num[103], "pre_exec_state_closed")
+            self.assertEqual(skip_by_num[104], "pre_exec_missing_ready_label")
+
+            # Also verify fail-closed error propagation when pre-exec fetch fails
+            with patch(
+                "garden.worker._run_gh",
+                return_value=subprocess.CompletedProcess(["gh"], 1, "", "api timeout"),
+            ):
+                ok_err, reason_err, is_err = _verify_issue_still_eligible(
+                    target, 105, ready_label="garden:ready", paused_label="garden:paused"
+                )
+            self.assertFalse(ok_err)
+            self.assertTrue(is_err)
+            self.assertIn("pre_exec_fetch_failed", reason_err)
+
+    def test_fetch_ready_issues_paginates_all_pages_and_excludes_pull_requests(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = init_target_repo(Path(tmp) / "app", remote="https://github.com/s-hiraoku/app.git")
+            target = WorkerTarget(
+                repo_id="app",
+                root=repo,
+                repo_identity="github.com/s-hiraoku/app",
+                gh_repo="s-hiraoku/app",
+            )
+            page1 = [
+                {
+                    "number": i,
+                    "title": f"Regular issue {i}",
+                    "html_url": f"https://github.com/s-hiraoku/app/issues/{i}",
+                    "state": "open",
+                    "created_at": f"2026-11-10T00:{i // 60:02d}:{i % 60:02d}Z",
+                    "labels": [{"name": "garden:ready"}],
+                }
+                for i in range(1, 101)
+            ]
+            # Page 2 contains a PR (must be excluded) AND a priority issue beyond the 100-item boundary
+            page2 = [
+                {
+                    "number": 101,
+                    "title": "PR carrying ready label",
+                    "html_url": "https://github.com/s-hiraoku/app/pull/101",
+                    "state": "open",
+                    "created_at": "2026-10-01T00:00:00Z",
+                    "labels": [{"name": "garden:ready"}, {"name": "garden:priority"}],
+                    "pull_request": {"url": "https://api.github.com/repos/s-hiraoku/app/pulls/101"},
+                },
+                {
+                    "number": 102,
+                    "title": "Page 2 priority issue",
+                    "html_url": "https://github.com/s-hiraoku/app/issues/102",
+                    "state": "open",
+                    "created_at": "2026-11-20T00:00:00Z",
+                    "labels": [{"name": "garden:ready"}, {"name": "garden:priority"}],
+                },
+            ]
+            seen_args: list[list[str]] = []
+
+            def fake_run_gh(args, *, cwd, gh_repo=None, timeout=30):
+                seen_args.append(list(args))
+                return subprocess.CompletedProcess(
+                    ["gh", *args], 0, json.dumps([page1, page2]), ""
+                )
+
+            with patch("garden.worker._run_gh", side_effect=fake_run_gh):
+                raw_issues, ok, err = _fetch_ready_issues(target, ready_label="garden:ready")
+
+            self.assertTrue(ok)
+            self.assertIsNone(err)
+            self.assertEqual(len(raw_issues), 101)
+            self.assertNotIn(101, {item["number"] for item in raw_issues})
+            self.assertIn("--paginate", seen_args[0])
+            self.assertIn("--slurp", seen_args[0])
+            self.assertIn("labels=garden%3Aready", seen_args[0][1])
+
+            eligible, skipped = select_candidate_issues(raw_issues)
+            self.assertEqual(skipped, [])
+            self.assertEqual(len(eligible), 101)
+            # Page-2 priority issue #102 must rank #1 across all 101 issues
+            self.assertEqual(eligible[0].number, 102)
+            self.assertTrue(eligible[0].priority)
+            self.assertEqual(eligible[0].url, "https://github.com/s-hiraoku/app/issues/102")

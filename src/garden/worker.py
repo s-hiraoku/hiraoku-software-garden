@@ -20,6 +20,7 @@ import re
 import signal
 import threading
 from typing import Any, Iterator
+from urllib.parse import urlencode
 
 try:
     import fcntl
@@ -376,22 +377,36 @@ def _fetch_open_linked_issue_numbers(
 def _fetch_ready_issues(
     target: WorkerTarget, *, ready_label: str
 ) -> tuple[list[dict[str, Any]], bool, str | None]:
+    """Fetch ALL open Issues carrying `ready_label` via paginated GitHub REST API.
+
+    Paginates across all pages so global priority sorting never misses older or
+    higher-priority Issues beyond the first 100 items. Pull Requests returned by
+    GitHub's `/issues` endpoint are excluded.
+    """
+    parts = target.repo_identity.split("/")
+    if len(parts) != 3:
+        return [], False, f"unparseable repo identity: {target.repo_identity}"
+    host, owner, repo = parts
+    query = urlencode(
+        {
+            "state": "open",
+            "labels": ready_label,
+            "per_page": "100",
+        }
+    )
+    api_args = [
+        "api",
+        f"repos/{owner}/{repo}/issues?{query}",
+        "--paginate",
+        "--slurp",
+    ]
+    if host != "github.com":
+        api_args.extend(["--hostname", host])
     try:
         proc = _run_gh(
-            [
-                "issue",
-                "list",
-                "--state",
-                "open",
-                "--label",
-                ready_label,
-                "--limit",
-                "100",
-                "--json",
-                "number,title,url,state,labels,createdAt,author",
-            ],
+            api_args,
             cwd=target.root,
-            gh_repo=target.gh_repo,
+            timeout=60,
         )
     except RuntimeError as error:
         return [], False, str(error)
@@ -399,15 +414,81 @@ def _fetch_ready_issues(
         return (
             [],
             False,
-            proc.stderr.strip() or proc.stdout.strip() or "gh issue list failed",
+            proc.stderr.strip() or proc.stdout.strip() or "gh api issues failed",
         )
+    try:
+        pages = json.loads(proc.stdout)
+    except json.JSONDecodeError as error:
+        return [], False, f"invalid gh api issues JSON: {error}"
+    if not isinstance(pages, list):
+        return [], False, "gh api issues returned non-list JSON"
+
+    issues: list[dict[str, Any]] = []
+    for page in pages:
+        entries = page if isinstance(page, list) else [page]
+        for item in entries:
+            if not isinstance(item, dict):
+                continue
+            # GitHub REST /issues includes PRs; skip any item carrying pull_request metadata.
+            if item.get("pull_request") is not None:
+                continue
+            normalized = dict(item)
+            if "html_url" in item and item["html_url"]:
+                normalized["url"] = item["html_url"]
+            if "created_at" in item and not item.get("createdAt"):
+                normalized["createdAt"] = item["created_at"]
+            if "state" in item and isinstance(item["state"], str):
+                normalized["state"] = item["state"].upper()
+            if "user" in item and not item.get("author"):
+                normalized["author"] = item["user"]
+            issues.append(normalized)
+    return issues, True, None
+
+
+def _verify_issue_still_eligible(
+    target: WorkerTarget,
+    issue_number: int,
+    *,
+    ready_label: str,
+    paused_label: str,
+) -> tuple[bool, str, bool]:
+    """Re-fetch live Issue state and labels immediately before launching `work_issue`.
+
+    Returns `(eligible, reason, is_error)`.
+    """
+    try:
+        proc = _run_gh(
+            ["issue", "view", str(issue_number), "--json", "state,labels"],
+            cwd=target.root,
+            gh_repo=target.gh_repo,
+            timeout=20,
+        )
+    except RuntimeError as error:
+        return False, f"pre_exec_fetch_failed: {error}", True
+    if proc.returncode != 0:
+        detail = proc.stderr.strip() or proc.stdout.strip() or "gh issue view failed"
+        return False, f"pre_exec_fetch_failed: {detail}", True
     try:
         data = json.loads(proc.stdout)
     except json.JSONDecodeError as error:
-        return [], False, f"invalid gh issue list JSON: {error}"
-    if not isinstance(data, list):
-        return [], False, "gh issue list returned non-list JSON"
-    return [item for item in data if isinstance(item, dict)], True, None
+        return False, f"pre_exec_invalid_json: {error}", True
+    if not isinstance(data, dict):
+        return False, "pre_exec_invalid_json: non-dict payload", True
+
+    state = str(data.get("state") or "").strip().upper()
+    if state != "OPEN":
+        return False, f"pre_exec_state_{state.lower() or 'unknown'}", False
+
+    labels = set(_extract_label_names(data.get("labels")))
+    if ready_label not in labels:
+        return False, "pre_exec_missing_ready_label", False
+
+    blocking = DEFAULT_BLOCKING_LABELS | {paused_label}
+    blocked_by = sorted(labels & blocking)
+    if blocked_by:
+        return False, f"pre_exec_blocked_by_labels:{','.join(blocked_by)}", False
+
+    return True, "eligible", False
 
 
 def _verify_ready_label_authorized(
@@ -422,15 +503,18 @@ def _verify_ready_label_authorized(
     parts = target.repo_identity.split("/")
     if len(parts) != 3:
         return False, "unparseable_repo_identity"
-    owner, repo = parts[1], parts[2]
+    host, owner, repo = parts
+    api_args = [
+        "api",
+        f"repos/{owner}/{repo}/issues/{issue_number}/events",
+        "--paginate",
+        "--slurp",
+    ]
+    if host != "github.com":
+        api_args.extend(["--hostname", host])
     try:
         proc = _run_gh(
-            [
-                "api",
-                f"repos/{owner}/{repo}/issues/{issue_number}/events",
-                "--paginate",
-                "--slurp",
-            ],
+            api_args,
             cwd=target.root,
             timeout=20,
         )
@@ -526,6 +610,7 @@ def poll_worker_once(
     repo_errors: list[dict[str, str]] = []
     perm_caches: dict[str, dict[str, str | None]] = {}
 
+    all_candidates: list[dict[str, Any]] = []
     for target in resolved_targets:
         linked_prs, prs_ok, prs_err = _fetch_open_linked_issue_numbers(target)
         if not prs_ok:
@@ -552,30 +637,11 @@ def poll_worker_once(
         )
         for sk in skipped:
             skipped_issues.append({"repo": target.repo_id, **sk})
-
-        perm_cache = perm_caches.setdefault(target.repo_identity, {})
         for cand in candidates:
-            if require_authorized_labeler:
-                auth_ok, auth_reason = _verify_ready_label_authorized(
-                    target,
-                    cand.number,
-                    ready_label=ready_label,
-                    trusted_reviewers=trusted_reviewers,
-                    permission_cache=perm_cache,
-                )
-                if not auth_ok:
-                    skipped_issues.append(
-                        {
-                            "repo": target.repo_id,
-                            "number": cand.number,
-                            "reason": auth_reason,
-                        }
-                    )
-                    continue
-            discovered.append({"target": target, "candidate": cand})
+            all_candidates.append({"target": target, "candidate": cand})
 
-    # Global priority sort across all polled repositories
-    discovered.sort(
+    # Global priority sort across all polled repositories before authorization API calls
+    all_candidates.sort(
         key=lambda item: (
             0 if item["candidate"].priority else 1,
             item["candidate"].created_at,
@@ -583,6 +649,31 @@ def poll_worker_once(
             item["target"].repo_id,
         )
     )
+
+    for item in all_candidates:
+        if not dry_run and len(discovered) >= max_issues:
+            break
+        target = item["target"]
+        cand = item["candidate"]
+        if require_authorized_labeler:
+            perm_cache = perm_caches.setdefault(target.repo_identity, {})
+            auth_ok, auth_reason = _verify_ready_label_authorized(
+                target,
+                cand.number,
+                ready_label=ready_label,
+                trusted_reviewers=trusted_reviewers,
+                permission_cache=perm_cache,
+            )
+            if not auth_ok:
+                skipped_issues.append(
+                    {
+                        "repo": target.repo_id,
+                        "number": cand.number,
+                        "reason": auth_reason,
+                    }
+                )
+                continue
+        discovered.append(item)
 
     selected = discovered[:max_issues]
     if dry_run:
@@ -604,6 +695,28 @@ def poll_worker_once(
     for item in selected:
         target: WorkerTarget = item["target"]
         cand: CandidateIssue = item["candidate"]
+        still_ok, pre_reason, pre_is_error = _verify_issue_still_eligible(
+            target,
+            cand.number,
+            ready_label=ready_label,
+            paused_label=paused_label,
+        )
+        if not still_ok:
+            skipped_issues.append(
+                {
+                    "repo": target.repo_id,
+                    "number": cand.number,
+                    "reason": pre_reason,
+                }
+            )
+            if pre_is_error:
+                repo_errors.append(
+                    {
+                        "repo": target.repo_id,
+                        "error": f"issue #{cand.number} {pre_reason}",
+                    }
+                )
+            continue
         try:
             work_res = work_issue(
                 target.root,
