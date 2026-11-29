@@ -114,7 +114,7 @@ check = ["python3", "-c", "pass"]
             )
             valid, skipped = resolve_worker_targets(catalog_path=catalog, workspace=ws)
             self.assertEqual([t.repo_id for t in valid], ["app-a"])
-            self.assertEqual(valid[0].gh_repo, "s-hiraoku/app-a")
+            self.assertEqual(valid[0].gh_repo, "github.com/s-hiraoku/app-a")
             self.assertEqual(len(skipped), 1)
             self.assertIn("origin mismatch", skipped[0]["reason"])
 
@@ -945,6 +945,29 @@ class WorkerReviewFixTests(unittest.TestCase):
         reasons = {s["number"]: s["reason"] for s in res["skipped_issues"]}
         self.assertEqual(reasons[86], "pre_exec_state_closed")
 
+    def test_harvest_ready_with_retained_ready_label_stays_retryable(self):
+        raw = [
+            {
+                "number": 95,
+                "title": "Blocked publication earlier",
+                "state": "OPEN",
+                "createdAt": "2026-11-01T00:00:00Z",
+                "labels": [{"name": "garden:ready"}, {"name": "garden:harvest-ready"}],
+            }
+        ]
+        eligible, skipped = select_candidate_issues(raw)
+        self.assertEqual([c.number for c in eligible], [95])
+        self.assertEqual(skipped, [])
+        live = {"state": "OPEN", "labels": raw[0]["labels"]}
+        with patch(
+            "garden.worker._run_gh",
+            return_value=subprocess.CompletedProcess(["gh"], 0, json.dumps(live), ""),
+        ):
+            ok, reason, _ = _verify_issue_still_eligible(
+                self.target, 95, ready_label="garden:ready", paused_label="garden:paused"
+            )
+        self.assertTrue(ok, reason)
+
     def test_once_mode_installs_graceful_signal_handlers(self):
         import signal as _signal
 
@@ -1017,3 +1040,18 @@ class IssueCallsPinRepositoryTests(unittest.TestCase):
         for cmd in calls:
             self.assertIn("-R", cmd, cmd)
             self.assertEqual(cmd[cmd.index("-R") + 1], "o/r")
+
+
+class OriginSelectorAndReflectRepoTests(unittest.TestCase):
+    def test_resolve_origin_repo_always_host_qualifies_selector(self):
+        from garden.pr_watch import _resolve_origin_repo
+
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = init_target_repo(Path(tmp) / "a", remote="git@github.com:s-hiraoku/app.git")
+            self.assertEqual(
+                _resolve_origin_repo(repo), ("github.com/s-hiraoku/app", "github.com/s-hiraoku/app")
+            )
+            ghe = init_target_repo(Path(tmp) / "b", remote="https://ghe.example.com/team/svc.git")
+            self.assertEqual(
+                _resolve_origin_repo(ghe), ("ghe.example.com/team/svc", "ghe.example.com/team/svc")
+            )

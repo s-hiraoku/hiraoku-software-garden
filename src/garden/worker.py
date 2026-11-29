@@ -58,12 +58,15 @@ from garden.work import work_issue
 DEFAULT_READY_LABEL = "garden:ready"
 DEFAULT_PRIORITY_LABEL = "garden:priority"
 DEFAULT_PAUSED_LABEL = "garden:paused"
+# `garden:harvest-ready` is intentionally NOT blocking: a successful run removes
+# `garden:ready`, so an Issue carrying both means publication was blocked (the
+# worker keeps `garden:ready` for retry) or a human re-requested work. Either way
+# the Issue must stay retryable; the open-PR check still prevents duplicate PRs.
 DEFAULT_BLOCKING_LABELS: frozenset[str] = frozenset(
     {
         "garden:running",
         "garden:needs-human",
         "garden:pr-ready",
-        "garden:harvest-ready",
     }
 )
 DEFAULT_LOCK_FILE = Path.home() / ".cache" / "hiraoku-software-garden" / "worker.lock"

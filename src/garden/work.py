@@ -299,6 +299,7 @@ def work_issue(
                 execute=not dry_run,
                 cwd=root,
                 allow_auto_merge=False,
+                gh_repo=gh_repo,
             )
             summary["reflect"] = ref_res
             summary["pr_url"] = ref_res.get("pr_url")

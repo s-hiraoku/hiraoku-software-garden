@@ -284,7 +284,9 @@ def _resolve_origin_repo(root: Path) -> tuple[str | None, str | None]:
     if len(parts) != 3:
         return None, None
     host, owner, repo = parts
-    gh_arg = f"{owner}/{repo}" if host == "github.com" else f"{host}/{owner}/{repo}"
+    # Always host-qualify the `-R` selector so a GH_HOST/default-host setting can
+    # never redirect a github.com origin to a same-named repository elsewhere.
+    gh_arg = f"{host}/{owner}/{repo}"
     return repo_id, gh_arg
 
 
