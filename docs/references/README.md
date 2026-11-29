@@ -31,4 +31,4 @@
 - 複数の事例で重視される品質ゲート、トリガー、測定を比較したメモです。[ソフトウェアファクトリーの基礎とソフトウェアガーデンの優先順位](software-factory-foundations.md)
 - StrongDM、Ralph Wiggum、Dark Factory、Harness Engineering、Symphonyなどの動きを時系列で追った共有資料です。[Software Factoryの変遷](software-factory-timeline.md)
 - 仕様に人が労力をかける理由と、形式検証を取り入れたい背景をまとめた共有資料です。[仕様をつくる人の役割と形式検証](specification-and-formal-verification.md)
-- モデル・Skills・Harnessを相互に改善する研究事例と、経験を制約や学習へ還元する二重ループの設計仮説です。[モデル・Skills・Harnessの共進化](model-skills-harness-coevolution.md)
+- ModelとHarness（Skillsを含む）の共進化の研究事例と、経験からSoftware Factoryそのものを改善する二重ループの設計仮説です。[Software Meta Factory — モデルとHarnessの共進化](model-skills-harness-coevolution.md)
