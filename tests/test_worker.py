@@ -770,6 +770,55 @@ class WorkerReviewFixTests(unittest.TestCase):
         self.assertEqual(third["processed"][0]["issue_number"], 61)
         self.assertEqual(int(failure_state["github.com/s-hiraoku/app#61"]["failures"]), 2)
 
+    def test_failure_deferral_persists_across_separate_once_launches(self):
+        (self.repo / "README.md").write_text("x\n", encoding="utf-8")
+        commit_all(self.repo, "init")
+        lock_path = Path(self._tmp.name) / "state" / "worker.lock"
+        issues = [
+            _issue(91, created="2026-11-01T00:00:00Z", priority=True),
+            _issue(92, created="2026-11-02T00:00:00Z"),
+        ]
+        executed: list[int] = []
+
+        def fake_work(root, *, issue_number, **kwargs):
+            executed.append(issue_number)
+            if issue_number == 91:
+                raise DefinitionError("broken flow")
+            return {"verdict": "SATISFIED", "pr_number": 5, "exit_code": 0}
+
+        def launch():
+            # Each call is a fresh `garden worker --once` (as launchd StartInterval runs it)
+            with (
+                patch("garden.worker._fetch_open_linked_issue_numbers", return_value=(set(), True, None)),
+                patch("garden.worker._fetch_ready_issues", return_value=(issues, True, None)),
+                patch("garden.worker._verify_ready_label_authorized", return_value=(True, "ok", False)),
+                patch("garden.worker._verify_issue_still_eligible", return_value=(True, "eligible", False)),
+                patch("garden.worker.work_issue", side_effect=fake_work),
+                patch("garden.worker._remove_ready_label", return_value=None),
+            ):
+                return run_worker(targets=[self.repo], once=True, max_issues=1, lock_file=lock_path)
+
+        first = launch()
+        second = launch()
+        self.assertEqual(executed, [91, 92])
+        self.assertEqual(first["exit_code"], 1)
+        self.assertEqual(second["exit_code"], 0)
+        self.assertTrue(
+            any(s["number"] == 91 and s["reason"].startswith("deferred_after_failures:1") for s in second["skipped_issues"])
+        )
+        state_file = lock_path.with_name("worker.lock.failures.json")
+        self.assertTrue(state_file.is_file())
+        self.assertEqual(state_file.stat().st_mode & 0o777, 0o600)
+        saved = json.loads(state_file.read_text(encoding="utf-8"))
+        self.assertIn("github.com/s-hiraoku/app#91", saved["failures"])
+        self.assertNotIn("github.com/s-hiraoku/app#92", saved["failures"])
+
+        # Corrupt state never blocks the worker: it starts with an empty backoff table
+        state_file.write_text("{not json", encoding="utf-8")
+        executed.clear()
+        launch()
+        self.assertEqual(executed, [91])
+
     def test_blocked_reflect_keeps_ready_label_and_defers(self):
         removed: list[int] = []
         with (

@@ -18,7 +18,7 @@
 
 既存 PR の判定: 同じリポジトリの open PR が GitHub 上でその Issue にリンクしている（`closingIssuesReferences`）か、PR 本文にクローズキーワード（`Fixes #N`・`Closes owner/repo#N`・同リポジトリの Issue URL）で書かれている場合は「PR あり」として着手しません。本文の判定は既定ブランチ以外を向く PR（GitHub はリンクを作らない）にも適用します。重複作業を避けるための意図的な規則です。
 
-失敗時の保留: `garden work` が例外で失敗した Issue や、反映ゲートで PR 作成がブロックされた Issue は、`garden:ready` を残したまま一定時間（初回 15 分、連続失敗ごとに倍、最大 6 時間）次の着手候補から外します。ほかの Issue の優先順位はそのまま保たれます。この保留は常駐ループ内でのみ持ち越され、`--once` の起動ごとにはリセットされます。
+失敗時の保留: `garden work` が例外で失敗した Issue や、反映ゲートで PR 作成がブロックされた Issue は、`garden:ready` を残したまま一定時間（初回 15 分、連続失敗ごとに倍、最大 6 時間）次の着手候補から外します。ほかの Issue の優先順位はそのまま保たれます。保留期限はロックファイルの隣（既定 `~/.cache/hiraoku-software-garden/worker.lock.failures.json`）に保存されるため、`launchd` の `--once` 定期起動でも起動をまたいで引き継がれ、失敗した先頭の Issue が後続の Issue を塞ぎ続けることはありません。保留を解除して直ちに再試行したい場合は、このファイルを削除します。
 | `garden:pr-ready` | `garden pr-watch` が CI 緑・コンフリクトなし・未解決指摘ゼロ・GitHub マージ可能を確認した PR に付与します |
 
 ---

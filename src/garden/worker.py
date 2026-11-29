@@ -738,6 +738,70 @@ def _remove_ready_label(
     return None
 
 
+def _failure_state_path(lock_path: Path) -> Path:
+    """Failure backoff state lives next to the lock file so `--once` runs share it."""
+    resolved = lock_path.expanduser()
+    return resolved.with_name(resolved.name + ".failures.json")
+
+
+def _load_failure_state(path: Path, *, now: float) -> dict[str, dict[str, float]]:
+    """Load persisted backoff state; missing or unreadable state starts empty.
+
+    Entries whose retry deadline passed long ago are dropped so the file stays small.
+    """
+    if path.is_symlink():
+        raise ValueError(f"refusing to use symlink worker state file: {path}")
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    entries = raw.get("failures") if isinstance(raw, dict) else None
+    state: dict[str, dict[str, float]] = {}
+    if not isinstance(entries, dict):
+        return state
+    for key, entry in entries.items():
+        if not isinstance(key, str) or not isinstance(entry, dict):
+            continue
+        failures = entry.get("failures")
+        retry_at = entry.get("retry_at")
+        if (
+            isinstance(failures, bool)
+            or not isinstance(failures, (int, float))
+            or isinstance(retry_at, bool)
+            or not isinstance(retry_at, (int, float))
+            or failures < 1
+        ):
+            continue
+        if retry_at < now - 2 * MAX_FAILURE_RETRY_SEC:
+            continue
+        state[key] = {"failures": float(int(failures)), "retry_at": float(retry_at)}
+    return state
+
+
+def _save_failure_state(path: Path, state: dict[str, dict[str, float]]) -> None:
+    """Atomically persist backoff state (0600) for the next worker process."""
+    if path.is_symlink():
+        raise ValueError(f"refusing to use symlink worker state file: {path}")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    payload = json.dumps(
+        {
+            "schema_version": 1,
+            "failures": {
+                key: {"failures": int(entry["failures"]), "retry_at": entry["retry_at"]}
+                for key, entry in sorted(state.items())
+            },
+        },
+        indent=2,
+    )
+    tmp_path = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    fd = os.open(str(tmp_path), os.O_CREAT | os.O_WRONLY | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    try:
+        os.write(fd, (payload + "\n").encode("utf-8"))
+    finally:
+        os.close(fd)
+    os.replace(tmp_path, path)
+
+
 def _failure_key(target: WorkerTarget, issue_number: int) -> str:
     return f"{target.repo_identity}#{issue_number}"
 
@@ -790,11 +854,11 @@ def poll_worker_once(
     failure_state: dict[str, dict[str, float]] | None = None,
     failure_retry_sec: int = DEFAULT_FAILURE_RETRY_SEC,
     should_stop: Callable[[], bool] | None = None,
-    clock: Callable[[], float] = time.monotonic,
+    clock: Callable[[], float] = time.time,
 ) -> dict[str, Any]:
     """Execute a single poll cycle across resolved_targets, processing up to max_issues.
 
-    `failure_state` (shared across cycles by `run_worker`) defers Issues whose
+    `failure_state` (persisted across cycles and `--once` launches by `run_worker`) defers Issues whose
     launch failed, with exponential backoff, so a repeatedly failing Issue does not
     monopolize the launch slot. `should_stop` is checked before every launch.
     """
@@ -1140,10 +1204,13 @@ def run_worker(
             }
 
         stop = _StopRequest()
-        failure_state: dict[str, dict[str, float]] = {}
+        # Persisted next to the lock so the recommended launchd `--once` schedule
+        # also skips a repeatedly failing Issue instead of retrying it every launch.
+        state_path = _failure_state_path(lock_file)
+        failure_state = _load_failure_state(state_path, now=time.time())
 
         def _cycle(*, is_dry_run: bool) -> dict[str, Any]:
-            return poll_worker_once(
+            result = poll_worker_once(
                 resolved_targets,
                 ready_label=ready_label,
                 priority_label=priority_label,
@@ -1167,6 +1234,18 @@ def run_worker(
                 failure_retry_sec=failure_retry_sec,
                 should_stop=stop,
             )
+            if not is_dry_run:
+                try:
+                    _save_failure_state(state_path, failure_state)
+                except (OSError, ValueError) as error:
+                    result = result | {
+                        "repo_errors": [
+                            *(result.get("repo_errors") or []),
+                            {"repo": "*", "error": f"failure_state_save_failed: {error}"},
+                        ],
+                        "exit_code": 1,
+                    }
+            return result
 
         if dry_run:
             return _cycle(is_dry_run=True) | {"skipped_targets": skipped_targets, "cycles": 1}
