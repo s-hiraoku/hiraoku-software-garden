@@ -201,7 +201,7 @@ def work_issue(
             )
     else:
         assert issue_number is not None
-        issue_ctx = fetch_github_issue(issue_number, cwd=root)
+        issue_ctx = fetch_github_issue(issue_number, cwd=root, gh_repo=gh_repo)
         effective_issue_num = issue_number
 
     resolved_flow = _resolve_work_flow_name(
@@ -226,7 +226,7 @@ def work_issue(
     marked_running = False
     if should_touch_github_issue:
         assert effective_issue_num is not None
-        mark_github_running(effective_issue_num, cwd=root)
+        mark_github_running(effective_issue_num, cwd=root, gh_repo=gh_repo)
         marked_running = True
 
     try:
@@ -264,7 +264,9 @@ def work_issue(
         if run_res.verdict != "SATISFIED" or run_res.run_dir is None:
             if should_touch_github_issue and run_res.run_dir is not None:
                 assert effective_issue_num is not None
-                post_github_report(run_res.run_dir, effective_issue_num, cwd=root)
+                post_github_report(
+                    run_res.run_dir, effective_issue_num, cwd=root, gh_repo=gh_repo
+                )
                 marked_running = False
             return summary
 
@@ -286,7 +288,7 @@ def work_issue(
             summary["resumed_existing_pr"] = True
             if should_touch_github_issue:
                 assert effective_issue_num is not None
-                clear_res = clear_github_running(effective_issue_num, cwd=root)
+                clear_res = clear_github_running(effective_issue_num, cwd=root, gh_repo=gh_repo)
                 if not clear_res.get("label_warning"):
                     marked_running = False
         else:
@@ -297,6 +299,7 @@ def work_issue(
                 execute=not dry_run,
                 cwd=root,
                 allow_auto_merge=False,
+                gh_repo=gh_repo,
             )
             summary["reflect"] = ref_res
             summary["pr_url"] = ref_res.get("pr_url")
@@ -308,7 +311,9 @@ def work_issue(
             if ref_res["allowed_action"] in ("blocked", "none") or not ref_res.get("executed"):
                 if should_touch_github_issue:
                     assert effective_issue_num is not None
-                    post_github_report(run_res.run_dir, effective_issue_num, cwd=root)
+                    post_github_report(
+                        run_res.run_dir, effective_issue_num, cwd=root, gh_repo=gh_repo
+                    )
                     marked_running = False
                 summary["exit_code"] = (
                     0 if ref_res["allowed_action"] == "none" else VERDICT_EXIT_CODES["NEEDS_HUMAN"]
@@ -330,7 +335,7 @@ def work_issue(
                     gh_repo=gh_repo,
                 )
                 summary["issue_note_warning"] = note_warn
-                clear_res = clear_github_running(effective_issue_num, cwd=root)
+                clear_res = clear_github_running(effective_issue_num, cwd=root, gh_repo=gh_repo)
                 if not clear_res.get("label_warning"):
                     marked_running = False
 
@@ -360,6 +365,6 @@ def work_issue(
     finally:
         if marked_running and effective_issue_num is not None:
             try:
-                clear_github_running(effective_issue_num, cwd=root)
+                clear_github_running(effective_issue_num, cwd=root, gh_repo=gh_repo)
             except Exception:
                 pass

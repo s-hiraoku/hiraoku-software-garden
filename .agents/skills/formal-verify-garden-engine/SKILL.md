@@ -9,7 +9,7 @@ This skill runs a bounded exhaustive verifier directly against the real Python p
 
 ## Covered code & sync record
 
-- **Last verified sync commit:** `f9b13e1`
+- **Last verified sync commit:** `29bcf3d`
 - **Covered files and functions:**
   - `src/garden/engine.py`: `run_flow`, `_evaluate_criteria`, `_apply_effective_delegation`, `VERDICT_EXIT_CODES`
   - `src/garden/artifacts.py`: `resolve_report_kind`
@@ -20,7 +20,7 @@ This skill runs a bounded exhaustive verifier directly against the real Python p
 Check whether your change touches covered code before deciding to skip:
 
 ```sh
-git diff --name-only f9b13e1 -- src/garden/engine.py src/garden/artifacts.py src/garden/definition.py src/garden/guard.py src/garden/publish.py
+git diff --name-only 29bcf3d -- src/garden/engine.py src/garden/artifacts.py src/garden/definition.py src/garden/guard.py src/garden/publish.py
 ```
 
 If that command outputs any file, you **must** run the verifier below and confirm whether the verifier still matches the code at your new commit.
@@ -48,6 +48,7 @@ If that command outputs any file, you **must** run the verifier below and confir
 - **Out of scope (not proved by this check):**
   - Subprocess I/O, Git CLI behavior, symlink/OS filesystem semantics, and real `git diff --no-renames` execution (covered instead by `tests/test_guard.py`, `tests/test_engine.py`, and `.agents/skills/verify-garden/`).
   - Multi-step flows with more than 2 distinct checks, `max_retries > 2`, or concurrent multi-process execution across separate OS processes.
+  - Phase 2/3 orchestration and PR/worker safety logic (`src/garden/pr_watch.py`, `src/garden/work.py`, `src/garden/worker.py`), `publish.reflect_run(..., allow_auto_merge=False)`, and `guard.verify_post_agent_guard(..., ignore_paths=...)` (currently covered by unit/integration tests in `tests/test_pr_watch_and_work.py` and `tests/test_worker.py`).
 
 ## Run the verifier
 

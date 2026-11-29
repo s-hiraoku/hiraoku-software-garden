@@ -185,7 +185,9 @@ def load_issue_context_file(path: Path) -> dict[str, Any]:
     return _normalize_issue_payload(raw)
 
 
-def fetch_github_issue(issue_number: int, *, cwd: Path) -> dict[str, Any]:
+def fetch_github_issue(
+    issue_number: int, *, cwd: Path, gh_repo: str | None = None
+) -> dict[str, Any]:
     """Fetch a GitHub Issue (title, body, labels, trusted non-bot comments) via `gh issue view`."""
     if (
         isinstance(issue_number, bool)
@@ -197,16 +199,13 @@ def fetch_github_issue(issue_number: int, *, cwd: Path) -> dict[str, Any]:
         )
     if not shutil.which("gh"):
         raise RuntimeError("gh CLI is required to fetch GitHub issue context")
+    cmd = ["gh", "issue", "view", str(issue_number)]
+    if gh_repo:
+        cmd.extend(["-R", gh_repo])
+    cmd.extend(["--json", "number,title,body,labels,url,state,updatedAt,comments"])
     try:
         proc = subprocess.run(
-            [
-                "gh",
-                "issue",
-                "view",
-                str(issue_number),
-                "--json",
-                "number,title,body,labels,url,state,updatedAt,comments",
-            ],
+            cmd,
             cwd=str(cwd),
             capture_output=True,
             text=True,

@@ -567,3 +567,18 @@ check = "verify_ready"
                     "Ref: https://github.com/other-org/other-repo/issues/77\n\n"
                 )
             )
+            self.assertNotIn("-R", captured_pr_cmd)
+
+            # A verified repository selector pins `gh pr create` to that repository
+            captured_pr_cmd.clear()
+            captured_pr_body.clear()
+            with patch("garden.publish.subprocess.run", side_effect=_fake_run):
+                reflect_run(
+                    Path(payload["run_dir"]),
+                    execute=True,
+                    gh_repo="github.com/example/issue-app",
+                )
+            self.assertIn("-R", captured_pr_cmd)
+            self.assertEqual(
+                captured_pr_cmd[captured_pr_cmd.index("-R") + 1], "github.com/example/issue-app"
+            )

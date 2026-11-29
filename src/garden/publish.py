@@ -326,8 +326,13 @@ def reflect_run(
     execute: bool = False,
     cwd: Path | None = None,
     allow_auto_merge: bool = True,
+    gh_repo: str | None = None,
 ) -> dict[str, Any]:
-    """Evaluate the reflection gate for run_dir, optionally creating a PR (and enabling auto-merge)."""
+    """Evaluate the reflection gate for run_dir, optionally creating a PR (and enabling auto-merge).
+
+    `gh_repo` (`[HOST/]OWNER/REPO`) pins `gh pr create` / `gh pr merge` to the
+    verified origin repository instead of gh's configured default repository.
+    """
     run_data = load_run_data(run_dir)
     decision = evaluate_reflect_gate(run_data)
     if not allow_auto_merge and decision.allowed_action == "auto_merge":
@@ -467,6 +472,7 @@ def reflect_run(
                 title,
                 "--body-file",
                 str(pr_body_path),
+                *(["-R", gh_repo] if gh_repo else []),
             ],
             cwd=git_root,
             capture_output=True,
@@ -486,7 +492,7 @@ def reflect_run(
     if decision.allowed_action == "auto_merge":
         # Never bypass branch protection (--admin is intentionally never used)
         merge_proc = subprocess.run(
-            ["gh", "pr", "merge", pr_url, "--auto", "--merge"],
+            ["gh", "pr", "merge", pr_url, "--auto", "--merge", *(["-R", gh_repo] if gh_repo else [])],
             cwd=git_root,
             capture_output=True,
             text=True,

@@ -43,6 +43,13 @@ from garden.spec import SpecError
 from garden.spec_diff import analyze_spec_diff
 from garden.templates import apply_upgrade, init_garden, plan_upgrade
 from garden.work import work_issue
+from garden.worker import (
+    DEFAULT_LOCK_FILE,
+    DEFAULT_PAUSED_LABEL,
+    DEFAULT_PRIORITY_LABEL,
+    DEFAULT_READY_LABEL,
+    run_worker,
+)
 
 
 def _default_nursery_home() -> Path:
@@ -315,6 +322,66 @@ def build_parser() -> argparse.ArgumentParser:
         help="explicitly allow running PR-branch code without an OS sandbox during pr-watch",
     )
     work_cmd.add_argument("--json", action="store_true", dest="as_json")
+
+    worker_cmd = commands.add_parser(
+        "worker",
+        help="poll garden:ready Issues across target repos and run `garden work` (supports --once for launchd/cron)",
+    )
+    worker_cmd.add_argument(
+        "--target",
+        dest="targets",
+        action="append",
+        type=Path,
+        default=[],
+        help="target repository path (repeatable; defaults to repositories registered in garden.toml)",
+    )
+    worker_cmd.add_argument(
+        "--repo",
+        dest="repo_ids",
+        action="append",
+        default=[],
+        help="limit polling to specific repository ID(s) from garden.toml (repeatable)",
+    )
+    worker_cmd.add_argument("--ready-label", default=DEFAULT_READY_LABEL)
+    worker_cmd.add_argument("--priority-label", default=DEFAULT_PRIORITY_LABEL)
+    worker_cmd.add_argument("--paused-label", default=DEFAULT_PAUSED_LABEL)
+    worker_cmd.add_argument("--flow", default=None)
+    worker_cmd.add_argument("--agent", default=None)
+    worker_cmd.add_argument("--base", default="main")
+    worker_cmd.add_argument("--approval-branch", default="main")
+    worker_cmd.add_argument("--interval", type=int, default=60)
+    worker_cmd.add_argument("--once", action="store_true")
+    worker_cmd.add_argument("--max-issues", type=int, default=1)
+    worker_cmd.add_argument("--no-watch", action="store_true")
+    worker_cmd.add_argument("--watch-poll-sec", type=int, default=30)
+    worker_cmd.add_argument("--watch-max-rounds", type=int, default=3)
+    worker_cmd.add_argument("--watch-max-wait-sec", type=int, default=1800)
+    worker_cmd.add_argument("--lock-file", type=Path, default=DEFAULT_LOCK_FILE)
+    worker_cmd.add_argument("--dry-run", action="store_true")
+    worker_cmd.add_argument(
+        "--trusted-review-bot",
+        action="append",
+        default=[],
+        help="additional bot login allowed to trigger PR review fixes (repeatable)",
+    )
+    worker_cmd.add_argument(
+        "--trusted-reviewer",
+        action="append",
+        default=[],
+        help="explicit human login allowed to attach ready label / trigger PR review fixes (repeatable)",
+    )
+    worker_cmd.add_argument(
+        "--sandbox-cmd",
+        action="append",
+        default=[],
+        help="custom sandbox command prefix tokens (repeatable) for pr-watch execution",
+    )
+    worker_cmd.add_argument(
+        "--trust-pr-code",
+        action="store_true",
+        help="explicitly allow running PR-branch code without an OS sandbox during pr-watch",
+    )
+    worker_cmd.add_argument("--json", action="store_true", dest="as_json")
 
     # Phase-7 intervention feedback
     fb_cmd = commands.add_parser("feedback", help="record or summarize human interventions")
@@ -857,6 +924,79 @@ def main(argv: list[str] | None = None) -> int:
                 f"pr={work_res.get('pr_url') or '-'} watch={watch_status}"
             )
         return int(work_res.get("exit_code", 0))
+
+    if args.action == "worker":
+        trusted_bots = DEFAULT_TRUSTED_REVIEW_BOTS | frozenset(
+            b.strip().lower() for b in (args.trusted_review_bot or []) if b.strip()
+        )
+        trusted_reviewers = frozenset(
+            u.strip().lower() for u in (args.trusted_reviewer or []) if u.strip()
+        )
+        sandbox_cmd = tuple(tok for tok in (args.sandbox_cmd or []) if tok)
+        try:
+            worker_res = run_worker(
+                targets=args.targets or None,
+                catalog_path=args.catalog,
+                workspace=args.workspace,
+                repo_ids=args.repo_ids or None,
+                ready_label=args.ready_label,
+                priority_label=args.priority_label,
+                paused_label=args.paused_label,
+                flow_name=args.flow,
+                agent_name=args.agent,
+                base_branch=args.base,
+                approval_branch=args.approval_branch,
+                interval_sec=args.interval,
+                once=args.once,
+                max_issues=args.max_issues,
+                watch=not args.no_watch,
+                watch_poll_sec=args.watch_poll_sec,
+                watch_max_rounds=args.watch_max_rounds,
+                watch_max_wait_sec=args.watch_max_wait_sec,
+                dry_run=args.dry_run,
+                lock_file=args.lock_file,
+                trusted_bots=trusted_bots,
+                trusted_reviewers=trusted_reviewers,
+                sandbox_cmd=sandbox_cmd,
+                trust_pr_code=args.trust_pr_code,
+            )
+        except (DefinitionError, GitError, ValueError, OSError) as error:
+            print(f"error: {error}", file=sys.stderr)
+            return 2
+        except RuntimeError as error:
+            print(f"error: {error}", file=sys.stderr)
+            return 1
+        if args.as_json:
+            print(json.dumps(worker_res, ensure_ascii=False, indent=2))
+        else:
+            processed = worker_res.get("processed") or []
+            print(
+                f"status={worker_res['status']} targets={len(worker_res.get('targets_checked') or [])} "
+                f"processed={len(processed)}"
+            )
+            for item in processed:
+                print(
+                    f"  - [{item.get('repo')}] #{item.get('issue_number')} "
+                    f"verdict={item.get('verdict')} pr={item.get('pr_url') or '-'} "
+                    f"watch={item.get('watch_status') or '-'}"
+                )
+            for item in worker_res.get("selected") or []:
+                print(
+                    f"  - selected [{item.get('repo')}] #{item.get('number')} "
+                    f"priority={'yes' if item.get('priority') else 'no'} {item.get('title') or ''}"
+                )
+            for err in worker_res.get("repo_errors") or []:
+                print(
+                    f"repo_error [{err.get('repo')}]: {err.get('error')}",
+                    file=sys.stderr,
+                )
+            for item in processed:
+                if item.get("error"):
+                    print(
+                        f"issue_error [{item.get('repo')}] #{item.get('issue_number')}: {item['error']}",
+                        file=sys.stderr,
+                    )
+        return int(worker_res.get("exit_code", 0))
 
     parser.error(f"unknown action: {args.action}")
     return 2
