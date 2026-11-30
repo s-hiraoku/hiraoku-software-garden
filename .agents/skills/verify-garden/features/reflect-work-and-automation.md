@@ -1,6 +1,6 @@
 # Reflect gate, single-Issue work, and PR/worker automation
 
-Reflect gate, single-Issue work, and PR/worker automation lets an operator evaluate Phase-6 PR reflection eligibility (`garden reflect`), run the single-Issue orchestrator in offline dry-run mode (`garden work`), and verify upfront safety/validation boundaries for `garden pr-watch` and `garden worker` (none of which enable auto-merge).
+Reflect gate, single-Issue work, and PR/worker automation lets an operator evaluate Phase-6 PR reflection eligibility in dry-run mode (`garden reflect` without `--execute`), run the single-Issue orchestrator in offline dry-run mode (`garden work`), and verify upfront safety/validation boundaries for `garden pr-watch` and `garden worker`. While standalone `garden reflect --execute` can enable auto-merge when all policy preconditions hold (`allow_auto_merge=True` by default), `garden work`, `garden pr-watch`, and `garden worker` never enable auto-merge.
 
 ## Sub-features
 
@@ -32,4 +32,4 @@ Preconditions:
   - Live `garden pr-watch` snapshot fetching, sandboxed fix pushes, and `garden:pr-ready` / `garden:needs-human` label transitions
   - Live `garden work --issue <N>` fetching, Issue comment/label updates, PR creation, and `pr-watch` handoff
   - Live `garden worker` GitHub Issue polling, labeler write-permission verification, pre-execution state re-checks, and `work_issue` dispatch
-- `garden work` always caps `reflect_run` with `allow_auto_merge=False`, even if the target repo's `.garden/garden.toml` allows `auto_merge`.
+- `garden work` (and `garden worker` via `work`) always caps `reflect_run` with `allow_auto_merge=False`, even if the target repo's `.garden/garden.toml` allows `auto_merge`; standalone `garden reflect --execute` uses `allow_auto_merge=True` by default and enables auto-merge if all gate preconditions pass.
