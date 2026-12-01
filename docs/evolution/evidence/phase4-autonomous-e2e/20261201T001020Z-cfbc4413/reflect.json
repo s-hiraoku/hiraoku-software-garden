@@ -1,0 +1,21 @@
+{
+  "run_id": "20261201T001020Z-cfbc4413",
+  "allowed_action": "blocked",
+  "reasons": [
+    "verdict_not_satisfied:NEEDS_HUMAN"
+  ],
+  "worktree_branch": null,
+  "verified_commit": null,
+  "target_commit": "0e76ac2fc62f25cc734343cf7a71749bb5cafb5d",
+  "effective_mode": "propose_pr",
+  "verdict": "NEEDS_HUMAN",
+  "base_branch": "main",
+  "git_verified": false,
+  "dry_run": true,
+  "executed": false,
+  "pr_url": null,
+  "issue_number": 902,
+  "issue_linked": false,
+  "issue_repo_mismatch": false,
+  "auto_merge_enabled": false
+}

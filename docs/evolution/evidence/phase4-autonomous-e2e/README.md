@@ -12,10 +12,22 @@
 - **対象リポジトリ**: `s-hiraoku/hiraoku-agent-base`（`3abb8ed`）の `/tmp/garden-phase4-hab` 隔離クローン
 - **ツールチェーン**: Node `26.13.1` / npm `12.2.3`（Volta 経由、HAB `.node-version`・`packageManager` と一致）
 - **実エージェント CLI**: `codex-cli 0.149.0`（`codex exec --ignore-user-config --sandbox workspace-write --ephemeral --color never -`）
-- **隔離クローン上の `.garden/garden.toml` 設定（`main` 承認ブランチへコミット）**:
+- **隔離クローン上の `.garden/garden.toml` 設定（`main` 承認ブランチへコミット）**: 全文は [garden.toml](garden.toml) を参照。
   - `[delegation]`: `mode = "propose_pr"`, `allowed_paths = ["src/messaging/**"]`, `forbidden_paths = [".garden/**", "docs/specs/**", ".github/workflows/**"]`, `max_retries = 1`, `max_cost_usd = 2.0`, `require_checks = ["toolchain", "relay_e2e"]`
   - `[agents.codex]`: `adapter = "codex"`, `timeout_sec = 180`, `max_cost_usd = 1.5`
   - `[flows.verify_and_fix]`: `check_toolchain` → `check_relay`（失敗時 `fix_and_retry` → `fix_relay`、`max_retries = 1`）→ `final_gate` → `emit_report`
+
+---
+
+## 一次証跡ファイル一覧
+
+隔離クローン `/tmp/garden-phase4-hab` は検証完了後に削除しているため、後から判定・ガード結果・変更差分を照合できるよう、両シナリオの一次出力（ローカル絶対パスのみマスク済み）を本ディレクトリに永続保存しています。
+
+| シナリオ | Run ID | 一次証跡 |
+| --- | --- | --- |
+| 共通設定 | — | [garden.toml](garden.toml) |
+| シナリオ 1（自動修正 `SATISFIED`） | `20261201T000840Z-276ed334` | [run.json](20261201T000840Z-276ed334/run.json) · [summary.md](20261201T000840Z-276ed334/summary.md) · [fix_relay-step.json](20261201T000840Z-276ed334/fix_relay-step.json) · [reflect.json](20261201T000840Z-276ed334/reflect.json) · [issue-901.json](20261201T000840Z-276ed334/issue-901.json) · [verified-commit.diff](20261201T000840Z-276ed334/verified-commit.diff) |
+| シナリオ 2（曖昧仕様 `NEEDS_HUMAN`） | `20261201T001020Z-cfbc4413` | [run.json](20261201T001020Z-cfbc4413/run.json) · [summary.md](20261201T001020Z-cfbc4413/summary.md) · [fix_relay-step.json](20261201T001020Z-cfbc4413/fix_relay-step.json) · [reflect.json](20261201T001020Z-cfbc4413/reflect.json) · [issue-902.json](20261201T001020Z-cfbc4413/issue-902.json) |
 
 ---
 

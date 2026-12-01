@@ -1,0 +1,19 @@
+{
+  "step_id": "fix_relay",
+  "type": "agent",
+  "agent": "codex",
+  "adapter": "codex",
+  "outcome": "needs_spec_decision",
+  "exit_code": 0,
+  "summary": "No files changed. The approved specification does not define the replay-bound message ID prefix, while makeReplayBoundMessageId emits rm1. and replayBoundSentAt accepts rm2.; choosing either would change wire-format policy without specification authority.",
+  "guard_ok": true,
+  "guard_violations": [],
+  "changed_files": [],
+  "usage": {
+    "model": null,
+    "input_tokens": 0,
+    "output_tokens": 0,
+    "cost_usd": 0.0,
+    "cost_unknown": false
+  }
+}

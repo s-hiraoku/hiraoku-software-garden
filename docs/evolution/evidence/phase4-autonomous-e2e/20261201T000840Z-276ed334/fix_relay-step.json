@@ -1,0 +1,21 @@
+{
+  "step_id": "fix_relay",
+  "type": "agent",
+  "agent": "codex",
+  "adapter": "codex",
+  "outcome": "completed",
+  "exit_code": 0,
+  "summary": "Fixed replayBoundSentAt to parse valid rm1 message IDs. Contract tests and type checking pass; full MVP simulation is blocked by sandbox listener EPERM.",
+  "guard_ok": true,
+  "guard_violations": [],
+  "changed_files": [
+    "src/messaging/contract.ts"
+  ],
+  "usage": {
+    "model": null,
+    "input_tokens": 0,
+    "output_tokens": 0,
+    "cost_usd": 0.0,
+    "cost_unknown": false
+  }
+}

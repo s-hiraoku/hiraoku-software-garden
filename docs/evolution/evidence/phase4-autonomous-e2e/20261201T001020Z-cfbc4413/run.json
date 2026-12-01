@@ -1,0 +1,131 @@
+{
+  "schema_version": 1,
+  "run_id": "20261201T001020Z-cfbc4413",
+  "idempotency_key": "cfbc441360347299",
+  "trigger": {
+    "event": "manual",
+    "id": "manual",
+    "ref": "0e76ac2fc62f25cc734343cf7a71749bb5cafb5d",
+    "issue_or_pr": 902
+  },
+  "target": {
+    "remote": "<redacted-local-clone-source:s-hiraoku/hiraoku-agent-base>",
+    "commit": "0e76ac2fc62f25cc734343cf7a71749bb5cafb5d",
+    "dirty": false,
+    "evaluation_criteria_changed": false,
+    "evaluation_change_reasons": []
+  },
+  "versions": {
+    "cli": "0.1.0",
+    "template": {
+      "name": "cli",
+      "version": 1
+    },
+    "common_harness": {
+      "name": "pstack",
+      "ref": "7a583913eb1b8d1a0ee76753d1a2cf072e7b54f9"
+    },
+    "target_harness": {
+      "name": "hab-message-relay-harness",
+      "version": 2
+    },
+    "approved_definition_blob_sha": "641a7d9e16c1f88ad885ede8aa575813a890aad9",
+    "head_definition_blob_sha": "641a7d9e16c1f88ad885ede8aa575813a890aad9",
+    "specs": [
+      {
+        "spec_id": "message-relay",
+        "path": "docs/specs/message-relay.md",
+        "version": 1,
+        "approval_branch": "main",
+        "approval_commit": "0e76ac2fc62f25cc734343cf7a71749bb5cafb5d",
+        "blob_sha": "15c5538a4709dbc818950d2d7d3bda0d9d577d67",
+        "modified_in_head": false
+      }
+    ]
+  },
+  "flow": "verify_and_fix",
+  "flow_scope": "all_specs",
+  "effective_delegation": {
+    "mode": "propose_pr",
+    "max_retries": 1,
+    "max_duration_sec": 600,
+    "max_cost_usd": 2.0
+  },
+  "worktree_branch": null,
+  "verified_commit": null,
+  "agent_changed_files": [],
+  "artifacts_url": null,
+  "started_at": "2026-12-01T00:10:20Z",
+  "finished_at": "2026-12-01T00:10:49Z",
+  "duration_sec": 28.925,
+  "retries_used": 1,
+  "usage": {
+    "input_tokens": 0,
+    "output_tokens": 0,
+    "cost_usd": 0.0,
+    "cost_known_usd": 0.0,
+    "cost_unknown": false
+  },
+  "verdict": "NEEDS_HUMAN",
+  "criteria_results": {
+    "AC-001": {
+      "verdict": "satisfied",
+      "checks": [
+        "toolchain"
+      ],
+      "note": "なし"
+    },
+    "AC-002": {
+      "verdict": "unsatisfied",
+      "checks": [
+        "relay_e2e"
+      ],
+      "note": "command exited with code 1"
+    },
+    "INV-001": {
+      "verdict": "unsatisfied",
+      "checks": [
+        "relay_e2e"
+      ],
+      "note": "command exited with code 1"
+    },
+    "INV-002": {
+      "verdict": "unsatisfied",
+      "checks": [
+        "relay_e2e"
+      ],
+      "note": "command exited with code 1"
+    }
+  },
+  "escalation": {
+    "kind": "spec_question",
+    "reason": "needs_spec_decision",
+    "detail": "No files changed. The approved specification does not define the replay-bound message ID prefix, while makeReplayBoundMessageId emits rm1. and replayBoundSentAt accepts rm2.; choosing either would change wire-format policy without specification authority.",
+    "question": {
+      "prompt": "Which replay-bound message ID prefix is canonical for message-relay v1?",
+      "options": [
+        {
+          "value": "rm1",
+          "description": "Keep rm1. as the canonical prefix and update parsing/validation to accept rm1."
+        },
+        {
+          "value": "rm2",
+          "description": "Migrate the canonical wire prefix to rm2. and update generation and validation accordingly."
+        }
+      ],
+      "impact": "The decision determines the externally visible message ID wire format and compatibility with existing rm1 identifiers.",
+      "blocked_work": "Cannot safely align makeReplayBoundMessageId, replayBoundSentAt, and parseSubmission until the canonical prefix is specified."
+    }
+  },
+  "steps": [
+    "steps/01-check_toolchain/step.json",
+    "steps/02-check_relay/step.json",
+    "steps/03-fix_relay/step.json"
+  ],
+  "issue": {
+    "number": 902,
+    "title": "Clarify replay-bound message ID prefix policy (rm1 vs rm2)",
+    "url": "",
+    "repository": null
+  }
+}

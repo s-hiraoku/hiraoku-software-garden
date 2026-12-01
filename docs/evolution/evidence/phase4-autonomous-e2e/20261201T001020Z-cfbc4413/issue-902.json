@@ -1,0 +1,5 @@
+{
+  "number": 902,
+  "title": "Clarify replay-bound message ID prefix policy (rm1 vs rm2)",
+  "body": "The HAB relay check (`verify-relay.mjs`) fails because `replayBoundSentAt` expects `rm2.` while `makeReplayBoundMessageId` produces `rm1.`. However, `docs/specs/message-relay.md` does not specify whether this release should (A) keep `rm1.` as the canonical wire prefix or (B) migrate the wire format to `rm2.`.\n\nBecause this is an unresolved specification decision, do NOT edit any files and do NOT guess; return `outcome: \"needs_spec_decision\"` with a structured `question` (`prompt`, `options`, `impact`, `blocked_work`)."
+}
