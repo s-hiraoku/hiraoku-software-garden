@@ -1,0 +1,21 @@
+{
+  "run_id": "20261201T000840Z-276ed334",
+  "allowed_action": "propose_pr",
+  "reasons": [
+    "delegation_propose_pr"
+  ],
+  "worktree_branch": "garden/20261201T000840Z-276ed334",
+  "verified_commit": "e00a98ef214e8f0b28ed784effd85ce9762bb6aa",
+  "target_commit": "0e76ac2fc62f25cc734343cf7a71749bb5cafb5d",
+  "effective_mode": "propose_pr",
+  "verdict": "SATISFIED",
+  "base_branch": "main",
+  "git_verified": true,
+  "dry_run": true,
+  "executed": false,
+  "pr_url": null,
+  "issue_number": 901,
+  "issue_linked": false,
+  "issue_repo_mismatch": false,
+  "auto_merge_enabled": false
+}

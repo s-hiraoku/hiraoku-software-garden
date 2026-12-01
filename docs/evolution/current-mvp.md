@@ -24,7 +24,7 @@
 | **① 仕事の発見・受付** | Issue、ラベル、PR、スケジュール、CI 失敗など多様なイベントを受け、重複と対象を照合してフローを起動する | `[[triggers]]` の `auto` 解決、`garden-reusable.yml`（PR・PR 上の `/garden resume`・`workflow_dispatch`）、ローカルと HTML マーカーの冪等スキップ、`garden worker`（`garden:ready` / `garden:priority` / `garden:paused` のラベルポーリング・権限検証・排他ロック）を実装済み | 実対象リポジトリでの `garden worker` による Issue → マージ可能 PR の通し実証は次フェーズ（MVP-7 仕上げ）で実施する |
 | **② 仕様化** | 人が承認した仕様の原本と委譲範囲を基準に、改定時は影響差分を解析して仕事を組み替える | `docs/specs/*.md` のフロントマターと `AC-*` / `INV-*` 抽出、保護ブランチ基準の Trust Anchor 照合、`garden spec-diff` を実装済み | `spec-diff` は CLI として実装済みだが、仕様改定 PR 時の自動影響再検証ワークフローへの組み込みは MVP-7 で扱う |
 | **③ 実行管理** | 必須スキルと必須 MCP を含むハーネス環境を検証したうえで、着手順・分割・対象の版・権限を管理して隔離環境で実行する | 宣言的ステートマシン、`git worktree` 隔離と `verified_commit` 永続化、委譲厳格化バリデーター、必須スキル・必須 MCP の設定確認と任意の実接続確認（`--probe-mcp`）、`garden harness guide` / `sync-pstack`、Preflight `INCONCLUSIVE` 停止を実装済み | ラベルによる着手順（`garden:ready` / `garden:priority` / `garden:paused`）は `garden worker` で実装済み。仕事の自動分割と `plan.json` は未実装（MVP-7）で、単一リポジトリ・単一フロー単位に割り切っている |
-| **④ 調査・実装・修正** | 許可範囲内で再現、調査、実装、修正を行い、仕様判断が必要なら人へ問いを返す | `codex` / `claude` / `gemini` / `antigravity` / `custom` / `mock` の各アダプターと事後ガード（`guard.py`）を実装済み | 結合テストとモック検証は完了済みだが、実対象リポジトリでの実エージェントによる `fix_and_retry` 本番運用は MVP-7 で扱う |
+| **④ 調査・実装・修正** | 許可範囲内で再現、調査、実装、修正を行い、仕様判断が必要なら人へ問いを返す | `codex` / `claude` / `gemini` / `antigravity` / `custom` / `mock` の各アダプターと事後ガード（`guard.py`）を実装済み。HAB 隔離クローン上で実 `codex-cli` による `fix_and_retry` → `guard.py` → `SATISFIED` と曖昧仕様 `NEEDS_HUMAN` 停止を実証済み（[Phase 4 実証記録](evidence/phase4-autonomous-e2e/README.md)） | 実 GitHub リポジトリ上での `propose_pr` 本番運用（`garden worker` → 実 PR → `garden pr-watch`）は実対象への導入時に進める |
 | **⑤ 検証** | 必須チェック、実挙動シナリオ、形式検証を同じ版で実行し、2 層判定と構造化証拠を残す | `check` / `formal_check` の 2 層判定、`required_evidence` / `formal.json` 検証、ナーサリー自身の有界全状態探索を実装済み | 対象リポジトリ側の形式検証適用は MVP-8 で扱う。複数リポジトリをまたぐ結合シナリオも未対応 |
 | **⑥ 反映・再修正・人への引き渡し** | 委譲範囲内の自動反映、再修正、証拠付きの結実通知、例外のエスカレーションを自律的に振り分ける | `garden report`（要約、HTML マーカー、ラベル自動作成、Artifacts URL）、`garden reflect`（祖先および差分検証・リポジトリ照合付き PR 作成・自動マージゲート）、`garden pr-watch`（CI・コンフリクト・レビュー指摘の監視と隔離自動修正）、`garden work`（Issue → マージ可能 PR の 1 コマンド実行）を実装済み | 実対象リポジトリは安全な `observe_only` で運用中。`propose_pr` / `auto_merge` および `garden work` / `pr-watch` の実対象リポジトリ実証は MVP-7、結実後のリリース・デプロイ連携は MVP-8 で扱う |
 | **⑦ 工程そのものの改善** | 介入記録とメトリクスから再発防止を検証し、有効な知見を共通テンプレートへ還元する | `garden feedback`（CLI / `/garden feedback` コメント解析・PR 永続化）、`garden metrics`、`garden upgrade`、`garden template-gate` を実装済み | 介入から対象固有のハーネス改善までの 1 周は HAB で実証済み。複数ガーデンから共通テンプレート `v2` への還元実績は MVP-8 で扱う |
@@ -58,7 +58,7 @@ MVP-4 時点で意図的に割り切っている点と既知の制約をまと�
 1. **実対象リポジトリでの必須スキル・必須 MCP の手元＋CI 横断実証（対応予定: MVP-6 完了確認）**
    `.garden/garden.toml` の `required_skills`・`required_mcp` 宣言、`garden doctor --strict-harness --probe-mcp`、Preflight `INCONCLUSIVE` 停止、`garden harness guide` / `sync-pstack`、`garden-reusable.yml` の `sync_pstack` 入力、および 4 テンプレートの `[standard_harness]` 標準パターンはナーサリー側で実装済みである。残作業は 2 つ以上の実対象リポジトリで手元と CI の両方で同じ必須要件を診断する実運用確認である。
 2. **実対象リポジトリの既定モードは `observe_only`（対応予定: MVP-7）**
-   全テンプレートと対象リポジトリの既定委譲モードを `observe_only` に固定している。`propose_pr` と `auto_merge` では既定設定・フロー上書きとも空の `allowed_paths` を設定エラー（終了コード `2`）として拒否するようになり、`claude` / `gemini` / `codex` / `antigravity` アダプターと Issue 駆動実装（`--fetch-issue` / `--issue-file` → `Closes #<N>` PR 作成）が利用可能である。実対象リポジトリでの実エージェント 1 周実証は MVP-7 で完了させる。
+   全テンプレートと対象リポジトリの既定委譲モードを `observe_only` に固定している。`propose_pr` と `auto_merge` では既定設定・フロー上書きとも空の `allowed_paths` を設定エラー（終了コード `2`）として拒否するようになり、`claude` / `gemini` / `codex` / `antigravity` アダプターと Issue 駆動実装（`--fetch-issue` / `--issue-file` → `Closes #<N>` PR 作成）が利用可能である。HAB の隔離クローン上で実 `codex-cli` による修正→事後ガード→再検証 `SATISFIED`→`reflect`（`propose_pr`）および曖昧仕様での `NEEDS_HUMAN` 停止を実証済みであり（[Phase 4 実証記録](evidence/phase4-autonomous-e2e/README.md)）、残作業は実 GitHub 上での `garden worker` → 実 PR → `garden pr-watch` 本番稼働確認である。
 3. **非公開ナーサリー利用時のトークン要件（運用制約）**
    非公開ナーサリーから別の非公開リポジトリの再利用ワークフローを実行する場合は、ナーサリー側の Actions アクセス許可と、呼び出し側での `secrets.nursery_token`（Contents 読み取り権限）設定が必要である。
 4. **単一リポジトリ評価への割り切り（対応予定: MVP-5 以降）**
@@ -75,6 +75,7 @@ MVP-4 時点で意図的に割り切っている点と既知の制約をまと�
 ## 5. 実証記録
 
 - [HAB での MVP-4 実証記録](evidence/mvp4-hab/README.md)（1 号目の実対象リポジトリでのローカル実証と GitHub Actions 稼働記録）
+- [Phase 4 実エージェント E2E 実証記録](evidence/phase4-autonomous-e2e/README.md)（HAB 隔離クローン上での実 `codex-cli` による `fix_and_retry`・事後ガード・`reflect`・`NEEDS_HUMAN` 安全停止の実証記録）
 
 ---
 

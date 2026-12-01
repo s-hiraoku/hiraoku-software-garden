@@ -1,0 +1,5 @@
+{
+  "number": 901,
+  "title": "Fix replay-bound message ID parsing regression in src/messaging/contract.ts",
+  "body": "The HAB local MVP relay check (`verify-relay.mjs`) is failing during message submission because `replayBoundSentAt` in `src/messaging/contract.ts` rejects valid `rm1.` replay-bound message IDs.\n\nFix the regression inside `src/messaging/**` so all 13 MVP stages pass, without touching specs or `.garden/**`."
+}

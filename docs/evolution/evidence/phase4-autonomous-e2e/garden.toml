@@ -1,0 +1,119 @@
+schema_version = 1
+
+[template]
+name = "cli"
+version = 1
+
+[common_harness]
+name = "pstack"
+ref = "7a583913eb1b8d1a0ee76753d1a2cf072e7b54f9"
+required_skills = ["create-verification-skill", "maintain-verification-skill"]
+
+[target_harness]
+name = "hab-message-relay-harness"
+version = 2
+
+[spec]
+paths = ["docs/specs/message-relay.md"]
+approval_branch = "main"
+
+[delegation]
+mode = "propose_pr"
+allowed_paths = ["src/messaging/**"]
+forbidden_paths = [".garden/**", "docs/specs/**", ".github/workflows/**"]
+max_retries = 1
+max_duration_sec = 600
+max_cost_usd = 2.0
+require_checks = ["toolchain", "relay_e2e"]
+
+[checks.toolchain]
+kind = "check"
+command = ["node", ".garden/harness/check-toolchain.mjs"]
+timeout_sec = 300
+covers = ["AC-001"]
+inconclusive_exit_codes = [75]
+status = "active"
+
+[checks.relay_e2e]
+kind = "check"
+command = ["node", ".garden/harness/verify-relay.mjs"]
+timeout_sec = 180
+covers = ["AC-002", "INV-001", "INV-002"]
+required_evidence = ["hab-mvp-result.json"]
+inconclusive_exit_codes = [75]
+status = "active"
+
+[agents.codex]
+adapter = "codex"
+command = ["codex", "exec", "--ignore-user-config", "--sandbox", "workspace-write", "--ephemeral", "--color", "never", "-"]
+timeout_sec = 180
+max_cost_usd = 1.5
+
+[flows.verify_relay]
+description = "承認済み仕様に基づき、変更を加えずに HAB ローカルMVPの送受信を確認する"
+scope = "all_specs"
+
+[flows.verify_relay.delegation]
+mode = "observe_only"
+allowed_paths = []
+max_retries = 0
+
+[[flows.verify_relay.steps]]
+id = "check_toolchain"
+type = "check"
+check = "toolchain"
+on_fail = "escalate"
+on_inconclusive = "escalate"
+
+[[flows.verify_relay.steps]]
+id = "check_relay"
+type = "check"
+check = "relay_e2e"
+on_fail = "escalate"
+on_inconclusive = "escalate"
+
+[[flows.verify_relay.steps]]
+id = "final_gate"
+type = "gate"
+require_checks = ["toolchain", "relay_e2e"]
+
+[[flows.verify_relay.steps]]
+id = "emit_report"
+type = "report"
+kind = "auto"
+
+[flows.verify_and_fix]
+description = "承認済み仕様に基づき HAB を検証し、src/messaging/** 内の不具合を codex で修正・再検証する"
+scope = "all_specs"
+
+[[flows.verify_and_fix.steps]]
+id = "check_toolchain"
+type = "check"
+check = "toolchain"
+on_fail = "escalate"
+on_inconclusive = "escalate"
+
+[[flows.verify_and_fix.steps]]
+id = "check_relay"
+type = "check"
+check = "relay_e2e"
+on_fail = "fix_and_retry"
+fix_step = "fix_relay"
+max_retries = 1
+on_inconclusive = "escalate"
+
+[[flows.verify_and_fix.steps]]
+id = "fix_relay"
+type = "agent"
+agent = "codex"
+run_on_demand = true
+
+[[flows.verify_and_fix.steps]]
+id = "final_gate"
+type = "gate"
+require_checks = ["toolchain", "relay_e2e"]
+
+[[flows.verify_and_fix.steps]]
+id = "emit_report"
+type = "report"
+kind = "auto"

@@ -1,0 +1,117 @@
+{
+  "schema_version": 1,
+  "run_id": "20261201T000840Z-276ed334",
+  "idempotency_key": "276ed3348eb05e4c",
+  "trigger": {
+    "event": "issues",
+    "id": "work-issue-901",
+    "ref": "0e76ac2fc62f25cc734343cf7a71749bb5cafb5d",
+    "issue_or_pr": 901
+  },
+  "target": {
+    "remote": "<redacted-local-clone-source:s-hiraoku/hiraoku-agent-base>",
+    "commit": "0e76ac2fc62f25cc734343cf7a71749bb5cafb5d",
+    "dirty": false,
+    "evaluation_criteria_changed": false,
+    "evaluation_change_reasons": []
+  },
+  "versions": {
+    "cli": "0.1.0",
+    "template": {
+      "name": "cli",
+      "version": 1
+    },
+    "common_harness": {
+      "name": "pstack",
+      "ref": "7a583913eb1b8d1a0ee76753d1a2cf072e7b54f9"
+    },
+    "target_harness": {
+      "name": "hab-message-relay-harness",
+      "version": 2
+    },
+    "approved_definition_blob_sha": "641a7d9e16c1f88ad885ede8aa575813a890aad9",
+    "head_definition_blob_sha": "641a7d9e16c1f88ad885ede8aa575813a890aad9",
+    "specs": [
+      {
+        "spec_id": "message-relay",
+        "path": "docs/specs/message-relay.md",
+        "version": 1,
+        "approval_branch": "main",
+        "approval_commit": "0e76ac2fc62f25cc734343cf7a71749bb5cafb5d",
+        "blob_sha": "15c5538a4709dbc818950d2d7d3bda0d9d577d67",
+        "modified_in_head": false
+      }
+    ]
+  },
+  "flow": "verify_and_fix",
+  "flow_scope": "all_specs",
+  "effective_delegation": {
+    "mode": "propose_pr",
+    "max_retries": 1,
+    "max_duration_sec": 600,
+    "max_cost_usd": 2.0
+  },
+  "worktree_branch": "garden/20261201T000840Z-276ed334",
+  "verified_commit": "e00a98ef214e8f0b28ed784effd85ce9762bb6aa",
+  "agent_changed_files": [
+    "src/messaging/contract.ts"
+  ],
+  "artifacts_url": null,
+  "started_at": "2026-12-01T00:08:40Z",
+  "finished_at": "2026-12-01T00:09:54Z",
+  "duration_sec": 73.888,
+  "retries_used": 1,
+  "usage": {
+    "input_tokens": 0,
+    "output_tokens": 0,
+    "cost_usd": 0.0,
+    "cost_known_usd": 0.0,
+    "cost_unknown": false
+  },
+  "verdict": "SATISFIED",
+  "criteria_results": {
+    "AC-001": {
+      "verdict": "satisfied",
+      "checks": [
+        "toolchain"
+      ],
+      "note": "なし"
+    },
+    "AC-002": {
+      "verdict": "satisfied",
+      "checks": [
+        "relay_e2e"
+      ],
+      "note": "なし"
+    },
+    "INV-001": {
+      "verdict": "satisfied",
+      "checks": [
+        "relay_e2e"
+      ],
+      "note": "なし"
+    },
+    "INV-002": {
+      "verdict": "satisfied",
+      "checks": [
+        "relay_e2e"
+      ],
+      "note": "なし"
+    }
+  },
+  "escalation": null,
+  "steps": [
+    "steps/01-check_toolchain/step.json",
+    "steps/02-check_relay/step.json",
+    "steps/03-fix_relay/step.json",
+    "steps/04-check_relay/step.json",
+    "steps/05-final_gate-toolchain/step.json",
+    "steps/06-final_gate/step.json"
+  ],
+  "issue": {
+    "number": 901,
+    "title": "Fix replay-bound message ID parsing regression in src/messaging/contract.ts",
+    "url": "",
+    "repository": null
+  }
+}
