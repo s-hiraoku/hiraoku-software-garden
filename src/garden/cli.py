@@ -981,9 +981,10 @@ def main(argv: list[str] | None = None) -> int:
                     f"watch={item.get('watch_status') or '-'}"
                 )
             for item in worker_res.get("selected") or []:
+                prio_disp = item.get("priority_level") or ("high" if item.get("priority") else "none")
                 print(
                     f"  - selected [{item.get('repo')}] #{item.get('number')} "
-                    f"priority={'yes' if item.get('priority') else 'no'} {item.get('title') or ''}"
+                    f"priority={prio_disp} {item.get('title') or ''}"
                 )
             for err in worker_res.get("repo_errors") or []:
                 print(

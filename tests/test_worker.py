@@ -1055,3 +1055,186 @@ class OriginSelectorAndReflectRepoTests(unittest.TestCase):
             self.assertEqual(
                 _resolve_origin_repo(ghe), ("ghe.example.com/team/svc", "ghe.example.com/team/svc")
             )
+
+
+class ThreeTierPriorityTests(unittest.TestCase):
+    def test_select_candidate_issues_orders_high_middle_unlabeled_low_and_legacy(self):
+        raw = [
+            {
+                "number": 1,
+                "title": "Low oldest",
+                "url": "https://github.com/o/r/issues/1",
+                "state": "OPEN",
+                "createdAt": "2026-11-01T00:00:00Z",
+                "labels": [{"name": "garden:ready"}, {"name": "garden:priority:low"}],
+            },
+            {
+                "number": 2,
+                "title": "Unlabeled older",
+                "url": "https://github.com/o/r/issues/2",
+                "state": "OPEN",
+                "createdAt": "2026-11-02T00:00:00Z",
+                "labels": [{"name": "garden:ready"}],
+            },
+            {
+                "number": 3,
+                "title": "Middle newer",
+                "url": "https://github.com/o/r/issues/3",
+                "state": "OPEN",
+                "createdAt": "2026-11-05T00:00:00Z",
+                "labels": [{"name": "garden:ready"}, {"name": "garden:priority:middle"}],
+            },
+            {
+                "number": 4,
+                "title": "High newest",
+                "url": "https://github.com/o/r/issues/4",
+                "state": "OPEN",
+                "createdAt": "2026-11-10T00:00:00Z",
+                "labels": [{"name": "garden:ready"}, {"name": "garden:priority:high"}],
+            },
+            {
+                "number": 5,
+                "title": "Legacy bare priority older than high",
+                "url": "https://github.com/o/r/issues/5",
+                "state": "OPEN",
+                "createdAt": "2026-11-08T00:00:00Z",
+                "labels": [{"name": "garden:ready"}, {"name": "garden:priority"}],
+            },
+            {
+                "number": 6,
+                "title": "Both middle and low -> middle wins",
+                "url": "https://github.com/o/r/issues/6",
+                "state": "OPEN",
+                "createdAt": "2026-11-06T00:00:00Z",
+                "labels": [
+                    {"name": "garden:ready"},
+                    {"name": "garden:priority:middle"},
+                    {"name": "garden:priority:low"},
+                ],
+            },
+        ]
+        eligible, skipped = select_candidate_issues(raw)
+        self.assertEqual(skipped, [])
+        self.assertEqual([c.number for c in eligible], [5, 4, 3, 6, 2, 1])
+        self.assertEqual(
+            [c.priority_level for c in eligible],
+            ["high", "high", "middle", "middle", None, "low"],
+        )
+        self.assertEqual([c.priority_rank for c in eligible], [0, 0, 1, 1, 2, 3])
+        self.assertEqual(
+            [c.priority for c in eligible],
+            [True, True, True, True, False, False],
+        )
+
+        # Custom --priority-label prefix works with :high / :middle / :low
+        custom_raw = [
+            {
+                "number": 10,
+                "title": "low",
+                "url": "https://github.com/o/r/issues/10",
+                "state": "OPEN",
+                "createdAt": "2026-11-01T00:00:00Z",
+                "labels": [{"name": "garden:ready"}, {"name": "prio:low"}],
+            },
+            {
+                "number": 11,
+                "title": "mid",
+                "url": "https://github.com/o/r/issues/11",
+                "state": "OPEN",
+                "createdAt": "2026-11-02T00:00:00Z",
+                "labels": [{"name": "garden:ready"}, {"name": "prio:middle"}],
+            },
+            {
+                "number": 12,
+                "title": "high",
+                "url": "https://github.com/o/r/issues/12",
+                "state": "OPEN",
+                "createdAt": "2026-11-03T00:00:00Z",
+                "labels": [{"name": "garden:ready"}, {"name": "prio:high"}],
+            },
+        ]
+        custom_eligible, _ = select_candidate_issues(custom_raw, priority_label="prio")
+        self.assertEqual([c.number for c in custom_eligible], [12, 11, 10])
+        self.assertEqual([c.priority_level for c in custom_eligible], ["high", "middle", "low"])
+
+    def test_global_worker_sort_respects_three_tier_priority_across_repos(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp)
+            repo_a = init_target_repo(ws / "repo-a", remote="https://github.com/s-hiraoku/repo-a.git")
+            (repo_a / "README.md").write_text("a\n", encoding="utf-8")
+            commit_all(repo_a, "init a")
+            repo_b = init_target_repo(ws / "repo-b", remote="https://github.com/s-hiraoku/repo-b.git")
+            (repo_b / "README.md").write_text("b\n", encoding="utf-8")
+            commit_all(repo_b, "init b")
+
+            def _fake_list_issues(target, **_kwargs):
+                if target.repo_id == "repo-a":
+                    return (
+                        [
+                            {
+                                "number": 1,
+                                "title": "A low",
+                                "url": "https://github.com/s-hiraoku/repo-a/issues/1",
+                                "state": "OPEN",
+                                "createdAt": "2026-11-01T00:00:00Z",
+                                "labels": [{"name": "garden:ready"}, {"name": "garden:priority:low"}],
+                            },
+                            {
+                                "number": 2,
+                                "title": "A middle",
+                                "url": "https://github.com/s-hiraoku/repo-a/issues/2",
+                                "state": "OPEN",
+                                "createdAt": "2026-11-02T00:00:00Z",
+                                "labels": [{"name": "garden:ready"}, {"name": "garden:priority:middle"}],
+                            },
+                        ],
+                        True,
+                        None,
+                    )
+                return (
+                    [
+                        {
+                            "number": 3,
+                            "title": "B unlabeled",
+                            "url": "https://github.com/s-hiraoku/repo-b/issues/3",
+                            "state": "OPEN",
+                            "createdAt": "2026-11-01T12:00:00Z",
+                            "labels": [{"name": "garden:ready"}],
+                        },
+                        {
+                            "number": 4,
+                            "title": "B high",
+                            "url": "https://github.com/s-hiraoku/repo-b/issues/4",
+                            "state": "OPEN",
+                            "createdAt": "2026-11-09T00:00:00Z",
+                            "labels": [{"name": "garden:ready"}, {"name": "garden:priority:high"}],
+                        },
+                    ],
+                    True,
+                    None,
+                )
+
+            targets = [
+                WorkerTarget("repo-a", repo_a, "github.com/s-hiraoku/repo-a", "github.com/s-hiraoku/repo-a"),
+                WorkerTarget("repo-b", repo_b, "github.com/s-hiraoku/repo-b", "github.com/s-hiraoku/repo-b"),
+            ]
+            with (
+                patch("garden.worker._fetch_ready_issues", side_effect=_fake_list_issues),
+                patch("garden.worker._fetch_open_linked_issue_numbers", return_value=(set(), True, None)),
+            ):
+                res = poll_worker_once(
+                    targets,
+                    max_issues=4,
+                    dry_run=True,
+                    require_authorized_labeler=False,
+                )
+            self.assertEqual(res["status"], "dry_run")
+            self.assertEqual(
+                [(s["repo"], s["number"], s["priority_level"]) for s in res["selected"]],
+                [
+                    ("repo-b", 4, "high"),
+                    ("repo-a", 2, "middle"),
+                    ("repo-b", 3, None),
+                    ("repo-a", 1, "low"),
+                ],
+            )

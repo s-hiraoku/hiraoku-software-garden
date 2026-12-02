@@ -57,6 +57,12 @@ from garden.work import work_issue
 
 DEFAULT_READY_LABEL = "garden:ready"
 DEFAULT_PRIORITY_LABEL = "garden:priority"
+PRIORITY_LEVEL_RANKS: dict[str | None, int] = {
+    "high": 0,
+    "middle": 1,
+    None: 2,
+    "low": 3,
+}
 DEFAULT_PAUSED_LABEL = "garden:paused"
 # `garden:harvest-ready` is intentionally NOT blocking: a successful run removes
 # `garden:ready`, so an Issue carrying both means publication was blocked (the
@@ -116,6 +122,8 @@ class CandidateIssue:
     labels: tuple[str, ...]
     created_at: str
     priority: bool
+    priority_level: str | None = None
+    priority_rank: int = PRIORITY_LEVEL_RANKS[None]
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -125,7 +133,34 @@ class CandidateIssue:
             "labels": list(self.labels),
             "created_at": self.created_at,
             "priority": self.priority,
+            "priority_level": self.priority_level,
+            "priority_rank": self.priority_rank,
         }
+
+
+def resolve_issue_priority(
+    label_set: set[str], *, priority_label: str = DEFAULT_PRIORITY_LABEL
+) -> tuple[str | None, int]:
+    """Resolve `(priority_level, priority_rank)` from an Issue's labels.
+
+    Supports 3 levels (`<priority_label>:high`, `<priority_label>:middle`,
+    `<priority_label>:low`) plus legacy bare `<priority_label>` as an alias
+    for `high`. When multiple priority labels are attached, the highest
+    priority (lowest rank) wins deterministically.
+    """
+    prefix = priority_label.strip()
+    matched: list[tuple[int, str]] = []
+    if f"{prefix}:high" in label_set or prefix in label_set:
+        matched.append((PRIORITY_LEVEL_RANKS["high"], "high"))
+    if f"{prefix}:middle" in label_set:
+        matched.append((PRIORITY_LEVEL_RANKS["middle"], "middle"))
+    if f"{prefix}:low" in label_set:
+        matched.append((PRIORITY_LEVEL_RANKS["low"], "low"))
+    if not matched:
+        return None, PRIORITY_LEVEL_RANKS[None]
+    matched.sort(key=lambda item: item[0])
+    rank, level = matched[0]
+    return level, rank
 
 
 def validate_worker_options(
@@ -359,6 +394,9 @@ def select_candidate_issues(
             skipped.append({"number": num, "reason": "open_pr_exists"})
             continue
 
+        prio_level, prio_rank = resolve_issue_priority(
+            label_set, priority_label=priority_label
+        )
         eligible.append(
             CandidateIssue(
                 number=num,
@@ -366,11 +404,13 @@ def select_candidate_issues(
                 url=str(item.get("url") or "").strip(),
                 labels=labels,
                 created_at=str(item.get("createdAt") or item.get("created_at") or "").strip(),
-                priority=priority_label in label_set,
+                priority=prio_rank < PRIORITY_LEVEL_RANKS[None],
+                priority_level=prio_level,
+                priority_rank=prio_rank,
             )
         )
 
-    eligible.sort(key=lambda c: (0 if c.priority else 1, c.created_at, c.number))
+    eligible.sort(key=lambda c: (c.priority_rank, c.created_at, c.number))
     return eligible, skipped
 
 
@@ -910,7 +950,7 @@ def poll_worker_once(
     # Global priority sort across all polled repositories before authorization API calls
     all_candidates.sort(
         key=lambda item: (
-            0 if item["candidate"].priority else 1,
+            item["candidate"].priority_rank,
             item["candidate"].created_at,
             item["candidate"].number,
             item["target"].repo_id,
