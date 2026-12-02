@@ -26,6 +26,8 @@ from garden.harness_setup import (
     PSTACK_SYNC_ADAPTERS,
     build_harness_guide,
     format_harness_guide_markdown,
+    list_registered_harnesses,
+    sync_harnesses,
     sync_pstack,
 )
 from garden.issues import load_issue_context_file
@@ -131,9 +133,15 @@ def build_parser() -> argparse.ArgumentParser:
 
     har_cmd = commands.add_parser(
         "harness",
-        help="inspect harness setup guidance or synchronize pinned pstack",
+        help="list registered common harnesses, inspect setup guidance, or synchronize pinned harnesses",
     )
     har_sub = har_cmd.add_subparsers(dest="harness_action", required=True)
+
+    har_list = har_sub.add_parser(
+        "list",
+        help="list common harness manifests registered under harnesses/*.toml",
+    )
+    har_list.add_argument("--json", action="store_true", dest="as_json")
 
     har_guide = har_sub.add_parser(
         "guide",
@@ -153,6 +161,52 @@ def build_parser() -> argparse.ArgumentParser:
         help="explicitly approve launching stdio MCP commands defined in project-local config files during --probe-mcp",
     )
     har_guide.add_argument("--json", action="store_true", dest="as_json")
+
+    har_sync_generic = har_sub.add_parser(
+        "sync",
+        help="plan or apply pinned common harness synchronization from harnesses/<name>.toml (dry-run by default)",
+    )
+    har_sync_generic.add_argument(
+        "--name",
+        action="append",
+        dest="names",
+        default=None,
+        help="common harness manifest name to sync (repeatable; defaults to target's declared harnesses)",
+    )
+    har_sync_generic.add_argument(
+        "--all",
+        action="store_true",
+        dest="all_registered",
+        help="sync every manifest registered under harnesses/*.toml",
+    )
+    har_sync_generic.add_argument(
+        "--adapter",
+        choices=("auto", *sorted(PSTACK_SYNC_ADAPTERS)),
+        default="antigravity",
+    )
+    har_sync_generic.add_argument("--dest", type=Path, default=None)
+    har_sync_generic.add_argument("--target", type=Path, default=Path.cwd())
+    har_sync_generic.add_argument(
+        "--approval-branch",
+        default=None,
+        help="verify target's approved common harness ref(s) on this branch match nursery pinned_ref",
+    )
+    har_sync_generic.add_argument(
+        "--flow",
+        default=None,
+        help="flow name (or 'auto') to scope --adapter auto to the executed flow's adapters",
+    )
+    har_sync_generic.add_argument("--trigger-event", default="manual")
+    har_sync_generic.add_argument("--trigger-action", default=None)
+    har_sync_generic.add_argument("--trigger-label", default=None)
+    har_sync_generic.add_argument("--source", default=None)
+    har_sync_generic.add_argument("--apply", action="store_true")
+    har_sync_generic.add_argument(
+        "--force",
+        action="store_true",
+        help="allow replacing pre-existing unmanaged skill directories with colliding names",
+    )
+    har_sync_generic.add_argument("--json", action="store_true", dest="as_json")
 
     har_sync = har_sub.add_parser(
         "sync-pstack",
@@ -543,6 +597,17 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.action == "harness":
         try:
+            if args.harness_action == "list":
+                registered = list_registered_harnesses()
+                if args.as_json:
+                    print(json.dumps({"harnesses": registered}, ensure_ascii=False, indent=2))
+                else:
+                    for item in registered:
+                        core_desc = ", ".join(item["core_skills"]) or "(none)"
+                        print(
+                            f"{item['name']}@{item['pinned_ref'][:12]}  {item['upstream']}  core=[{core_desc}]"
+                        )
+                return 0
             if args.harness_action == "guide":
                 guide = build_harness_guide(
                     args.target,
@@ -556,6 +621,36 @@ def main(argv: list[str] | None = None) -> int:
                 else:
                     print(format_harness_guide_markdown(guide))
                 return 0 if guide["status"]["ok"] else 1
+            if args.harness_action == "sync":
+                synced = sync_harnesses(
+                    names=args.names,
+                    all_registered=args.all_registered,
+                    adapter=args.adapter,
+                    dest=args.dest,
+                    target_root=args.target,
+                    approval_branch=args.approval_branch,
+                    flow=args.flow,
+                    trigger_event=args.trigger_event,
+                    trigger_action=args.trigger_action,
+                    trigger_label=args.trigger_label,
+                    source=args.source,
+                    apply=args.apply,
+                    force=args.force,
+                )
+                if args.as_json:
+                    print(json.dumps(synced, ensure_ascii=False, indent=2))
+                else:
+                    mode = "APPLIED" if synced["applied"] else "DRY-RUN"
+                    for res in synced["results"]:
+                        dests = ", ".join(
+                            f"{d['adapter']}->{d['dest']}" for d in res["destinations"]
+                        )
+                        print(
+                            f"[{mode}] {res['harness']}@{res['pinned_ref'][:12]} ({dests})"
+                        )
+                    if not synced["applied"]:
+                        print("Pass --apply to fetch and install the pinned harness revision(s).")
+                return 0
             if args.harness_action == "sync-pstack":
                 synced = sync_pstack(
                     adapter=args.adapter,

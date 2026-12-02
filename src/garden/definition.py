@@ -33,6 +33,7 @@ ON_INCONCLUSIVE_ACTIONS = ("escalate", "retry", "abort")
 REPORT_KINDS = ("auto", "harvest", "spec_question", "escalation")
 
 SHA40_RE = re.compile(r"^[0-9a-f]{40}$")
+HARNESS_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]*$")
 INV_ID_RE = re.compile(r"^INV-\d{3,}$")
 
 
@@ -148,6 +149,11 @@ class GardenDefinition:
     agents: dict[str, AgentConfig]
     flows: dict[str, FlowConfig]
     triggers: tuple[TriggerConfig, ...]
+    common_harnesses: tuple[CommonHarnessConfig, ...] = ()
+
+    @property
+    def all_common_harnesses(self) -> tuple[CommonHarnessConfig, ...]:
+        return self.common_harnesses or (self.common_harness,)
 
 
 def _is_int(value: Any) -> bool:
@@ -399,27 +405,57 @@ def load_definition_bytes(raw: bytes, source: str = GARDEN_DEF_REL_PATH) -> Gard
         version=_require_pos_int(tpl_tbl, "version", "template"),
     )
 
-    ch_tbl = _require_table(data, "common_harness")
-    ch_name = _optional_str(ch_tbl, "name", "common_harness", "pstack") or "pstack"
-    ch_ref = _require_nonempty_str(ch_tbl, "ref", "common_harness")
-    if not SHA40_RE.match(ch_ref):
-        raise DefinitionError(
-            "common_harness.ref: must be a 40-character lowercase hexadecimal Git SHA"
+    def _parse_common_harness(tbl: dict[str, Any], ctx: str) -> CommonHarnessConfig:
+        ch_name = _optional_str(tbl, "name", ctx, "pstack") or "pstack"
+        if not HARNESS_NAME_RE.match(ch_name):
+            raise DefinitionError(
+                f"{ctx}.name: must match ^[a-z0-9][a-z0-9_-]*$, got {ch_name!r}"
+            )
+        ch_ref = _require_nonempty_str(tbl, "ref", ctx)
+        if not SHA40_RE.match(ch_ref):
+            raise DefinitionError(
+                f"{ctx}.ref: must be a 40-character lowercase hexadecimal Git SHA"
+            )
+        ch_skills = _dedupe_preserve(
+            _validate_str_list(tbl.get("skills", []), f"{ctx}.skills")
         )
-    ch_skills = _dedupe_preserve(
-        _validate_str_list(ch_tbl.get("skills", []), "common_harness.skills")
-    )
-    ch_required_skills = _dedupe_preserve(
-        _validate_str_list(
-            ch_tbl.get("required_skills", []), "common_harness.required_skills"
+        ch_required_skills = _dedupe_preserve(
+            _validate_str_list(
+                tbl.get("required_skills", []), f"{ctx}.required_skills"
+            )
         )
-    )
-    common_harness = CommonHarnessConfig(
-        name=ch_name,
-        ref=ch_ref,
-        skills=ch_skills,
-        required_skills=ch_required_skills,
-    )
+        return CommonHarnessConfig(
+            name=ch_name,
+            ref=ch_ref,
+            skills=ch_skills,
+            required_skills=ch_required_skills,
+        )
+
+    parsed_common_harnesses: list[CommonHarnessConfig] = []
+    seen_harness_names: set[str] = set()
+    if "common_harness" in data:
+        ch_tbl = _require_table(data, "common_harness")
+        primary = _parse_common_harness(ch_tbl, "common_harness")
+        parsed_common_harnesses.append(primary)
+        seen_harness_names.add(primary.name)
+    if "common_harnesses" in data:
+        raw_list = data["common_harnesses"]
+        if not isinstance(raw_list, list) or not raw_list:
+            raise DefinitionError("common_harnesses: expected a non-empty array of tables")
+        for idx, item in enumerate(raw_list):
+            if not isinstance(item, dict):
+                raise DefinitionError(f"common_harnesses[{idx}]: expected a table")
+            entry = _parse_common_harness(item, f"common_harnesses[{idx}]")
+            if entry.name in seen_harness_names:
+                raise DefinitionError(
+                    f"common_harnesses[{idx}].name: duplicate common harness '{entry.name}'"
+                )
+            seen_harness_names.add(entry.name)
+            parsed_common_harnesses.append(entry)
+    if not parsed_common_harnesses:
+        raise DefinitionError("common_harness: expected a table (or [[common_harnesses]])")
+    common_harness = parsed_common_harnesses[0]
+    common_harnesses = tuple(parsed_common_harnesses)
 
     th_tbl = _require_table(data, "target_harness")
     th_setup = (
@@ -801,6 +837,7 @@ def load_definition_bytes(raw: bytes, source: str = GARDEN_DEF_REL_PATH) -> Gard
         agents=agents,
         flows=flows,
         triggers=tuple(triggers),
+        common_harnesses=common_harnesses,
     )
 
 

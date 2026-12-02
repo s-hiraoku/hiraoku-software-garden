@@ -12,6 +12,7 @@ from typing import Any
 
 from garden.definition import (
     GARDEN_DEF_REL_PATH,
+    HARNESS_NAME_RE,
     SHA40_RE,
     GardenDefinition,
     load_definition,
@@ -25,7 +26,10 @@ from garden.harness import (
     definition_real_adapters,
     evaluate_harness_requirements,
     flow_real_adapters,
+    list_harness_manifests,
+    load_harness_manifest,
     load_pstack_manifest,
+    manifest_skill_subpaths,
 )
 from garden.resources import nursery_root as resolve_nursery_root
 from garden.templates import load_template_meta
@@ -79,10 +83,29 @@ def _render_codex_toml_mcp_snippet(servers: tuple[str, ...]) -> str:
     return "\n".join(lines).rstrip()
 
 
+def _marker_filename_for(harness_name: str) -> str:
+    return (
+        MANAGED_MARKER_FILENAME
+        if harness_name == "pstack"
+        else f".garden-harness-{harness_name}.ref"
+    )
+
+
+def _adapter_default_dest(adapter: str, harness_name: str) -> tuple[str, str]:
+    if adapter == "antigravity":
+        return (f"~/.gemini/config/plugins/{harness_name}", "plugin")
+    if adapter == "cursor":
+        return (f"~/.cursor/plugins/{harness_name}", "plugin")
+    return PSTACK_SYNC_ADAPTERS[adapter]
+
+
 def _validate_subpath(subpath: str) -> Path:
-    rel = Path(subpath)
-    if rel.is_absolute() or ".." in rel.parts or not subpath.strip():
-        raise ValueError(f"invalid pstack manifest subpath: {subpath!r}")
+    stripped = subpath.strip()
+    if not stripped:
+        return Path(".")
+    rel = Path(stripped)
+    if rel.is_absolute() or ".." in rel.parts:
+        raise ValueError(f"invalid harness manifest subpath: {subpath!r}")
     return rel
 
 
@@ -107,13 +130,17 @@ def _normalize_without_following_final_symlink(path: Path) -> Path:
 
 
 def _resolve_sync_dest(
-    adapter: str, dest: Path | None, target_root: Path | None
+    adapter: str,
+    dest: Path | None,
+    target_root: Path | None,
+    *,
+    harness_name: str = "pstack",
 ) -> tuple[Path, str]:
     if adapter not in PSTACK_SYNC_ADAPTERS:
         raise ValueError(
             f"unsupported adapter {adapter!r}; choose from auto, {', '.join(sorted(PSTACK_SYNC_ADAPTERS))}"
         )
-    default_raw, layout = PSTACK_SYNC_ADAPTERS[adapter]
+    default_raw, layout = _adapter_default_dest(adapter, harness_name)
     if dest is not None:
         # Preserve caller-cwd resolution for explicit relative --dest paths.
         final_dest = _normalize_without_following_final_symlink(dest)
@@ -127,21 +154,39 @@ def _resolve_sync_dest(
 
     if final_dest.is_symlink():
         raise ValueError(
-            f"refusing to sync pstack into symlink destination: {final_dest}"
+            f"refusing to sync {harness_name} into symlink destination: {final_dest}"
         )
     return final_dest, layout
 
 
-def _discover_skill_dirs(pstack_src: Path) -> dict[str, Path]:
+def _discover_skill_dirs(
+    src_root: Path, *, skill_subpaths: tuple[str, ...] = ()
+) -> dict[str, Path]:
     found: dict[str, Path] = {}
-    candidates = [pstack_src]
-    nested = pstack_src / "skills"
+    if skill_subpaths:
+        candidates = [
+            src_root / sp for sp in skill_subpaths if (src_root / sp).is_dir()
+        ]
+        for root_dir in candidates:
+            for child in sorted(root_dir.iterdir()):
+                if child.is_dir() and (child / "SKILL.md").is_file():
+                    found.setdefault(child.name, child)
+        return found
+
+    candidates = [src_root]
+    nested = src_root / "skills"
     if nested.is_dir():
         candidates.insert(0, nested)
     for root_dir in candidates:
         for child in sorted(root_dir.iterdir()):
-            if child.is_dir() and (child / "SKILL.md").is_file():
+            if not child.is_dir():
+                continue
+            if (child / "SKILL.md").is_file():
                 found.setdefault(child.name, child)
+            elif root_dir == nested and child.name != "in-progress":
+                for grand in sorted(child.iterdir()):
+                    if grand.is_dir() and (grand / "SKILL.md").is_file():
+                        found.setdefault(grand.name, grand)
     return found
 
 
@@ -213,12 +258,15 @@ def _resolve_auto_adapters(
     return real_adapters
 
 
-def _fetch_verified_pstack_subpath(
+def _fetch_verified_harness_subpath(
     clone_dir: Path,
     fetch_source: str,
     pinned_ref: str,
     subpath: Path,
     core_skills: list[str],
+    *,
+    harness_name: str = "pstack",
+    skill_subpaths: tuple[str, ...] = (),
 ) -> tuple[Path, dict[str, Path]]:
     clone_dir.mkdir(parents=True, exist_ok=True)
     init_proc = _run_git(clone_dir, "init", "-q")
@@ -258,13 +306,17 @@ def _fetch_verified_pstack_subpath(
             f"subpath {subpath.as_posix()!r} not found in {fetch_source}@{pinned_ref}"
         )
 
-    skill_dirs = _discover_skill_dirs(src_root)
+    skill_dirs = _discover_skill_dirs(src_root, skill_subpaths=skill_subpaths)
     missing_core = [s for s in core_skills if s not in skill_dirs]
     if missing_core:
         raise RuntimeError(
-            f"fetched pstack@{pinned_ref[:12]} is missing core skill(s): {', '.join(missing_core)}"
+            f"fetched {harness_name}@{pinned_ref[:12]} is missing core skill(s): {', '.join(missing_core)}"
         )
     return src_root, skill_dirs
+
+
+# Backwards-compatible alias
+_fetch_verified_pstack_subpath = _fetch_verified_harness_subpath
 
 
 @dataclass
@@ -291,32 +343,44 @@ def _prepare_install(
     core_skills: list[str],
     *,
     force: bool,
+    harness_name: str = "pstack",
+    skill_subpaths: tuple[str, ...] = (),
 ) -> _PreparedInstall:
+    marker_name = _marker_filename_for(harness_name)
     if dest_path.is_symlink():
         raise ValueError(
-            f"refusing to sync pstack into symlink destination: {dest_path}"
+            f"refusing to sync {harness_name} into symlink destination: {dest_path}"
         )
 
     if layout == "plugin":
         dest_path.parent.mkdir(parents=True, exist_ok=True)
         staging = Path(
-            tempfile.mkdtemp(prefix=".pstack-sync-", dir=str(dest_path.parent))
+            tempfile.mkdtemp(prefix=f".{harness_name}-sync-", dir=str(dest_path.parent))
         )
-        backup = dest_path.parent / f".pstack-backup-{staging.name}"
+        backup = dest_path.parent / f".{harness_name}-backup-{staging.name}"
         preserved_custom: list[str] = []
         try:
-            shutil.copytree(src_root, staging, dirs_exist_ok=True)
+            shutil.copytree(
+                src_root,
+                staging,
+                dirs_exist_ok=True,
+                ignore=shutil.ignore_patterns(".git"),
+            )
             if dest_path.is_dir():
-                existing_skills = _discover_skill_dirs(dest_path)
+                existing_skills = _discover_skill_dirs(
+                    dest_path, skill_subpaths=skill_subpaths
+                )
                 target_skills_parent = (
                     (staging / "skills") if (staging / "skills").is_dir() else staging
                 )
                 for name, existing_dir in sorted(existing_skills.items()):
                     if name in skill_dirs:
                         continue
-                    shutil.copytree(existing_dir, target_skills_parent / name)
-                    preserved_custom.append(name)
-            (staging / MANAGED_MARKER_FILENAME).write_text(
+                    dest_custom = target_skills_parent / name
+                    if not dest_custom.exists():
+                        shutil.copytree(existing_dir, dest_custom)
+                        preserved_custom.append(name)
+            (staging / marker_name).write_text(
                 pinned_ref + "\n", encoding="utf-8"
             )
         except BaseException:
@@ -344,7 +408,7 @@ def _prepare_install(
                     f"refusing to overwrite symlink skill directory: {existing}"
                 )
             if existing.exists():
-                marker = existing / MANAGED_MARKER_FILENAME
+                marker = existing / marker_name
                 if not marker.is_file() and not force:
                     unmanaged_conflicts.append(name)
     if unmanaged_conflicts:
@@ -354,13 +418,13 @@ def _prepare_install(
         )
 
     dest_path.mkdir(parents=True, exist_ok=True)
-    staging = Path(tempfile.mkdtemp(prefix=".pstack-stage-", dir=str(dest_path)))
-    backup = Path(tempfile.mkdtemp(prefix=".pstack-backup-", dir=str(dest_path)))
+    staging = Path(tempfile.mkdtemp(prefix=f".{harness_name}-stage-", dir=str(dest_path)))
+    backup = Path(tempfile.mkdtemp(prefix=f".{harness_name}-backup-", dir=str(dest_path)))
     try:
         for name, sdir in sorted(skill_dirs.items()):
             staged_dir = staging / name
             shutil.copytree(sdir, staged_dir)
-            (staged_dir / MANAGED_MARKER_FILENAME).write_text(
+            (staged_dir / marker_name).write_text(
                 pinned_ref + "\n", encoding="utf-8"
             )
         for core in core_skills:
@@ -452,7 +516,44 @@ def _remove_path_best_effort(path: Path) -> None:
         shutil.rmtree(path, ignore_errors=True)
 
 
-def sync_pstack(
+def list_registered_harnesses(
+    nursery_root: Path | None = None,
+) -> list[dict[str, Any]]:
+    """Return metadata for every valid `harnesses/<name>.toml` manifest in the nursery."""
+    manifests = list_harness_manifests(nursery_root)
+    entries: list[dict[str, Any]] = []
+    for name, mf in sorted(manifests.items()):
+        skills_tbl = mf.get("skills") if isinstance(mf.get("skills"), dict) else {}
+        res_tbl = mf.get("resolution") if isinstance(mf.get("resolution"), dict) else {}
+        entries.append(
+            {
+                "name": name,
+                "upstream": str(mf.get("upstream") or ""),
+                "subpath": str(mf.get("subpath") or "."),
+                "pinned_ref": str(mf.get("pinned_ref") or ""),
+                "core_skills": [
+                    s.strip()
+                    for s in (skills_tbl.get("core") or [])
+                    if isinstance(s, str) and s.strip()
+                ],
+                "optional_skills": [
+                    s.strip()
+                    for s in (skills_tbl.get("optional") or [])
+                    if isinstance(s, str) and s.strip()
+                ],
+                "search_paths": [
+                    str(p).strip()
+                    for p in (res_tbl.get("search_paths") or [])
+                    if isinstance(p, str) and p.strip()
+                ],
+                "skill_subpaths": list(manifest_skill_subpaths(mf)),
+            }
+        )
+    return entries
+
+
+def sync_harness(
+    harness_name: str = "pstack",
     *,
     adapter: str = "antigravity",
     dest: Path | None = None,
@@ -467,46 +568,57 @@ def sync_pstack(
     force: bool = False,
     nursery_root: Path | None = None,
 ) -> dict[str, Any]:
-    """Plan or execute pinned pstack synchronization from harnesses/pstack.toml.
+    """Plan or execute pinned common harness synchronization from `harnesses/<name>.toml`.
 
     Dry-run by default (`apply=False`). When `apply=True`, fetches the exact
     `pinned_ref` commit SHA, verifies `git rev-parse HEAD == pinned_ref` and
     that all `[skills].core` definitions exist, stages ALL destinations first,
     commits atomically, and preserves backups if rollback is interrupted or fails.
     """
+    if not isinstance(harness_name, str) or not HARNESS_NAME_RE.match(harness_name):
+        raise ValueError(f"invalid harness name: {harness_name!r}")
+
     n_root = nursery_root or resolve_nursery_root()
-    manifest = load_pstack_manifest(n_root)
+    manifest = load_harness_manifest(harness_name, n_root)
     if manifest is None:
-        raise ValueError("failed to load harnesses/pstack.toml from nursery")
+        raise ValueError(
+            f"failed to load harnesses/{harness_name}.toml from nursery"
+        )
 
     upstream = str(manifest.get("upstream") or "").strip()
     pinned_ref = str(manifest.get("pinned_ref") or "").strip()
-    subpath_raw = str(manifest.get("subpath") or "pstack").strip()
+    default_subpath = "pstack" if harness_name == "pstack" else "."
+    subpath_raw = str(manifest.get("subpath") or default_subpath).strip()
     if not upstream and not source:
-        raise ValueError("harnesses/pstack.toml is missing 'upstream'")
+        raise ValueError(f"harnesses/{harness_name}.toml is missing 'upstream'")
     if not SHA40_RE.match(pinned_ref):
         raise ValueError(
-            f"harnesses/pstack.toml pinned_ref must be a 40-char commit SHA, got {pinned_ref!r}"
+            f"harnesses/{harness_name}.toml pinned_ref must be a 40-char commit SHA, got {pinned_ref!r}"
         )
     subpath = _validate_subpath(subpath_raw)
+    skill_subpaths = manifest_skill_subpaths(manifest)
 
     skills_tbl = manifest.get("skills")
     if not isinstance(skills_tbl, dict) or not isinstance(skills_tbl.get("core"), list):
-        raise ValueError("harnesses/pstack.toml is missing [skills].core")
+        raise ValueError(f"harnesses/{harness_name}.toml is missing [skills].core")
     core_skills = [
         s.strip() for s in skills_tbl["core"] if isinstance(s, str) and s.strip()
     ]
     if not core_skills:
-        raise ValueError("harnesses/pstack.toml defines empty [skills].core")
+        raise ValueError(f"harnesses/{harness_name}.toml defines empty [skills].core")
 
     target_def: GardenDefinition | None = None
     if target_root is not None and (approval_branch is not None or adapter == "auto"):
         target_def = _load_target_definition_for_sync(target_root, approval_branch)
-    if target_def is not None and target_def.common_harness.ref != pinned_ref:
-        raise ValueError(
-            f"target approved [common_harness].ref ({target_def.common_harness.ref[:12]}) "
-            f"does not match nursery pinned_ref ({pinned_ref[:12]})"
-        )
+    if target_def is not None:
+        matching = [
+            ch for ch in target_def.all_common_harnesses if ch.name == harness_name
+        ]
+        if matching and matching[0].ref != pinned_ref:
+            raise ValueError(
+                f"target approved common harness '{harness_name}' ref ({matching[0].ref[:12]}) "
+                f"does not match nursery pinned_ref ({pinned_ref[:12]})"
+            )
 
     if adapter == "auto":
         if dest is not None:
@@ -523,13 +635,16 @@ def sync_pstack(
 
     resolved_targets: list[tuple[str, Path, str]] = []
     for ad in adapters_to_sync:
-        dpath, layout = _resolve_sync_dest(ad, dest, target_root)
+        dpath, layout = _resolve_sync_dest(
+            ad, dest, target_root, harness_name=harness_name
+        )
         resolved_targets.append((ad, dpath, layout))
 
     fetch_source = source or upstream
     _, primary_dest, primary_layout = resolved_targets[0]
 
     plan: dict[str, Any] = {
+        "harness": harness_name,
         "adapter": adapter,
         "resolved_adapters": [ad for ad, _, _ in resolved_targets],
         "layout": primary_layout,
@@ -548,12 +663,14 @@ def sync_pstack(
         return plan
 
     with tempfile.TemporaryDirectory() as tmp:
-        src_root, skill_dirs = _fetch_verified_pstack_subpath(
-            Path(tmp) / "pstack-src",
+        src_root, skill_dirs = _fetch_verified_harness_subpath(
+            Path(tmp) / f"{harness_name}-src",
             fetch_source,
             pinned_ref,
             subpath,
             core_skills,
+            harness_name=harness_name,
+            skill_subpaths=skill_subpaths,
         )
 
         # Phase 1: pre-flight check and stage ALL destinations before mutating any of them
@@ -569,6 +686,8 @@ def sync_pstack(
                         pinned_ref,
                         core_skills,
                         force=force,
+                        harness_name=harness_name,
+                        skill_subpaths=skill_subpaths,
                     )
                 )
         except BaseException:
@@ -611,6 +730,109 @@ def sync_pstack(
     }
 
 
+def sync_harnesses(
+    *,
+    names: list[str] | tuple[str, ...] | None = None,
+    all_registered: bool = False,
+    adapter: str = "antigravity",
+    dest: Path | None = None,
+    target_root: Path | None = None,
+    approval_branch: str | None = None,
+    flow: str | None = None,
+    trigger_event: str = "manual",
+    trigger_action: str | None = None,
+    trigger_label: str | None = None,
+    source: str | None = None,
+    apply: bool = False,
+    force: bool = False,
+    nursery_root: Path | None = None,
+) -> dict[str, Any]:
+    """Sync one or multiple common harnesses resolved from names, `--all`, or target definition."""
+    n_root = nursery_root or resolve_nursery_root()
+    if all_registered and names:
+        raise ValueError("cannot combine --all with --name")
+
+    selected: list[str]
+    if all_registered:
+        selected = sorted(list_harness_manifests(n_root).keys())
+        if not selected:
+            raise ValueError("no harness manifests found under harnesses/*.toml")
+    elif names:
+        selected = list(dict.fromkeys(names))
+    else:
+        target_def = (
+            _load_target_definition_for_sync(target_root, approval_branch)
+            if target_root is not None
+            else None
+        )
+        if target_def is not None:
+            selected = [ch.name for ch in target_def.all_common_harnesses]
+        else:
+            selected = ["pstack"]
+
+    if len(selected) > 1 and dest is not None:
+        raise ValueError("--dest cannot be used when syncing multiple harnesses")
+    if len(selected) > 1 and source is not None:
+        raise ValueError("--source cannot be used when syncing multiple harnesses")
+
+    results = [
+        sync_harness(
+            h_name,
+            adapter=adapter,
+            dest=dest,
+            target_root=target_root,
+            approval_branch=approval_branch,
+            flow=flow,
+            trigger_event=trigger_event,
+            trigger_action=trigger_action,
+            trigger_label=trigger_label,
+            source=source,
+            apply=apply,
+            force=force,
+            nursery_root=n_root,
+        )
+        for h_name in selected
+    ]
+    return {
+        "applied": bool(apply),
+        "harnesses": selected,
+        "results": results,
+    }
+
+
+def sync_pstack(
+    *,
+    adapter: str = "antigravity",
+    dest: Path | None = None,
+    target_root: Path | None = None,
+    approval_branch: str | None = None,
+    flow: str | None = None,
+    trigger_event: str = "manual",
+    trigger_action: str | None = None,
+    trigger_label: str | None = None,
+    source: str | None = None,
+    apply: bool = False,
+    force: bool = False,
+    nursery_root: Path | None = None,
+) -> dict[str, Any]:
+    """Backwards-compatible wrapper for `sync_harness('pstack', ...)`."""
+    return sync_harness(
+        "pstack",
+        adapter=adapter,
+        dest=dest,
+        target_root=target_root,
+        approval_branch=approval_branch,
+        flow=flow,
+        trigger_event=trigger_event,
+        trigger_action=trigger_action,
+        trigger_label=trigger_label,
+        source=source,
+        apply=apply,
+        force=force,
+        nursery_root=nursery_root,
+    )
+
+
 def _load_template_standard_harness(
     template_name: str, version: int, nursery_root: Path | None
 ) -> dict[str, Any]:
@@ -643,7 +865,26 @@ def build_harness_guide(
     except GitError:
         root = target_root.resolve()
     definition = load_definition(root / GARDEN_DEF_REL_PATH)
+    declared_harnesses = definition.all_common_harnesses
     manifest = load_pstack_manifest(n_root)
+    common_harness_entries: list[dict[str, Any]] = []
+    for ch in declared_harnesses:
+        mf = load_harness_manifest(ch.name, n_root)
+        skills_tbl = mf.get("skills") if isinstance(mf, dict) and isinstance(mf.get("skills"), dict) else {}
+        common_harness_entries.append(
+            {
+                "name": ch.name,
+                "target_ref": ch.ref,
+                "upstream": mf.get("upstream") if isinstance(mf, dict) else None,
+                "pinned_ref": mf.get("pinned_ref") if isinstance(mf, dict) else None,
+                "core_skills": [
+                    s.strip()
+                    for s in (skills_tbl.get("core") or [])
+                    if isinstance(s, str) and s.strip()
+                ],
+                "manifest_found": mf is not None,
+            }
+        )
 
     real_adapters = definition_real_adapters(definition)
     eval_adapters = (adapter,) if adapter != "all" else real_adapters
@@ -666,9 +907,9 @@ def build_harness_guide(
     recommended_target_skills = list(std_harness.get("target_required_skills") or [])
     recommended_mcp = list(std_harness.get("target_required_mcp") or [])
 
-    declared_skills = set(definition.common_harness.required_skills) | set(
-        definition.target_harness.required_skills
-    )
+    declared_skills = {
+        s for ch in declared_harnesses for s in ch.required_skills
+    } | set(definition.target_harness.required_skills)
     declared_mcp = set(definition.target_harness.required_mcp)
 
     undeclared_recommended_skills = [
@@ -694,10 +935,23 @@ def build_harness_guide(
     for env_name in selected_envs:
         dest_raw, layout = PSTACK_SYNC_ADAPTERS[env_name]
         repo_skill_dir = ADAPTER_REPO_SKILL_DIR.get(env_name, ".agents/skills")
+        sync_commands: dict[str, dict[str, str]] = {}
+        for ch in declared_harnesses:
+            h_dest, h_layout = _adapter_default_dest(env_name, ch.name)
+            sync_commands[ch.name] = {
+                "command": (
+                    f"garden harness sync-pstack --adapter {env_name} --apply"
+                    if ch.name == "pstack"
+                    else f"garden harness sync --name {ch.name} --adapter {env_name} --apply"
+                ),
+                "dest": h_dest,
+                "layout": h_layout,
+            }
         env_entry: dict[str, Any] = {
             "pstack_sync_command": f"garden harness sync-pstack --adapter {env_name} --apply",
             "pstack_dest": dest_raw,
             "pstack_layout": layout,
+            "sync_commands": sync_commands,
             "repo_skill_dir": repo_skill_dir,
             "mcp_config_targets": ADAPTER_MCP_HINTS[env_name],
         }
@@ -712,11 +966,12 @@ def build_harness_guide(
                 env_entry["mcp_snippet"] = _render_json_mcp_snippet(mcp_for_snippets)
         environments[env_name] = env_entry
 
+    all_common_req = {s for ch in declared_harnesses for s in ch.required_skills}
     custom_missing_skills = [
         s
         for s in evaluation.missing_skills
         if s not in set(evaluation.core_skills)
-        and s not in set(definition.common_harness.required_skills)
+        and s not in all_common_req
     ]
     repo_skill_dirs = list(
         dict.fromkeys(
@@ -745,6 +1000,7 @@ def build_harness_guide(
             "undeclared_recommended_skills": undeclared_recommended_skills,
             "undeclared_recommended_mcp": undeclared_recommended_mcp,
         },
+        "common_harnesses": common_harness_entries,
         "pstack": {
             "upstream": manifest.get("upstream") if isinstance(manifest, dict) else None,
             "pinned_ref": manifest.get("pinned_ref") if isinstance(manifest, dict) else None,
@@ -820,9 +1076,16 @@ def format_harness_guide_markdown(guide: dict[str, Any]) -> str:
     lines.extend(["", "## Environment Setup"])
     for env_name, env_cfg in guide["environments"].items():
         lines.append(f"### {env_name}")
-        lines.append(
-            f"- Sync pstack (`{env_cfg['pstack_dest']}`): `{env_cfg['pstack_sync_command']}`"
-        )
+        sync_map = env_cfg.get("sync_commands") or {}
+        if sync_map:
+            for h_name, scfg in sync_map.items():
+                lines.append(
+                    f"- Sync {h_name} (`{scfg['dest']}`): `{scfg['command']}`"
+                )
+        else:
+            lines.append(
+                f"- Sync pstack (`{env_cfg['pstack_dest']}`): `{env_cfg['pstack_sync_command']}`"
+            )
         lines.append(
             f"- Target-specific repo skills: `{env_cfg['repo_skill_dir']}/<name>/SKILL.md`"
         )

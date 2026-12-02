@@ -16,7 +16,7 @@ from urllib import error as urllib_error
 from urllib import parse as urllib_parse
 from urllib import request as urllib_request
 
-from garden.definition import FlowConfig, GardenDefinition
+from garden.definition import HARNESS_NAME_RE, FlowConfig, GardenDefinition
 from garden.resources import nursery_root as resolve_nursery_root
 
 
@@ -154,17 +154,70 @@ class HarnessCheckResult:
         )
 
 
-def load_pstack_manifest(nursery_root: Path | None = None) -> dict[str, Any] | None:
+def load_harness_manifest(
+    name: str = "pstack", nursery_root: Path | None = None
+) -> dict[str, Any] | None:
+    """Load `harnesses/<name>.toml` from the nursery, validating name safety."""
+    if not isinstance(name, str) or not HARNESS_NAME_RE.match(name):
+        return None
     n_root = nursery_root or resolve_nursery_root()
-    manifest = n_root / "harnesses" / "pstack.toml"
+    manifest = n_root / "harnesses" / f"{name}.toml"
     if not manifest.is_file():
         return None
     try:
         with manifest.open("rb") as fh:
             data = tomllib.load(fh)
-        return data if isinstance(data, dict) else None
+        if not isinstance(data, dict):
+            return None
+        declared_name = data.get("name")
+        if declared_name is not None and str(declared_name).strip() != name:
+            return None
+        return data
     except Exception:
         return None
+
+
+def list_harness_manifests(
+    nursery_root: Path | None = None,
+) -> dict[str, dict[str, Any]]:
+    """Discover and load all valid `harnesses/<name>.toml` manifests in the nursery."""
+    n_root = nursery_root or resolve_nursery_root()
+    harnesses_dir = n_root / "harnesses"
+    if not harnesses_dir.is_dir():
+        return {}
+    manifests: dict[str, dict[str, Any]] = {}
+    for path in sorted(harnesses_dir.glob("*.toml")):
+        name = path.stem
+        if not HARNESS_NAME_RE.match(name):
+            continue
+        data = load_harness_manifest(name, n_root)
+        if data is not None:
+            manifests[name] = data
+    return manifests
+
+
+def load_pstack_manifest(nursery_root: Path | None = None) -> dict[str, Any] | None:
+    return load_harness_manifest("pstack", nursery_root)
+
+
+def manifest_skill_subpaths(manifest: dict[str, Any] | None) -> tuple[str, ...]:
+    """Return validated relative skill_subpaths from `[resolution].skill_subpaths`, if any."""
+    if not isinstance(manifest, dict):
+        return ()
+    res = manifest.get("resolution")
+    if not isinstance(res, dict) or not isinstance(res.get("skill_subpaths"), list):
+        return ()
+    out: list[str] = []
+    for raw in res["skill_subpaths"]:
+        if not isinstance(raw, str) or not raw.strip():
+            continue
+        rel = Path(raw.strip())
+        if rel.is_absolute() or ".." in rel.parts:
+            continue
+        norm = rel.as_posix()
+        if norm not in out:
+            out.append(norm)
+    return tuple(out)
 
 
 def _dedupe(items: list[str] | tuple[str, ...]) -> tuple[str, ...]:
@@ -224,16 +277,28 @@ def _cfg_has_auth(cfg: dict[str, Any] | None) -> bool:
     return False
 
 
-def _scan_skill_roots(roots: list[Path]) -> dict[str, str]:
+def _scan_skill_roots(
+    roots: list[Path], *, skill_subpaths: tuple[str, ...] | None = None
+) -> dict[str, str]:
     found: dict[str, str] = {}
+    extra_subpaths = tuple(skill_subpaths or ())
     for base in roots:
         if not base.is_dir():
             continue
-        candidate_dirs = [base]
+        candidate_dirs: list[Path] = [base]
         nested_skills = base / "skills"
         if nested_skills.is_dir():
             candidate_dirs.append(nested_skills)
+        for sp in extra_subpaths:
+            sp_dir = base / sp
+            if sp_dir.is_dir() and sp_dir not in candidate_dirs:
+                candidate_dirs.append(sp_dir)
+
+        seen_roots: set[Path] = set()
         for skill_root in candidate_dirs:
+            if skill_root in seen_roots:
+                continue
+            seen_roots.add(skill_root)
             try:
                 children = sorted(skill_root.iterdir())
             except OSError:
@@ -242,15 +307,43 @@ def _scan_skill_roots(roots: list[Path]) -> dict[str, str]:
                 if not child.is_dir():
                     continue
                 skill_md = child / "SKILL.md"
-                if skill_md.is_file() and child.name not in found:
-                    found[child.name] = str(skill_md)
+                if skill_md.is_file():
+                    if child.name not in found:
+                        found[child.name] = str(skill_md)
+                    continue
+                # Support 1-level categorized skill trees (e.g. skills/engineering/<skill>/SKILL.md)
+                if skill_root == nested_skills and not extra_subpaths and child.name != "in-progress":
+                    try:
+                        nested_children = sorted(child.iterdir())
+                    except OSError:
+                        continue
+                    for grand in nested_children:
+                        if not grand.is_dir():
+                            continue
+                        grand_md = grand / "SKILL.md"
+                        if grand_md.is_file() and grand.name not in found:
+                            found[grand.name] = str(grand_md)
     return found
+
+
+def _adapter_skill_dirs(
+    adapter: str, harness_names: tuple[str, ...] = ()
+) -> tuple[str, ...]:
+    names = harness_names or ("pstack",)
+    if adapter == "antigravity":
+        plugin_dirs = [f"~/.gemini/config/plugins/{n}" for n in names]
+        return _dedupe([".agents/skills", *plugin_dirs, "~/.gemini/config/skills"])
+    if adapter == "cursor":
+        plugin_dirs = [f"~/.cursor/plugins/{n}" for n in names]
+        return _dedupe([".cursor/skills", ".agents/skills", *plugin_dirs, "~/.cursor/skills"])
+    return ADAPTER_SKILL_DIRS.get(adapter, ())
 
 
 def _skill_search_roots(
     target_root: Path,
     manifest: dict[str, Any] | None,
     *,
+    manifests: list[dict[str, Any]] | None = None,
     raw_dirs: tuple[str, ...] | None = None,
 ) -> list[Path]:
     env_override = os.environ.get("GARDEN_SKILL_PATHS")
@@ -262,10 +355,14 @@ def _skill_search_roots(
     if raw_dirs is not None:
         raw_paths.extend(raw_dirs)
     else:
-        if isinstance(manifest, dict):
-            res = manifest.get("resolution")
-            if isinstance(res, dict) and isinstance(res.get("search_paths"), list):
-                raw_paths.extend(str(p) for p in res["search_paths"] if str(p).strip())
+        all_manifests = list(manifests or [])
+        if manifest is not None and manifest not in all_manifests:
+            all_manifests.insert(0, manifest)
+        for mf in all_manifests:
+            if isinstance(mf, dict):
+                res = mf.get("resolution")
+                if isinstance(res, dict) and isinstance(res.get("search_paths"), list):
+                    raw_paths.extend(str(p) for p in res["search_paths"] if str(p).strip())
         raw_paths.extend(DEFAULT_EXTRA_SKILL_DIRS)
 
     roots: list[Path] = []
@@ -303,7 +400,9 @@ def discover_installed_skills(
     target_root: Path,
     manifest: dict[str, Any] | None = None,
     *,
+    manifests: list[dict[str, Any]] | None = None,
     adapters: tuple[str, ...] | None = None,
+    harness_names: tuple[str, ...] | None = None,
 ) -> dict[str, str]:
     """Scan configured skill directories and return {skill_name: SKILL.md path}.
 
@@ -312,8 +411,26 @@ def discover_installed_skills(
     is returned only if it is discoverable (and not disabled) by all selected
     adapters.
     """
+    all_manifests: list[dict[str, Any]] = list(manifests or [])
+    if manifest is not None and manifest not in all_manifests:
+        all_manifests.insert(0, manifest)
+    subpaths = _dedupe(
+        [sp for mf in all_manifests for sp in manifest_skill_subpaths(mf)]
+    )
+    resolved_names = _dedupe(
+        list(harness_names or ())
+        + [
+            str(mf.get("name")).strip()
+            for mf in all_manifests
+            if isinstance(mf, dict) and isinstance(mf.get("name"), str) and mf.get("name").strip()
+        ]
+    )
+
     if os.environ.get("GARDEN_SKILL_PATHS") is not None:
-        return _scan_skill_roots(_skill_search_roots(target_root, manifest))
+        return _scan_skill_roots(
+            _skill_search_roots(target_root, manifest, manifests=all_manifests),
+            skill_subpaths=subpaths or None,
+        )
 
     scoped_adapters = _dedupe(
         [a for a in (adapters or ()) if a in ADAPTER_SKILL_DIRS]
@@ -323,8 +440,12 @@ def discover_installed_skills(
         for adapter in scoped_adapters:
             found_for_adapter = _scan_skill_roots(
                 _skill_search_roots(
-                    target_root, manifest, raw_dirs=ADAPTER_SKILL_DIRS[adapter]
-                )
+                    target_root,
+                    manifest,
+                    manifests=all_manifests,
+                    raw_dirs=_adapter_skill_dirs(adapter, resolved_names),
+                ),
+                skill_subpaths=subpaths or None,
             )
             if adapter == "gemini":
                 skills_enabled, disabled_skills = _load_gemini_skill_policy(target_root)
@@ -345,7 +466,10 @@ def discover_installed_skills(
             for name in sorted(common_names)
         }
 
-    return _scan_skill_roots(_skill_search_roots(target_root, manifest))
+    return _scan_skill_roots(
+        _skill_search_roots(target_root, manifest, manifests=all_manifests),
+        skill_subpaths=subpaths or None,
+    )
 
 
 def _is_non_empty_str(value: Any) -> bool:
@@ -1421,9 +1545,11 @@ def evaluate_harness_requirements(
     probe_timeout_sec: float = 5.0,
     trust_project_mcp: bool = False,
 ) -> HarnessCheckResult:
-    """Verify declared required_skills, required_mcp, and (when enforced) pstack core skills."""
+    """Verify declared required_skills, required_mcp, and (when enforced) common harness core skills."""
+    declared_harnesses = definition.all_common_harnesses
+    harness_names = tuple(ch.name for ch in declared_harnesses)
     explicit_skills = _dedupe(
-        list(definition.common_harness.required_skills)
+        [s for ch in declared_harnesses for s in ch.required_skills]
         + list(definition.target_harness.required_skills)
     )
     required_mcp = _dedupe(list(definition.target_harness.required_mcp))
@@ -1449,36 +1575,48 @@ def evaluate_harness_requirements(
             mcp_probe_errors={},
         )
 
-    manifest = (
-        load_pstack_manifest(nursery_root)
-        if (enforce_core or include_advisory_core or explicit_skills)
-        else None
-    )
-    core_skills: tuple[str, ...] = ()
-    manifest_error: str | None = None
+    loaded_manifests: dict[str, dict[str, Any] | None] = {}
+    if enforce_core or include_advisory_core or explicit_skills:
+        for ch in declared_harnesses:
+            loaded_manifests[ch.name] = (
+                load_pstack_manifest(nursery_root)
+                if ch.name == "pstack"
+                else load_harness_manifest(ch.name, nursery_root)
+            )
+
+    core_skills_list: list[str] = []
+    manifest_errors: list[str] = []
     if enforce_core or include_advisory_core:
-        if manifest is None:
-            manifest_error = "failed to load pstack manifest (harnesses/pstack.toml)"
-        else:
-            skills_tbl = manifest.get("skills")
+        for ch in declared_harnesses:
+            mf = loaded_manifests.get(ch.name)
+            if mf is None:
+                manifest_errors.append(
+                    f"failed to load {ch.name} manifest (harnesses/{ch.name}.toml)"
+                )
+                continue
+            skills_tbl = mf.get("skills")
             if not isinstance(skills_tbl, dict) or not isinstance(
                 skills_tbl.get("core"), list
             ):
-                manifest_error = (
-                    "pstack manifest (harnesses/pstack.toml) is missing [skills].core"
+                manifest_errors.append(
+                    f"{ch.name} manifest (harnesses/{ch.name}.toml) is missing [skills].core"
                 )
-            else:
-                core_skills = _dedupe(
-                    [
-                        s.strip()
-                        for s in skills_tbl["core"]
-                        if isinstance(s, str) and s.strip()
-                    ]
+                continue
+            parsed_core = [
+                s.strip()
+                for s in skills_tbl["core"]
+                if isinstance(s, str) and s.strip()
+            ]
+            if not parsed_core:
+                manifest_errors.append(
+                    f"{ch.name} manifest (harnesses/{ch.name}.toml) defines empty [skills].core"
                 )
-                if not core_skills:
-                    manifest_error = (
-                        "pstack manifest (harnesses/pstack.toml) defines empty [skills].core"
-                    )
+                continue
+            core_skills_list.extend(parsed_core)
+
+    core_skills = _dedupe(core_skills_list)
+    manifest_error = "; ".join(manifest_errors) if manifest_errors else None
+    valid_manifests = [mf for mf in loaded_manifests.values() if isinstance(mf, dict)]
 
     effective_required_skills = (
         _dedupe(list(core_skills) + list(explicit_skills))
@@ -1488,7 +1626,12 @@ def evaluate_harness_requirements(
 
     skills_to_probe = _dedupe(list(core_skills) + list(explicit_skills))
     installed_skills = (
-        discover_installed_skills(target_root, manifest, adapters=adapters)
+        discover_installed_skills(
+            target_root,
+            manifests=valid_manifests,
+            adapters=adapters,
+            harness_names=harness_names,
+        )
         if skills_to_probe
         else {}
     )
@@ -1531,8 +1674,13 @@ def evaluate_harness_requirements(
 
     hints: list[str] = []
     if manifest_error and enforce_core:
+        missing_names = ", ".join(
+            f"harnesses/{ch.name}.toml"
+            for ch in declared_harnesses
+            if loaded_manifests.get(ch.name) is None
+        ) or ", ".join(f"harnesses/{ch.name}.toml" for ch in declared_harnesses)
         hints.append(
-            "restore a valid harnesses/pstack.toml with [skills].core in the nursery"
+            f"restore valid manifest(s) ({missing_names}) with [skills].core in the nursery"
         )
     if missing_skills or missing_core_skills:
         scoped_skill_dirs = _dedupe(
@@ -1543,11 +1691,21 @@ def evaluate_harness_requirements(
             ]
         ) or (".agents/skills",)
         repo_skill_hint = " or ".join(f"{d}/<name>/SKILL.md" for d in scoped_skill_dirs)
-        upstream = manifest.get("upstream") if isinstance(manifest, dict) else None
-        pinned_ref = manifest.get("pinned_ref") if isinstance(manifest, dict) else None
-        if upstream and pinned_ref:
+        sync_cmds: list[str] = []
+        for ch in declared_harnesses:
+            mf = loaded_manifests.get(ch.name)
+            upstream = mf.get("upstream") if isinstance(mf, dict) else None
+            pinned_ref = mf.get("pinned_ref") if isinstance(mf, dict) else None
+            if upstream and pinned_ref:
+                cmd = (
+                    "garden harness sync-pstack --apply"
+                    if ch.name == "pstack"
+                    else f"garden harness sync --name {ch.name} --apply"
+                )
+                sync_cmds.append(f"`{cmd}` (from {upstream} ref {str(pinned_ref)[:12]})")
+        if sync_cmds:
             hints.append(
-                f"run `garden harness sync-pstack --apply` (from {upstream} ref {str(pinned_ref)[:12]}) or place custom skill definitions under {repo_skill_hint}"
+                f"run {' and '.join(sync_cmds)} or place custom skill definitions under {repo_skill_hint}"
             )
         else:
             hints.append(f"place required skill definitions under {repo_skill_hint}")
