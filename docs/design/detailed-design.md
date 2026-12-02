@@ -748,19 +748,19 @@ CLI は `response.json` の `changed_files` を信頼せず、必ずワークツ
 
 ```markdown
 <!-- garden:v1 kind=harvest run_id=20261123T084500Z-a1b2c3d4 idempotency_key=a1b2c3d4e5f60718 verdict=SATISFIED commit=0123456 -->
-### [Garden] 収穫の準備ができました（`verify_and_fix`）
+### [Garden] 結実しました — 収穫の準備ができました（`verify_and_fix`）
 
-- **対象版**: `0123456` / **承認済み仕様**: `message-relay` v1 (`9f86d08188...`)
+- **対象版**: `0123456` / **承認済み仕様**: [`message-relay`](https://github.com/example/target/blob/<approval_commit>/docs/specs/message-relay.md) v1 (`9f86d08`)
 - **判定**: `SATISFIED`（所要 132.4s / 再試行 1回 / 費用 $0.42）
 
 | 条件 ID | 判定 | 根拠チェック | 備考 / 未確認の点 |
 | --- | --- | --- | --- |
-| `AC-001` | `satisfied` | `unit_test`, `relay_e2e` | なし |
-| `AC-002` | `satisfied` | `relay_e2e` | なし |
-| `INV-001` | `satisfied` | `protocol_model` (Quint, bounded steps=10) | 11ステップ以上の遷移はモデル範囲外 |
+| [`AC-001`](https://github.com/example/target/blob/<approval_commit>/docs/specs/message-relay.md#L12) | `satisfied` | `unit_test`, `relay_e2e` | なし |
+| [`AC-002`](https://github.com/example/target/blob/<approval_commit>/docs/specs/message-relay.md#L13) | `satisfied` | `relay_e2e` | なし |
+| [`INV-001`](https://github.com/example/target/blob/<approval_commit>/docs/specs/message-relay.md#L16) | `satisfied` | `protocol_model` (Quint, bounded steps=10) | 11ステップ以上の遷移はモデル範囲外 |
 
 - **証拠 Artifacts**: `<workflow-run-url>`
-- **次の判断**: 成果物と証拠を確認し、完成・出荷を判断してください。
+- **次の判断**: 成果物と証拠を確認し、完成・出荷（収穫）を判断してください。
 ```
 
 **種別とラベル遷移**:

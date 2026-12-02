@@ -547,6 +547,12 @@ check = "verify_ready"
             self.assertEqual(ref_res["pr_url"], "https://github.com/example/issue-app/pull/101")
             self.assertIn("[Garden] #77: Set app state to READY", captured_pr_cmd)
             self.assertTrue(captured_pr_body and captured_pr_body[0].startswith("Closes #77\n\n"))
+            self.assertIn("<!-- garden:v1 kind=verified ", captured_pr_body[0])
+            self.assertNotIn("kind=harvest", captured_pr_body[0])
+            self.assertRegex(
+                captured_pr_body[0],
+                r"\[`AC-001`\]\(https://github\.com/example/issue-app/blob/[0-9a-f]{40}/docs/specs/app\.md#L\d+\)",
+            )
 
             # Cross-repository Issue URL MUST NOT emit Closes #77 on this repo's PR
             run_json_path = Path(payload["run_dir"]) / "run.json"
