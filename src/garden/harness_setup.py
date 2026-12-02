@@ -327,6 +327,8 @@ class _PreparedInstall:
     backup: Path
     installed_names: list[str]
     skill_names: list[str]
+    marker_name: str = MANAGED_MARKER_FILENAME
+    force: bool = False
     # Runtime transaction state
     moved_to_backup: list[str] = field(default_factory=list)
     moved_into_dest: list[str] = field(default_factory=list)
@@ -370,14 +372,13 @@ def _prepare_install(
                 existing_skills = _discover_skill_dirs(
                     dest_path, skill_subpaths=skill_subpaths
                 )
-                target_skills_parent = (
-                    (staging / "skills") if (staging / "skills").is_dir() else staging
-                )
                 for name, existing_dir in sorted(existing_skills.items()):
                     if name in skill_dirs:
                         continue
-                    dest_custom = target_skills_parent / name
+                    rel_skill = existing_dir.relative_to(dest_path)
+                    dest_custom = staging / rel_skill
                     if not dest_custom.exists():
+                        dest_custom.parent.mkdir(parents=True, exist_ok=True)
                         shutil.copytree(existing_dir, dest_custom)
                         preserved_custom.append(name)
             (staging / marker_name).write_text(
@@ -394,6 +395,8 @@ def _prepare_install(
             backup=backup,
             installed_names=sorted(set(skill_dirs.keys()) | set(preserved_custom)),
             skill_names=sorted(skill_dirs.keys()),
+            marker_name=marker_name,
+            force=force,
         )
 
     # Shared skills_dir layout: pre-flight all conflicts before creating staging
@@ -444,6 +447,8 @@ def _prepare_install(
         backup=backup,
         installed_names=sorted(skill_dirs.keys()),
         skill_names=sorted(skill_dirs.keys()),
+        marker_name=marker_name,
+        force=force,
     )
 
 
@@ -458,7 +463,15 @@ def _commit_prepared_install(prep: _PreparedInstall) -> None:
 
     for name in prep.skill_names:
         existing = prep.dest_path / name
+        if existing.is_symlink():
+            raise ValueError(
+                f"refusing to overwrite symlink skill directory during commit: {existing}"
+            )
         if existing.exists():
+            if not prep.force and not (existing / prep.marker_name).is_file():
+                raise ValueError(
+                    f"refusing to overwrite unmanaged or foreign-harness skill directory during commit: {existing}"
+                )
             existing.replace(prep.backup / name)
             prep.moved_to_backup.append(name)
     for name in prep.skill_names:

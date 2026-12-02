@@ -277,19 +277,61 @@ def _cfg_has_auth(cfg: dict[str, Any] | None) -> bool:
     return False
 
 
+def _build_root_subpath_scopes(
+    target_root: Path, manifests: list[dict[str, Any]]
+) -> tuple[dict[Path, tuple[str, ...]], set[Path]]:
+    """Scope explicit `skill_subpaths` strictly to each manifest's own roots.
+
+    Returns `(root_subpaths, unrestricted_roots)` so a manifest with explicit
+    `skill_subpaths` neither suppresses category fallback for another harness
+    nor expands its own restricted roots.
+    """
+    restricted_map: dict[Path, list[str]] = {}
+    unrestricted: set[Path] = set()
+    for mf in manifests:
+        if not isinstance(mf, dict):
+            continue
+        mf_subpaths = manifest_skill_subpaths(mf)
+        raw_roots: list[str] = []
+        res = mf.get("resolution")
+        if isinstance(res, dict) and isinstance(res.get("search_paths"), list):
+            raw_roots.extend(str(p).strip() for p in res["search_paths"] if str(p).strip())
+        mf_name = mf.get("name")
+        if isinstance(mf_name, str) and mf_name.strip():
+            hname = mf_name.strip()
+            raw_roots.append(f"~/.gemini/config/plugins/{hname}")
+            raw_roots.append(f"~/.cursor/plugins/{hname}")
+        for raw in raw_roots:
+            expanded = _expand_path(raw, target_root)
+            if mf_subpaths:
+                bucket = restricted_map.setdefault(expanded, [])
+                for sp in mf_subpaths:
+                    if sp not in bucket:
+                        bucket.append(sp)
+            else:
+                unrestricted.add(expanded)
+    return {k: tuple(v) for k, v in restricted_map.items()}, unrestricted
+
+
 def _scan_skill_roots(
-    roots: list[Path], *, skill_subpaths: tuple[str, ...] | None = None
+    roots: list[Path],
+    *,
+    root_subpaths: dict[Path, tuple[str, ...]] | None = None,
+    unrestricted_roots: set[Path] | None = None,
 ) -> dict[str, str]:
     found: dict[str, str] = {}
-    extra_subpaths = tuple(skill_subpaths or ())
+    subpath_map = root_subpaths or {}
+    unrestricted = unrestricted_roots or set()
     for base in roots:
         if not base.is_dir():
             continue
+        explicit_sp = subpath_map.get(base, ())
+        allow_category_fallback = (not explicit_sp) or (base in unrestricted)
         candidate_dirs: list[Path] = [base]
         nested_skills = base / "skills"
         if nested_skills.is_dir():
             candidate_dirs.append(nested_skills)
-        for sp in extra_subpaths:
+        for sp in explicit_sp:
             sp_dir = base / sp
             if sp_dir.is_dir() and sp_dir not in candidate_dirs:
                 candidate_dirs.append(sp_dir)
@@ -312,7 +354,11 @@ def _scan_skill_roots(
                         found[child.name] = str(skill_md)
                     continue
                 # Support 1-level categorized skill trees (e.g. skills/engineering/<skill>/SKILL.md)
-                if skill_root == nested_skills and not extra_subpaths and child.name != "in-progress":
+                if (
+                    skill_root == nested_skills
+                    and allow_category_fallback
+                    and child.name != "in-progress"
+                ):
                     try:
                         nested_children = sorted(child.iterdir())
                     except OSError:
@@ -414,8 +460,8 @@ def discover_installed_skills(
     all_manifests: list[dict[str, Any]] = list(manifests or [])
     if manifest is not None and manifest not in all_manifests:
         all_manifests.insert(0, manifest)
-    subpaths = _dedupe(
-        [sp for mf in all_manifests for sp in manifest_skill_subpaths(mf)]
+    root_subpaths, unrestricted_roots = _build_root_subpath_scopes(
+        target_root, all_manifests
     )
     resolved_names = _dedupe(
         list(harness_names or ())
@@ -429,7 +475,8 @@ def discover_installed_skills(
     if os.environ.get("GARDEN_SKILL_PATHS") is not None:
         return _scan_skill_roots(
             _skill_search_roots(target_root, manifest, manifests=all_manifests),
-            skill_subpaths=subpaths or None,
+            root_subpaths=root_subpaths,
+            unrestricted_roots=unrestricted_roots,
         )
 
     scoped_adapters = _dedupe(
@@ -445,7 +492,8 @@ def discover_installed_skills(
                     manifests=all_manifests,
                     raw_dirs=_adapter_skill_dirs(adapter, resolved_names),
                 ),
-                skill_subpaths=subpaths or None,
+                root_subpaths=root_subpaths,
+                unrestricted_roots=unrestricted_roots,
             )
             if adapter == "gemini":
                 skills_enabled, disabled_skills = _load_gemini_skill_policy(target_root)
@@ -468,7 +516,8 @@ def discover_installed_skills(
 
     return _scan_skill_roots(
         _skill_search_roots(target_root, manifest, manifests=all_manifests),
-        skill_subpaths=subpaths or None,
+        root_subpaths=root_subpaths,
+        unrestricted_roots=unrestricted_roots,
     )
 
 

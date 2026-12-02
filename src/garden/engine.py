@@ -529,6 +529,10 @@ def run_flow(
             "name": definition.common_harness.name,
             "ref": definition.common_harness.ref,
         },
+        "common_harnesses": [
+            {"name": ch.name, "ref": ch.ref}
+            for ch in definition.all_common_harnesses
+        ],
         "target_harness": {
             "name": definition.target_harness.name,
             "version": definition.target_harness.version,

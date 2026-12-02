@@ -2165,16 +2165,95 @@ check = "smoke"
             self.assertEqual(by_id["required_skills"].status, "ok")
             self.assertIn("3", by_id["required_skills"].detail)
 
-            # Re-syncing single custom-kit in plugin layout preserves nested structure without .git
-            plugin_dest = base / "plugins" / "custom-kit"
-            plug_res = sync_harness(
-                "custom-kit",
-                adapter="antigravity",
-                dest=plugin_dest,
-                apply=True,
-                nursery_root=nursery,
+            # Engine execution record preserves all declared common harnesses in versions.common_harnesses
+            run_res = run_flow(target, "verify", force=True)
+            self.assertEqual(run_res.verdict, "SATISFIED")
+            self.assertEqual(
+                run_res.run_data["versions"]["common_harnesses"],
+                [
+                    {"name": "pstack", "ref": pstack_sha},
+                    {"name": "custom-kit", "ref": nested_sha},
+                ],
             )
-            self.assertTrue(plug_res["applied"])
-            self.assertTrue((plugin_dest / "skills" / "engineering" / "tdd" / "SKILL.md").is_file())
-            self.assertTrue((plugin_dest / ".garden-harness-custom-kit.ref").is_file())
-            self.assertFalse((plugin_dest / ".git").exists())
+
+            # Re-syncing single custom-kit in plugin layout preserves nested structure without .git
+            # AND preserves custom skills at their original relative paths across repeated syncs
+            plugin_dest = base / "plugins" / "custom-kit"
+            local_custom = plugin_dest / "skills" / "engineering" / "local-custom"
+            local_custom.mkdir(parents=True)
+            (local_custom / "SKILL.md").write_text("# local-custom\n", encoding="utf-8")
+
+            for _ in range(2):
+                plug_res = sync_harness(
+                    "custom-kit",
+                    adapter="antigravity",
+                    dest=plugin_dest,
+                    apply=True,
+                    nursery_root=nursery,
+                )
+                self.assertTrue(plug_res["applied"])
+                self.assertTrue((plugin_dest / "skills" / "engineering" / "tdd" / "SKILL.md").is_file())
+                self.assertTrue((plugin_dest / "skills" / "engineering" / "local-custom" / "SKILL.md").is_file())
+                self.assertFalse((plugin_dest / "skills" / "local-custom").exists())
+                self.assertTrue((plugin_dest / ".garden-harness-custom-kit.ref").is_file())
+                self.assertFalse((plugin_dest / ".git").exists())
+
+            # Commit-time marker check refuses to clobber a skill replaced by another harness mid-sync
+            from garden.harness_setup import _commit_prepared_install, _prepare_install, _rollback_prepared_install
+
+            race_dest = base / "race-skills"
+            race_dest.mkdir()
+            s1_src = base / "s1-src"
+            s2_src = base / "s2-src"
+            for d, nm in ((s1_src, "alpha"), (s2_src, "beta")):
+                d.mkdir()
+                (d / "SKILL.md").write_text(f"# {nm}\n", encoding="utf-8")
+            # Pre-populate alpha owned by custom-kit
+            (race_dest / "alpha").mkdir()
+            (race_dest / "alpha" / "SKILL.md").write_text("# old-alpha\n", encoding="utf-8")
+            (race_dest / "alpha" / ".garden-harness-custom-kit.ref").write_text(nested_sha + "\n", encoding="utf-8")
+
+            prep = _prepare_install(
+                "skills_dir",
+                race_dest,
+                up_nested,
+                {"alpha": s1_src, "beta": s2_src},
+                nested_sha,
+                ["alpha"],
+                force=False,
+                harness_name="custom-kit",
+            )
+            # Simulate another harness writing `beta` after prepare, before commit
+            (race_dest / "beta").mkdir()
+            (race_dest / "beta" / "SKILL.md").write_text("# foreign-beta\n", encoding="utf-8")
+            (race_dest / "beta" / ".garden-pstack-ref").write_text(pstack_sha + "\n", encoding="utf-8")
+            with self.assertRaises(ValueError):
+                _commit_prepared_install(prep)
+            self.assertTrue(_rollback_prepared_install(prep))
+            self.assertEqual((race_dest / "alpha" / "SKILL.md").read_text(encoding="utf-8"), "# old-alpha\n")
+            self.assertEqual((race_dest / "beta" / "SKILL.md").read_text(encoding="utf-8"), "# foreign-beta\n")
+
+            # Subpath scopes stay isolated per harness root: kit-a category fallback works alongside restricted kit
+            kit_a_root = base / "kit-a-plugin"
+            (kit_a_root / "skills" / "testing" / "alpha-test").mkdir(parents=True)
+            (kit_a_root / "skills" / "testing" / "alpha-test" / "SKILL.md").write_text("# a\n", encoding="utf-8")
+            restricted_root = base / "restricted-plugin"
+            (restricted_root / "skills" / "engineering" / "tdd").mkdir(parents=True)
+            (restricted_root / "skills" / "engineering" / "tdd" / "SKILL.md").write_text("# tdd\n", encoding="utf-8")
+            (restricted_root / "skills" / "misc" / "unlisted-misc").mkdir(parents=True)
+            (restricted_root / "skills" / "misc" / "unlisted-misc" / "SKILL.md").write_text("# misc\n", encoding="utf-8")
+
+            manifests_pair = [
+                {"name": "kit-a", "resolution": {"search_paths": [str(kit_a_root)]}},
+                {
+                    "name": "restricted",
+                    "resolution": {
+                        "search_paths": [str(restricted_root)],
+                        "skill_subpaths": ["skills/engineering"],
+                    },
+                },
+            ]
+            discovered_pair = discover_installed_skills(target, manifests=manifests_pair)
+            self.assertIn("alpha-test", discovered_pair)
+            self.assertIn("tdd", discovered_pair)
+            self.assertNotIn("unlisted-misc", discovered_pair)
