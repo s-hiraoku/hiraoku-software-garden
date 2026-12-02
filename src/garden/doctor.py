@@ -15,7 +15,7 @@ from garden.git_utils import GitError, list_remotes, repo_root
 from garden.harness import (
     definition_real_adapters,
     evaluate_harness_requirements,
-    load_pstack_manifest,
+    load_harness_manifest,
 )
 from garden.spec import verify_trust_anchor
 
@@ -199,50 +199,60 @@ def run_doctor(
             )
         )
 
-    # 5. Common harness (pstack) manifest & environment check
-    manifest = load_pstack_manifest(nursery_root)
-    search_paths = (
-        (manifest.get("resolution") or {}).get("search_paths", [])
-        if isinstance(manifest, dict)
-        else []
-    )
-    pinned_ref = manifest.get("pinned_ref") if isinstance(manifest, dict) else None
-    found_paths: list[str] = []
-    for raw_p in search_paths:
-        p = Path(raw_p).expanduser()
-        if not p.is_absolute():
-            p = root / p
-        if p.exists():
-            found_paths.append(str(p))
+    # 5. Common harness manifest(s) & environment check
+    declared_harnesses = definition.all_common_harnesses
+    ch_warnings: list[str] = []
+    ch_detected: list[str] = []
+    for ch in declared_harnesses:
+        manifest = load_harness_manifest(ch.name, nursery_root)
+        search_paths = (
+            (manifest.get("resolution") or {}).get("search_paths", [])
+            if isinstance(manifest, dict)
+            else []
+        )
+        pinned_ref = manifest.get("pinned_ref") if isinstance(manifest, dict) else None
+        found_paths: list[str] = []
+        for raw_p in search_paths:
+            p = Path(raw_p).expanduser()
+            if not p.is_absolute():
+                p = root / p
+            if p.exists():
+                found_paths.append(str(p))
 
-    if pinned_ref and definition.common_harness.ref != pinned_ref:
+        if manifest is None:
+            ch_warnings.append(
+                f"{ch.name} manifest not found in nursery (harnesses/{ch.name}.toml)"
+            )
+        elif pinned_ref and ch.ref != pinned_ref:
+            ch_warnings.append(
+                f"{ch.name} ref {ch.ref[:12]} differs from nursery pinned_ref {pinned_ref[:12]}"
+            )
+        elif found_paths:
+            ch_detected.append(f"{ch.name} detected at {found_paths[0]}")
+        else:
+            upstream = manifest.get("upstream") if isinstance(manifest, dict) else None
+            default_hint_path = f"~/.gemini/config/plugins/{ch.name}"
+            hint = (
+                f" (install from {upstream} ref {pinned_ref[:12]} into {default_hint_path} or .agents/skills)"
+                if upstream and pinned_ref
+                else ""
+            )
+            ch_warnings.append(f"{ch.name} not found in default search paths{hint}")
+
+    if ch_warnings:
         items.append(
             DiagnosticItem(
                 id="common_harness",
                 status="warn",
-                detail=f"pstack ref {definition.common_harness.ref[:12]} differs from nursery pinned_ref {pinned_ref[:12]}",
+                detail="; ".join(ch_warnings),
             )
         )
-    elif found_paths:
+    else:
         items.append(
             DiagnosticItem(
                 id="common_harness",
                 status="ok",
-                detail=f"{definition.common_harness.name} detected at {found_paths[0]}",
-            )
-        )
-    else:
-        upstream = manifest.get("upstream") if isinstance(manifest, dict) else None
-        hint = (
-            f" (install from {upstream} ref {pinned_ref[:12]} into ~/.gemini/config/plugins/pstack or .agents/skills)"
-            if upstream and pinned_ref
-            else ""
-        )
-        items.append(
-            DiagnosticItem(
-                id="common_harness",
-                status="warn",
-                detail=f"{definition.common_harness.name} not found in default search paths{hint}",
+                detail="; ".join(ch_detected),
             )
         )
 
@@ -296,19 +306,29 @@ def run_doctor(
             )
         )
     elif harness_eval.missing_core_skills:
+        ch_label = (
+            "pstack"
+            if len(declared_harnesses) == 1 and declared_harnesses[0].name == "pstack"
+            else "common harness"
+        )
         items.append(
             DiagnosticItem(
                 id="required_skills",
                 status="warn",
-                detail=f"pstack core skill(s) not detected in observe_only mode: {', '.join(harness_eval.missing_core_skills)}{hint_suffix}",
+                detail=f"{ch_label} core skill(s) not detected in observe_only mode: {', '.join(harness_eval.missing_core_skills)}{hint_suffix}",
             )
         )
     elif harness_eval.core_skills:
+        ch_label = (
+            "pstack"
+            if len(declared_harnesses) == 1 and declared_harnesses[0].name == "pstack"
+            else "common harness"
+        )
         items.append(
             DiagnosticItem(
                 id="required_skills",
                 status="ok",
-                detail=f"all {len(harness_eval.core_skills)} pstack core skill(s) verified",
+                detail=f"all {len(harness_eval.core_skills)} {ch_label} core skill(s) verified",
             )
         )
     else:

@@ -1974,3 +1974,286 @@ agent = "custom_a"
                 self.assertEqual(
                     {i.id: i for i in items_sall}["required_skills"].status, "error"
                 )
+
+    def test_pluggable_common_harnesses_registry_multi_declaration_and_sync(self):
+        from garden.definition import DefinitionError, load_definition_bytes
+        from garden.harness_setup import list_registered_harnesses, sync_harness, sync_harnesses
+
+        # 1. Built-in nursery registry lists both pstack and mattpocock-skills
+        proc = run_cli("harness", "list", "--json")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        listed = json.loads(proc.stdout)["harnesses"]
+        listed_names = [item["name"] for item in listed]
+        self.assertIn("pstack", listed_names)
+        self.assertIn("mattpocock-skills", listed_names)
+        mp_entry = {item["name"]: item for item in listed}["mattpocock-skills"]
+        self.assertEqual(
+            mp_entry["pinned_ref"], "6f7f7831a625f040a8e06a0e7954826b87ce775a"
+        )
+        self.assertIn("grill-with-docs", mp_entry["core_skills"])
+        self.assertEqual(
+            mp_entry["skill_subpaths"], ["skills/engineering", "skills/productivity"]
+        )
+
+        # 2. Definition supports [[common_harnesses]] alongside [common_harness] and rejects duplicates/traversal
+        valid_multi = f"""
+schema_version = 1
+[template]
+name = "cli"
+version = 1
+[common_harness]
+name = "pstack"
+ref = "{PSTACK_SHA}"
+[[common_harnesses]]
+name = "mattpocock-skills"
+ref = "6f7f7831a625f040a8e06a0e7954826b87ce775a"
+required_skills = ["tdd"]
+[target_harness]
+name = "app"
+version = 1
+[spec]
+paths = ["docs/specs/app.md"]
+approval_branch = "main"
+[delegation]
+mode = "observe_only"
+allowed_paths = []
+forbidden_paths = []
+max_retries = 0
+max_duration_sec = 60
+max_cost_usd = 1.0
+[checks.smoke]
+kind = "check"
+command = ["true"]
+covers = ["AC-001"]
+[flows.verify]
+scope = "all_specs"
+[[flows.verify.steps]]
+id = "s1"
+type = "check"
+check = "smoke"
+"""
+        defn = load_definition_bytes(valid_multi.encode("utf-8"))
+        self.assertEqual([c.name for c in defn.all_common_harnesses], ["pstack", "mattpocock-skills"])
+        self.assertEqual(defn.common_harness.name, "pstack")
+
+        dup_toml = valid_multi.replace('name = "mattpocock-skills"', 'name = "pstack"')
+        with self.assertRaises(DefinitionError):
+            load_definition_bytes(dup_toml.encode("utf-8"))
+
+        bad_name_toml = valid_multi.replace('name = "mattpocock-skills"', 'name = "../escape"')
+        with self.assertRaises(DefinitionError):
+            load_definition_bytes(bad_name_toml.encode("utf-8"))
+
+        # 3. Adding a brand-new harness manifest requires ONLY dropping harnesses/<name>.toml
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            # Create two fake upstream skill repos: flat pstack + nested custom harness
+            up_pstack = init_target_repo(base / "up-pstack")
+            for sk in ("poteto-mode", "correct"):
+                d = up_pstack / "pstack" / "skills" / sk
+                d.mkdir(parents=True)
+                (d / "SKILL.md").write_text(f"# {sk}\n", encoding="utf-8")
+            commit_all(up_pstack, "pstack v1")
+            pstack_sha = head_commit(up_pstack)
+
+            up_nested = init_target_repo(base / "up-nested")
+            for cat, sk in (
+                ("engineering", "tdd"),
+                ("productivity", "grilling"),
+                ("in-progress", "experimental-skip"),
+            ):
+                d = up_nested / "skills" / cat / sk
+                d.mkdir(parents=True)
+                (d / "SKILL.md").write_text(f"# {sk}\n", encoding="utf-8")
+            commit_all(up_nested, "nested v1")
+            nested_sha = head_commit(up_nested)
+
+            nursery = base / "nursery"
+            (nursery / "harnesses").mkdir(parents=True)
+            (nursery / "harnesses" / "pstack.toml").write_text(
+                f'schema_version = 1\nname = "pstack"\nupstream = "{up_pstack}"\nsubpath = "pstack"\n'
+                f'pinned_ref = "{pstack_sha}"\n[skills]\ncore = ["poteto-mode", "correct"]\n'
+                f'[resolution]\nsearch_paths = [".agents/skills"]\n',
+                encoding="utf-8",
+            )
+            (nursery / "harnesses" / "custom-kit.toml").write_text(
+                f'schema_version = 1\nname = "custom-kit"\nupstream = "{up_nested}"\nsubpath = "."\n'
+                f'pinned_ref = "{nested_sha}"\n[skills]\ncore = ["tdd"]\noptional = ["grilling"]\n'
+                f'[resolution]\nsearch_paths = [".agents/skills"]\n'
+                f'skill_subpaths = ["skills/engineering", "skills/productivity"]\n',
+                encoding="utf-8",
+            )
+
+            self.assertEqual(
+                [h["name"] for h in list_registered_harnesses(nursery)],
+                ["custom-kit", "pstack"],
+            )
+
+            # Target declares BOTH pstack and custom-kit
+            target = init_target_repo(base / "target")
+            (target / ".garden").mkdir()
+            (target / ".garden" / ".gitignore").write_text("runs/\nworktrees/\n", encoding="utf-8")
+            (target / "docs" / "specs").mkdir(parents=True)
+            (target / "docs" / "specs" / "app.md").write_text(
+                "---\nspec_id: app\nversion: 1\nstatus: approved\ntitle: App\n---\n- **AC-001**: ok\n",
+                encoding="utf-8",
+            )
+            (target / ".garden" / "garden.toml").write_text(
+                f"""schema_version = 1
+[template]
+name = "cli"
+version = 1
+[common_harness]
+name = "pstack"
+ref = "{pstack_sha}"
+[[common_harnesses]]
+name = "custom-kit"
+ref = "{nested_sha}"
+[target_harness]
+name = "app"
+version = 1
+[spec]
+paths = ["docs/specs/app.md"]
+approval_branch = "main"
+[delegation]
+mode = "observe_only"
+allowed_paths = []
+forbidden_paths = []
+max_retries = 0
+max_duration_sec = 60
+max_cost_usd = 1.0
+[checks.smoke]
+kind = "check"
+command = ["true"]
+covers = ["AC-001"]
+[flows.verify]
+scope = "all_specs"
+[[flows.verify.steps]]
+id = "s1"
+type = "check"
+check = "smoke"
+""",
+                encoding="utf-8",
+            )
+            commit_all(target, "init multi-harness target")
+
+            # Sync both into shared repo `.agents/skills` using target's declared harnesses
+            sync_res = sync_harnesses(
+                adapter="repo",
+                target_root=target,
+                approval_branch="main",
+                apply=True,
+                nursery_root=nursery,
+            )
+            self.assertTrue(sync_res["applied"])
+            self.assertEqual(sync_res["harnesses"], ["pstack", "custom-kit"])
+            skills_root = target / ".agents" / "skills"
+            self.assertTrue((skills_root / "poteto-mode" / ".garden-pstack-ref").is_file())
+            self.assertTrue((skills_root / "tdd" / ".garden-harness-custom-kit.ref").is_file())
+            self.assertTrue((skills_root / "grilling" / "SKILL.md").is_file())
+            # `in-progress` skill must be excluded by skill_subpaths
+            self.assertFalse((skills_root / "experimental-skip").exists())
+
+            # Doctor passes strict check with both harnesses verified
+            with patch.dict(os.environ, {"GARDEN_SKILL_PATHS": str(skills_root)}):
+                code_ok, items_ok = run_doctor(
+                    target, skip_network=True, strict_harness=True, nursery_root=nursery
+                )
+            self.assertEqual(code_ok, 0)
+            by_id = {i.id: i for i in items_ok}
+            self.assertEqual(by_id["common_harness"].status, "ok")
+            self.assertEqual(by_id["required_skills"].status, "ok")
+            self.assertIn("3", by_id["required_skills"].detail)
+
+            # Engine execution record preserves all declared common harnesses in versions.common_harnesses
+            run_res = run_flow(target, "verify", force=True)
+            self.assertEqual(run_res.verdict, "SATISFIED")
+            self.assertEqual(
+                run_res.run_data["versions"]["common_harnesses"],
+                [
+                    {"name": "pstack", "ref": pstack_sha},
+                    {"name": "custom-kit", "ref": nested_sha},
+                ],
+            )
+
+            # Re-syncing single custom-kit in plugin layout preserves nested structure without .git
+            # AND preserves custom skills at their original relative paths across repeated syncs
+            plugin_dest = base / "plugins" / "custom-kit"
+            local_custom = plugin_dest / "skills" / "engineering" / "local-custom"
+            local_custom.mkdir(parents=True)
+            (local_custom / "SKILL.md").write_text("# local-custom\n", encoding="utf-8")
+
+            for _ in range(2):
+                plug_res = sync_harness(
+                    "custom-kit",
+                    adapter="antigravity",
+                    dest=plugin_dest,
+                    apply=True,
+                    nursery_root=nursery,
+                )
+                self.assertTrue(plug_res["applied"])
+                self.assertTrue((plugin_dest / "skills" / "engineering" / "tdd" / "SKILL.md").is_file())
+                self.assertTrue((plugin_dest / "skills" / "engineering" / "local-custom" / "SKILL.md").is_file())
+                self.assertFalse((plugin_dest / "skills" / "local-custom").exists())
+                self.assertTrue((plugin_dest / ".garden-harness-custom-kit.ref").is_file())
+                self.assertFalse((plugin_dest / ".git").exists())
+
+            # Commit-time marker check refuses to clobber a skill replaced by another harness mid-sync
+            from garden.harness_setup import _commit_prepared_install, _prepare_install, _rollback_prepared_install
+
+            race_dest = base / "race-skills"
+            race_dest.mkdir()
+            s1_src = base / "s1-src"
+            s2_src = base / "s2-src"
+            for d, nm in ((s1_src, "alpha"), (s2_src, "beta")):
+                d.mkdir()
+                (d / "SKILL.md").write_text(f"# {nm}\n", encoding="utf-8")
+            # Pre-populate alpha owned by custom-kit
+            (race_dest / "alpha").mkdir()
+            (race_dest / "alpha" / "SKILL.md").write_text("# old-alpha\n", encoding="utf-8")
+            (race_dest / "alpha" / ".garden-harness-custom-kit.ref").write_text(nested_sha + "\n", encoding="utf-8")
+
+            prep = _prepare_install(
+                "skills_dir",
+                race_dest,
+                up_nested,
+                {"alpha": s1_src, "beta": s2_src},
+                nested_sha,
+                ["alpha"],
+                force=False,
+                harness_name="custom-kit",
+            )
+            # Simulate another harness writing `beta` after prepare, before commit
+            (race_dest / "beta").mkdir()
+            (race_dest / "beta" / "SKILL.md").write_text("# foreign-beta\n", encoding="utf-8")
+            (race_dest / "beta" / ".garden-pstack-ref").write_text(pstack_sha + "\n", encoding="utf-8")
+            with self.assertRaises(ValueError):
+                _commit_prepared_install(prep)
+            self.assertTrue(_rollback_prepared_install(prep))
+            self.assertEqual((race_dest / "alpha" / "SKILL.md").read_text(encoding="utf-8"), "# old-alpha\n")
+            self.assertEqual((race_dest / "beta" / "SKILL.md").read_text(encoding="utf-8"), "# foreign-beta\n")
+
+            # Subpath scopes stay isolated per harness root: kit-a category fallback works alongside restricted kit
+            kit_a_root = base / "kit-a-plugin"
+            (kit_a_root / "skills" / "testing" / "alpha-test").mkdir(parents=True)
+            (kit_a_root / "skills" / "testing" / "alpha-test" / "SKILL.md").write_text("# a\n", encoding="utf-8")
+            restricted_root = base / "restricted-plugin"
+            (restricted_root / "skills" / "engineering" / "tdd").mkdir(parents=True)
+            (restricted_root / "skills" / "engineering" / "tdd" / "SKILL.md").write_text("# tdd\n", encoding="utf-8")
+            (restricted_root / "skills" / "misc" / "unlisted-misc").mkdir(parents=True)
+            (restricted_root / "skills" / "misc" / "unlisted-misc" / "SKILL.md").write_text("# misc\n", encoding="utf-8")
+
+            manifests_pair = [
+                {"name": "kit-a", "resolution": {"search_paths": [str(kit_a_root)]}},
+                {
+                    "name": "restricted",
+                    "resolution": {
+                        "search_paths": [str(restricted_root)],
+                        "skill_subpaths": ["skills/engineering"],
+                    },
+                },
+            ]
+            discovered_pair = discover_installed_skills(target, manifests=manifests_pair)
+            self.assertIn("alpha-test", discovered_pair)
+            self.assertIn("tdd", discovered_pair)
+            self.assertNotIn("unlisted-misc", discovered_pair)
