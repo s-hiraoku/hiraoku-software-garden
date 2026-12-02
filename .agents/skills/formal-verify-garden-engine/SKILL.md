@@ -9,7 +9,7 @@ This skill runs a bounded exhaustive verifier directly against the real Python p
 
 ## Covered code & sync record
 
-- **Last verified sync commit:** `29bcf3d`
+- **Last verified sync commit:** `df3624a`
 - **Covered files and functions:**
   - `src/garden/engine.py`: `run_flow`, `_evaluate_criteria`, `_apply_effective_delegation`, `VERDICT_EXIT_CODES`
   - `src/garden/artifacts.py`: `resolve_report_kind`
@@ -20,7 +20,7 @@ This skill runs a bounded exhaustive verifier directly against the real Python p
 Check whether your change touches covered code before deciding to skip:
 
 ```sh
-git diff --name-only 29bcf3d -- src/garden/engine.py src/garden/artifacts.py src/garden/definition.py src/garden/guard.py src/garden/publish.py
+git diff --name-only df3624a -- src/garden/engine.py src/garden/artifacts.py src/garden/definition.py src/garden/guard.py src/garden/publish.py
 ```
 
 If that command outputs any file, you **must** run the verifier below and confirm whether the verifier still matches the code at your new commit.
@@ -28,7 +28,7 @@ If that command outputs any file, you **must** run the verifier below and confir
 ## Invariants checked (plain English)
 
 1. **`INV-VERDICT-SOUNDNESS`** — *Property:* Any run with an unapproved spec, a post-agent guard violation, a `needs_spec_decision` outcome, or an unresolved `inconclusive` criterion never produces `SATISFIED`, and exit codes always match the final verdict. *Harm if broken:* Broken or unverified code silently passes CI and can be merged.
-2. **`INV-HARVEST-TRUST`** — *Property:* Whenever `evaluation_criteria_changed` is true, `auto_merge` is never retained and `resolve_report_kind` never emits `harvest`; `harvest` is emitted only when `verdict == "SATISFIED"`, `scope == "all_specs"`, and `evaluation_criteria_changed == False`. *Harm if broken:* A PR that alters `.garden/garden.toml` or specs could self-approve or trigger premature harvest.
+2. **`INV-HARVEST-TRUST`** — *Property:* Whenever `evaluation_criteria_changed` is true, `auto_merge` is never retained and `resolve_report_kind` never emits `harvest`; `harvest` is emitted only when `verdict == "SATISFIED"`, `scope == "all_specs"`, `evaluation_criteria_changed == False`, the trigger is not a PR event (`pull_request`, `pull_request_target`, `issue_comment`), and there is no unmerged `verified_commit` diff. *Harm if broken:* A PR that alters `.garden/garden.toml`/specs or an unmerged PR branch could self-approve or trigger premature harvest.
 3. **`INV-CACHE-FRESHNESS`** — *Property:* After any `agent` step mutates files in the worktree, a subsequent `gate` step never passes using a stale pre-mutation cached check result; every required check in the final gate must have run at the latest worktree generation. *Harm if broken:* A fix breaks an earlier check while the gate silently reuses the stale pre-fix `passed` result.
 4. **`INV-RETRY-BOUND`** — *Property:* `retries_used` never exceeds `effective_delegation.max_retries` across any combination of `on_fail`, `on_inconclusive`, and retry limits (`0..2`). *Harm if broken:* Runaway retry loops burn agent cost and time caps.
 5. **`INV-DELEGATION-MONOTONICITY`** — *Property:* Flow-level `[flows.<name>.delegation]` overrides can never relax `mode`, expand `allowed_paths`, raise `max_retries` / `max_cost_usd`, remove `require_checks`, or drop mandatory `forbidden_paths` (`.garden/**` and `[spec].paths`). *Harm if broken:* A flow definition silently escalates its own write or auto-merge authority beyond repo policy.

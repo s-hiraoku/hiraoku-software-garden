@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 import re
 
@@ -39,6 +39,7 @@ class SpecDocument:
     owner: str | None
     acceptance_criteria: dict[str, str]
     invariants: dict[str, str]
+    criteria_lines: dict[str, int] = field(default_factory=dict)
 
     @property
     def all_criteria_ids(self) -> tuple[str, ...]:
@@ -130,13 +131,15 @@ def parse_spec_markdown(text: str, path: str) -> SpecDocument:
 
     acceptance_criteria: dict[str, str] = {}
     invariants: dict[str, str] = {}
-    for line in lines[end_idx + 1 :]:
+    criteria_lines: dict[str, int] = {}
+    for line_no, line in enumerate(lines[end_idx + 1 :], start=end_idx + 2):
         ac_match = AC_RE.match(line.strip())
         if ac_match:
             cid, desc = ac_match.group(1), ac_match.group(2).strip()
             if cid in acceptance_criteria:
                 raise SpecError(f"{path}: duplicate acceptance criterion ID '{cid}'")
             acceptance_criteria[cid] = desc
+            criteria_lines[cid] = line_no
             continue
         inv_match = INV_RE.match(line.strip())
         if inv_match:
@@ -144,6 +147,7 @@ def parse_spec_markdown(text: str, path: str) -> SpecDocument:
             if iid in invariants:
                 raise SpecError(f"{path}: duplicate invariant ID '{iid}'")
             invariants[iid] = desc
+            criteria_lines[iid] = line_no
 
     return SpecDocument(
         path=path,
@@ -154,6 +158,7 @@ def parse_spec_markdown(text: str, path: str) -> SpecDocument:
         owner=owner,
         acceptance_criteria=acceptance_criteria,
         invariants=invariants,
+        criteria_lines=criteria_lines,
     )
 
 

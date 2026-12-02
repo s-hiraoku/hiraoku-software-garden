@@ -6,7 +6,8 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from garden.artifacts import render_summary_markdown
+from garden.artifacts import render_summary_markdown, resolve_report_kind
+from garden.spec import parse_spec_markdown
 from garden.report import (
     clear_github_running,
     label_transition_for,
@@ -274,3 +275,128 @@ class FeedbackAndReportTests(unittest.TestCase):
             noop = clear_github_running(7)
         self.assertEqual(noop["removed_labels"], [])
         self.assertFalse(any("--remove-label" in c for c in calls))
+
+    def test_summary_links_spec_and_criteria_to_approval_commit_lines(self):
+        spec_text = (
+            "---\n"
+            "spec_id: message-relay\n"
+            "version: 1\n"
+            "status: approved\n"
+            "title: Relay\n"
+            "---\n"
+            "\n"
+            "## 受け入れ条件\n"
+            "- **AC-001**: toolchain ok\n"
+            "- **AC-002**: relay ok\n"
+            "\n"
+            "## 不変条件\n"
+            "- **INV-001**: never prod\n"
+        )
+        doc = parse_spec_markdown(spec_text, "docs/specs/message-relay.md")
+        self.assertEqual(doc.criteria_lines, {"AC-001": 9, "AC-002": 10, "INV-001": 13})
+
+        approval_sha = "1" * 40
+        base_run = {
+            "schema_version": 1,
+            "run_id": "20261202T010000Z-abcd1234",
+            "idempotency_key": "abcd1234abcd1234",
+            "flow": "verify_relay",
+            "flow_scope": "all_specs",
+            "verdict": "SATISFIED",
+            "target": {
+                "remote": "https://github.com/s-hiraoku/hiraoku-agent-base.git",
+                "commit": "0" * 40,
+                "evaluation_criteria_changed": False,
+            },
+            "versions": {
+                "specs": [
+                    {
+                        "spec_id": "message-relay",
+                        "path": "docs/specs/message-relay.md",
+                        "version": 1,
+                        "approval_commit": approval_sha,
+                        "blob_sha": "15c5538000000000",
+                        "criteria_lines": doc.criteria_lines,
+                    }
+                ]
+            },
+            "criteria_results": {
+                "AC-001": {"verdict": "satisfied", "checks": ["toolchain"]},
+                "INV-001": {"verdict": "satisfied", "checks": ["relay_e2e"]},
+            },
+            "duration_sec": 12.3,
+            "retries_used": 0,
+            "usage": {"cost_usd": 0.0},
+        }
+        expected_file = (
+            f"https://github.com/s-hiraoku/hiraoku-agent-base/blob/{approval_sha}/docs/specs/message-relay.md"
+        )
+        md = render_summary_markdown(base_run)
+        self.assertIn(f"[`message-relay`]({expected_file}) v1 (`15c5538`)", md)
+        self.assertIn(f"| [`AC-001`]({expected_file}#L9) | `satisfied` | `toolchain` | なし |", md)
+        self.assertIn(f"| [`INV-001`]({expected_file}#L13) | `satisfied` | `relay_e2e` | なし |", md)
+
+        # SSH SCP remote normalizes cleanly to https://...
+        ssh_run = json.loads(json.dumps(base_run))
+        ssh_run["target"]["remote"] = "git@github.com:s-hiraoku/hiraoku-agent-base.git"
+        self.assertIn(f"[`AC-001`]({expected_file}#L9)", render_summary_markdown(ssh_run))
+
+        # Credential-bearing HTTPS remote must NEVER leak tokens into rendered Markdown links
+        cred_run = json.loads(json.dumps(base_run))
+        cred_run["target"]["remote"] = (
+            "https://x-access-token:ghs_SUPERSECRET@github.com/s-hiraoku/hiraoku-agent-base.git"
+        )
+        cred_md = render_summary_markdown(cred_run)
+        self.assertIn(f"[`AC-001`]({expected_file}#L9)", cred_md)
+        self.assertNotIn("ghs_SUPERSECRET", cred_md)
+        self.assertNotIn("x-access-token", cred_md)
+
+        # Local filesystem remote gracefully falls back to plain code spans without broken links
+        local_run = json.loads(json.dumps(base_run))
+        local_run["target"]["remote"] = "/tmp/local-target-repo"
+        local_md = render_summary_markdown(local_run)
+        self.assertIn("| `AC-001` | `satisfied` | `toolchain` | なし |", local_md)
+        self.assertNotIn("/blob/", local_md)
+
+    def test_resolve_report_kind_distinguishes_pr_verified_from_approval_harvest(self):
+        base = {
+            "schema_version": 1,
+            "run_id": "20261202T010000Z-abcd1234",
+            "idempotency_key": "abcd1234abcd1234",
+            "flow": "implement_issue",
+            "flow_scope": "all_specs",
+            "verdict": "SATISFIED",
+            "target": {"commit": "a" * 40, "evaluation_criteria_changed": False},
+            "versions": {"specs": []},
+            "criteria_results": {},
+            "duration_sec": 3.0,
+            "retries_used": 0,
+            "usage": {"cost_usd": 0.0},
+        }
+
+        # Approval-branch push run -> harvest (結実) + garden:harvest-ready
+        push_run = json.loads(json.dumps(base))
+        push_run["trigger"] = {"event": "push"}
+        self.assertEqual(resolve_report_kind(push_run), "harvest")
+        self.assertEqual(label_transition_for(push_run)[0], ["garden:harvest-ready"])
+        push_md = render_summary_markdown(push_run)
+        self.assertIn("結実しました — 収穫の準備ができました", push_md)
+
+        # PR triggers must emit verified (NOT harvest, NOT garden:harvest-ready)
+        for ev in ("pull_request", "pull_request_target", "issue_comment"):
+            pr_run = json.loads(json.dumps(base))
+            pr_run["trigger"] = {"event": ev}
+            self.assertEqual(resolve_report_kind(pr_run), "verified", msg=f"event={ev}")
+            add_l, rem_l = label_transition_for(pr_run)
+            self.assertEqual(add_l, [])
+            self.assertIn("garden:harvest-ready", rem_l)
+            pr_md = render_summary_markdown(pr_run)
+            self.assertIn("<!-- garden:v1 kind=verified ", pr_md)
+            self.assertIn("検証が完了しました", pr_md)
+
+        # Unmerged candidate branch (verified_commit != target.commit) must emit verified
+        candidate_run = json.loads(json.dumps(base))
+        candidate_run["trigger"] = {"event": "issues"}
+        candidate_run["verified_commit"] = "b" * 40
+        self.assertEqual(resolve_report_kind(candidate_run), "verified")
+        self.assertEqual(label_transition_for(candidate_run)[0], [])

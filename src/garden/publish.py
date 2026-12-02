@@ -9,6 +9,7 @@ import subprocess
 import tempfile
 from typing import Any
 
+from garden.artifacts import render_summary_markdown
 from garden.git_utils import list_remotes
 from garden.issues import parse_repo_identity
 from garden.report import load_run_data
@@ -434,11 +435,16 @@ def reflect_run(
     else:
         title = f"[Garden] {run_data.get('flow', 'run')}: {decision.run_id}"
     summary_file = run_dir / "summary.md"
-    base_body = (
-        summary_file.read_text(encoding="utf-8")
-        if summary_file.is_file()
-        else f"Automated Garden run `{decision.run_id}` (`{decision.verdict}`)."
-    )
+    if summary_file.is_file():
+        raw_summary = summary_file.read_text(encoding="utf-8")
+        if "kind=harvest" in raw_summary and decision.verdict == "SATISFIED":
+            base_body = render_summary_markdown(run_data, requested_kind="verified")
+        else:
+            base_body = raw_summary
+    elif decision.verdict == "SATISFIED":
+        base_body = render_summary_markdown(run_data, requested_kind="verified")
+    else:
+        base_body = f"Automated Garden run `{decision.run_id}` (`{decision.verdict}`)."
     if issue_repo_matched and issue_number is not None:
         if not re.search(rf"(?i)\bcloses\s+#{issue_number}\b", base_body):
             base_body = f"Closes #{issue_number}\n\n{base_body}"

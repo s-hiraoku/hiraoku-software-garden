@@ -544,6 +544,7 @@ def run_flow(
                 "approval_commit": rec.approval_commit,
                 "blob_sha": rec.blob_sha,
                 "modified_in_head": rec.modified_in_head,
+                "criteria_lines": dict(rec.document.criteria_lines),
             }
             for rec in anchor.specs
         ],

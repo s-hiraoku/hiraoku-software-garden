@@ -442,6 +442,28 @@ def check_engine_invariants() -> dict[str, Any]:
                             meta,
                         )
 
+                    # Also verify PR triggers and unmerged verified_commit candidates never emit harvest
+                    if verdict == "SATISFIED" and scope == "all_specs" and not eval_changed:
+                        for pr_ev in ("pull_request", "pull_request_target", "issue_comment"):
+                            pr_probe = dict(run_data)
+                            pr_probe["trigger"] = {"event": pr_ev}
+                            if resolve_report_kind(pr_probe, "auto") == "harvest":
+                                record_violation(
+                                    "INV-HARVEST-TRUST",
+                                    f"PR trigger event '{pr_ev}' illegally emitted harvest",
+                                    events,
+                                    meta,
+                                )
+                        cand_probe = dict(run_data)
+                        cand_probe["verified_commit"] = "f" * 40
+                        if resolve_report_kind(cand_probe, "auto") == "harvest":
+                            record_violation(
+                                "INV-HARVEST-TRUST",
+                                "unmerged verified_commit candidate illegally emitted harvest",
+                                events,
+                                meta,
+                            )
+
                     gate_records = [s for s in h.recorded_steps if s.get("type") == "gate"]
                     if gate_records and verdict == "SATISFIED":
                         latest_gen = h.worktree_gen
