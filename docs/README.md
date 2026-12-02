@@ -11,16 +11,17 @@
 3. [用語集（ユビキタス言語）](../GLOSSARY.md)。人とエージェントで意味をそろえるための定義を確認する（外部事例の語彙は [外部参考用語集](references/external-terms.md) にある）。
 4. [ソフトウェアガーデン概要設計書](design/overview.md)。最終形における 7 工程の流れ、委譲、結実と収穫、テンプレート方針を確認する。
 5. [ソフトウェアガーデン詳細設計書](design/detailed-design.md)。最終形に向けた技術仕様（アーキテクチャ、`.garden/garden.toml` スキーマ、ステートマシン、プロトコル、CLI 仕様）を確認する。
-6. [ナーサリーとガーデンの使い方](guides/usage.md)・[ハーネス導入ガイド](guides/harness-setup.md)・[ローカル常駐ワーカー運用ガイド](guides/worker-launchd.md)。対象リポジトリへの導入、必須スキル・必須 MCP・pstack の準備、Issue 起点の自律運用、カタログ管理、ナーサリー自身の開発手順を実行する。
-7. [現在の MVP 設計](evolution/current-mvp.md) と [MVP 成長プラン](evolution/roadmap.md)。現在の実装範囲、最終形との差分、今後の段階的な育成計画を確認する。
-8. [ソフトウェアファクトリーの参考資料](references/README.md)。背景にある外部の実践事例、公開仕様、検証と出荷の手法、講演資料を参照する。
+6. [Flow スキルと極薄 TOML 設計書](design/flow-skill-and-thin-toml.md)。開発の進め方・例外判断を Flow スキルと道具箱（スキルカタログ）へ委ね、`.garden/garden.toml` を決定論的な境界と合否条件だけに薄くする次期設計（`v0.3.0` 相当・未実装）を確認する。
+7. [ナーサリーとガーデンの使い方](guides/usage.md)・[ハーネス導入ガイド](guides/harness-setup.md)・[ローカル常駐ワーカー運用ガイド](guides/worker-launchd.md)。対象リポジトリへの導入、必須スキル・必須 MCP・共通の開発ハーネス（`harnesses/*.toml`）の準備、Issue 起点の自律運用、カタログ管理、ナーサリー自身の開発手順を実行する。
+8. [現在の MVP 設計](evolution/current-mvp.md) と [MVP 成長プラン](evolution/roadmap.md)。現在の実装範囲、最終形との差分、今後の段階的な育成計画を確認する。
+9. [ソフトウェアファクトリーの参考資料](references/README.md)。背景にある外部の実践事例、公開仕様、検証と出荷の手法、講演資料を参照する。
 
 ## 資料の置き場
 
 | 場所 | 内容 |
 | --- | --- |
 | `philosophy.md` | 思想・基本方針（最上位文書） |
-| `design/` | 最終形の設計書（概要設計・詳細設計） |
+| `design/` | 最終形および次期アーキテクチャの設計書（概要設計・詳細設計・Flow スキルと極薄 TOML 設計） |
 | `guides/` | 導入・運用・開発の使い方ガイド |
 | `evolution/` | 現在の MVP 設計、MVP 成長プラン、実証記録（`evidence/`） |
 | `specs/` | ナーサリー自身の承認済み仕様（自己ドッグフーディング用） |
