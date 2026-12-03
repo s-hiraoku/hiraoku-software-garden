@@ -209,3 +209,32 @@ allow_unknown_cost = true
 """
         with self.assertRaisesRegex(DefinitionError, "allow_unknown_cost"):
             load_definition_bytes(bad.encode("utf-8"))
+
+    def test_agent_step_supports_skill_and_skills_deduplicated_in_order(self):
+        toml_text = BASE_TOML + """
+[flows.with_skills]
+[[flows.with_skills.steps]]
+id = "impl"
+type = "agent"
+agent = "default"
+purpose = "implement"
+skill = " poteto-mode "
+skills = ["tdd", "poteto-mode", "code-review", "tdd"]
+"""
+        defn = load_definition_bytes(toml_text.encode("utf-8"))
+        step = defn.flows["with_skills"].steps[0]
+        self.assertEqual(step.skill, "poteto-mode")
+        self.assertEqual(step.skills, ("tdd", "poteto-mode", "code-review"))
+        self.assertEqual(step.all_skills, ("poteto-mode", "tdd", "code-review"))
+
+    def test_agent_step_rejects_invalid_skills_field(self):
+        bad = BASE_TOML + """
+[flows.bad_skills]
+[[flows.bad_skills.steps]]
+id = "impl"
+type = "agent"
+agent = "default"
+skills = ["tdd", ""]
+"""
+        with self.assertRaisesRegex(DefinitionError, r"skills: must be an array of non-empty strings"):
+            load_definition_bytes(bad.encode("utf-8"))

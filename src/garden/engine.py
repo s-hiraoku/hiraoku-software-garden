@@ -36,7 +36,11 @@ from garden.git_utils import (
     repo_root,
 )
 from garden.guard import snapshot_untracked_files, verify_post_agent_guard
-from garden.harness import evaluate_harness_requirements, flow_real_adapters
+from garden.harness import (
+    build_step_skill_context,
+    evaluate_harness_requirements,
+    flow_real_adapters,
+)
 from garden.issues import fetch_github_issue
 from garden.report import fetch_github_issue_comments, find_satisfied_marker
 from garden.spec import TrustAnchorResult, verify_trust_anchor
@@ -757,11 +761,23 @@ def run_flow(
         if resolved_issue is not None and "issue" not in enriched_context:
             enriched_context["issue"] = resolved_issue
 
+        resolved_step_skills, toolbox_skills = build_step_skill_context(
+            worktree_path,
+            definition,
+            adapter=agent_cfg.adapter,
+            step_skills=agent_step.all_skills,
+        )
+        primary_skill = agent_step.skill or (
+            agent_step.skills[0] if agent_step.skills else None
+        )
+
         request = AgentRequest(
             run_id=run_id,
             step_id=agent_step.id,
             purpose=agent_step.purpose,
-            skill=agent_step.skill,
+            skill=primary_skill,
+            skills=tuple(entry.to_dict() for entry in resolved_step_skills),
+            available_skills=tuple(entry.to_dict() for entry in toolbox_skills),
             worktree_path=str(worktree_path.resolve()),
             specs=versions_block["specs"],
             delegation={

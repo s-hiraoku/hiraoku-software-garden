@@ -78,6 +78,8 @@ class AgentRequest:
     specs: list[dict[str, Any]]
     delegation: dict[str, Any]
     context: dict[str, Any]
+    skills: tuple[dict[str, Any], ...] = ()
+    available_skills: tuple[dict[str, Any], ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -86,6 +88,8 @@ class AgentRequest:
             "step_id": self.step_id,
             "purpose": self.purpose,
             "skill": self.skill,
+            "skills": list(self.skills),
+            "available_skills": list(self.available_skills),
             "worktree_path": self.worktree_path,
             "specs": self.specs,
             "delegation": self.delegation,

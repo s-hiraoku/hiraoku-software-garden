@@ -116,8 +116,19 @@ class StepConfig:
     agent: str | None = None
     purpose: str = "fix"
     skill: str | None = None
+    skills: tuple[str, ...] = ()
     require_checks: tuple[str, ...] = ()
     kind: str = "auto"
+
+    @property
+    def all_skills(self) -> tuple[str, ...]:
+        items: list[str] = []
+        if self.skill:
+            items.append(self.skill)
+        for name in self.skills:
+            if name not in items:
+                items.append(name)
+        return tuple(items)
 
 
 @dataclass(frozen=True)
@@ -685,6 +696,7 @@ def load_definition_bytes(raw: bytes, source: str = GARDEN_DEF_REL_PATH) -> Gard
             agent_ref: str | None = None
             purpose = "fix"
             skill: str | None = None
+            step_skills: tuple[str, ...] = ()
             gate_checks: tuple[str, ...] = ()
             report_kind = "auto"
 
@@ -729,7 +741,17 @@ def load_definition_bytes(raw: bytes, source: str = GARDEN_DEF_REL_PATH) -> Gard
                         f"{sctx}.agent: unknown agent '{agent_ref}'"
                     )
                 purpose = _optional_str(step_tbl, "purpose", sctx, "fix") or "fix"
-                skill = _optional_str(step_tbl, "skill", sctx, None)
+                raw_skill = _optional_str(step_tbl, "skill", sctx, None)
+                skill = raw_skill.strip() if raw_skill is not None else None
+                if "skills" in step_tbl:
+                    step_skills = _dedupe_preserve(
+                        tuple(
+                            s.strip()
+                            for s in _validate_str_list(
+                                step_tbl["skills"], f"{sctx}.skills"
+                            )
+                        )
+                    )
 
             elif step_type == "gate":
                 gate_checks = _dedupe_preserve(
@@ -765,6 +787,7 @@ def load_definition_bytes(raw: bytes, source: str = GARDEN_DEF_REL_PATH) -> Gard
                     agent=agent_ref,
                     purpose=purpose,
                     skill=skill,
+                    skills=step_skills,
                     require_checks=gate_checks,
                     kind=report_kind,
                 )

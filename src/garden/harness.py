@@ -6,12 +6,14 @@ from dataclasses import dataclass, field
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import signal
 import subprocess
 import time
 import tomllib
 from typing import Any
+import unicodedata
 from urllib import error as urllib_error
 from urllib import parse as urllib_parse
 from urllib import request as urllib_request
@@ -116,6 +118,28 @@ _AUTH_CONFIG_KEYS: tuple[str, ...] = (
 _HTTP_MAX_BODY_BYTES = 262144
 _SSE_MAX_EVENT_BYTES = 65536
 _SSE_MAX_TOTAL_BYTES = 262144
+
+MAX_SKILL_NAME_CHARS = 80
+MAX_SKILL_DESCRIPTION_CHARS = 240
+_SKILL_FRONTMATTER_MAX_BYTES = 16384
+_FRONTMATTER_KEY_RE = re.compile(r"^([A-Za-z0-9_-]+)\s*:(.*)$")
+_YAML_BLOCK_SCALAR_RE = re.compile(r"^[|>][+-]?\d*[+-]?\s*(?:#.*)?$")
+
+
+@dataclass(frozen=True)
+class SkillCatalogEntry:
+    name: str
+    description: str
+    path: str | None
+    source: str | None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "name": self.name,
+            "description": self.description,
+            "path": self.path,
+            "source": self.source,
+        }
 
 
 @dataclass(frozen=True)
@@ -244,6 +268,18 @@ def _is_within(path: Path, root: Path) -> bool:
         return False
 
 
+def _is_lexically_within(path: Path, root: Path) -> bool:
+    try:
+        p = Path(os.path.abspath(str(path)))
+        r = Path(os.path.abspath(str(root)))
+        if p == r or r in p.parents:
+            return True
+        r_res = root.resolve()
+        return p == r_res or r_res in p.parents
+    except OSError:
+        return False
+
+
 def _origin_tuple(url: str) -> tuple[str, str, int]:
     parsed = urllib_parse.urlparse(url)
     scheme = parsed.scheme.lower()
@@ -318,12 +354,18 @@ def _scan_skill_roots(
     *,
     root_subpaths: dict[Path, tuple[str, ...]] | None = None,
     unrestricted_roots: set[Path] | None = None,
+    repo_boundary: Path | None = None,
 ) -> dict[str, str]:
     found: dict[str, str] = {}
     subpath_map = root_subpaths or {}
     unrestricted = unrestricted_roots or set()
     for base in roots:
         if not base.is_dir():
+            continue
+        enforce_boundary = repo_boundary is not None and _is_lexically_within(
+            base, repo_boundary
+        )
+        if enforce_boundary and not _is_within(base, repo_boundary):
             continue
         explicit_sp = subpath_map.get(base, ())
         allow_category_fallback = (not explicit_sp) or (base in unrestricted)
@@ -341,6 +383,8 @@ def _scan_skill_roots(
             if skill_root in seen_roots:
                 continue
             seen_roots.add(skill_root)
+            if enforce_boundary and not _is_within(skill_root, repo_boundary):
+                continue
             try:
                 children = sorted(skill_root.iterdir())
             except OSError:
@@ -350,6 +394,8 @@ def _scan_skill_roots(
                     continue
                 skill_md = child / "SKILL.md"
                 if skill_md.is_file():
+                    if enforce_boundary and not _is_within(skill_md, repo_boundary):
+                        continue
                     if child.name not in found:
                         found[child.name] = str(skill_md)
                     continue
@@ -368,6 +414,10 @@ def _scan_skill_roots(
                             continue
                         grand_md = grand / "SKILL.md"
                         if grand_md.is_file() and grand.name not in found:
+                            if enforce_boundary and not _is_within(
+                                grand_md, repo_boundary
+                            ):
+                                continue
                             found[grand.name] = str(grand_md)
     return found
 
@@ -477,6 +527,7 @@ def discover_installed_skills(
             _skill_search_roots(target_root, manifest, manifests=all_manifests),
             root_subpaths=root_subpaths,
             unrestricted_roots=unrestricted_roots,
+            repo_boundary=target_root,
         )
 
     scoped_adapters = _dedupe(
@@ -494,6 +545,7 @@ def discover_installed_skills(
                 ),
                 root_subpaths=root_subpaths,
                 unrestricted_roots=unrestricted_roots,
+                repo_boundary=target_root,
             )
             if adapter == "gemini":
                 skills_enabled, disabled_skills = _load_gemini_skill_policy(target_root)
@@ -518,6 +570,7 @@ def discover_installed_skills(
         _skill_search_roots(target_root, manifest, manifests=all_manifests),
         root_subpaths=root_subpaths,
         unrestricted_roots=unrestricted_roots,
+        repo_boundary=target_root,
     )
 
 
@@ -1784,3 +1837,517 @@ def evaluate_harness_requirements(
         manifest_error=manifest_error,
         mcp_probe_errors=mcp_probe_errors,
     )
+
+
+def _sanitize_skill_text(raw: str, *, max_chars: int) -> str:
+    """Strip control/format characters, collapse whitespace to one line, and cap length."""
+    chars: list[str] = []
+    for ch in raw:
+        if ch in ("\r", "\n", "\t"):
+            chars.append(" ")
+        elif unicodedata.category(ch).startswith("C"):
+            continue
+        else:
+            chars.append(ch)
+    cleaned = " ".join("".join(chars).split())
+    if max_chars > 0 and len(cleaned) > max_chars:
+        if max_chars == 1:
+            return "…"
+        return cleaned[: max_chars - 1].rstrip() + "…"
+    return cleaned
+
+
+def _unescape_double_quoted_yaml(raw: str) -> str:
+    out: list[str] = []
+    i = 0
+    n = len(raw)
+    escapes = {"n": " ", "r": " ", "t": " ", '"': '"', "\\": "\\", "/": "/"}
+    while i < n:
+        ch = raw[i]
+        if ch == "\\" and i + 1 < n:
+            nxt = raw[i + 1]
+            out.append(escapes.get(nxt, nxt))
+            i += 2
+        else:
+            out.append(ch)
+            i += 1
+    return "".join(out)
+
+
+def _has_closing_double_quote(text: str) -> bool:
+    if len(text) < 2 or not text.endswith('"'):
+        return False
+    backslashes = 0
+    idx = len(text) - 2
+    while idx >= 0 and text[idx] == "\\":
+        backslashes += 1
+        idx -= 1
+    return (backslashes % 2) == 0
+
+
+def _has_closing_single_quote(text: str) -> bool:
+    if len(text) < 2 or not text.endswith("'"):
+        return False
+    quotes = 0
+    idx = len(text) - 1
+    while idx >= 0 and text[idx] == "'":
+        quotes += 1
+        idx -= 1
+    # If the entire string is quotes (e.g. "''"), even count >= 2 is a valid closed string.
+    if idx < 0:
+        return (quotes % 2) == 0
+    return (quotes % 2) == 1
+
+
+def _parse_yaml_scalar(raw_value: str) -> str:
+    val = raw_value.strip()
+    if not val:
+        return ""
+    if val.startswith('"') and _has_closing_double_quote(val):
+        return _unescape_double_quoted_yaml(val[1:-1])
+    if val.startswith("'") and _has_closing_single_quote(val):
+        return val[1:-1].replace("''", "'")
+    return val
+
+
+def _parse_skill_frontmatter(text: str) -> dict[str, str]:
+    """Extract top-level string fields from SKILL.md YAML frontmatter using stdlib only."""
+    normalized = text.lstrip("\ufeff").replace("\r\n", "\n").replace("\r", "\n")
+    lines = normalized.split("\n")
+    if not lines or lines[0].strip() != "---":
+        return {}
+
+    end_idx: int | None = None
+    for idx in range(1, len(lines)):
+        stripped = lines[idx].strip()
+        if stripped in ("---", "..."):
+            end_idx = idx
+            break
+    if end_idx is None:
+        return {}
+
+    fm_lines = lines[1:end_idx]
+    result: dict[str, str] = {}
+    i = 0
+    while i < len(fm_lines):
+        line = fm_lines[i]
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            i += 1
+            continue
+        if line[0].isspace():
+            i += 1
+            continue
+        match = _FRONTMATTER_KEY_RE.match(line)
+        if not match:
+            i += 1
+            continue
+
+        key = match.group(1).strip()
+        rest = match.group(2).strip()
+        i += 1
+
+        if not rest:
+            # Indented continuation lines or empty value
+            block: list[str] = []
+            while i < len(fm_lines):
+                nxt = fm_lines[i]
+                if not nxt.strip():
+                    block.append("")
+                    i += 1
+                elif nxt[0].isspace():
+                    block.append(nxt.strip())
+                    i += 1
+                else:
+                    break
+            joined = " ".join(part for part in block if part)
+            if joined:
+                result[key] = _parse_yaml_scalar(joined)
+            else:
+                result[key] = ""
+            continue
+
+        if _YAML_BLOCK_SCALAR_RE.match(rest):
+            block_parts: list[str] = []
+            while i < len(fm_lines):
+                nxt = fm_lines[i]
+                if not nxt.strip():
+                    block_parts.append("")
+                    i += 1
+                elif nxt[0].isspace():
+                    block_parts.append(nxt.strip())
+                    i += 1
+                else:
+                    break
+            result[key] = " ".join(part for part in block_parts if part)
+            continue
+
+        if rest.startswith('"') and not _has_closing_double_quote(rest):
+            parts = [rest]
+            while i < len(fm_lines):
+                nxt = fm_lines[i]
+                if not nxt.strip():
+                    parts.append("")
+                    i += 1
+                elif nxt[0].isspace():
+                    parts.append(nxt.strip())
+                    i += 1
+                    if _has_closing_double_quote(" ".join(parts)):
+                        break
+                else:
+                    break
+            result[key] = _parse_yaml_scalar(" ".join(parts))
+            continue
+
+        if rest.startswith("'") and not _has_closing_single_quote(rest):
+            parts = [rest]
+            while i < len(fm_lines):
+                nxt = fm_lines[i]
+                if not nxt.strip():
+                    parts.append("")
+                    i += 1
+                elif nxt[0].isspace():
+                    parts.append(nxt.strip())
+                    i += 1
+                    if _has_closing_single_quote(" ".join(parts)):
+                        break
+                else:
+                    break
+            result[key] = _parse_yaml_scalar(" ".join(parts))
+            continue
+
+        # Single-line scalar that may continue onto indented lines
+        if not (rest.startswith('"') or rest.startswith("'")):
+            cont_parts = [rest]
+            while i < len(fm_lines):
+                nxt = fm_lines[i]
+                if not nxt.strip():
+                    i += 1
+                    continue
+                if nxt[0].isspace():
+                    cont_parts.append(nxt.strip())
+                    i += 1
+                else:
+                    break
+            result[key] = _parse_yaml_scalar(" ".join(cont_parts))
+        else:
+            result[key] = _parse_yaml_scalar(rest)
+
+    return result
+
+
+def extract_skill_metadata(
+    skill_md: Path,
+    *,
+    fallback_name: str,
+    source: str | None,
+    max_description_chars: int = MAX_SKILL_DESCRIPTION_CHARS,
+) -> SkillCatalogEntry:
+    """Read YAML frontmatter from SKILL.md and return a sanitized SkillCatalogEntry."""
+    frontmatter: dict[str, str] = {}
+    try:
+        with skill_md.open("rb") as fh:
+            raw_bytes = fh.read(_SKILL_FRONTMATTER_MAX_BYTES)
+        frontmatter = _parse_skill_frontmatter(raw_bytes.decode("utf-8", errors="replace"))
+    except OSError:
+        frontmatter = {}
+
+    canonical_name = _sanitize_skill_text(
+        fallback_name or frontmatter.get("name") or skill_md.parent.name,
+        max_chars=MAX_SKILL_NAME_CHARS,
+    )
+    description = _sanitize_skill_text(
+        frontmatter.get("description", ""),
+        max_chars=max_description_chars,
+    )
+    try:
+        resolved_path = str(skill_md.resolve())
+    except OSError:
+        resolved_path = str(skill_md)
+
+    return SkillCatalogEntry(
+        name=canonical_name,
+        description=description,
+        path=resolved_path,
+        source=source,
+    )
+
+
+def _manifest_declared_skills(manifest: dict[str, Any] | None) -> tuple[str, ...]:
+    if not isinstance(manifest, dict):
+        return ()
+    skills_tbl = manifest.get("skills")
+    if not isinstance(skills_tbl, dict):
+        return ()
+    names: list[str] = []
+    for bucket in ("core", "optional"):
+        raw = skills_tbl.get(bucket)
+        if isinstance(raw, list):
+            for item in raw:
+                if isinstance(item, str) and item.strip():
+                    names.append(item.strip())
+    return _dedupe(names)
+
+
+def _apply_gemini_filter(
+    target_root: Path, found: dict[str, str], adapter: str | None
+) -> dict[str, str]:
+    if adapter != "gemini":
+        return found
+    skills_enabled, disabled_skills = _load_gemini_skill_policy(target_root)
+    if not skills_enabled:
+        return {}
+    if disabled_skills:
+        return {k: v for k, v in found.items() if k not in disabled_skills}
+    return found
+
+
+def _repo_local_skill_roots(
+    target_root: Path,
+    *,
+    adapter: str | None,
+    harness_names: tuple[str, ...],
+) -> list[Path]:
+    env_override = os.environ.get("GARDEN_SKILL_PATHS")
+    if env_override is not None:
+        raw_entries = [p.strip() for p in env_override.split(os.pathsep) if p.strip()]
+        roots: list[Path] = []
+        for raw in raw_entries:
+            expanded = _expand_path(raw, target_root)
+            if _is_lexically_within(expanded, target_root) and expanded not in roots:
+                roots.append(expanded)
+        return roots
+
+    if adapter in ADAPTER_SKILL_DIRS:
+        candidate_raw = [
+            raw
+            for raw in _adapter_skill_dirs(adapter, harness_names)
+            if not raw.startswith("~") and not Path(raw).is_absolute()
+        ]
+    else:
+        candidate_raw = [
+            raw
+            for raw in DEFAULT_EXTRA_SKILL_DIRS
+            if not raw.startswith("~") and not Path(raw).is_absolute()
+        ]
+    roots = []
+    for raw in _dedupe(candidate_raw):
+        expanded = _expand_path(raw, target_root)
+        if expanded not in roots:
+            roots.append(expanded)
+    return roots
+
+
+def _scan_harness_skills(
+    target_root: Path,
+    harness_name: str,
+    manifest: dict[str, Any] | None,
+    *,
+    adapter: str | None,
+    all_discovered: dict[str, str],
+) -> dict[str, str]:
+    """Resolve installed skills scoped to one declared common harness."""
+    if os.environ.get("GARDEN_SKILL_PATHS") is not None:
+        return all_discovered
+
+    mf_list = [manifest] if isinstance(manifest, dict) else []
+    root_subpaths, unrestricted_roots = _build_root_subpath_scopes(target_root, mf_list)
+    if adapter in ADAPTER_SKILL_DIRS:
+        roots = _skill_search_roots(
+            target_root,
+            manifest,
+            manifests=mf_list,
+            raw_dirs=_adapter_skill_dirs(adapter, (harness_name,)),
+        )
+    else:
+        roots = _skill_search_roots(target_root, manifest, manifests=mf_list)
+
+    found = _scan_skill_roots(
+        roots,
+        root_subpaths=root_subpaths,
+        unrestricted_roots=unrestricted_roots,
+        repo_boundary=target_root,
+    )
+    return _apply_gemini_filter(target_root, found, adapter)
+
+
+def _infer_skill_source(
+    skill_path: Path,
+    target_root: Path,
+    declared_harnesses: tuple[Any, ...],
+    loaded_manifests: dict[str, dict[str, Any] | None],
+) -> str:
+    if _is_within(skill_path, target_root):
+        return "target"
+    for ch in declared_harnesses:
+        mf = loaded_manifests.get(ch.name)
+        raw_roots: list[str] = [
+            f"~/.gemini/config/plugins/{ch.name}",
+            f"~/.cursor/plugins/{ch.name}",
+        ]
+        if isinstance(mf, dict):
+            res = mf.get("resolution")
+            if isinstance(res, dict) and isinstance(res.get("search_paths"), list):
+                for item in res["search_paths"]:
+                    if isinstance(item, str) and item.strip():
+                        raw_roots.append(item.strip())
+        for raw in raw_roots:
+            root_path = _expand_path(raw, target_root)
+            if _is_lexically_within(root_path, target_root):
+                continue
+            if _is_within(skill_path, root_path):
+                return ch.name
+    return "installed"
+
+
+def collect_skill_catalog(
+    target_root: Path,
+    definition: GardenDefinition,
+    *,
+    nursery_root: Path | None = None,
+    adapter: str | None = None,
+) -> list[SkillCatalogEntry]:
+    """Collect Toolbox skills from declared common harnesses and target harness."""
+    _, catalog = build_step_skill_context(
+        target_root,
+        definition,
+        nursery_root=nursery_root,
+        adapter=adapter,
+        step_skills=(),
+    )
+    return catalog
+
+
+def build_step_skill_context(
+    target_root: Path,
+    definition: GardenDefinition,
+    *,
+    nursery_root: Path | None = None,
+    adapter: str | None = None,
+    step_skills: tuple[str, ...] = (),
+) -> tuple[list[SkillCatalogEntry], list[SkillCatalogEntry]]:
+    """Resolve explicit step skills and the declared Toolbox catalog for one agent step.
+
+    Returns `(resolved_step_skills, available_skills)`.
+    """
+    declared_harnesses = definition.all_common_harnesses
+    harness_names = tuple(ch.name for ch in declared_harnesses)
+    loaded_manifests: dict[str, dict[str, Any] | None] = {
+        ch.name: (
+            load_pstack_manifest(nursery_root)
+            if ch.name == "pstack"
+            else load_harness_manifest(ch.name, nursery_root)
+        )
+        for ch in declared_harnesses
+    }
+    valid_manifests = [
+        mf for mf in loaded_manifests.values() if isinstance(mf, dict)
+    ]
+    scoped_adapters = (adapter,) if adapter in ADAPTER_SKILL_DIRS else None
+
+    all_discovered = discover_installed_skills(
+        target_root,
+        manifests=valid_manifests,
+        adapters=scoped_adapters,
+        harness_names=harness_names,
+    )
+
+    catalog: list[SkillCatalogEntry] = []
+    catalog_by_name: dict[str, SkillCatalogEntry] = {}
+
+    for ch in declared_harnesses:
+        mf = loaded_manifests.get(ch.name)
+        ch_declared_names = _dedupe(
+            list(_manifest_declared_skills(mf))
+            + list(ch.skills)
+            + list(ch.required_skills)
+        )
+        if not ch_declared_names:
+            continue
+        ch_discovered = _scan_harness_skills(
+            target_root,
+            ch.name,
+            mf,
+            adapter=adapter,
+            all_discovered=all_discovered,
+        )
+        for sname in ch_declared_names:
+            if sname in catalog_by_name:
+                continue
+            raw_path = ch_discovered.get(sname)
+            if not raw_path:
+                continue
+            entry = extract_skill_metadata(
+                Path(raw_path),
+                fallback_name=sname,
+                source=ch.name,
+            )
+            catalog.append(entry)
+            catalog_by_name[sname] = entry
+
+    # Target-harness required skills
+    for sname in definition.target_harness.required_skills:
+        if sname in catalog_by_name:
+            continue
+        raw_path = all_discovered.get(sname)
+        if not raw_path:
+            continue
+        entry = extract_skill_metadata(
+            Path(raw_path),
+            fallback_name=sname,
+            source="target",
+        )
+        catalog.append(entry)
+        catalog_by_name[sname] = entry
+
+    # Target-repo-local custom skills (e.g. .agents/skills/<name>/SKILL.md)
+    repo_roots = _repo_local_skill_roots(
+        target_root, adapter=adapter, harness_names=harness_names
+    )
+    repo_discovered = _apply_gemini_filter(
+        target_root,
+        _scan_skill_roots(repo_roots, repo_boundary=target_root),
+        adapter,
+    )
+    for sname in sorted(repo_discovered.keys()):
+        if sname in catalog_by_name:
+            continue
+        entry = extract_skill_metadata(
+            Path(repo_discovered[sname]),
+            fallback_name=sname,
+            source="target",
+        )
+        catalog.append(entry)
+        catalog_by_name[sname] = entry
+
+    # Explicit step.skill / step.skills resolution
+    resolved_step_skills: list[SkillCatalogEntry] = []
+    for sname in _dedupe([s.strip() for s in step_skills if isinstance(s, str) and s.strip()]):
+        existing = catalog_by_name.get(sname)
+        if existing is not None:
+            resolved_step_skills.append(existing)
+            continue
+        raw_path = all_discovered.get(sname)
+        if raw_path:
+            skill_path = Path(raw_path)
+            inferred_source = _infer_skill_source(
+                skill_path, target_root, declared_harnesses, loaded_manifests
+            )
+            resolved_step_skills.append(
+                extract_skill_metadata(
+                    skill_path,
+                    fallback_name=sname,
+                    source=inferred_source,
+                )
+            )
+        else:
+            resolved_step_skills.append(
+                SkillCatalogEntry(
+                    name=sname,
+                    description="",
+                    path=None,
+                    source=None,
+                )
+            )
+
+    return resolved_step_skills, catalog
