@@ -22,8 +22,8 @@
 | 工程 | 最終形の姿（`docs/design/`） | 現在の MVP（MVP-4）での実装 | 現在の割り切り・未到達点 |
 | --- | --- | --- | --- |
 | **① 仕事の発見・受付** | Issue、ラベル、PR、スケジュール、CI 失敗など多様なイベントを受け、重複と対象を照合してフローを起動する | `[[triggers]]` の `auto` 解決、`garden-reusable.yml`（PR・PR 上の `/garden resume`・`workflow_dispatch`）、ローカルと HTML マーカーの冪等スキップ、`garden worker`（`garden:ready` / `garden:priority` / `garden:paused` のラベルポーリング・権限検証・排他ロック）を実装済み | 実対象リポジトリでの `garden worker` による Issue → マージ可能 PR の通し実証は次フェーズ（MVP-7 仕上げ）で実施する |
-| **② 仕様化** | 人が承認した仕様の原本と委譲範囲を基準に、改定時は影響差分を解析して仕事を組み替える | `docs/specs/*.md` のフロントマターと `AC-*` / `INV-*` 抽出、保護ブランチ基準の Trust Anchor 照合、`garden spec-diff` を実装済み | `spec-diff` は CLI として実装済みだが、仕様改定 PR 時の自動影響再検証ワークフローへの組み込みは MVP-7 で扱う |
-| **③ 実行管理** | 必須スキルと必須 MCP を含むハーネス環境を検証したうえで、着手順・分割・対象の版・権限を管理して隔離環境で実行する | 宣言的ステートマシン、`git worktree` 隔離と `verified_commit` 永続化、委譲厳格化バリデーター、必須スキル・必須 MCP の設定確認と任意の実接続確認（`--probe-mcp`）、`garden harness guide` / `sync-pstack`、Preflight `INCONCLUSIVE` 停止を実装済み | ラベルによる着手順（`garden:ready` / `garden:priority` / `garden:paused`）は `garden worker` で実装済み。仕事の自動分割と `plan.json` は未実装（MVP-7）で、単一リポジトリ・単一フロー単位に割り切っている |
+| **② 仕様化** | 人が承認した仕様の原本と委譲範囲を基準に、改定時は影響差分を解析して仕事を組み替える | `docs/specs/*.md` のフロントマターと `AC-*` / `INV-*` 抽出、保護ブランチ基準の Trust Anchor 照合、`garden spec-diff` を実装済み | `spec-diff` は CLI として実装済みだが、仕様改定 PR 時の自動影響再検証ワークフローへの組み込みは MVP-8 で扱う |
+| **③ 実行管理** | 必須スキルと必須 MCP を含むハーネス環境を検証したうえで、着手順・分割・対象の版・権限を管理して隔離環境で実行する | 宣言的ステートマシン、`git worktree` 隔離と `verified_commit` 永続化、委譲厳格化バリデーター、必須スキル・必須 MCP の設定確認と任意の実接続確認（`--probe-mcp`）、`garden harness list` / `guide` / `sync`（`pstack`・`mattpocock-skills` 等の複数併用）、Preflight `INCONCLUSIVE` 停止を実装済み | 3 段階ラベルによる着手順（`garden:ready` / `garden:priority:high\|middle\|low` / `garden:paused`）は `garden worker` で実装済み。仕事の自動分割と `plan.json` は未実装（MVP-8）で、単一リポジトリ・単一フロー単位に割り切っている |
 | **④ 調査・実装・修正** | 許可範囲内で再現、調査、実装、修正を行い、仕様判断が必要なら人へ問いを返す | `codex` / `claude` / `gemini` / `antigravity` / `custom` / `mock` の各アダプターと事後ガード（`guard.py`）を実装済み。HAB 隔離クローン上で実 `codex-cli` による `fix_and_retry` → `guard.py` → `SATISFIED` と曖昧仕様 `NEEDS_HUMAN` 停止を実証済み（[Phase 4 実証記録](evidence/phase4-autonomous-e2e/README.md)） | 実 GitHub リポジトリ上での `propose_pr` 本番運用（`garden worker` → 実 PR → `garden pr-watch`）は実対象への導入時に進める |
 | **⑤ 検証** | 必須チェック、実挙動シナリオ、形式検証を同じ版で実行し、2 層判定と構造化証拠を残す | `check` / `formal_check` の 2 層判定、`required_evidence` / `formal.json` 検証、ナーサリー自身の有界全状態探索を実装済み | 対象リポジトリ側の形式検証適用は MVP-8 で扱う。複数リポジトリをまたぐ結合シナリオも未対応 |
 | **⑥ 反映・再修正・人への引き渡し** | 委譲範囲内の自動反映、再修正、証拠付きの結実通知、例外のエスカレーションを自律的に振り分ける | `garden report`（要約、HTML マーカー、ラベル自動作成、Artifacts URL）、`garden reflect`（祖先および差分検証・リポジトリ照合付き PR 作成・自動マージゲート）、`garden pr-watch`（CI・コンフリクト・レビュー指摘の監視と隔離自動修正）、`garden work`（Issue → マージ可能 PR の 1 コマンド実行）を実装済み | 実対象リポジトリは安全な `observe_only` で運用中。`propose_pr` / `auto_merge` および `garden work` / `pr-watch` の実対象リポジトリ実証は MVP-7、結実後のリリース・デプロイ連携は MVP-8 で扱う |
@@ -36,7 +36,7 @@
 Python 3.11 以上・標準ライブラリのみで動作する。モジュール構成の詳細は [詳細設計書 §1.2](../design/detailed-design.md#12-ナーサリーのディレクトリ構成)、全サブコマンド仕様は [詳細設計書 §8](../design/detailed-design.md#8-cli-リファレンスgarden-サブコマンド一覧) を参照する。
 
 - **テンプレート（4 型 × v1）**: `templates/{cli,web-frontend,http-api,library}/v1/`（各型に `template.toml`、`garden.toml.tmpl`、`spec.md.tmpl`、`workflow.yml.tmpl`、`release-evidence.json` を同梱）
-- **共通の開発ハーネスマニフェスト**: `harnesses/pstack.toml`（`pinned_ref` 管理、`[skills].core` の必須検証、および `doctor` / Preflight の探索パス定義）
+- **共通の開発ハーネスマニフェスト（`harnesses/*.toml`）**: `harnesses/pstack.toml`・`harnesses/mattpocock-skills.toml`（`pinned_ref` 管理、`[skills].core` の必須検証、`skill_subpaths` による階層探索、`garden harness list` / `sync`、および `[[common_harnesses]]` 複数併用に対応）
 - **GitHub Actions ワークフロー（4 本）**:
   - `.github/workflows/garden-reusable.yml`（対象リポジトリから呼ぶ汎用検証・報告ワークフロー）
   - `.github/workflows/garden-feedback-reusable.yml`（`/garden feedback` コメントからの介入記録ワークフロー）
@@ -63,10 +63,10 @@ MVP-4 時点で意図的に割り切っている点と既知の制約をまと�
    非公開ナーサリーから別の非公開リポジトリの再利用ワークフローを実行する場合は、ナーサリー側の Actions アクセス許可と、呼び出し側での `secrets.nursery_token`（Contents 読み取り権限）設定が必要である。
 4. **単一リポジトリ評価への割り切り（対応予定: MVP-5 以降）**
    `garden run` と `garden check` は各対象リポジトリ単体の作業ツリーを評価単位としており、複数リポジトリをまたぐ結合シナリオは未対応である。
-5. **結実を PR 単位で通知している（対応予定: MVP-8）**
-   最終形では結実を機能（仕様）単位で、承認ブランチ上の統合版について通知する（[詳細設計書 §6.5](../design/detailed-design.md#65-結実の単位と判定する版)）。現在は `scope = "all_specs"` のフローが PR 上で `SATISFIED` かつ `evaluation_criteria_changed == false` なら、その PR に結実を通知する。`run.json` に `spec_results` はなく、仕様フロントマターの `tracking_issue` も読まない。
-6. **仕事の分割は未実装（対応予定: MVP-7）**
-   `garden:ready` / `garden:priority` / `garden:paused` ラベルによる着手順の制御は `garden worker` で実装済みである。[詳細設計書 §4.5](../design/detailed-design.md#45-仕事の分割と着手順) の追跡 Issue による仕事の分割、`plan.json`、`garden:work` ラベルは未実装で、1 Issue につき 1 つのフローを実行する単位に割り切っている。実対象リポジトリでの通し実証も MVP-7 で行う。
+5. **PR 検証と結実の分離（一部実装済み・追跡 Issue 連携は MVP-8）**
+   PR トリガー（`pull_request` / `pull_request_target` / `issue_comment`）および未マージ候補コミットでは `kind=verified`（`garden:harvest-ready` を付けず、条件 ID を承認コミット上の仕様行へリンク）を出力し、承認ブランチ上の統合版検証のみ `kind=harvest`（結実）とする分離は実装済みである。仕様フロントマターの `tracking_issue` 連動と `spec_results` 単位の結実通知は MVP-8 で扱う（[詳細設計書 §6.5](../design/detailed-design.md#65-結実の単位と判定する版)）。
+6. **仕事の分割と Flow スキル / 極薄 TOML（未実装）**
+   `garden:ready` / `garden:priority:high|middle|low` / `garden:paused` ラベルによる着手順制御と、HAB 実 GitHub 上での Issue #314 → 実 `agy` → PR #316（`garden:pr-ready`）自律ループ完走は確認済みである。一方、[詳細設計書 §4.5](../design/detailed-design.md#45-仕事の分割と着手順) の追跡 Issue による仕事分割（`plan.json` / `garden:work`）および [Flow スキルと極薄 TOML 設計書](../design/flow-skill-and-thin-toml.md)（道具箱カタログ自動注入・標準 `garden-flow` スキル・`[flows.*]` 省略時の自動合成）は未実装である。
 7. **1 号目 HAB の対象固有のハーネス改善候補（対応予定: MVP-5）**
    HAB のデモスクリプトは失敗時に構造化 JSON を出力しないため、`UNSATISFIED` の要約から失敗段階まで直接読み取れない（詳細: [HAB 実証記録](evidence/mvp4-hab/README.md#今後の改善候補post-mvp)）。
 

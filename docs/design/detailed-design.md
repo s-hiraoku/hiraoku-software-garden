@@ -3,7 +3,7 @@
 この文書は、[ソフトウェアガーデン概要設計書](overview.md) の方針と 7 工程の流れを、最終形の技術仕様（アーキテクチャ、ファイル配置、スキーマ、ステートマシン、プロトコル、CLI）として定義したものです。用語は [用語集（ユビキタス言語）](../../GLOSSARY.md) に従います。
 
 > **文書の位置づけ**
-> この文書は最終形の技術仕様を定義します。現在の MVP における実装範囲・割り切り・制約は [現在の MVP 設計](../evolution/current-mvp.md)、段階的な育成計画と各段階の完了基準は [MVP 成長プラン](../evolution/roadmap.md) を参照してください。
+> この文書は最終形の技術仕様を定義します。現在の MVP における実装範囲・割り切り・制約は [現在の MVP 設計](../evolution/current-mvp.md)、段階的な育成計画と各段階の完了基準は [MVP 成長プラン](../evolution/roadmap.md)、開発手順を Flow スキル＋道具箱へ移し `.garden/garden.toml` を極薄化する次期アーキテクチャ設計（`v0.3.0` 相当・未実装）は [Flow スキルと極薄 TOML 設計書](flow-skill-and-thin-toml.md) を参照してください。
 
 ---
 
@@ -68,7 +68,8 @@ hiraoku-software-garden/
 ├── garden.py                       # 既存コマンド互換のエントリポイント (garden.cli.main へ委譲)
 ├── garden.toml                     # カタログ（対象リポジトリの登録一覧）
 ├── harnesses/
-│   └── pstack.toml                 # 共通の開発ハーネス（pstack）の配布マニフェスト
+│   ├── pstack.toml                 # 共通の開発ハーネス（pstack）の配布マニフェスト
+│   └── mattpocock-skills.toml      # 共通の開発ハーネス（mattpocock-skills）の配布マニフェスト（任意追加可）
 ├── templates/                      # 育て方のテンプレート（版ごとに不変ディレクトリ）
 │   ├── cli/
 │   │   └── v1/
@@ -142,6 +143,8 @@ hiraoku-software-garden/
 ---
 
 ## 2. ガーデン定義スキーマ（`.garden/garden.toml`）
+
+> 補足: 複数の共通の開発ハーネスを併用する場合は `[common_harness]` に加えて `[[common_harnesses]]`（各要素に `name`・`ref`・任意 `skills` / `required_skills`）を記述できます。また、次期設計（`v0.3.0` 相当・未実装）では `[flows.*]` を省略した極薄 `.garden/garden.toml`（標準 `verify` / `implement` 自動合成）と Flow スキル＋道具箱カタログへ移行予定です。詳細は [Flow スキルと極薄 TOML 設計書](flow-skill-and-thin-toml.md) を参照してください。
 
 ### 2.1 完全な記述例
 
@@ -568,7 +571,7 @@ stateDiagram-v2
 
 ### 5.1 呼び出し規約
 
-CLI は `.garden/runs/<run-id>/steps/<nn>-<step_id>/` 配下に `request.json` と `prompt.md` を生成し、次の環境変数を設定して `[agents.<name>].command` を起動します。
+CLI は `.garden/runs/<run-id>/steps/<nn>-<step_id>/` 配下に `request.json` と `prompt.md` を生成し、次の環境変数を設定して `[agents.<name>].command` を起動します（次期設計の `flow_skill` と `available_skills` 道具箱カタログ注入は [Flow スキルと極薄 TOML 設計書 §4](flow-skill-and-thin-toml.md#4-道具箱スキルカタログのプロンプト自動注入) を参照）。
 - `GARDEN_AGENT_REQUEST`: `request.json` の絶対パス
 - `GARDEN_AGENT_RESPONSE`: アダプターが書き出す `response.json` の絶対パス
 - `GARDEN_AGENT_PROMPT`: エージェントへ渡す指示プロンプト（`prompt.md`）の絶対パス

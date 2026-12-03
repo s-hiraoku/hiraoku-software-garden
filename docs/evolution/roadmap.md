@@ -35,8 +35,9 @@ flowchart LR
 | **MVP-4** | 完了 | 1 号目（HAB: CLI 型） | `observe_only` | 実対象での 3 条件実証と実 GitHub Actions 継続稼働 |
 | **MVP-5** | 次の段階 | 複数型（Web / API / Library 追加） | `observe_only` | タグ付き版固定（`v0.1.0`）、運用ハードニング、複数ガーデン横断監視 |
 | **MVP-6** | 計画 | 共通の開発ハーネス＋対象固有のハーネス | `observe_only` | 必須スキル・必須 MCP の宣言スキーマ、`garden doctor` 厳格検査、導入導線の標準化 |
-| **MVP-7** | 進行中（隔離クローン部分実証済み） | 実対象リポジトリ群 | `propose_pr`（条件付き `auto_merge` 検証） | 実エージェント修正（隔離クローン実証済み）、`spec-diff` 起点再検証、工程⑥ `reflect`・実 GitHub 通し運用 |
-| **MVP-8** | 計画 | 複数ガーデンとナーサリーの循環 | `propose_pr` / `auto_merge` | 介入知見のテンプレート還元（`v2`）、形式検証の横展開、結実から収穫への連携 |
+| **MVP-7** | 中核実証済み（一部残作業は MVP-8 へ移記） | 実対象リポジトリ群 | `propose_pr`（最終マージは人） | 実 GitHub 自律ループ完走（HAB Issue #314 → PR #316 `garden:pr-ready`）、仕様リンク化・PR `verified` 分離、マニフェスト駆動 `harnesses/*.toml`（`mattpocock-skills` 追加）、3 段階 `garden:priority`（仕事分割と `spec-diff` CI 自動化は MVP-8 へ移記） |
+| **MVP-7.5（次期 `v0.3.0` 設計済み）** | 設計済み（未実装） | 全管理対象リポジトリ | `propose_pr`（極薄 TOML） | **Flow スキル ＋ 極薄 TOML**: 進め方・例外判断を Flow スキル＋道具箱（スキルカタログ）へ委譲し、`[flows.*]` 省略可能な極薄 `.garden/garden.toml` へ簡素化（[設計書](../design/flow-skill-and-thin-toml.md)） |
+| **MVP-8** | 計画 | 複数ガーデンとナーサリーの循環 | `propose_pr` / `auto_merge` | 介入知見のテンプレート還元（`v2`）、形式検証の横展開、追跡 Issue 仕事分割（`plan.json` / `garden:work`）・`spec-diff` CI 自動化、結実から収穫への連携 |
 | **最終形** | 目標 | 全管理対象リポジトリ | 仕事ごとの委譲ポリシー | 日常変更はイベント起点で結実まで自律進行し、人は仕様・収穫・例外判断に集中する |
 
 ---
@@ -117,24 +118,37 @@ flowchart LR
   - `.garden/garden.toml` で `required_skills` と `required_mcp` を宣言でき、欠損環境では `garden doctor` が終了コード `1`、不足解消後は終了コード `0` を返すことを単体・結合テストで実証する。
   - 2 つ以上の実対象リポジトリで、手元と CI の両方で同じ必須スキル・必須 MCP 要件を診断できる。
 
-### MVP-7: 自律育成ループと委譲拡大（`observe_only` から `propose_pr` へ）
+### MVP-7: 自律育成ループと委譲拡大（`observe_only` から `propose_pr` へ・中核実証済み）
 - **目的**: 検証して報告するだけのガーデンから、標準化されたハーネス上で許可範囲を修正し、再検証し、証拠付き PR を提案できるガーデンへ成長させる。
-- **主な取り組み**
-  1. **実エージェントによる `fix_and_retry` 実証**: `codex`、`claude`、`antigravity` のいずれかの実プロバイダーで、失敗検知、隔離ワークツリーでの修正、事後ガード検査、再検証 `SATISFIED` までを実対象リポジトリで通す。
-  2. **工程⑥ `garden reflect` の実運用**: `propose_pr` モードで `verified_commit` から PR を自動作成し、必須チェック通過・ベース祖先・エージェント差分一致の安全条件を満たす運用を確立する（条件付き `auto_merge` も小範囲で検証する）。
-  3. **仕様改定フローの自動化**: 承認済み仕様が更新された際に `garden spec-diff` で影響チェックとフローを抽出し、影響範囲の再検証と孤立チェックの検出をワークフローへ組み込む。
-  4. **仕事の分割と着手順**: [詳細設計書 §4.5](../design/detailed-design.md#45-仕事の分割と着手順) に沿って、追跡 Issue の `garden:ready` から `plan.json` を生成・検証し、`garden:work` Issue の作成、人の優先指定（`garden:priority`）、一時停止（`garden:paused`）、仕様改定時の部分的な計画し直しを実装する。
-  5. **コスト・時間・権限ガードの実運用チューニング**: 実際のトークン消費、所要時間、エスカレーション頻度を実行記録から観測し、上限値と委譲範囲の標準ガイドラインを整える。
-- **完了条件**
-  - 1 つ以上の実対象リポジトリで、意図した軽微な不具合から修正、ガード検証、再検証 `SATISFIED`、証拠付き PR 提案までが人手なしで完走し、仕様判断が必要なケースでは `NEEDS_HUMAN` へ安全に停止することを実証する（HAB 隔離クローン上での実 `codex-cli` 実証は [Phase 4 実証記録](evidence/phase4-autonomous-e2e/README.md) に記録済み。実 GitHub 上での PR 作成・`garden pr-watch` 通し確認は実運用導入時に実施）。
-  - `propose_pr` と `auto_merge` では、既定設定とフロー上書きの両方で空の `allowed_paths` が設定エラー（終了コード `2`）になることを確認する（実装・単体テスト・形式検証済み）。
+- **達成済みの取り組み**
+  1. **実エージェントによる実装・`fix_and_retry` 実証（完了）**: HAB 隔離クローン上の実 `codex-cli`（[Phase 4 実証記録](evidence/phase4-autonomous-e2e/README.md)）および実 GitHub 上の実 `agy`（HAB Issue #314 → PR #316）で、実装・事後ガード・再検証 `SATISFIED`・曖昧仕様時の `NEEDS_HUMAN` 安全停止を実証した。
+  2. **工程⑥ `garden reflect`・`garden pr-watch`・`garden work` / `worker` の実運用（完了）**: `propose_pr` モードで `verified_commit` から `Closes #<N>` 付き PR を作成し、CI・コンフリクト・レビュー監視後に `garden:pr-ready` を付与する自律ループを HAB で完走させた（`garden work` / `worker` / `pr-watch` は常に `allow_auto_merge = false`）。
+  3. **運用性・拡張性の拡充（完了）**: 条件 ID の承認コミット行リンク化と PR `verified` / 結実の分離（PR #39）、マニフェスト駆動の共通の開発ハーネス（`harnesses/*.toml`・`mattpocock-skills` 追加、PR #40）、3 段階 `garden:priority:high|middle|low`（PR #41）を完了し、HAB PR #317 で稼働を確認した。
+  4. **コスト・時間・権限ガードの厳格化（完了）**: `propose_pr` / `auto_merge` で空の `allowed_paths` を設定エラー（終了コード `2`）とし、単体テストと形式検証で確認した。
+- **MVP-8 へ移記した残作業**
+  - `spec-diff` の仕様改定 PR 時自動再検証ワークフロー組み込み（CLI 単体は実装済み）
+  - 追跡 Issue からの仕事分割（`plan.json` / `garden:work` ラベル、一時停止・部分再計画）
+  - 複数リポジトリ運用を通じたコスト・時間上限ガイドラインの標準化
+- **完了条件（中核達成済み）**
+  - 1 つ以上の実対象リポジトリで、Issue 起点の実装・修正からガード検証、再検証 `SATISFIED`、証拠付き PR 提案、PR 監視（`garden:pr-ready`）までが人手なしで完走し、仕様判断が必要なケースでは `NEEDS_HUMAN` へ安全に停止することを実証済み。
+  - `propose_pr` と `auto_merge` では、既定設定とフロー上書きの両方で空の `allowed_paths` が設定エラー（終了コード `2`）になることを確認済み。
 
-### MVP-8: 工程⑦の改善循環・形式検証の深化・収穫連携
-- **目的**: 一つのガーデンで得た知見が他のガーデンを強くする循環（工程⑦）を回し、形式検証と結実から人の収穫（リリース）までの流れを定着させる。
+### MVP-7.5（`v0.3.0` 向け次期設計・未実装）: Flow スキルと極薄 TOML
+- **目的**: 実運用で見えた `[flows.*]` ボイラープレート肥大化と固定手順の硬直性を解消し、開発の進め方・例外処理は確率論的な **Flow スキル ＋ 道具箱（スキルカタログ）** に委ね、`.garden/garden.toml` は承認済み仕様・決定的チェック・権限境界だけの極薄契約にする。
+- **設計書**: [Flow スキルと極薄 TOML 設計書](../design/flow-skill-and-thin-toml.md)
+- **主な取り組み（4 段階・未実装）**:
+  1. 宣言済み共通の開発ハーネス・対象固有のハーネスから `name` / `description` / 解決済み `SKILL.md` パスを自動抽出し、`request.json` と `prompt.md` の道具箱カタログへ注入する。
+  2. 標準 Flow スキル（`skills/garden-flow/SKILL.md`）をナーサリーへ同梱し、対象リポジトリ上書き時の Trust Anchor 読み込みを実装する。
+  3. `[flows.*]` 省略時の標準モード（`verify` / `implement`）自動合成を `definition.py` に追加し、既存の明示 `[flows.*]` との 100% 後方互換および形式検証 8 不変条件を維持する。
+  4. テンプレートと HAB で極薄 TOML ＋ Flow スキル構成を実運用検証する。
+
+### MVP-8: 工程⑦の改善循環・形式検証の深化・仕事分割・収穫連携
+- **目的**: 一つのガーデンで得た知見が他のガーデンを強くする循環（工程⑦）を回し、仕様改定連動・仕事分割・形式検証・結実から人の収穫（リリース）までの流れを定着させる。
 - **主な取り組み**
   1. **知見の共通テンプレート還元（`v1` から `v2` へ）**: 複数ガーデンの介入レコード（`/garden feedback`）と `garden metrics` から共通の失敗パターンを抽出し、`template-gate` の公開条件を満たした `v2` テンプレートを公開して既存ガーデンへ `garden upgrade` で適用する。
   2. **形式検証の横展開**: ナーサリー自身で実績のある有界探索に加えて、対象リポジトリの重要な不変条件（状態遷移、データ整合、プロトコル等）に TLA⁺ / Quint / Lean 4 / 有界探索を適用し、`formal.json` による証拠付き検証を広げる。
-  3. **結実から収穫（リリース）への接続**: [詳細設計書 §6.5](../design/detailed-design.md#65-結実の単位と判定する版) に沿って、結実を PR 単位から機能（仕様）単位に移し、承認ブランチ上の統合版で `spec_results` を判定して追跡 Issue に通知する。結実通知（`garden:harvest-ready`）を受けた人が完成を判断し、リリースおよびデプロイ後検証（カナリア確認、配布物インストール確認など）へ進める標準手順をテンプレートに組み込む。
+  3. **仕様改定フローの自動化と仕事の分割（MVP-7 からの移記）**: 承認済み仕様の改定時に `garden spec-diff` で影響チェック・フローを自動抽出し、[詳細設計書 §4.5](../design/detailed-design.md#45-仕事の分割と着手順) の追跡 Issue による仕事分割（`plan.json`・`garden:work`・優先指定・一時停止・部分再計画）を実装する。
+  4. **結実から収穫（リリース）への接続**: [詳細設計書 §6.5](../design/detailed-design.md#65-結実の単位と判定する版) に沿って、結実を機能（仕様）単位で承認ブランチ上の統合版について `spec_results` で判定し、追跡 Issue へ通知する。結実通知（`garden:harvest-ready`）を受けた人が完成を判断し、リリースおよびデプロイ後検証へ進める標準手順をテンプレートに組み込む（小範囲での条件付き `auto_merge` も `garden reflect` 経路で検証する）。
 - **完了条件**
   - 実運用の介入レコードから導かれた改善が、公開ゲートを通過した新版テンプレートとしてリリースされ、既存ガーデンが独自設定を壊さずに `garden upgrade` で取り込めている。
   - 複数の対象リポジトリで、工程⑦のメトリクス（介入解消率・再発率）が継続的に追跡されている。
