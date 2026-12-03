@@ -180,6 +180,34 @@ def build_agent_prompt(request: AgentRequest) -> str:
         f"- Max step cost (USD): `{deleg.get('max_cost_usd')}`",
     ]
 
+    if isinstance(request.flow_skill, dict) and request.flow_skill.get("path"):
+        fs_name = _sanitize_inline_prose(
+            str(request.flow_skill.get("name") or "garden-flow"), max_chars=80
+        )
+        fs_source = _sanitize_inline_prose(
+            str(request.flow_skill.get("source") or ""), max_chars=80
+        )
+        raw_fs_path = request.flow_skill.get("path")
+        fs_path = (
+            raw_fs_path
+            if isinstance(raw_fs_path, str) and raw_fs_path.strip()
+            else ""
+        )
+        if fs_name and fs_path:
+            fs_head = (
+                f"{_inline_code(fs_name)} ({_inline_code(fs_source)})"
+                if fs_source
+                else _inline_code(fs_name)
+            )
+            sections.extend(
+                [
+                    "",
+                    "## Flow Skill (Read First)",
+                    f"- {fs_head}: {_inline_code_preserve_spaces(fs_path)}",
+                    "Read this Flow Skill before starting work and follow its decision & exception rules. Approved specs and delegation boundaries always take precedence.",
+                ]
+            )
+
     step_skill_bullets = [
         bullet
         for entry in step_skill_entries

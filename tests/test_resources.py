@@ -17,14 +17,17 @@ class NurseryResourcesTest(unittest.TestCase):
         root = nursery_root()
         self.assertTrue((root / "templates" / "cli" / "v1" / "template.toml").is_file())
         self.assertTrue((root / "harnesses" / "pstack.toml").is_file())
+        self.assertTrue((root / "skills" / "garden-flow" / "SKILL.md").is_file())
 
     def test_pyproject_ships_templates_and_harnesses(self) -> None:
         config = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
         setuptools = config["tool"]["setuptools"]
         self.assertEqual(setuptools["package-dir"]["garden._nursery.templates"], "templates")
         self.assertEqual(setuptools["package-dir"]["garden._nursery.harnesses"], "harnesses")
+        self.assertEqual(setuptools["package-dir"]["garden._nursery.skills"], "skills")
         self.assertIn("garden._nursery.templates", setuptools["packages"])
         self.assertIn("garden._nursery.harnesses", setuptools["packages"])
+        self.assertIn("garden._nursery.skills", setuptools["packages"])
 
 
 if __name__ == "__main__":

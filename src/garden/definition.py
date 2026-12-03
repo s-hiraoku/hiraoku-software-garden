@@ -34,6 +34,7 @@ REPORT_KINDS = ("auto", "harvest", "spec_question", "escalation")
 
 SHA40_RE = re.compile(r"^[0-9a-f]{40}$")
 HARNESS_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]*$")
+SKILL_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,79}$")
 INV_ID_RE = re.compile(r"^INV-\d{3,}$")
 
 
@@ -149,6 +150,12 @@ class TriggerConfig:
 
 
 @dataclass(frozen=True)
+class WorkflowConfig:
+    default_agent: str | None = None
+    flow_skill: str | None = None
+
+
+@dataclass(frozen=True)
 class GardenDefinition:
     schema_version: int
     template: TemplateConfig
@@ -161,6 +168,7 @@ class GardenDefinition:
     flows: dict[str, FlowConfig]
     triggers: tuple[TriggerConfig, ...]
     common_harnesses: tuple[CommonHarnessConfig, ...] = ()
+    workflow: WorkflowConfig = WorkflowConfig()
 
     @property
     def all_common_harnesses(self) -> tuple[CommonHarnessConfig, ...]:
@@ -849,6 +857,25 @@ def load_definition_bytes(raw: bytes, source: str = GARDEN_DEF_REL_PATH) -> Gard
                 )
             )
 
+    workflow = WorkflowConfig()
+    if "workflow" in data:
+        wf_tbl = _require_table(data, "workflow")
+        raw_default_agent = _optional_str(wf_tbl, "default_agent", "workflow", None)
+        default_agent = (
+            raw_default_agent.strip() if raw_default_agent is not None else None
+        )
+        if default_agent is not None and default_agent not in agents:
+            raise DefinitionError(
+                f"workflow.default_agent: unknown agent '{default_agent}'"
+            )
+        raw_flow_skill = _optional_str(wf_tbl, "flow_skill", "workflow", None)
+        flow_skill = raw_flow_skill.strip() if raw_flow_skill is not None else None
+        if flow_skill is not None and not SKILL_NAME_RE.match(flow_skill):
+            raise DefinitionError(
+                f"workflow.flow_skill: invalid skill name {flow_skill!r}"
+            )
+        workflow = WorkflowConfig(default_agent=default_agent, flow_skill=flow_skill)
+
     return GardenDefinition(
         schema_version=SCHEMA_VERSION,
         template=template,
@@ -861,6 +888,7 @@ def load_definition_bytes(raw: bytes, source: str = GARDEN_DEF_REL_PATH) -> Gard
         flows=flows,
         triggers=tuple(triggers),
         common_harnesses=common_harnesses,
+        workflow=workflow,
     )
 
 

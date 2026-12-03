@@ -37,9 +37,11 @@ from garden.git_utils import (
 )
 from garden.guard import snapshot_untracked_files, verify_post_agent_guard
 from garden.harness import (
+    FlowSkillError,
     build_step_skill_context,
     evaluate_harness_requirements,
     flow_real_adapters,
+    resolve_flow_skill,
 )
 from garden.issues import fetch_github_issue
 from garden.report import fetch_github_issue_comments, find_satisfied_marker
@@ -767,6 +769,13 @@ def run_flow(
             adapter=agent_cfg.adapter,
             step_skills=agent_step.all_skills,
         )
+        flow_skill_res = resolve_flow_skill(
+            worktree_path,
+            definition,
+            anchor,
+            step_dir=sdir,
+            adapter=agent_cfg.adapter,
+        )
         primary_skill = agent_step.skill or (
             agent_step.skills[0] if agent_step.skills else None
         )
@@ -776,6 +785,7 @@ def run_flow(
             step_id=agent_step.id,
             purpose=agent_step.purpose,
             skill=primary_skill,
+            flow_skill=flow_skill_res.to_dict(),
             skills=tuple(entry.to_dict() for entry in resolved_step_skills),
             available_skills=tuple(entry.to_dict() for entry in toolbox_skills),
             worktree_path=str(worktree_path.resolve()),
@@ -831,6 +841,7 @@ def run_flow(
                 "type": "agent",
                 "agent": agent_cfg.name,
                 "adapter": agent_cfg.adapter,
+                "flow_skill": flow_skill_res.to_dict(),
                 "outcome": response.outcome,
                 "exit_code": exit_code,
                 "summary": response.summary,
@@ -914,6 +925,38 @@ def run_flow(
                 },
                 requested_report_kind="escalation",
             )
+
+        # Preflight Flow Skill Trust Anchor check for flows that can invoke agents
+        if eff_delegation.mode != "observe_only":
+            agent_adapters_in_flow: list[str] = []
+            for st in flow.steps:
+                if st.type == "agent" and st.agent and st.agent in definition.agents:
+                    ad = definition.agents[st.agent].adapter
+                    if ad not in agent_adapters_in_flow:
+                        agent_adapters_in_flow.append(ad)
+            for ad in agent_adapters_in_flow:
+                try:
+                    resolve_flow_skill(
+                        worktree_path,
+                        definition,
+                        anchor,
+                        step_dir=None,
+                        adapter=ad,
+                    )
+                except FlowSkillError as error:
+                    return _finalize(
+                        verdict="INCONCLUSIVE",
+                        step_records=[],
+                        criteria_results={},
+                        retries_used=0,
+                        usage_totals=usage_totals,
+                        escalation={
+                            "kind": "escalation",
+                            "reason": "flow_skill_unavailable",
+                            "detail": str(error),
+                        },
+                        requested_report_kind="escalation",
+                    )
 
         for step in flow.steps:
             if step.run_on_demand:

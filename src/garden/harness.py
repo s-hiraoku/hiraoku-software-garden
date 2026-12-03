@@ -20,6 +20,12 @@ from urllib import request as urllib_request
 
 from garden.definition import HARNESS_NAME_RE, FlowConfig, GardenDefinition
 from garden.resources import nursery_root as resolve_nursery_root
+from garden.spec import (
+    DEFAULT_FLOW_SKILL_NAME,
+    FLOW_SKILL_REPO_DIRS,
+    ApprovedFlowSkillRecord,
+    TrustAnchorResult,
+)
 
 
 DEFAULT_EXTRA_SKILL_DIRS: tuple[str, ...] = (
@@ -2336,6 +2342,12 @@ def build_step_skill_context(
         catalog_by_name[sname] = entry
 
     # Target-repo-local custom skills (e.g. .agents/skills/<name>/SKILL.md)
+    # Exclude reserved Flow Skill names so an unapproved worktree Flow Skill
+    # cannot leak into the Toolbox catalog outside Trust Anchor verification.
+    reserved_flow_skills = {DEFAULT_FLOW_SKILL_NAME}
+    if definition.workflow.flow_skill:
+        reserved_flow_skills.add(definition.workflow.flow_skill)
+
     repo_roots = _repo_local_skill_roots(
         target_root, adapter=adapter, harness_names=harness_names
     )
@@ -2345,7 +2357,7 @@ def build_step_skill_context(
         adapter,
     )
     for sname in sorted(repo_discovered.keys()):
-        if sname in catalog_by_name:
+        if sname in catalog_by_name or sname in reserved_flow_skills:
             continue
         entry = extract_skill_metadata(
             Path(repo_discovered[sname]),
@@ -2386,3 +2398,240 @@ def build_step_skill_context(
             )
 
     return resolved_step_skills, catalog
+
+
+class FlowSkillError(ValueError):
+    """Raised when a configured or bundled Flow Skill cannot be resolved from a trusted source."""
+
+
+@dataclass(frozen=True)
+class FlowSkillResolution:
+    name: str
+    path: str
+    source: str
+    description: str = ""
+    blob_sha: str | None = None
+    approval_commit: str | None = None
+    approved_rel_path: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "name": self.name,
+            "path": self.path,
+            "source": self.source,
+        }
+        if self.description:
+            payload["description"] = self.description
+        if self.blob_sha:
+            payload["blob_sha"] = self.blob_sha
+        if self.approval_commit:
+            payload["approval_commit"] = self.approval_commit
+        return payload
+
+
+def _flow_skill_repo_dirs_for_adapter(adapter: str | None) -> tuple[str, ...]:
+    if adapter in ADAPTER_SKILL_DIRS:
+        preferred = [
+            raw
+            for raw in _adapter_skill_dirs(adapter)
+            if not raw.startswith("~") and not Path(raw).is_absolute()
+        ]
+        if ".agents/skills" not in preferred:
+            preferred.append(".agents/skills")
+        return _dedupe(preferred)
+    return FLOW_SKILL_REPO_DIRS
+
+
+def _materialize_approved_flow_skill(
+    record: ApprovedFlowSkillRecord,
+    step_dir: Path | None,
+) -> Path | None:
+    if step_dir is None:
+        return None
+    snapshot_dir = step_dir / "trusted-flow-skill" / record.name
+    snapshot_dir.mkdir(parents=True, exist_ok=True)
+    snapshot_path = snapshot_dir / "SKILL.md"
+    snapshot_path.write_bytes(record.content)
+    return snapshot_path.resolve()
+
+
+def _resolve_approved_repo_flow_skill(
+    skill_name: str,
+    anchor: TrustAnchorResult,
+    *,
+    adapter: str | None,
+    step_dir: Path | None,
+) -> FlowSkillResolution | None:
+    for repo_dir in _flow_skill_repo_dirs_for_adapter(adapter):
+        rel_path = f"{repo_dir}/{skill_name}/SKILL.md"
+        record = anchor.approved_flow_skills.get(rel_path)
+        if record is None:
+            continue
+        mat_path = _materialize_approved_flow_skill(record, step_dir)
+        fm = _parse_skill_frontmatter(record.content.decode("utf-8", errors="replace"))
+        desc = _sanitize_skill_text(
+            fm.get("description", ""), max_chars=MAX_SKILL_DESCRIPTION_CHARS
+        )
+        return FlowSkillResolution(
+            name=record.name,
+            path=str(mat_path) if mat_path is not None else record.rel_path,
+            source="target",
+            description=desc,
+            blob_sha=record.blob_sha,
+            approval_commit=record.approval_commit,
+            approved_rel_path=record.rel_path,
+        )
+    return None
+
+
+def _resolve_pinned_harness_flow_skill(
+    skill_name: str,
+    target_root: Path,
+    definition: GardenDefinition,
+    *,
+    nursery_root: Path | None,
+    adapter: str | None,
+) -> FlowSkillResolution | None:
+    """Resolve an explicitly named Flow Skill from a pinned_ref-verified common harness."""
+    env_override = os.environ.get("GARDEN_SKILL_PATHS")
+    for ch in definition.all_common_harnesses:
+        mf = (
+            load_pstack_manifest(nursery_root)
+            if ch.name == "pstack"
+            else load_harness_manifest(ch.name, nursery_root)
+        )
+        if not isinstance(mf, dict):
+            continue
+        pinned_ref = mf.get("pinned_ref")
+        if not isinstance(pinned_ref, str) or pinned_ref.strip() != ch.ref:
+            continue
+
+        root_subpaths, unrestricted_roots = _build_root_subpath_scopes(
+            target_root, [mf]
+        )
+        if env_override is not None:
+            raw_roots = [
+                _expand_path(p.strip(), target_root)
+                for p in env_override.split(os.pathsep)
+                if p.strip()
+            ]
+        elif adapter in ADAPTER_SKILL_DIRS:
+            raw_roots = _skill_search_roots(
+                target_root,
+                mf,
+                manifests=[mf],
+                raw_dirs=_adapter_skill_dirs(adapter, (ch.name,)),
+            )
+        else:
+            raw_roots = _skill_search_roots(target_root, mf, manifests=[mf])
+
+        # Strictly exclude any repo-local root so an unapproved worktree file
+        # cannot masquerade as a pinned common-harness Flow Skill.
+        external_roots = [
+            r for r in raw_roots if not _is_lexically_within(r, target_root)
+        ]
+        if not external_roots:
+            continue
+        found = _apply_gemini_filter(
+            target_root,
+            _scan_skill_roots(
+                external_roots,
+                root_subpaths=root_subpaths,
+                unrestricted_roots=unrestricted_roots,
+            ),
+            adapter,
+        )
+        raw_path = found.get(skill_name)
+        if raw_path:
+            meta = extract_skill_metadata(
+                Path(raw_path), fallback_name=skill_name, source=ch.name
+            )
+            return FlowSkillResolution(
+                name=meta.name,
+                path=meta.path or raw_path,
+                source=ch.name,
+                description=meta.description,
+            )
+    return None
+
+
+def resolve_flow_skill(
+    target_root: Path,
+    definition: GardenDefinition,
+    anchor: TrustAnchorResult,
+    *,
+    nursery_root: Path | None = None,
+    step_dir: Path | None = None,
+    adapter: str | None = None,
+) -> FlowSkillResolution:
+    """Resolve the active Flow Skill strictly via Trust Anchor precedence (§3.1).
+
+    Priority:
+      1. `[workflow].flow_skill` (approved-branch target repo override -> pinned_ref
+         verified common harness -> bundled nursery skill if named `garden-flow`).
+      2. Approved-branch target repo `garden-flow` override.
+      3. Nursery bundled default `skills/garden-flow/SKILL.md`.
+    """
+    n_root = nursery_root or resolve_nursery_root()
+    bundled_default = n_root / "skills" / DEFAULT_FLOW_SKILL_NAME / "SKILL.md"
+
+    explicit = definition.workflow.flow_skill
+    if explicit:
+        # Priority 1a: approved-branch target repo skill
+        repo_res = _resolve_approved_repo_flow_skill(
+            explicit, anchor, adapter=adapter, step_dir=step_dir
+        )
+        if repo_res is not None:
+            return repo_res
+        # Priority 1b: pinned_ref-verified common harness skill
+        harness_res = _resolve_pinned_harness_flow_skill(
+            explicit,
+            target_root,
+            definition,
+            nursery_root=n_root,
+            adapter=adapter,
+        )
+        if harness_res is not None:
+            return harness_res
+        # Priority 1c: explicit request for the bundled default `garden-flow`
+        if explicit == DEFAULT_FLOW_SKILL_NAME and bundled_default.is_file():
+            meta = extract_skill_metadata(
+                bundled_default,
+                fallback_name=DEFAULT_FLOW_SKILL_NAME,
+                source="nursery",
+            )
+            return FlowSkillResolution(
+                name=meta.name,
+                path=meta.path or str(bundled_default.resolve()),
+                source="nursery",
+                description=meta.description,
+            )
+        raise FlowSkillError(
+            f"[workflow].flow_skill '{explicit}' could not be resolved from "
+            f"approval branch '{anchor.approval_branch}' or a pinned common harness"
+        )
+
+    # Priority 2: approved-branch target repo default `garden-flow` override
+    default_repo_res = _resolve_approved_repo_flow_skill(
+        DEFAULT_FLOW_SKILL_NAME, anchor, adapter=adapter, step_dir=step_dir
+    )
+    if default_repo_res is not None:
+        return default_repo_res
+
+    # Priority 3: Nursery bundled default `skills/garden-flow/SKILL.md`
+    if bundled_default.is_file():
+        meta = extract_skill_metadata(
+            bundled_default,
+            fallback_name=DEFAULT_FLOW_SKILL_NAME,
+            source="nursery",
+        )
+        return FlowSkillResolution(
+            name=meta.name,
+            path=meta.path or str(bundled_default.resolve()),
+            source="nursery",
+            description=meta.description,
+        )
+
+    raise FlowSkillError(
+        f"bundled default Flow Skill not found at {bundled_default}"
+    )

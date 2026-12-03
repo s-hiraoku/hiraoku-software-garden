@@ -3,7 +3,7 @@
 この文書は、[ソフトウェアガーデン概要設計書](overview.md) の方針と 7 工程の流れを、最終形の技術仕様（アーキテクチャ、ファイル配置、スキーマ、ステートマシン、プロトコル、CLI）として定義したものです。用語は [用語集（ユビキタス言語）](../../GLOSSARY.md) に従います。
 
 > **文書の位置づけ**
-> この文書は最終形の技術仕様を定義します。現在の MVP における実装範囲・割り切り・制約は [現在の MVP 設計](../evolution/current-mvp.md)、段階的な育成計画と各段階の完了基準は [MVP 成長プラン](../evolution/roadmap.md)、開発手順を Flow スキル＋道具箱へ移し `.garden/garden.toml` を極薄化する次期アーキテクチャ設計（`v0.3.0` 相当: Step 1 の道具箱カタログ・`step.skills` 注入は実装済み、Step 2 以降は順次実装）は [Flow スキルと極薄 TOML 設計書](flow-skill-and-thin-toml.md) を参照してください。
+> この文書は最終形の技術仕様を定義します。現在の MVP における実装範囲・割り切り・制約は [現在の MVP 設計](../evolution/current-mvp.md)、段階的な育成計画と各段階の完了基準は [MVP 成長プラン](../evolution/roadmap.md)、開発手順を Flow スキル＋道具箱へ移し `.garden/garden.toml` を極薄化する次期アーキテクチャ設計（`v0.3.0` 相当: Step 1 の道具箱カタログ・`step.skills` 注入および Step 2 の標準 Flow スキル `garden-flow`・Trust Anchor 保護は実装済み、Step 3 以降は順次実装）は [Flow スキルと極薄 TOML 設計書](flow-skill-and-thin-toml.md) を参照してください。
 
 ---
 
@@ -144,7 +144,7 @@ hiraoku-software-garden/
 
 ## 2. ガーデン定義スキーマ（`.garden/garden.toml`）
 
-> 補足: 複数の共通の開発ハーネスを併用する場合は `[common_harness]` に加えて `[[common_harnesses]]`（各要素に `name`・`ref`・任意 `skills` / `required_skills`）を記述できます。また、次期設計（`v0.3.0` 相当）のうち道具箱カタログと `step.skill` / `step.skills` の自動注入（Step 1）は実装済みであり、標準 Flow スキル（Step 2）および `[flows.*]` 省略時の極薄 `.garden/garden.toml` 自動合成（Step 3）へ順次移行予定です。詳細は [Flow スキルと極薄 TOML 設計書](flow-skill-and-thin-toml.md) を参照してください。
+> 補足: 複数の共通の開発ハーネスを併用する場合は `[common_harness]` に加えて `[[common_harnesses]]`（各要素に `name`・`ref`・任意 `skills` / `required_skills`）を記述できます。また、`v0.3.0` 設計のうち道具箱カタログと `step.skill` / `step.skills` の自動注入（Step 1）および `[workflow]` と標準 Flow スキル `garden-flow` の Trust Anchor 読み込み・注入（Step 2）は実装済みであり、`[flows.*]` 省略時の極薄 `.garden/garden.toml` 自動合成（Step 3）へ順次移行予定です。詳細は [Flow スキルと極薄 TOML 設計書](flow-skill-and-thin-toml.md) を参照してください。
 
 ### 2.1 完全な記述例
 
@@ -571,7 +571,7 @@ stateDiagram-v2
 
 ### 5.1 呼び出し規約
 
-CLI は `.garden/runs/<run-id>/steps/<nn>-<step_id>/` 配下に `request.json` と `prompt.md` を生成し、次の環境変数を設定して `[agents.<name>].command` を起動します（宣言済み共通の開発ハーネス＋対象固有のハーネスから自動収集した `available_skills` 道具箱カタログと `step.skill` / `step.skills` の解決結果 `skills` を `request.json` へ格納し、`prompt.md` に `## Required Step Skills (Read Before Acting)` および `## Available Skills (Toolbox)` を出力します。`flow_skill` 注入は Step 2 で追加予定 — 詳細は [Flow スキルと極薄 TOML 設計書 §4](flow-skill-and-thin-toml.md#4-道具箱スキルカタログのプロンプト自動注入) を参照）。
+CLI は `.garden/runs/<run-id>/steps/<nn>-<step_id>/` 配下に `request.json` と `prompt.md` を生成し、次の環境変数を設定して `[agents.<name>].command` を起動します（Trust Anchor 経由で解決した `flow_skill`、宣言済み共通の開発ハーネス＋対象固有のハーネスから自動収集した `available_skills` 道具箱カタログ、および `step.skill` / `step.skills` の解決結果 `skills` を `request.json` へ格納し、`prompt.md` に `## Flow Skill (Read First)`・`## Required Step Skills (Read Before Acting)`・`## Available Skills (Toolbox)` を出力します — 詳細は [Flow スキルと極薄 TOML 設計書 §3〜§4](flow-skill-and-thin-toml.md#3-flow-スキル設計garden-flow) を参照）。
 - `GARDEN_AGENT_REQUEST`: `request.json` の絶対パス
 - `GARDEN_AGENT_RESPONSE`: アダプターが書き出す `response.json` の絶対パス
 - `GARDEN_AGENT_PROMPT`: エージェントへ渡す指示プロンプト（`prompt.md`）の絶対パス
@@ -586,6 +586,12 @@ CLI は `.garden/runs/<run-id>/steps/<nn>-<step_id>/` 配下に `request.json` �
   "step_id": "fix_failure",
   "purpose": "fix",
   "skill": "poteto-mode",
+  "flow_skill": {
+    "name": "garden-flow",
+    "path": "/abs/path/to/skills/garden-flow/SKILL.md",
+    "source": "nursery",
+    "description": "Default Software Garden Flow Skill..."
+  },
   "skills": [
     {
       "name": "poteto-mode",

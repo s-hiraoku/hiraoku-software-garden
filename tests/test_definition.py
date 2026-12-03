@@ -238,3 +238,27 @@ skills = ["tdd", ""]
 """
         with self.assertRaisesRegex(DefinitionError, r"skills: must be an array of non-empty strings"):
             load_definition_bytes(bad.encode("utf-8"))
+
+    def test_workflow_table_validates_default_agent_and_flow_skill(self):
+        good = BASE_TOML + """
+[workflow]
+default_agent = "default"
+flow_skill = "garden-flow"
+"""
+        defn = load_definition_bytes(good.encode("utf-8"))
+        self.assertEqual(defn.workflow.default_agent, "default")
+        self.assertEqual(defn.workflow.flow_skill, "garden-flow")
+
+        bad_agent = BASE_TOML + """
+[workflow]
+default_agent = "ghost"
+"""
+        with self.assertRaisesRegex(DefinitionError, "unknown agent 'ghost'"):
+            load_definition_bytes(bad_agent.encode("utf-8"))
+
+        bad_skill = BASE_TOML + """
+[workflow]
+flow_skill = "../escape"
+"""
+        with self.assertRaisesRegex(DefinitionError, "invalid skill name"):
+            load_definition_bytes(bad_skill.encode("utf-8"))

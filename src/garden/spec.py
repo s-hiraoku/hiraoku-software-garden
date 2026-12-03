@@ -27,6 +27,13 @@ class SpecError(ValueError):
 SPEC_STATUSES = ("draft", "approved", "superseded")
 AC_RE = re.compile(r"^-\s+\*\*(AC-\d{3,})\*\*:\s+(.+)$")
 INV_RE = re.compile(r"^-\s+\*\*(INV-\d{3,})\*\*:\s+(.+)$")
+DEFAULT_FLOW_SKILL_NAME = "garden-flow"
+FLOW_SKILL_REPO_DIRS: tuple[str, ...] = (
+    ".agents/skills",
+    ".cursor/skills",
+    ".claude/skills",
+    ".gemini/skills",
+)
 
 
 @dataclass(frozen=True)
@@ -60,6 +67,17 @@ class ApprovedSpecRecord:
 
 
 @dataclass(frozen=True)
+class ApprovedFlowSkillRecord:
+    name: str
+    rel_path: str
+    approval_branch: str
+    approval_commit: str
+    blob_sha: str
+    content: bytes
+    modified_in_head: bool
+
+
+@dataclass(frozen=True)
 class TrustAnchorResult:
     active_definition: GardenDefinition
     approval_branch: str
@@ -72,6 +90,7 @@ class TrustAnchorResult:
     spec_failure_reason: str | None
     specs: tuple[ApprovedSpecRecord, ...]
     force_observe_only: bool
+    approved_flow_skills: dict[str, ApprovedFlowSkillRecord] = field(default_factory=dict)
 
 
 def _parse_simple_yaml_frontmatter(lines: list[str], source: str) -> dict[str, str]:
@@ -297,6 +316,63 @@ def verify_trust_anchor(
         except SpecError as error:
             raise DefinitionError(str(error)) from error
 
+    # Verify target-repo Flow Skill files strictly against the approval branch
+    # (Priority 1: [workflow].flow_skill, Priority 2: default garden-flow override).
+    flow_skill_names: list[str] = [DEFAULT_FLOW_SKILL_NAME]
+    for candidate_name in (
+        active_definition.workflow.flow_skill,
+        head_def.workflow.flow_skill,
+    ):
+        if candidate_name and candidate_name not in flow_skill_names:
+            flow_skill_names.append(candidate_name)
+
+    approved_flow_skills: dict[str, ApprovedFlowSkillRecord] = {}
+    resolved_repo_root = repo_root.resolve()
+    for skill_name in flow_skill_names:
+        for skill_dir in FLOW_SKILL_REPO_DIRS:
+            rel_path = f"{skill_dir}/{skill_name}/SKILL.md"
+            approved_fs_bytes = read_file_at(repo_root, approval_commit, rel_path)
+            approved_fs_sha = blob_sha_at(repo_root, approval_commit, rel_path)
+            head_fs_sha = blob_sha_at(repo_root, "HEAD", rel_path)
+
+            wt_file = repo_root / rel_path
+            wt_exists = wt_file.exists() or wt_file.is_symlink()
+            wt_bytes: bytes | None = None
+            wt_symlink_escape = False
+            if wt_exists:
+                try:
+                    resolved_wt = wt_file.resolve()
+                    if (
+                        resolved_wt == resolved_repo_root
+                        or resolved_repo_root in resolved_wt.parents
+                    ):
+                        if wt_file.is_file():
+                            wt_bytes = wt_file.read_bytes()
+                    else:
+                        wt_symlink_escape = True
+                except OSError:
+                    wt_symlink_escape = True
+
+            if approved_fs_bytes is not None and approved_fs_sha is not None:
+                modified = (
+                    wt_symlink_escape
+                    or (head_fs_sha != approved_fs_sha)
+                    or (wt_bytes != approved_fs_bytes)
+                )
+                if modified:
+                    change_reasons.append(f"flow_skill_modified:{rel_path}")
+                approved_flow_skills[rel_path] = ApprovedFlowSkillRecord(
+                    name=skill_name,
+                    rel_path=rel_path,
+                    approval_branch=approval_branch,
+                    approval_commit=approval_commit,
+                    blob_sha=approved_fs_sha,
+                    content=approved_fs_bytes,
+                    modified_in_head=modified,
+                )
+            elif head_fs_sha is not None or wt_exists:
+                change_reasons.append(f"flow_skill_unapproved:{rel_path}")
+
     return TrustAnchorResult(
         active_definition=active_definition,
         approval_branch=approval_branch,
@@ -309,4 +385,5 @@ def verify_trust_anchor(
         spec_failure_reason=spec_failure_reason,
         specs=tuple(approved_specs),
         force_observe_only=force_observe_only,
+        approved_flow_skills=approved_flow_skills,
     )

@@ -1,4 +1,4 @@
-"""Locate Nursery resources (templates/, harnesses/) for both checkouts and installed wheels."""
+"""Locate Nursery resources (templates/, harnesses/, skills/) for both checkouts and installed wheels."""
 
 from __future__ import annotations
 
@@ -8,7 +8,7 @@ _PKG_DIR = Path(__file__).resolve().parent
 
 
 def nursery_root() -> Path:
-    """Return the directory that holds ``templates/`` and ``harnesses/``.
+    """Return the directory that holds ``templates/``, ``harnesses/``, and ``skills/``.
 
     In a repository checkout (or an editable install) this is the repository root.
     When installed from a wheel (e.g. ``uvx --from git+...``), the same directories
