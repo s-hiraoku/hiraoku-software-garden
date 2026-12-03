@@ -33,7 +33,7 @@ flowchart LR
         PRE["Preflight<br/>必須スキル・MCP・隔離 worktree"]
         GRD["事後ガード (guard.py)<br/>許可/禁止パス・履歴・上限"]
         CHK["決定的チェック & Gate<br/>AC-*/INV-* の 2 層判定"]
-        PUB["反映ゲート & pr-watch<br/>push / PR 作成 / CI 監視<br/>(自動マージ禁止)"]
+        PUB["反映ゲート & pr-watch<br/>push / PR 作成 / CI 監視<br/>(work/worker は自動マージなし;<br/>条件付き auto_merge は reflect のみ)"]
     end
 
     subgraph Inner["内側: ローカル CLI エージェント（確率論的・柔軟）"]
@@ -63,7 +63,8 @@ Flow スキルだけで PR 作成まで全部エージェントに任せる設�
    - スキルに「`.github/workflows/**` や `docs/specs/**` を変更しないこと」「テストを緩めず全件通すこと」と書いても、確率論的に無視や「自作自演のオールグリーン」が起きうる。
    - 外側の決定論的ゲート（Trust Anchor・事後ガード・決定的チェック）があるからこそ、境界を破った変更や承認済み仕様を満たさない変更が **物理的に PR になれない** ことを保証できる。
 2. **認証権限と外部操作をエージェントから分離する**
-   - エージェント自身に `git push` や `gh pr create` を許可せず、隔離 worktree 内での編集・自己確認までに責務を限定する。`GH_TOKEN` を使う push・PR 作成・ラベル遷移・`pr-watch` はすべて外側の決定論的ランナーが行う。
+   - エージェント自身には `git push`・`gh pr create`・マージ操作を一切許可せず、隔離 worktree 内での編集・自己確認までに責務を限定する。`GH_TOKEN` を使う push・PR 作成・ラベル遷移・`pr-watch` はすべて外側の決定論的ランナーが委譲ポリシーに従って実行する。
+   - なお、既存方針どおり `garden work`・`garden worker`・`garden pr-watch` は常に `allow_auto_merge = false`（`propose_pr` 上限・最終マージは人）とし、条件付き `auto_merge` は `garden reflect --execute` が全安全ゲート（`INV-REFLECT-GATE-SOUNDNESS`）を満たした場合にのみ許可する方針を維持する。
 
 ---
 
@@ -73,13 +74,13 @@ Flow スキルだけで PR 作成まで全部エージェントに任せる設�
 
 Flow スキルは通常の Agent Skill と同じ `SKILL.md` 形式で定義します。
 
-| 優先順位 | 配置先 | 用途 |
-| --- | --- | --- |
-| 1（最優先） | `.garden/garden.toml` の `[workflow].flow_skill` で明示したスキル名 | 対象リポジトリや特定タスクで別の Flow スキルを指定したい場合 |
-| 2 | 対象リポジトリの承認ブランチ上の `.agents/skills/garden-flow/SKILL.md`（または選択アダプターのスキルディレクトリ） | 対象リポジトリ固有の開発段取り・例外ルールで上書きしたい場合 |
-| 3（既定） | ナーサリー同梱の標準 Flow スキル（`skills/garden-flow/SKILL.md`） | 特別な指定がない全対象リポジトリの共通既定 |
+| 優先順位 | 配置先 | 解決元（Trust Anchor） | 用途 |
+| --- | --- | --- | --- |
+| 1（最優先） | `.garden/garden.toml` の `[workflow].flow_skill` で明示したスキル名 | 対象リポジトリ内のスキルは **承認ブランチ（既定 `main`）の原本コミット** から解決（共通の開発ハーネスのスキルを指名した場合は `pinned_ref` 照合済みマニフェスト配下から解決） | 対象リポジトリや特定タスクで別の Flow スキルを指定したい場合 |
+| 2 | 対象リポジトリの `.agents/skills/garden-flow/SKILL.md`（または選択アダプターのスキルディレクトリ） | **承認ブランチ（既定 `main`）の原本コミット** から解決 | 対象リポジトリ固有の開発段取り・例外ルールで上書きしたい場合 |
+| 3（既定） | ナーサリー同梱の標準 Flow スキル（`skills/garden-flow/SKILL.md`） | 実行中のナーサリー版（`nursery_ref` 固定版）から解決 | 特別な指定がない全対象リポジトリの共通既定 |
 
-> **Trust Anchor との整合**: 対象リポジトリ側で Flow スキルを上書きする場合、承認ブランチ（既定 `main`）上のコミットから読み込むことで、未承認 PR 上での Flow スキル改ざんを防ぎます。
+> **Trust Anchor との整合**: 優先順位 1（`[workflow].flow_skill` 明示指定）および優先順位 2（`garden-flow` 上書き）のいずれであっても、対象リポジトリ内の Flow スキルファイルは必ず **承認ブランチの原本コミット** から読み込みます。作業ブランチ上の未承認変更は読み込まず、承認ブランチ版との差分があれば `evaluation_criteria_changed` として検知します（未承認 PR 上での Flow スキル改ざんによる Trust Anchor 回避を防止）。
 
 ### 3.2 標準 Flow スキルに書く内容
 
@@ -225,12 +226,25 @@ flow_skill = "garden-flow"
 
 ## 6. 形式検証と安全不変条件の維持
 
-本設計で `[flows.*]` の自動合成と Flow スキル・道具箱を導入しても、[formal-verify-garden-engine](../../.agents/skills/formal-verify-garden-engine/SKILL.md) の 8 つの安全不変条件はすべて維持します。
+### 6.1 既存 8 不変条件の維持方針
 
-1. **合成 `verify` の読み取り専用保証**: `[delegation].mode` が `propose_pr` / `auto_merge` であっても、合成 `verify` フローの有効委譲は常に `observe_only` であり、エージェントステップを一切持たない（`INV-OBSERVE-ONLY-NO-AGENT`）。
-2. **事後ガードとキャッシュ鮮度の維持**: Flow スキル経由でエージェントが何度ファイル編集や自己テストを行っても、ステップ終了時の `guard.py` 検査、キャッシュ無効化、および最新世代での必須 `checks` + `gate` 再実行は一切省略しない（`INV-CACHE-FRESHNESS`, `INV-VERDICT-SOUNDNESS`）。
-3. **Flow スキルの Trust Anchor 保護**: 対象リポジトリ側のカスタム Flow スキル（`.agents/skills/garden-flow/SKILL.md` 等）は承認ブランチの原本から読み込み、作業ブランチで変更されていた場合は評価条件変更として検知する（`INV-HARVEST-TRUST`）。
-4. **プロンプト境界の維持**: 道具箱のスキル説明文はフロントマター抽出時に長さ上限・制御文字除去を施し、Issue 本文と同じく `delegation` 境界や承認済み仕様を上書きできない位置づけを明示する。
+本設計で `[flows.*]` の自動合成（`verify` / `implement`）と Flow スキル・道具箱を導入しても、[formal-verify-garden-engine](../../.agents/skills/formal-verify-garden-engine/SKILL.md) が検証する既存の **8 つの安全不変条件すべて** を合成フローに対しても維持します。
+
+| 不変条件 | 合成 `verify` / `implement` での保証内容 |
+| --- | --- |
+| 1. **`INV-VERDICT-SOUNDNESS`** | 仕様未承認・事後ガード違反・`needs_spec_decision`・未解消 `inconclusive` が 1 つでもあれば、合成フローでも決して `SATISFIED` にせず終了コードを判定と一致させる |
+| 2. **`INV-HARVEST-TRUST`** | `evaluation_criteria_changed == true`、PR トリガー、未マージの `verified_commit` 差分がある場合は `auto_merge` を維持せず `harvest` も出力しない（承認ブランチ上の統合版 `verify` のみが結実対象） |
+| 3. **`INV-CACHE-FRESHNESS`** | Flow スキル経由でエージェントがファイル変更を行った後はチェックキャッシュを必ず破棄し、最終 `gate` で最新 worktree 世代の全必須チェックを再実行して通過させる |
+| 4. **`INV-RETRY-BOUND`** | 合成 `implement` の自動修正ループ（`fix_and_retry`）も `[delegation].max_retries` を絶対上限とし、ステップ単位・フロー全体のいずれも上限を超過させない |
+| 5. **`INV-DELEGATION-MONOTONICITY`** | 合成 `verify` は常に `observe_only` への厳格化のみ行い、合成 `implement` は `[delegation]` の権限・パス・上限を一切緩和せず、必須 `forbidden_paths`（`.garden/**`・`[spec].paths`）を常に保持する |
+| 6. **`INV-OBSERVE-ONLY-NO-AGENT`** | 合成 `verify` はエージェントステップを持たず、合成 `implement` でも Trust Anchor により有効委譲が `observe_only` へ降格された場合はエージェントを一切起動せず安全停止する |
+| 7. **`INV-GUARD-PATH-SOUNDNESS`** | 合成 `implement` のエージェント終了後も `guard.py` の `match_glob` により隠しディレクトリ（`.garden/**`・`.github/workflows/**` 等）と `allowed_paths` / `forbidden_paths` を厳密検査する |
+| 8. **`INV-REFLECT-GATE-SOUNDNESS`** | 合成 `implement` の成果物も `SATISFIED`・`verified_commit` 差分・`target_on_base`・`evaluation_criteria_changed == false`・`all_specs` 全条件 `satisfied` の全条件を満たすときのみ `reflect` 反映を許可し、`garden work` / `worker` 経路では常に `allow_auto_merge = false` を維持する |
+
+### 6.2 本設計で追加する保護
+
+1. **Flow スキルの Trust Anchor 保護**: §3.1 のとおり、`[workflow].flow_skill` の明示指定・既定上書きとも対象リポジトリ内ファイルは承認ブランチの原本から読み込み、作業ブランチで変更されていた場合は `evaluation_criteria_changed` として検知する。
+2. **プロンプト境界の浄化**: 道具箱のスキル説明文はフロントマター抽出時に長さ上限・制御文字除去を施し、Issue 本文と同じく `delegation` 境界や承認済み仕様を上書きできない位置づけを明示する。
 
 ---
 
