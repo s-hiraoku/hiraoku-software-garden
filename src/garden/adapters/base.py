@@ -80,6 +80,7 @@ class AgentRequest:
     context: dict[str, Any]
     skills: tuple[dict[str, Any], ...] = ()
     available_skills: tuple[dict[str, Any], ...] = ()
+    flow_skill: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -88,6 +89,7 @@ class AgentRequest:
             "step_id": self.step_id,
             "purpose": self.purpose,
             "skill": self.skill,
+            "flow_skill": self.flow_skill,
             "skills": list(self.skills),
             "available_skills": list(self.available_skills),
             "worktree_path": self.worktree_path,

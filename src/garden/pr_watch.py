@@ -49,7 +49,12 @@ from garden.engine import (
 )
 from garden.git_utils import git_run, head_commit, list_remotes, repo_root
 from garden.guard import snapshot_untracked_files, verify_post_agent_guard
-from garden.harness import collect_skill_catalog, evaluate_harness_requirements
+from garden.harness import (
+    FlowSkillError,
+    collect_skill_catalog,
+    evaluate_harness_requirements,
+    resolve_flow_skill,
+)
 from garden.issues import _is_bot_author, parse_repo_identity
 from garden.report import (
     MANAGED_LABEL_SPECS,
@@ -1647,16 +1652,34 @@ def _run_pr_fix_round(
                 }
                 for rec in anchor.specs
             ]
+            try:
+                flow_skill_res = resolve_flow_skill(
+                    wt_path,
+                    definition,
+                    anchor,
+                    step_dir=agent_step_dir,
+                    adapter=agent_cfg.adapter,
+                )
+            except FlowSkillError as error:
+                return {
+                    "outcome": "inconclusive",
+                    "reason": "flow_skill_unavailable",
+                    "detail": str(error),
+                    "pushed": False,
+                    "cost_usd": 0.0,
+                }
             toolbox_skills = collect_skill_catalog(
                 wt_path,
                 definition,
                 adapter=agent_cfg.adapter,
+                trusted_flow_skill=flow_skill_res,
             )
             request = AgentRequest(
                 run_id=round_dir.name,
                 step_id=f"pr_fix_r{round_num}",
                 purpose="pr_fix",
                 skill=None,
+                flow_skill=flow_skill_res.to_dict(),
                 available_skills=tuple(entry.to_dict() for entry in toolbox_skills),
                 worktree_path=str(wt_path.resolve()),
                 specs=specs_block,

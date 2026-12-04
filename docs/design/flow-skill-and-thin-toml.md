@@ -2,8 +2,8 @@
 
 この文書は、[ソフトウェアガーデンの思想](../philosophy.md) および [概要設計書](overview.md)・[詳細設計書](detailed-design.md) を土台に、実対象リポジトリ（HAB）での自律ループ実証から得た知見を踏まえて、**「開発の進め方（確率論的・柔軟）」** と **「安全境界・合否判定（決定論的・強制）」** を明確に分離する次期アーキテクチャ（`v0.3.0` 相当）を定義します。用語は [用語集（ユビキタス言語）](../../GLOSSARY.md) に従います。
 
-> **文書の状態（段階的実装中: Step 1 実装済み / Step 2〜4 未実装）**
-> 本設計書のうち **Step 1（道具箱カタログ自動注入と `step.skill` / `step.skills` の実パス解決）** は実装・テスト済みです。Step 2（標準 `garden-flow` スキルと Trust Anchor 読み込み）〜 Step 4（テンプレート・実対象リポジトリ反映）は未実装であり、各段階の実装と検証が完了するまで完了扱いにはしません。現行の実装範囲は [現在の MVP 設計](../evolution/current-mvp.md) を参照してください。
+> **文書の状態（段階的実装中: Step 1〜2 実装済み / Step 3〜4 未実装）**
+> 本設計書のうち **Step 1（道具箱カタログ自動注入と `step.skill` / `step.skills` の実パス解決）** および **Step 2（標準 `garden-flow` スキル同梱、`[workflow].flow_skill`、承認ブランチ Trust Anchor 読み込み・注入）** は実装・テスト済みです。Step 3（`[flows.*]` 省略時の標準モード自動合成）〜 Step 4（テンプレート・実対象リポジトリ反映）は未実装であり、各段階の実装と検証が完了するまで完了扱いにはしません。現行の実装範囲は [現在の MVP 設計](../evolution/current-mvp.md) を参照してください。
 
 ---
 
@@ -76,11 +76,11 @@ Flow スキルは通常の Agent Skill と同じ `SKILL.md` 形式で定義し�
 
 | 優先順位 | 配置先 | 解決元（Trust Anchor） | 用途 |
 | --- | --- | --- | --- |
-| 1（最優先） | `.garden/garden.toml` の `[workflow].flow_skill` で明示したスキル名 | 対象リポジトリ内のスキルは **承認ブランチ（既定 `main`）の原本コミット** から解決（共通の開発ハーネスのスキルを指名した場合は `pinned_ref` 照合済みマニフェスト配下から解決） | 対象リポジトリや特定タスクで別の Flow スキルを指定したい場合 |
-| 2 | 対象リポジトリの `.agents/skills/garden-flow/SKILL.md`（または選択アダプターのスキルディレクトリ） | **承認ブランチ（既定 `main`）の原本コミット** から解決 | 対象リポジトリ固有の開発段取り・例外ルールで上書きしたい場合 |
+| 1（最優先） | `.garden/garden.toml` の `[workflow].flow_skill` で明示したスキル名 | 対象リポジトリ内のスキルは **承認ブランチ（既定 `main`）の原本コミット** から解決（共通の開発ハーネスのスキルを指名した場合は `pinned_ref` の Git コミット blob とディスク内容を突き合わせて一致検証し、隔離スナップショットへ実体化して解決） | 対象リポジトリや特定タスクで別の Flow スキルを指定したい場合 |
+| 2 | 対象リポジトリの `.agents/skills/garden-flow/SKILL.md`（全 4 候補ディレクトリ `.agents` / `.cursor` / `.claude` / `.gemini` を対象とし、選択アダプター配下を最優先） | **承認ブランチ（既定 `main`）の原本コミット** から解決 | 対象リポジトリ固有の開発段取り・例外ルールで上書きしたい場合 |
 | 3（既定） | ナーサリー同梱の標準 Flow スキル（`skills/garden-flow/SKILL.md`） | 実行中のナーサリー版（`nursery_ref` 固定版）から解決 | 特別な指定がない全対象リポジトリの共通既定 |
 
-> **Trust Anchor との整合**: 優先順位 1（`[workflow].flow_skill` 明示指定）および優先順位 2（`garden-flow` 上書き）のいずれであっても、対象リポジトリ内の Flow スキルファイルは必ず **承認ブランチの原本コミット** から読み込みます。作業ブランチ上の未承認変更は読み込まず、承認ブランチ版との差分があれば `evaluation_criteria_changed` として検知します（未承認 PR 上での Flow スキル改ざんによる Trust Anchor 回避を防止）。
+> **Trust Anchor との整合**: 優先順位 1（`[workflow].flow_skill` 明示指定）および優先順位 2（`garden-flow` 上書き）のいずれであっても、対象リポジトリ内の Flow スキルファイルは全 4 候補ディレクトリ（`.agents/skills`・`.cursor/skills`・`.claude/skills`・`.gemini/skills`）を改ざん検知と解決の双方で同一範囲として扱い、必ず **承認ブランチの原本コミット** から `step_dir/trusted-flow-skill/` へ実体化して読み込みます。作業ブランチ上の未承認変更は読み込まず、承認ブランチ版との差分があれば `evaluation_criteria_changed` として検知します。また、共通の開発ハーネス経由の Flow スキルも `GARDEN_SKILL_PATHS` や対象リポジトリ内への symlink を拒否し、`pinned_ref` の Git blob と一致検証した内容のみを実体化して渡します。予約された Flow スキル名は `available_skills` や `step.skill` / `step.skills` からも未承認作業ツリー版へ迂回できないよう遮断します。
 
 ### 3.2 標準 Flow スキルに書く内容
 
@@ -122,8 +122,8 @@ Flow スキルは通常の Agent Skill と同じ `SKILL.md` 形式で定義し�
 
 ### 4.2 `request.json` と `prompt.md` への注入形式
 
-- `request.json` に `skills`（ステップ明示 `step.skill` / `step.skills` の解決結果 `[{name, description, path, source}, ...]` — Step 1 で実装済み）、`available_skills`（道具箱カタログ `[{name, description, path, source}, ...]` — Step 1 で実装済み）、および `flow_skill`（`{name, path, source}` — Step 2 で追加予定）を含める。
-- `prompt.md` の `## Delegation Boundaries` の直後に、以下のセクションを自動で出力する（Step 1 では `## Required Step Skills (Read Before Acting)` と `## Available Skills (Toolbox)` を出力し、Step 2 で `## Flow Skill (Read First)` を追加する）。
+- `request.json` に `flow_skill`（`{name, path, source, ...}` — Step 2 で実装済み）、`skills`（ステップ明示 `step.skill` / `step.skills` の解決結果 `[{name, description, path, source}, ...]` — Step 1 で実装済み）、および `available_skills`（道具箱カタログ `[{name, description, path, source}, ...]` — Step 1 で実装済み）を含める。
+- `prompt.md` の `## Delegation Boundaries` の直後に、`## Flow Skill (Read First)`・`## Required Step Skills (Read Before Acting)`・`## Available Skills (Toolbox)` の順で自動出力する。
 
 ```markdown
 ## Flow Skill (Read First)
@@ -261,7 +261,7 @@ flow_skill = "garden-flow"
 | 段階 | 実装内容 | 完了確認の目安 |
 | --- | --- | --- |
 | **Step 1: 道具箱カタログの自動注入（実装済み）** | 宣言済み共通の開発ハーネス＋対象固有のハーネスから `name` / `description` / 解決済み `SKILL.md` パスを抽出し、`request.json` と `prompt.md` へ注入する（`step.skill` / `step.skills` の実パス解決と `pr_watch` の `pr_fix` 経路も含む） | 単体・結合テストで `pstack`・`mattpocock-skills` の実パスと `description` が `prompt.md` に入ることを確認 |
-| **Step 2: 標準 Flow スキル（`garden-flow`）の導入** | ナーサリーに `skills/garden-flow/SKILL.md` を同梱し、対象リポジトリ上書き時の Trust Anchor 読み込みと `prompt.md` への注入を実装する | 実エージェント E2E で通常 Issue と曖昧仕様 Issue（`needs_spec_decision`）の両方で期待どおり分岐することを確認 |
+| **Step 2: 標準 Flow スキル（`garden-flow`）の導入（実装済み）** | ナーサリーに `skills/garden-flow/SKILL.md` を同梱し、`[workflow].flow_skill` と対象リポジトリ上書き時の Trust Anchor 読み込み・改ざん検知・`prompt.md` 注入を実装する（`engine.py`・`pr_watch.py` の双方対応） | 実エージェント / 結合テストで通常 Issue と曖昧仕様 Issue（`needs_spec_decision`）の両方で期待どおり分岐し、作業ブランチ改ざんが遮断されることを確認 |
 | **Step 3: `[flows.*]` 省略時の標準モード自動合成** | `definition.py` に `[workflow]` と `verify` / `implement` の自動合成を追加し、`garden work` / `garden worker` / `garden doctor` / `verify_invariants.py` を対応させる | `[flows.*]` なしの極薄 `.garden/garden.toml` で `doctor`・`run verify`・`run implement`・`work` と形式検証 8 不変条件がすべて通ることを確認 |
 | **Step 4: テンプレートと実対象リポジトリへの反映** | `templates/*/v1`（または公開ゲート通過後の `v2`）と HAB で極薄 TOML ＋ Flow スキル構成を実証し、`v0.3.0` として整理する | HAB での実 GitHub 自律ループ完走とドキュメント同期 |
 
