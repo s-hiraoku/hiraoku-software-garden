@@ -26,6 +26,7 @@ from garden.definition import (
     FlowConfig,
     GardenDefinition,
     StepConfig,
+    ensure_flow_available,
 )
 from garden.git_utils import (
     GitError,
@@ -434,19 +435,7 @@ def run_flow(
                 f"no matching [[triggers]] entry for event='{trigger_event}' action={trigger_action!r}"
             )
         trigger_id, flow_name = resolved
-    if flow_name not in definition.flows:
-        if definition.flows_synthesized and flow_name == "implement":
-            if definition.delegation.mode == "observe_only":
-                raise DefinitionError(
-                    "flow 'implement' is unavailable when [delegation].mode is 'observe_only' "
-                    "(set mode = 'propose_pr' with non-empty allowed_paths to enable synthesized 'implement')"
-                )
-            if not definition.agents:
-                raise DefinitionError(
-                    "flow 'implement' is unavailable because no [agents.*] is configured in .garden/garden.toml"
-                )
-        raise DefinitionError(f"unknown flow '{flow_name}'")
-    flow = definition.flows[flow_name]
+    flow = ensure_flow_available(definition, flow_name)
     eff_delegation = _apply_effective_delegation(flow.delegation, anchor)
 
     issue_key: str | None = None

@@ -213,14 +213,14 @@ flow_skill = "garden-flow"
 
 ### 5.2 `[flows.*]` 省略時の標準モード自動合成
 
-`.garden/garden.toml` に `[flows.*]` が定義されていない場合（または指定された標準名が存在しない場合）、`definition.py` が `[checks.*]`・`[delegation]`・`[agents.*]` から次の 2 つの決定論的フローを内部合成します。
+`.garden/garden.toml` に `[flows.*]` が定義されていない場合（全省略時）、`definition.py` が `[checks.*]`・`[delegation]`・`[agents.*]` から次の 2 つの決定論的フローを内部合成します（`[flows.*]` を明示定義した対象リポジトリでは部分合成を行わず、明示定義をそのまま優先します）。
 
 | 合成フロー名 | 主な起動元 | 委譲モード | 内部ステップ構成 |
 | --- | --- | --- | --- |
 | **`verify`** | CI（`pull_request` / `push` / `workflow_dispatch`）、`garden run verify` | 常に `observe_only`（`allowed_paths = []`, `max_retries = 0`） | 全 `active` チェックを定義順に実行 → `gate`（全 `active` チェック必須）→ `report`（`kind = "auto"`） |
-| **`implement`** | `garden work`、`garden worker`、`garden run implement` | `[delegation]` の設定（`observe_only` 時は起動時エラーで安全停止） | `agent`（`purpose = "implement"`, Flow スキル＋道具箱を注入）→ 事後ガード → 全 `active` チェック（失敗時は上限 `max_retries` まで `fix_and_retry`）→ `gate`（全 `active` チェック必須）→ `report`（`kind = "auto"`） |
+| **`implement`** | `garden work`、`garden worker`、`garden run implement` | `[delegation]` の設定（`observe_only` 時は起動時エラーで安全停止、`garden worker` は対象リポジトリ単位でスキップ） | `agent`（`purpose = "implement"`, Flow スキル＋道具箱を注入）→ 事後ガード → 全 `active` チェック（失敗時は上限 `max_retries` まで `fix_and_retry`）→ `gate`（全 `active` チェック必須）→ `report`（`kind = "auto"`） |
 
-- `[[triggers]]` も省略された場合（かつ `verify` フローが存在する場合）、`pull_request`（`opened`, `synchronize`, `reopened`）・`push`・`workflow_dispatch` に対して既定で `verify` を解決します。
+- `[flows.*]` と `[[triggers]]` の双方が省略された場合（かつ `verify` が合成された場合）、`pull_request`（`opened`, `synchronize`, `reopened`）・`push`・`workflow_dispatch` に対して既定で `verify` を解決します（明示 `[flows.verify]` のみの既存定義では `[[triggers]]` を自動合成せず後方互換を維持します）。
 - `[agents.*]` が 1 つだけ定義されている場合は `[workflow].default_agent` も省略可能です（複数定義時は `[workflow].default_agent` の明示または定義順先頭ではなく、曖昧さ防止のため明示必須とします）。
 
 ### 5.3 後方互換性

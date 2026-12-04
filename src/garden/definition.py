@@ -558,6 +558,212 @@ def _synthesize_default_triggers() -> tuple[TriggerConfig, ...]:
     )
 
 
+def ensure_flow_available(definition: GardenDefinition, flow_name: str) -> FlowConfig:
+    """Return `definition.flows[flow_name]` or raise an actionable DefinitionError."""
+    if flow_name in definition.flows:
+        return definition.flows[flow_name]
+    if definition.flows_synthesized and flow_name == "implement":
+        if definition.delegation.mode == "observe_only":
+            raise DefinitionError(
+                "flow 'implement' is unavailable when [delegation].mode is 'observe_only' "
+                "(set mode = 'propose_pr' with non-empty allowed_paths to enable synthesized 'implement')"
+            )
+        if not definition.agents:
+            raise DefinitionError(
+                "flow 'implement' is unavailable because no [agents.*] is configured in .garden/garden.toml"
+            )
+    raise DefinitionError(f"unknown flow '{flow_name}'")
+
+
+def _parse_explicit_flows(
+    flows_tbl: dict[str, Any],
+    *,
+    default_delegation: DelegationConfig,
+    valid_check_names: set[str],
+    agents: dict[str, AgentConfig],
+) -> dict[str, FlowConfig]:
+    if not flows_tbl:
+        raise DefinitionError("flows: at least one flow must be defined")
+    flows: dict[str, FlowConfig] = {}
+    for flow_name, entry in flows_tbl.items():
+        ctx = f"flows.{flow_name}"
+        if not isinstance(entry, dict):
+            raise DefinitionError(f"{ctx}: expected a table")
+        description = _optional_str(entry, "description", ctx, "") or ""
+        scope = _optional_str(entry, "scope", ctx, "flow_checks") or "flow_checks"
+        if scope not in FLOW_SCOPES:
+            raise DefinitionError(
+                f"{ctx}.scope: must be one of {', '.join(FLOW_SCOPES)}"
+            )
+        if "delegation" in entry:
+            flow_del_tbl = _require_table(entry, "delegation", ctx)
+            eff_delegation = _merge_strict_delegation(
+                default_delegation, flow_del_tbl, f"{ctx}.delegation", valid_check_names
+            )
+        else:
+            eff_delegation = default_delegation
+
+        raw_steps = entry.get("steps")
+        if not isinstance(raw_steps, list) or not raw_steps:
+            raise DefinitionError(f"{ctx}.steps: must be a non-empty array of tables")
+
+        steps: list[StepConfig] = []
+        seen_ids: set[str] = set()
+        for idx, step_tbl in enumerate(raw_steps):
+            sctx = f"{ctx}.steps[{idx}]"
+            if not isinstance(step_tbl, dict):
+                raise DefinitionError(f"{sctx}: expected a table")
+            step_id = _require_nonempty_str(step_tbl, "id", sctx)
+            if step_id in seen_ids:
+                raise DefinitionError(f"{sctx}.id: duplicate step id '{step_id}'")
+            seen_ids.add(step_id)
+
+            step_type = _require_nonempty_str(step_tbl, "type", sctx)
+            if step_type not in STEP_TYPES:
+                raise DefinitionError(
+                    f"{sctx}.type: must be one of {', '.join(STEP_TYPES)}"
+                )
+
+            run_on_demand = step_tbl.get("run_on_demand", False)
+            if not isinstance(run_on_demand, bool):
+                raise DefinitionError(f"{sctx}.run_on_demand: must be a boolean")
+
+            check_ref: str | None = None
+            on_fail = "escalate"
+            fix_step: str | None = None
+            on_inconclusive = "escalate"
+            step_max_retries: int | None = None
+            agent_ref: str | None = None
+            purpose = "fix"
+            skill: str | None = None
+            step_skills: tuple[str, ...] = ()
+            gate_checks: tuple[str, ...] = ()
+            report_kind = "auto"
+
+            if step_type == "check":
+                check_ref = _require_nonempty_str(step_tbl, "check", sctx)
+                if check_ref not in valid_check_names:
+                    raise DefinitionError(
+                        f"{sctx}.check: unknown check '{check_ref}'"
+                    )
+                on_fail = _optional_str(step_tbl, "on_fail", sctx, "escalate") or "escalate"
+                if on_fail not in ON_FAIL_ACTIONS:
+                    raise DefinitionError(
+                        f"{sctx}.on_fail: must be one of {', '.join(ON_FAIL_ACTIONS)}"
+                    )
+                on_inconclusive = (
+                    _optional_str(step_tbl, "on_inconclusive", sctx, "escalate")
+                    or "escalate"
+                )
+                if on_inconclusive not in ON_INCONCLUSIVE_ACTIONS:
+                    raise DefinitionError(
+                        f"{sctx}.on_inconclusive: must be one of {', '.join(ON_INCONCLUSIVE_ACTIONS)}"
+                    )
+                if "max_retries" in step_tbl:
+                    step_max_retries = _require_nonneg_int(step_tbl, "max_retries", sctx)
+                    if step_max_retries > eff_delegation.max_retries:
+                        raise DefinitionError(
+                            f"{sctx}.max_retries: cannot exceed effective delegation max_retries ({eff_delegation.max_retries})"
+                        )
+                if on_fail == "fix_and_retry":
+                    fix_step = _require_nonempty_str(step_tbl, "fix_step", sctx)
+                    if eff_delegation.mode == "observe_only":
+                        raise DefinitionError(
+                            f"{sctx}: on_fail='fix_and_retry' is forbidden when delegation mode is 'observe_only'"
+                        )
+                elif "fix_step" in step_tbl:
+                    fix_step = _require_nonempty_str(step_tbl, "fix_step", sctx)
+
+            elif step_type == "agent":
+                agent_ref = _require_nonempty_str(step_tbl, "agent", sctx)
+                if agent_ref not in agents:
+                    raise DefinitionError(
+                        f"{sctx}.agent: unknown agent '{agent_ref}'"
+                    )
+                purpose = _optional_str(step_tbl, "purpose", sctx, "fix") or "fix"
+                raw_skill = _optional_str(step_tbl, "skill", sctx, None)
+                skill = raw_skill.strip() if raw_skill is not None else None
+                if "skills" in step_tbl:
+                    step_skills = _dedupe_preserve(
+                        tuple(
+                            s.strip()
+                            for s in _validate_str_list(
+                                step_tbl["skills"], f"{sctx}.skills"
+                            )
+                        )
+                    )
+
+            elif step_type == "gate":
+                gate_checks = _dedupe_preserve(
+                    _validate_str_list(
+                        step_tbl.get("require_checks"),
+                        f"{sctx}.require_checks",
+                        allow_empty=False,
+                    )
+                )
+                for c_name in gate_checks:
+                    if c_name not in valid_check_names:
+                        raise DefinitionError(
+                            f"{sctx}.require_checks: unknown check '{c_name}'"
+                        )
+
+            elif step_type == "report":
+                report_kind = _optional_str(step_tbl, "kind", sctx, "auto") or "auto"
+                if report_kind not in REPORT_KINDS:
+                    raise DefinitionError(
+                        f"{sctx}.kind: must be one of {', '.join(REPORT_KINDS)}"
+                    )
+
+            steps.append(
+                StepConfig(
+                    id=step_id,
+                    type=step_type,
+                    run_on_demand=run_on_demand,
+                    check=check_ref,
+                    on_fail=on_fail,
+                    fix_step=fix_step,
+                    on_inconclusive=on_inconclusive,
+                    max_retries=step_max_retries,
+                    agent=agent_ref,
+                    purpose=purpose,
+                    skill=skill,
+                    skills=step_skills,
+                    require_checks=gate_checks,
+                    kind=report_kind,
+                )
+            )
+
+        steps_by_id = {s.id: s for s in steps}
+        referenced_on_demand: set[str] = set()
+        for step in steps:
+            if step.fix_step is not None:
+                target_step = steps_by_id.get(step.fix_step)
+                if target_step is None:
+                    raise DefinitionError(
+                        f"{ctx}.steps[{step.id}].fix_step: unknown step '{step.fix_step}'"
+                    )
+                if target_step.type != "agent":
+                    raise DefinitionError(
+                        f"{ctx}.steps[{step.id}].fix_step: target step '{step.fix_step}' must have type='agent'"
+                    )
+                referenced_on_demand.add(step.fix_step)
+
+        for step in steps:
+            if step.run_on_demand and step.id not in referenced_on_demand:
+                raise DefinitionError(
+                    f"{ctx}.steps[{step.id}]: run_on_demand=true step is never referenced"
+                )
+
+        flows[flow_name] = FlowConfig(
+            name=flow_name,
+            description=description,
+            scope=scope,
+            delegation=eff_delegation,
+            steps=tuple(steps),
+        )
+    return flows
+
+
 def load_definition_bytes(raw: bytes, source: str = GARDEN_DEF_REL_PATH) -> GardenDefinition:
     try:
         data = tomllib.loads(raw.decode("utf-8"))
@@ -819,192 +1025,18 @@ def load_definition_bytes(raw: bytes, source: str = GARDEN_DEF_REL_PATH) -> Gard
         workflow = WorkflowConfig(default_agent=default_agent, flow_skill=flow_skill)
 
     flows_synthesized = False
-    flows: dict[str, FlowConfig] = {}
     if "flows" not in data:
         flows = _synthesize_default_flows(
             checks, agents, default_delegation, workflow, valid_check_names
         )
         flows_synthesized = True
     else:
-        flows_tbl = _require_table(data, "flows")
-        if not flows_tbl:
-            raise DefinitionError("flows: at least one flow must be defined")
-        for flow_name, entry in flows_tbl.items():
-            ctx = f"flows.{flow_name}"
-            if not isinstance(entry, dict):
-                raise DefinitionError(f"{ctx}: expected a table")
-            description = _optional_str(entry, "description", ctx, "") or ""
-            scope = _optional_str(entry, "scope", ctx, "flow_checks") or "flow_checks"
-            if scope not in FLOW_SCOPES:
-                raise DefinitionError(
-                    f"{ctx}.scope: must be one of {', '.join(FLOW_SCOPES)}"
-                )
-            if "delegation" in entry:
-                flow_del_tbl = _require_table(entry, "delegation", ctx)
-                eff_delegation = _merge_strict_delegation(
-                    default_delegation, flow_del_tbl, f"{ctx}.delegation", valid_check_names
-                )
-            else:
-                eff_delegation = default_delegation
-
-            raw_steps = entry.get("steps")
-            if not isinstance(raw_steps, list) or not raw_steps:
-                raise DefinitionError(f"{ctx}.steps: must be a non-empty array of tables")
-
-            steps: list[StepConfig] = []
-            seen_ids: set[str] = set()
-            for idx, step_tbl in enumerate(raw_steps):
-                sctx = f"{ctx}.steps[{idx}]"
-                if not isinstance(step_tbl, dict):
-                    raise DefinitionError(f"{sctx}: expected a table")
-                step_id = _require_nonempty_str(step_tbl, "id", sctx)
-                if step_id in seen_ids:
-                    raise DefinitionError(f"{sctx}.id: duplicate step id '{step_id}'")
-                seen_ids.add(step_id)
-
-                step_type = _require_nonempty_str(step_tbl, "type", sctx)
-                if step_type not in STEP_TYPES:
-                    raise DefinitionError(
-                        f"{sctx}.type: must be one of {', '.join(STEP_TYPES)}"
-                    )
-
-                run_on_demand = step_tbl.get("run_on_demand", False)
-                if not isinstance(run_on_demand, bool):
-                    raise DefinitionError(f"{sctx}.run_on_demand: must be a boolean")
-
-                check_ref: str | None = None
-                on_fail = "escalate"
-                fix_step: str | None = None
-                on_inconclusive = "escalate"
-                step_max_retries: int | None = None
-                agent_ref: str | None = None
-                purpose = "fix"
-                skill: str | None = None
-                step_skills: tuple[str, ...] = ()
-                gate_checks: tuple[str, ...] = ()
-                report_kind = "auto"
-
-                if step_type == "check":
-                    check_ref = _require_nonempty_str(step_tbl, "check", sctx)
-                    if check_ref not in valid_check_names:
-                        raise DefinitionError(
-                            f"{sctx}.check: unknown check '{check_ref}'"
-                        )
-                    on_fail = _optional_str(step_tbl, "on_fail", sctx, "escalate") or "escalate"
-                    if on_fail not in ON_FAIL_ACTIONS:
-                        raise DefinitionError(
-                            f"{sctx}.on_fail: must be one of {', '.join(ON_FAIL_ACTIONS)}"
-                        )
-                    on_inconclusive = (
-                        _optional_str(step_tbl, "on_inconclusive", sctx, "escalate")
-                        or "escalate"
-                    )
-                    if on_inconclusive not in ON_INCONCLUSIVE_ACTIONS:
-                        raise DefinitionError(
-                            f"{sctx}.on_inconclusive: must be one of {', '.join(ON_INCONCLUSIVE_ACTIONS)}"
-                        )
-                    if "max_retries" in step_tbl:
-                        step_max_retries = _require_nonneg_int(step_tbl, "max_retries", sctx)
-                        if step_max_retries > eff_delegation.max_retries:
-                            raise DefinitionError(
-                                f"{sctx}.max_retries: cannot exceed effective delegation max_retries ({eff_delegation.max_retries})"
-                            )
-                    if on_fail == "fix_and_retry":
-                        fix_step = _require_nonempty_str(step_tbl, "fix_step", sctx)
-                        if eff_delegation.mode == "observe_only":
-                            raise DefinitionError(
-                                f"{sctx}: on_fail='fix_and_retry' is forbidden when delegation mode is 'observe_only'"
-                            )
-                    elif "fix_step" in step_tbl:
-                        fix_step = _require_nonempty_str(step_tbl, "fix_step", sctx)
-
-                elif step_type == "agent":
-                    agent_ref = _require_nonempty_str(step_tbl, "agent", sctx)
-                    if agent_ref not in agents:
-                        raise DefinitionError(
-                            f"{sctx}.agent: unknown agent '{agent_ref}'"
-                        )
-                    purpose = _optional_str(step_tbl, "purpose", sctx, "fix") or "fix"
-                    raw_skill = _optional_str(step_tbl, "skill", sctx, None)
-                    skill = raw_skill.strip() if raw_skill is not None else None
-                    if "skills" in step_tbl:
-                        step_skills = _dedupe_preserve(
-                            tuple(
-                                s.strip()
-                                for s in _validate_str_list(
-                                    step_tbl["skills"], f"{sctx}.skills"
-                                )
-                            )
-                        )
-
-                elif step_type == "gate":
-                    gate_checks = _dedupe_preserve(
-                        _validate_str_list(
-                            step_tbl.get("require_checks"),
-                            f"{sctx}.require_checks",
-                            allow_empty=False,
-                        )
-                    )
-                    for c_name in gate_checks:
-                        if c_name not in valid_check_names:
-                            raise DefinitionError(
-                                f"{sctx}.require_checks: unknown check '{c_name}'"
-                            )
-
-                elif step_type == "report":
-                    report_kind = _optional_str(step_tbl, "kind", sctx, "auto") or "auto"
-                    if report_kind not in REPORT_KINDS:
-                        raise DefinitionError(
-                            f"{sctx}.kind: must be one of {', '.join(REPORT_KINDS)}"
-                        )
-
-                steps.append(
-                    StepConfig(
-                        id=step_id,
-                        type=step_type,
-                        run_on_demand=run_on_demand,
-                        check=check_ref,
-                        on_fail=on_fail,
-                        fix_step=fix_step,
-                        on_inconclusive=on_inconclusive,
-                        max_retries=step_max_retries,
-                        agent=agent_ref,
-                        purpose=purpose,
-                        skill=skill,
-                        skills=step_skills,
-                        require_checks=gate_checks,
-                        kind=report_kind,
-                    )
-                )
-
-            steps_by_id = {s.id: s for s in steps}
-            referenced_on_demand: set[str] = set()
-            for step in steps:
-                if step.fix_step is not None:
-                    target_step = steps_by_id.get(step.fix_step)
-                    if target_step is None:
-                        raise DefinitionError(
-                            f"{ctx}.steps[{step.id}].fix_step: unknown step '{step.fix_step}'"
-                        )
-                    if target_step.type != "agent":
-                        raise DefinitionError(
-                            f"{ctx}.steps[{step.id}].fix_step: target step '{step.fix_step}' must have type='agent'"
-                        )
-                    referenced_on_demand.add(step.fix_step)
-
-            for step in steps:
-                if step.run_on_demand and step.id not in referenced_on_demand:
-                    raise DefinitionError(
-                        f"{ctx}.steps[{step.id}]: run_on_demand=true step is never referenced"
-                    )
-
-            flows[flow_name] = FlowConfig(
-                name=flow_name,
-                description=description,
-                scope=scope,
-                delegation=eff_delegation,
-                steps=tuple(steps),
-            )
+        flows = _parse_explicit_flows(
+            _require_table(data, "flows"),
+            default_delegation=default_delegation,
+            valid_check_names=valid_check_names,
+            agents=agents,
+        )
 
     triggers: list[TriggerConfig] = []
     triggers_synthesized = False
@@ -1033,7 +1065,7 @@ def load_definition_bytes(raw: bytes, source: str = GARDEN_DEF_REL_PATH) -> Gard
                     id=trig_id, event=event, flow=flow_ref, conditions=conditions
                 )
             )
-    elif "verify" in flows:
+    elif flows_synthesized and "verify" in flows:
         triggers = list(_synthesize_default_triggers())
         triggers_synthesized = True
 

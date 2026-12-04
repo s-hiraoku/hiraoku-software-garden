@@ -21,7 +21,7 @@ import subprocess
 import tempfile
 from typing import Any
 
-from garden.definition import DefinitionError
+from garden.definition import DefinitionError, ensure_flow_available
 from garden.engine import VERDICT_EXIT_CODES, run_flow
 from garden.git_utils import repo_root
 from garden.issues import fetch_github_issue, load_issue_context_file
@@ -130,23 +130,16 @@ def _find_existing_open_pr(
 def _resolve_work_flow_name(
     root: Path, flow_name: str | None, *, approval_branch: str
 ) -> str:
-    if flow_name:
-        return flow_name
     anchor = verify_trust_anchor(root, approval_branch=approval_branch)
     definition = anchor.active_definition
+    if flow_name:
+        ensure_flow_available(definition, flow_name)
+        return flow_name
     for preferred in ("implement_issue", "implement", "work"):
         if preferred in definition.flows:
             return preferred
     if definition.flows_synthesized:
-        if definition.delegation.mode == "observe_only":
-            raise DefinitionError(
-                "cannot run 'garden work' with synthesized flows when [delegation].mode is 'observe_only' "
-                "(set mode = 'propose_pr' with non-empty allowed_paths to enable synthesized 'implement')"
-            )
-        if not definition.agents:
-            raise DefinitionError(
-                "cannot run 'garden work' with synthesized flows because no [agents.*] is configured"
-            )
+        ensure_flow_available(definition, "implement")
     ranked = sorted(
         definition.flows.items(),
         key=lambda kv: (

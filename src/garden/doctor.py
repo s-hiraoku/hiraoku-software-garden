@@ -135,6 +135,7 @@ def run_doctor(
         definition = load_definition(def_path)
         flow_names = ",".join(definition.flows.keys())
         synth_note = " (synthesized)" if definition.flows_synthesized else ""
+        trig_note = ", triggers=synthesized" if definition.triggers_synthesized else ""
         items.append(
             DiagnosticItem(
                 id="garden_definition",
@@ -142,7 +143,7 @@ def run_doctor(
                 detail=(
                     f"{GARDEN_DEF_REL_PATH} valid "
                     f"(template={definition.template.name}@v{definition.template.version}, "
-                    f"flows={flow_names}{synth_note})"
+                    f"flows={flow_names}{synth_note}{trig_note})"
                 ),
             )
         )
@@ -389,6 +390,9 @@ def run_doctor(
     # 5c. Flow Skill resolution check (Step 2/3)
     if anchor is not None:
         flow_adapter = real_adapters[0] if real_adapters else None
+        flow_skill_enforced = bool(
+            enforce_core or anchor.active_definition.workflow.flow_skill
+        )
         try:
             fs_res = resolve_flow_skill(
                 root,
@@ -409,8 +413,12 @@ def run_doctor(
             items.append(
                 DiagnosticItem(
                     id="flow_skill",
-                    status="error",
-                    detail=str(error),
+                    status="error" if flow_skill_enforced else "warn",
+                    detail=(
+                        str(error)
+                        if flow_skill_enforced
+                        else f"{error} (advisory in observe_only mode)"
+                    ),
                 )
             )
 

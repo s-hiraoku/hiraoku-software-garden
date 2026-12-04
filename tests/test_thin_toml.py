@@ -12,6 +12,8 @@ from unittest.mock import patch
 
 from garden.definition import DefinitionError, load_definition_bytes
 from garden.engine import resolve_flow_for_trigger, run_flow
+from garden.harness import FlowSkillError, resolve_flow_skill
+from garden.spec import verify_trust_anchor
 from garden.pr_watch import (
     PrCheckItem,
     PrReviewFinding,
@@ -19,7 +21,8 @@ from garden.pr_watch import (
     _select_flow_and_agent,
     watch_pr,
 )
-from garden.work import work_issue
+from garden.work import _resolve_work_flow_name, work_issue
+from garden.worker import WorkerTarget, poll_worker_once
 from tests.helpers import PSTACK_SHA, commit_all, git, init_target_repo, run_cli, sample_spec
 
 
@@ -197,6 +200,44 @@ class ThinTomlSynthesisTests(unittest.TestCase):
         with self.assertRaisesRegex(DefinitionError, "at least one active check"):
             load_definition_bytes(bad.encode("utf-8"))
 
+    def test_explicit_flows_without_triggers_do_not_synthesize_default_triggers(self):
+        explicit_verify = (
+            _thin_toml(mode="observe_only", max_retries=0)
+            + "\n[flows.verify]\n"
+            + 'scope = "all_specs"\n'
+            + "[[flows.verify.steps]]\n"
+            + 'id = "check_unit"\n'
+            + 'type = "check"\n'
+            + 'check = "unit"\n'
+        )
+        defn = load_definition_bytes(explicit_verify.encode("utf-8"))
+        self.assertFalse(defn.flows_synthesized)
+        self.assertFalse(defn.triggers_synthesized)
+        self.assertEqual(defn.triggers, ())
+
+    def test_resolve_flow_skill_does_not_silently_fallback_when_explicit_nursery_lacks_skill(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            repo = init_target_repo(tmp_path / "repo")
+            (repo / "docs" / "specs").mkdir(parents=True)
+            (repo / "docs" / "specs" / "app.md").write_text(sample_spec("approved"), encoding="utf-8")
+            (repo / ".garden").mkdir()
+            (repo / ".garden" / "garden.toml").write_text(
+                _thin_toml(mode="observe_only", max_retries=0),
+                encoding="utf-8",
+            )
+            commit_all(repo, "init thin repo for flow skill test")
+            anchor = verify_trust_anchor(repo)
+            empty_nursery = tmp_path / "empty-nursery"
+            empty_nursery.mkdir()
+            with self.assertRaises(FlowSkillError):
+                resolve_flow_skill(
+                    repo,
+                    anchor.active_definition,
+                    anchor,
+                    nursery_root=empty_nursery,
+                )
+
 
 class ThinTomlEndToEndTests(unittest.TestCase):
     def test_doctor_run_verify_implement_work_and_observe_only_safety_on_thin_toml(self):
@@ -243,6 +284,7 @@ class ThinTomlEndToEndTests(unittest.TestCase):
             doc_items = {it["id"]: it for it in json.loads(doc_proc.stdout)["items"]}
             self.assertEqual(doc_items["garden_definition"]["status"], "ok")
             self.assertIn("(synthesized)", doc_items["garden_definition"]["detail"])
+            self.assertIn("triggers=synthesized", doc_items["garden_definition"]["detail"])
             self.assertEqual(doc_items["flow_skill"]["status"], "ok")
             self.assertIn("garden-flow", doc_items["flow_skill"]["detail"])
 
@@ -323,6 +365,118 @@ class ThinTomlEndToEndTests(unittest.TestCase):
             )
             with self.assertRaisesRegex(DefinitionError, "observe_only"):
                 work_issue(repo, issue_file=issue_file, watch=False, dry_run=True, post_issue_updates=False)
+
+            # Explicit --flow implement must also fail BEFORE touching GitHub labels/comments
+            with patch("garden.work.mark_github_running") as mock_mark:
+                with self.assertRaisesRegex(DefinitionError, "observe_only"):
+                    work_issue(
+                        repo,
+                        issue_file=issue_file,
+                        flow_name="implement",
+                        watch=False,
+                        dry_run=False,
+                        post_issue_updates=True,
+                    )
+                mock_mark.assert_not_called()
+
+    def test_worker_skips_observe_only_thin_toml_target_and_runs_propose_pr_thin_target(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            stub = tmp_path / "stub_worker.py"
+            stub.write_text("raise SystemExit(0)\n", encoding="utf-8")
+
+            repo_obs = init_target_repo(tmp_path / "repo_obs", remote="https://github.com/example/obs.git")
+            (repo_obs / "docs" / "specs").mkdir(parents=True)
+            (repo_obs / "docs" / "specs" / "app.md").write_text(sample_spec("approved"), encoding="utf-8")
+            (repo_obs / ".garden").mkdir()
+            (repo_obs / ".garden" / "garden.toml").write_text(
+                _thin_toml(mode="observe_only", max_retries=0),
+                encoding="utf-8",
+            )
+            commit_all(repo_obs, "init observe_only thin repo")
+
+            repo_pr = init_target_repo(tmp_path / "repo_pr", remote="https://github.com/example/pr.git")
+            (repo_pr / "docs" / "specs").mkdir(parents=True)
+            (repo_pr / "docs" / "specs" / "app.md").write_text(sample_spec("approved"), encoding="utf-8")
+            (repo_pr / ".garden").mkdir()
+            (repo_pr / ".garden" / "garden.toml").write_text(
+                _thin_toml(mode="propose_pr", max_retries=1, agent_cmd=[sys.executable, str(stub)]),
+                encoding="utf-8",
+            )
+            commit_all(repo_pr, "init propose_pr thin repo")
+
+            targets = [
+                WorkerTarget(
+                    repo_id="repo-obs",
+                    root=repo_obs,
+                    repo_identity="github.com/example/obs",
+                    gh_repo="github.com/example/obs",
+                ),
+                WorkerTarget(
+                    repo_id="repo-pr",
+                    root=repo_pr,
+                    repo_identity="github.com/example/pr",
+                    gh_repo="github.com/example/pr",
+                ),
+            ]
+            polled_repos: list[str] = []
+            resolved_flows: list[tuple[str, str]] = []
+            failure_state: dict[str, dict[str, float]] = {}
+
+            def _fake_open_prs(target: WorkerTarget):
+                polled_repos.append(target.repo_id)
+                return set(), True, ""
+
+            def _fake_ready_issues(target: WorkerTarget, *, ready_label: str):
+                return [
+                    {
+                        "number": 42,
+                        "title": "Implement feature",
+                        "url": "https://github.com/example/pr/issues/42",
+                        "state": "OPEN",
+                        "createdAt": "2026-12-01T00:00:00Z",
+                        "labels": [{"name": ready_label}],
+                    }
+                ], True, ""
+
+            def _fake_work_issue(target_root: Path, **kwargs):
+                flow = _resolve_work_flow_name(
+                    target_root,
+                    kwargs.get("flow_name"),
+                    approval_branch=kwargs.get("approval_branch", "main"),
+                )
+                resolved_flows.append((target_root.name, flow))
+                return {
+                    "verdict": "SATISFIED",
+                    "pr_number": 99,
+                    "pr_url": "https://github.com/example/pr/pull/99",
+                    "exit_code": 0,
+                }
+
+            with (
+                patch("garden.worker._fetch_open_linked_issue_numbers", side_effect=_fake_open_prs),
+                patch("garden.worker._fetch_ready_issues", side_effect=_fake_ready_issues),
+                patch("garden.worker._admit_issue_for_launch", return_value=(True, "ok", False)),
+                patch("garden.worker._remove_ready_label", return_value=None),
+                patch("garden.worker.work_issue", side_effect=_fake_work_issue),
+            ):
+                res = poll_worker_once(
+                    targets,
+                    require_authorized_labeler=False,
+                    failure_state=failure_state,
+                    watch=False,
+                )
+
+            self.assertEqual(res["exit_code"], 0, res)
+            self.assertEqual(res["repo_errors"], [])
+            self.assertEqual(polled_repos, ["repo-pr"])
+            self.assertEqual(len(res["skipped_targets"]), 1)
+            self.assertEqual(res["skipped_targets"][0]["repo"], "repo-obs")
+            self.assertIn("observe_only", res["skipped_targets"][0]["reason"])
+            self.assertEqual(failure_state, {})
+            self.assertEqual(resolved_flows, [("repo_pr", "implement")])
+            self.assertEqual(len(res["processed"]), 1)
+            self.assertEqual(res["processed"][0]["repo"], "repo-pr")
 
     def test_pr_watch_works_with_thin_toml_synthesized_implement_flow(self):
         with tempfile.TemporaryDirectory() as tmp:

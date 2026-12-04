@@ -41,7 +41,7 @@ except ImportError:  # pragma: no cover - non-POSIX fallback
     fcntl = None  # type: ignore[assignment]
 
 from garden.catalog import read_catalog
-from garden.definition import DefinitionError
+from garden.definition import DefinitionError, ensure_flow_available
 from garden.git_utils import GitError, repo_root
 from garden.issues import _is_bot_author, parse_repo_identity
 from garden.pr_watch import (
@@ -52,6 +52,7 @@ from garden.pr_watch import (
     _run_gh,
     validate_watch_options,
 )
+from garden.spec import verify_trust_anchor
 from garden.work import work_issue
 
 
@@ -876,6 +877,34 @@ def _reflect_blocked(work_res: dict[str, Any]) -> bool:
     return isinstance(reflect, dict) and reflect.get("allowed_action") == "blocked"
 
 
+def _check_worker_target_flow_ready(
+    target: WorkerTarget,
+    *,
+    flow_name: str | None,
+    approval_branch: str,
+) -> tuple[str, str] | None:
+    """Return `("skip", reason)` or `("error", detail)` if target cannot run a worker flow, else `None`.
+
+    Synthetic test targets without `.garden/garden.toml` are not pre-filtered so existing
+    unit tests that mock `work_issue` directly continue to exercise polling logic.
+    """
+    if not (target.root / ".garden" / "garden.toml").is_file():
+        return None
+    try:
+        anchor = verify_trust_anchor(target.root, approval_branch=approval_branch)
+    except (DefinitionError, GitError) as error:
+        return ("error", f"trust_anchor_failed: {error}")
+    definition = anchor.active_definition
+    try:
+        if flow_name:
+            ensure_flow_available(definition, flow_name)
+        elif definition.flows_synthesized and "implement" not in definition.flows:
+            ensure_flow_available(definition, "implement")
+    except DefinitionError as error:
+        return ("skip", str(error))
+    return None
+
+
 def poll_worker_once(
     resolved_targets: list[WorkerTarget],
     *,
@@ -911,6 +940,7 @@ def poll_worker_once(
     processed: list[dict[str, Any]] = []
     discovered: list[dict[str, Any]] = []
     skipped_issues: list[dict[str, Any]] = []
+    skipped_targets: list[dict[str, str]] = []
     repo_errors: list[dict[str, str]] = []
     perm_caches: dict[str, dict[str, str | None]] = {}
     if failure_state is None:
@@ -919,6 +949,16 @@ def poll_worker_once(
 
     all_candidates: list[dict[str, Any]] = []
     for target in resolved_targets:
+        readiness = _check_worker_target_flow_ready(
+            target, flow_name=flow_name, approval_branch=approval_branch
+        )
+        if readiness is not None:
+            kind, detail = readiness
+            if kind == "skip":
+                skipped_targets.append({"repo": target.repo_id, "reason": detail})
+            else:
+                repo_errors.append({"repo": target.repo_id, "error": detail})
+            continue
         linked_prs, prs_ok, prs_err = _fetch_open_linked_issue_numbers(target)
         if not prs_ok:
             repo_errors.append(
@@ -1009,6 +1049,7 @@ def poll_worker_once(
             "status": "dry_run",
             "dry_run": True,
             "targets_checked": [t.repo_id for t in resolved_targets],
+            "skipped_targets": skipped_targets,
             "eligible_count": len(discovered),
             "selected": [
                 {"repo": item["target"].repo_id, **item["candidate"].to_dict()}
@@ -1136,6 +1177,7 @@ def poll_worker_once(
         "status": "processed" if processed else "idle",
         "dry_run": False,
         "targets_checked": [t.repo_id for t in resolved_targets],
+        "skipped_targets": skipped_targets,
         "eligible_count": len(discovered),
         "processed": processed,
         "skipped_issues": skipped_issues,
@@ -1302,12 +1344,19 @@ def run_worker(
             return result
 
         if dry_run:
-            return _cycle(is_dry_run=True) | {"skipped_targets": skipped_targets, "cycles": 1}
+            cycle = _cycle(is_dry_run=True)
+            return cycle | {
+                "skipped_targets": [*skipped_targets, *(cycle.get("skipped_targets") or [])],
+                "cycles": 1,
+            }
 
         with _graceful_stop_handlers(stop):
             if once:
                 cycle = _cycle(is_dry_run=False)
-                return cycle | {"skipped_targets": skipped_targets, "cycles": 1}
+                return cycle | {
+                    "skipped_targets": [*skipped_targets, *(cycle.get("skipped_targets") or [])],
+                    "cycles": 1,
+                }
 
             cycles = 0
             last_cycle: dict[str, Any] = {}
@@ -1318,7 +1367,7 @@ def run_worker(
 
         return last_cycle | {
             "status": "stopped",
-            "skipped_targets": skipped_targets,
+            "skipped_targets": [*skipped_targets, *(last_cycle.get("skipped_targets") or [])],
             "cycles": cycles,
             "exit_code": 0,
         }
