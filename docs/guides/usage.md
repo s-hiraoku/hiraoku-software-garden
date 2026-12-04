@@ -56,7 +56,7 @@ garden init --target path/to/your-repo --nursery-ref <commit-sha-or-tag>
 
 | ファイル | 役割 |
 | --- | --- |
-| `.garden/garden.toml` | ガーデン定義。チェック、トリガー、フロー、委譲範囲を書く |
+| `.garden/garden.toml` | ガーデン定義。承認済み仕様、チェック、委譲範囲（必要に応じ `[agents.*]`・`[workflow]`・明示 `[flows.*]`）を書く。`v2` テンプレート既定では `[flows.*]` / `[[triggers]]` を省略し、`verify` / `implement` を自動合成する |
 | `.garden/.gitignore` | 実行記録（`runs/`）と作業用ワークツリー（`worktrees/`）をコミット対象から外す |
 | `docs/specs/<リポジトリ名>.md` | 仕様の雛形（`status: draft`） |
 | `.github/workflows/garden.yml` | PR ごとにガーデンを動かす GitHub Actions ワークフロー |
@@ -81,11 +81,11 @@ Git の状態、ガーデン定義の妥当性、承認済み仕様の有無、�
 ### 手順 4: 手元でフローを実行する
 
 ```sh
-garden run verify_only --target path/to/your-repo
+garden run verify --target path/to/your-repo
 garden report path/to/your-repo/.garden/runs/<run_id>
 ```
 
-`garden run` はガーデン定義のフローを実行し、判定と実行記録の場所を JSON で出力します。フロー名に `auto` を渡すと、`--trigger-event` と `--trigger-action` に一致する `[[triggers]]` からフローを自動解決します。
+`garden run` はガーデン定義のフローを実行し、判定と実行記録の場所を JSON で出力します（旧 `v1` テンプレートで作成した明示フロー定義では `verify_only` を指定します）。フロー名に `auto` を渡すと、`--trigger-event` と `--trigger-action` に一致する `[[triggers]]`（または極薄 TOML の既定トリガー）からフローを自動解決します。
 
 - 実行記録は `.garden/runs/<run_id>/` に残り、`garden report` で人が読める要約（Markdown または `--format json`）にできます。
 - 同じコミット、同じ承認済み仕様、同じ定義ですでに `SATISFIED` になっている場合は再実行を省きます（CI では `--check-github-markers` により Issue / PR の HTML マーカーも照合します）。やり直すときは `--force` を付けます。
@@ -109,8 +109,8 @@ CLI の引数やガーデン定義に誤りがある場合は、終了コード 
 
 | 起動のきっかけ | 実行するフローと条件 |
 | --- | --- |
-| PR の作成・更新 | `auto`（`.garden/garden.toml` の `[[triggers]]` から解決。初期雛形は `verify_only`） |
-| PR に `/garden resume` とコメント | `verify_only`（PR の `refs/pull/<番号>/head` をチェックアウトして実行。コメント投稿者が `OWNER`、`MEMBER`、`COLLABORATOR` のいずれかである必要がある。PR 以外の Issue では `garden` ジョブがスキップされる） |
+| PR の作成・更新 | `auto`（`.garden/garden.toml` の `[[triggers]]` または極薄 TOML の既定トリガーから解決。`v2` 雛形は `verify`、旧 `v1` 雛形は `verify_only`） |
+| PR に `/garden resume` とコメント | `verify`（旧 `v1` 雛形は `verify_only`。PR の `refs/pull/<番号>/head` をチェックアウトして実行。コメント投稿者が `OWNER`、`MEMBER`、`COLLABORATOR` のいずれかである必要がある。PR 以外の Issue では `garden` ジョブがスキップされる） |
 | Issue または PR に `/garden feedback <分類> <内容> --run-id <実行ID>` とコメント | [garden-feedback-reusable.yml](../../.github/workflows/garden-feedback-reusable.yml) で介入レコードを記録（`OWNER`、`MEMBER`、`COLLABORATOR` のみ実行可。`open_pr: true` で PR 永続化も可能） |
 | 手動実行（`workflow_dispatch`） | 入力で指定したフロー |
 

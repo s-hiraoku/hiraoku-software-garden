@@ -1,0 +1,18 @@
+{
+  "schema_version": 1,
+  "template": "library",
+  "version": 2,
+  "verified_by": "tests/test_release_gate.py",
+  "checks": [
+    {
+      "scenario": "fresh_init_thin_toml_pass_and_fail_detection",
+      "description": "garden init (v2 thin TOML) -> approve spec -> garden doctor -> garden run verify & auto (SATISFIED on pass, UNSATISFIED on fail)",
+      "status": "verified_in_ci"
+    },
+    {
+      "scenario": "upgrade_v1_to_v2_preserves_custom_checks",
+      "description": "v1 (with operator custom check) -> v2 real upgrade retains custom check and keeps existing flow passing",
+      "status": "verified_in_ci"
+    }
+  ]
+}

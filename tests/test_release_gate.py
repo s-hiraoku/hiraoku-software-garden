@@ -25,14 +25,19 @@ class TemplateReleaseGateTests(unittest.TestCase):
 
             for item in evidence["results"]:
                 self.assertTrue(item["passed"], item)
+                self.assertEqual(item["version"], 2)
                 self.assertEqual(item["fresh_init"]["doctor_exit_code"], 0)
+                self.assertEqual(item["fresh_init"]["verify_flow"], "verify")
+                self.assertTrue(item["fresh_init"]["flows_synthesized"])
+                self.assertTrue(item["fresh_init"]["triggers_synthesized"])
                 self.assertEqual(item["fresh_init"]["pass_verdict"], "SATISFIED")
                 self.assertEqual(item["fresh_init"]["fail_verdict"], "UNSATISFIED")
+                self.assertEqual(item["upgrade"]["mode"], "real_previous_version")
+                self.assertEqual(item["upgrade"]["from_version"], 1)
+                self.assertEqual(item["upgrade"]["to_version"], 2)
+                self.assertEqual(item["upgrade"]["post_upgrade_verdict"], "SATISFIED")
                 self.assertIn(
                     "custom_operator_check", item["upgrade"]["preserved_custom_checks"]
-                )
-                self.assertIn(
-                    "release_gate_candidate", item["upgrade"]["proposed_new_checks"]
                 )
 
             self.assertTrue(evidence_path.is_file())
@@ -48,4 +53,16 @@ class TemplateReleaseGateTests(unittest.TestCase):
             payload = json.loads(proc.stdout)
             self.assertTrue(payload["overall_passed"])
             self.assertEqual(len(payload["results"]), 1)
+            self.assertEqual(payload["results"][0]["version"], 2)
             self.assertTrue(out_file.is_file())
+
+            # Legacy v1 gate also remains verifiable (synthetic next-version upgrade)
+            v1_proc = run_cli("template-gate", "--type", "cli", "--version", "1")
+            self.assertEqual(v1_proc.returncode, 0, v1_proc.stderr)
+            v1_payload = json.loads(v1_proc.stdout)
+            self.assertTrue(v1_payload["overall_passed"])
+            v1_item = v1_payload["results"][0]
+            self.assertEqual(v1_item["version"], 1)
+            self.assertEqual(v1_item["fresh_init"]["verify_flow"], "verify_only")
+            self.assertFalse(v1_item["fresh_init"]["flows_synthesized"])
+            self.assertIn("release_gate_candidate", v1_item["upgrade"]["proposed_new_checks"])

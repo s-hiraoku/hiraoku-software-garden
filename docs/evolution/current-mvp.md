@@ -13,7 +13,7 @@
   - **ナーサリー自身（自己ドッグフーディング）**: `.garden/garden.toml` と `docs/specs/nursery-cli.md` により、[Garden Self-Dogfood](../../.github/workflows/garden-dogfood.yml)（本体検証と `reusable-smoke`）が `main` push、手動実行、および `.garden/**`・`docs/specs/**`・対象ワークフロー・形式検証スキルを変更する PR で `SATISFIED` として稼働している。初回タグ `v0.1.0` を発行済み。
   - **1 号目の実対象リポジトリ（HAB）**: `s-hiraoku/hiraoku-agent-base`（`cli/v1`）でローカル実行および実 GitHub Actions（PR #291・`workflow_dispatch`）の MVP-4 完了判定 3 条件を実証した（[HAB 実証記録](evidence/mvp4-hab/README.md)）。
   - **2 号目・3 号目の対象リポジトリ（MVP-5 展開中）**: `s-hiraoku/kobitokey-studio`（`web-frontend/v1`・`@v0.1.0`・実 Actions Run `45772548303` `SATISFIED`）と `s-hiraoku/shift-log`（`http-api/v1`・`@v0.1.0`・PR #140 で実 Actions `SATISFIED`）をカタログ登録し、実 GitHub Actions での稼働を確認済み。
-  - **形式検証**: `python3 .agents/skills/formal-verify-garden-engine/scripts/verify_invariants.py` で、決定論的ステートマシン・結実ゲート・委譲厳格化・反映ゲートの 8 不変条件（48,720 状態）を検証している。
+  - **形式検証**: `python3 .agents/skills/formal-verify-garden-engine/scripts/verify_invariants.py` で、決定論的ステートマシン・結実ゲート・委譲厳格化・反映ゲート・極薄 TOML 合成フローの 8 不変条件（52,202 状態）を検証している。
 
 ---
 
@@ -35,7 +35,8 @@
 
 Python 3.11 以上・標準ライブラリのみで動作する。モジュール構成の詳細は [詳細設計書 §1.2](../design/detailed-design.md#12-ナーサリーのディレクトリ構成)、全サブコマンド仕様は [詳細設計書 §8](../design/detailed-design.md#8-cli-リファレンスgarden-サブコマンド一覧) を参照する。
 
-- **テンプレート（4 型 × v1）**: `templates/{cli,web-frontend,http-api,library}/v1/`（各型に `template.toml`、`garden.toml.tmpl`、`spec.md.tmpl`、`workflow.yml.tmpl`、`release-evidence.json` を同梱）
+- **テンプレート（4 型 × `v1` / `v2`）**: `templates/{cli,web-frontend,http-api,library}/{v1,v2}/`（既定の `v2` は `[flows.*]` / `[[triggers]]` 省略の極薄 `.garden/garden.toml` ＋ Flow スキル対応、`v1` は後方互換と `garden upgrade` 用に不変維持。各版に `template.toml`、`garden.toml.tmpl`、`spec.md.tmpl`、`workflow.yml.tmpl`、`release-evidence.json` を同梱）
+- **標準 Flow スキル（`skills/garden-flow/SKILL.md`）**: ナーサリー同梱の確率論的開発手順（Trust Anchor による対象リポジトリ上書き対応）
 - **共通の開発ハーネスマニフェスト（`harnesses/*.toml`）**: `harnesses/pstack.toml`・`harnesses/mattpocock-skills.toml`（`pinned_ref` 管理、`[skills].core` の必須検証、`skill_subpaths` による階層探索、`garden harness list` / `sync`、および `[[common_harnesses]]` 複数併用に対応）
 - **GitHub Actions ワークフロー（4 本）**:
   - `.github/workflows/garden-reusable.yml`（対象リポジトリから呼ぶ汎用検証・報告ワークフロー）
@@ -65,8 +66,8 @@ MVP-4 時点で意図的に割り切っている点と既知の制約をまと�
    `garden run` と `garden check` は各対象リポジトリ単体の作業ツリーを評価単位としており、複数リポジトリをまたぐ結合シナリオは未対応である。
 5. **PR 検証と結実の分離（一部実装済み・追跡 Issue 連携は MVP-8）**
    PR トリガー（`pull_request` / `pull_request_target` / `issue_comment`）および未マージ候補コミットでは `kind=verified`（`garden:harvest-ready` を付けず、条件 ID を承認コミット上の仕様行へリンク）を出力し、承認ブランチ上の統合版検証のみ `kind=harvest`（結実）とする分離は実装済みである。仕様フロントマターの `tracking_issue` 連動と `spec_results` 単位の結実通知は MVP-8 で扱う（[詳細設計書 §6.5](../design/detailed-design.md#65-結実の単位と判定する版)）。
-6. **仕事の分割と Flow スキル / 極薄 TOML（Step 1〜3 実装済み・Step 4 と仕事分割は未実装）**
-   `garden:ready` / `garden:priority:high|middle|low` / `garden:paused` ラベルによる着手順制御と、HAB 実 GitHub 上での Issue #314 → 実 `agy` → PR #316（`garden:pr-ready`）自律ループ完走は確認済みである。また、[Flow スキルと極薄 TOML 設計書](../design/flow-skill-and-thin-toml.md) の **Step 1（道具箱カタログ自動注入および `step.skill` / `step.skills` の解決パス注入）**・**Step 2（ナーサリー同梱の標準 `garden-flow` スキル、`[workflow].flow_skill`、承認ブランチ Trust Anchor 読み込み・改ざん検知）**・**Step 3（`[flows.*]` / `[[triggers]]` 省略時の標準 `verify` / `implement` 自動合成と `doctor` / `work` / `pr-watch` / 形式検証 8 不変条件拡張）** は実装済みである。一方、[詳細設計書 §4.5](../design/detailed-design.md#45-仕事の分割と着手順) の追跡 Issue による仕事分割（`plan.json` / `garden:work`）および同設計書の Step 4（テンプレート・実対象リポジトリ反映）は未実装である。
+6. **仕事の分割と Flow スキル / 極薄 TOML（ナーサリー側＋テンプレート `v2` 実装済み・仕事分割と HAB 移行は随時）**
+   `garden:ready` / `garden:priority:high|middle|low` / `garden:paused` ラベルによる着手順制御と、HAB 実 GitHub 上での Issue #314 → 実 `agy` → PR #316（`garden:pr-ready`）自律ループ完走は確認済みである。また、[Flow スキルと極薄 TOML 設計書](../design/flow-skill-and-thin-toml.md) の **Step 1（道具箱カタログ自動注入および `step.skill` / `step.skills` の解決パス注入）**・**Step 2（ナーサリー同梱の標準 `garden-flow` スキル、`[workflow].flow_skill`、承認ブランチ Trust Anchor 読み込み・改ざん検知）**・**Step 3（`[flows.*]` / `[[triggers]]` 省略時の標準 `verify` / `implement` 自動合成と `doctor` / `work` / `worker` / `pr-watch` / 形式検証 8 不変条件拡張）**・**Step 4 ナーサリー側（4 型テンプレート `v2` の極薄 TOML 化と `garden template-gate --all` 公開ゲート通過）** は実装・検証済みである。一方、[詳細設計書 §4.5](../design/detailed-design.md#45-仕事の分割と着手順) の追跡 Issue による仕事分割（`plan.json` / `garden:work`）は未実装であり、実対象リポジトリ（HAB 等）の極薄 TOML 移行は対象側の運用判断で順次実施する。
 7. **1 号目 HAB の対象固有のハーネス改善候補（対応予定: MVP-5）**
    HAB のデモスクリプトは失敗時に構造化 JSON を出力しないため、`UNSATISFIED` の要約から失敗段階まで直接読み取れない（詳細: [HAB 実証記録](evidence/mvp4-hab/README.md#今後の改善候補post-mvp)）。
 
