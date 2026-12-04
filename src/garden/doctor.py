@@ -13,9 +13,11 @@ from garden.resources import nursery_root as _resolve_nursery_root
 from garden.definition import GARDEN_DEF_REL_PATH, DefinitionError, load_definition
 from garden.git_utils import GitError, list_remotes, repo_root
 from garden.harness import (
+    FlowSkillError,
     definition_real_adapters,
     evaluate_harness_requirements,
     load_harness_manifest,
+    resolve_flow_skill,
 )
 from garden.spec import verify_trust_anchor
 
@@ -131,11 +133,17 @@ def run_doctor(
     def_path = root / GARDEN_DEF_REL_PATH
     try:
         definition = load_definition(def_path)
+        flow_names = ",".join(definition.flows.keys())
+        synth_note = " (synthesized)" if definition.flows_synthesized else ""
         items.append(
             DiagnosticItem(
                 id="garden_definition",
                 status="ok",
-                detail=f"{GARDEN_DEF_REL_PATH} valid (template={definition.template.name}@v{definition.template.version})",
+                detail=(
+                    f"{GARDEN_DEF_REL_PATH} valid "
+                    f"(template={definition.template.name}@v{definition.template.version}, "
+                    f"flows={flow_names}{synth_note})"
+                ),
             )
         )
     except DefinitionError as error:
@@ -145,6 +153,7 @@ def run_doctor(
         return 2, items
 
     # 3. Specs & approval branch trust anchor
+    anchor = None
     try:
         anchor = verify_trust_anchor(root, approval_branch=approval_branch)
         if anchor.specs_approved and not anchor.evaluation_criteria_changed:
@@ -376,6 +385,34 @@ def run_doctor(
                 detail="no required MCP servers declared",
             )
         )
+
+    # 5c. Flow Skill resolution check (Step 2/3)
+    if anchor is not None:
+        flow_adapter = real_adapters[0] if real_adapters else None
+        try:
+            fs_res = resolve_flow_skill(
+                root,
+                anchor.active_definition,
+                anchor,
+                nursery_root=n_root,
+                step_dir=None,
+                adapter=flow_adapter,
+            )
+            items.append(
+                DiagnosticItem(
+                    id="flow_skill",
+                    status="ok",
+                    detail=f"Flow Skill '{fs_res.name}' resolved from {fs_res.source} ({fs_res.path})",
+                )
+            )
+        except FlowSkillError as error:
+            items.append(
+                DiagnosticItem(
+                    id="flow_skill",
+                    status="error",
+                    detail=str(error),
+                )
+            )
 
     # 6. .garden/.gitignore check
     gi_path = root / ".garden" / ".gitignore"

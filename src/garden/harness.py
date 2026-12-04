@@ -2669,6 +2669,10 @@ def resolve_flow_skill(
     """
     n_root = nursery_root or resolve_nursery_root()
     bundled_default = n_root / "skills" / DEFAULT_FLOW_SKILL_NAME / "SKILL.md"
+    if not bundled_default.is_file() and nursery_root is not None:
+        pkg_bundled = resolve_nursery_root() / "skills" / DEFAULT_FLOW_SKILL_NAME / "SKILL.md"
+        if pkg_bundled.is_file():
+            bundled_default = pkg_bundled
 
     explicit = definition.workflow.flow_skill
     if explicit:

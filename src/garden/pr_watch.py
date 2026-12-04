@@ -1154,6 +1154,11 @@ def _select_flow_and_agent(
         ]
         if flow_agents:
             chosen_agent = flow_agents[0]
+        elif (
+            definition.workflow.default_agent
+            and definition.workflow.default_agent in definition.agents
+        ):
+            chosen_agent = definition.agents[definition.workflow.default_agent]
         elif definition.agents:
             chosen_agent = definition.agents[sorted(definition.agents.keys())[0]]
         else:

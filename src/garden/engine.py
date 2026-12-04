@@ -435,6 +435,16 @@ def run_flow(
             )
         trigger_id, flow_name = resolved
     if flow_name not in definition.flows:
+        if definition.flows_synthesized and flow_name == "implement":
+            if definition.delegation.mode == "observe_only":
+                raise DefinitionError(
+                    "flow 'implement' is unavailable when [delegation].mode is 'observe_only' "
+                    "(set mode = 'propose_pr' with non-empty allowed_paths to enable synthesized 'implement')"
+                )
+            if not definition.agents:
+                raise DefinitionError(
+                    "flow 'implement' is unavailable because no [agents.*] is configured in .garden/garden.toml"
+                )
         raise DefinitionError(f"unknown flow '{flow_name}'")
     flow = definition.flows[flow_name]
     eff_delegation = _apply_effective_delegation(flow.delegation, anchor)

@@ -21,6 +21,7 @@ import subprocess
 import tempfile
 from typing import Any
 
+from garden.definition import DefinitionError
 from garden.engine import VERDICT_EXIT_CODES, run_flow
 from garden.git_utils import repo_root
 from garden.issues import fetch_github_issue, load_issue_context_file
@@ -136,6 +137,16 @@ def _resolve_work_flow_name(
     for preferred in ("implement_issue", "implement", "work"):
         if preferred in definition.flows:
             return preferred
+    if definition.flows_synthesized:
+        if definition.delegation.mode == "observe_only":
+            raise DefinitionError(
+                "cannot run 'garden work' with synthesized flows when [delegation].mode is 'observe_only' "
+                "(set mode = 'propose_pr' with non-empty allowed_paths to enable synthesized 'implement')"
+            )
+        if not definition.agents:
+            raise DefinitionError(
+                "cannot run 'garden work' with synthesized flows because no [agents.*] is configured"
+            )
     ranked = sorted(
         definition.flows.items(),
         key=lambda kv: (
