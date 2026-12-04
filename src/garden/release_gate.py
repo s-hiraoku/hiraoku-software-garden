@@ -132,13 +132,18 @@ def verify_template_release(
         _git(fresh_repo, "add", "-A")
         _git(fresh_repo, "commit", "-m", "approve initial spec")
 
-        doctor_code, _ = run_doctor(fresh_repo, skip_network=True, approval_branch="main")
+        doctor_code, _ = run_doctor(
+            fresh_repo, skip_network=True, approval_branch="main", nursery_root=n_root
+        )
         if doctor_code != 0:
             errors.append(f"doctor returned non-zero exit code {doctor_code}")
 
+        init_def = load_definition(garden_toml)
+        verify_flow = "verify" if "verify" in init_def.flows else "verify_only"
+
         pass_run = run_flow(
             fresh_repo,
-            "verify_only",
+            verify_flow,
             approval_branch="main",
             force=True,
         )
@@ -147,12 +152,31 @@ def verify_template_release(
                 f"fresh passing fixture expected SATISFIED (0), got {pass_run.verdict} ({pass_run.exit_code})"
             )
 
+        if init_def.flows_synthesized and init_def.triggers_synthesized:
+            auto_run = run_flow(
+                fresh_repo,
+                "auto",
+                trigger_event="pull_request",
+                trigger_action="opened",
+                approval_branch="main",
+                force=True,
+            )
+            if (
+                auto_run.verdict != "SATISFIED"
+                or auto_run.exit_code != 0
+                or auto_run.run_data.get("flow") != "verify"
+            ):
+                errors.append(
+                    f"fresh auto trigger fixture expected verify/SATISFIED (0), got "
+                    f"{auto_run.run_data.get('flow')}/{auto_run.verdict} ({auto_run.exit_code})"
+                )
+
         _replace_first_check_command_with_failure(garden_toml)
         _git(fresh_repo, "add", "-A")
         _git(fresh_repo, "commit", "-m", "inject failing smoke check")
         fail_run = run_flow(
             fresh_repo,
-            "verify_only",
+            verify_flow,
             approval_branch="main",
             force=True,
         )
@@ -171,7 +195,7 @@ def verify_template_release(
         else:
             upgrade_mode = "synthetic_next_version"
             from_ver = target_ver
-            to_ver = target_ver + 1
+            to_ver = max(versions) + 1
             upgrade_nursery = tmp_path / "synthetic-nursery"
             shutil.copytree(n_root / "templates", upgrade_nursery / "templates")
             src_vdir, _ = load_template_meta(template_type, from_ver, upgrade_nursery)
@@ -237,12 +261,31 @@ def verify_template_release(
                     f"newly added template check {proposed.name!r} was not added with status='proposed'"
                 )
 
+        _git(upg_repo, "add", "-A")
+        _git(upg_repo, "commit", "-m", f"apply template upgrade to v{to_ver}")
+        upgraded_verify_flow = (
+            "verify" if "verify" in upgraded_def.flows else "verify_only"
+        )
+        upg_run = run_flow(
+            upg_repo,
+            upgraded_verify_flow,
+            approval_branch="main",
+            force=True,
+        )
+        if upg_run.verdict != "SATISFIED" or upg_run.exit_code != 0:
+            errors.append(
+                f"post-upgrade run expected SATISFIED (0), got {upg_run.verdict} ({upg_run.exit_code})"
+            )
+
     return {
         "template": template_type,
         "version": target_ver,
         "init_files": init_res["created_files"],
         "fresh_init": {
             "doctor_exit_code": doctor_code,
+            "verify_flow": verify_flow,
+            "flows_synthesized": init_def.flows_synthesized,
+            "triggers_synthesized": init_def.triggers_synthesized,
             "pass_verdict": pass_run.verdict,
             "pass_exit_code": pass_run.exit_code,
             "fail_verdict": fail_run.verdict,
@@ -254,6 +297,7 @@ def verify_template_release(
             "to_version": to_ver,
             "preserved_custom_checks": list(plan.preserved_custom_checks),
             "proposed_new_checks": [p.name for p in plan.proposed_new_checks],
+            "post_upgrade_verdict": upg_run.verdict,
         },
         "passed": not errors,
         "errors": errors,

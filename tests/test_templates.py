@@ -5,7 +5,12 @@ import tempfile
 import unittest
 
 from garden.definition import load_definition
-from garden.templates import apply_upgrade, default_nursery_root, plan_upgrade
+from garden.templates import (
+    apply_upgrade,
+    available_template_versions,
+    default_nursery_root,
+    plan_upgrade,
+)
 from tests.helpers import PSTACK_SHA, commit_all, init_target_repo, run_cli
 
 
@@ -19,12 +24,12 @@ class TemplateLifecycleTests(unittest.TestCase):
             )
             commit_all(repo, "base cli repo")
 
-            # Auto-detect cli template and initialize
+            # Auto-detect cli template and initialize (latest v2 thin TOML)
             init_proc = run_cli("init", "--target", str(repo))
             self.assertEqual(init_proc.returncode, 0, init_proc.stderr)
             init_data = json.loads(init_proc.stdout)
             self.assertEqual(init_data["template"], "cli")
-            self.assertEqual(init_data["version"], 1)
+            self.assertEqual(init_data["version"], 2)
 
             # Approve initial spec on main
             spec_path = repo / "docs" / "specs" / "my-cli-tool.md"
@@ -43,13 +48,35 @@ class TemplateLifecycleTests(unittest.TestCase):
             )
             commit_all(repo, "approve spec and garden")
 
+            defn = load_definition(gpath)
+            self.assertTrue(defn.flows_synthesized)
+            self.assertTrue(defn.triggers_synthesized)
+            self.assertIn("verify", defn.flows)
+
             doc_proc = run_cli("doctor", "--target", str(repo), "--skip-network", "--json")
             self.assertEqual(doc_proc.returncode, 0, doc_proc.stdout + doc_proc.stderr)
 
-            # Passing run -> SATISFIED
-            run_ok = run_cli("run", "verify_only", "--target", str(repo), "--json")
+            # Passing run -> SATISFIED (both direct verify and auto PR trigger)
+            run_ok = run_cli("run", "verify", "--target", str(repo), "--json")
             self.assertEqual(run_ok.returncode, 0, run_ok.stderr)
             self.assertEqual(json.loads(run_ok.stdout)["verdict"], "SATISFIED")
+
+            auto_ok = run_cli(
+                "run",
+                "auto",
+                "--target",
+                str(repo),
+                "--trigger-event",
+                "pull_request",
+                "--trigger-action",
+                "opened",
+                "--force",
+                "--json",
+            )
+            self.assertEqual(auto_ok.returncode, 0, auto_ok.stderr)
+            auto_payload = json.loads(auto_ok.stdout)
+            self.assertEqual(auto_payload["verdict"], "SATISFIED")
+            self.assertEqual(auto_payload["run"]["flow"], "verify")
 
             # Failing run -> UNSATISFIED
             gpath.write_text(
@@ -60,26 +87,27 @@ class TemplateLifecycleTests(unittest.TestCase):
                 encoding="utf-8",
             )
             commit_all(repo, "make smoke fail")
-            run_fail = run_cli("run", "verify_only", "--target", str(repo), "--force", "--json")
+            run_fail = run_cli("run", "verify", "--target", str(repo), "--force", "--json")
             self.assertEqual(run_fail.returncode, 1)
             self.assertEqual(json.loads(run_fail.stdout)["verdict"], "UNSATISFIED")
 
     def test_mvp3_upgrade_preserves_custom_checks_and_proposes_new_checks(self):
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
-            # Create a temporary Nursery copy with cli/v1 and a candidate cli/v2
+            # Create a temporary Nursery copy with existing templates + synthetic next candidate version
             nursery_copy = tmp_path / "nursery"
             shutil.copytree(
                 default_nursery_root() / "templates", nursery_copy / "templates"
             )
-            v2_dir = nursery_copy / "templates" / "cli" / "v2"
-            shutil.copytree(nursery_copy / "templates" / "cli" / "v1", v2_dir)
-            (v2_dir / "template.toml").write_text(
+            next_ver = max(available_template_versions("cli", nursery_copy)) + 1
+            next_dir = nursery_copy / "templates" / "cli" / f"v{next_ver}"
+            shutil.copytree(nursery_copy / "templates" / "cli" / "v1", next_dir)
+            (next_dir / "template.toml").write_text(
                 f"""
 schema_version = 1
 name = "cli"
-version = 2
-summary = "CLI template v2"
+version = {next_ver}
+summary = "CLI template v{next_ver}"
 
 [common_harness]
 name = "pstack"
@@ -159,7 +187,7 @@ check = "operator_custom"
             )
             commit_all(repo, "v1 customized")
 
-            plan = plan_upgrade(repo, to_version=2, nursery_root=nursery_copy)
+            plan = plan_upgrade(repo, to_version=next_ver, nursery_root=nursery_copy)
             self.assertEqual(plan.preserved_custom_checks, ("operator_custom",))
             self.assertEqual(plan.modified_template_checks, ("smoke",))
             proposed_by_name = {p.name: p for p in plan.proposed_new_checks}
@@ -171,9 +199,9 @@ check = "operator_custom"
             )
             self.assertEqual(proposed_by_name["a11y_output"].missing_criteria, ("AC-099",))
 
-            apply_upgrade(repo, to_version=2, nursery_root=nursery_copy)
+            apply_upgrade(repo, to_version=next_ver, nursery_root=nursery_copy)
             upgraded = load_definition(repo / ".garden" / "garden.toml")
-            self.assertEqual(upgraded.template.version, 2)
+            self.assertEqual(upgraded.template.version, next_ver)
             self.assertIn("operator_custom", upgraded.checks)
             self.assertEqual(
                 upgraded.checks["smoke"].command,
@@ -227,7 +255,7 @@ check = "operator_custom"
                     self.assertEqual(init_proc.returncode, 0, init_proc.stderr)
                     init_out = json.loads(init_proc.stdout)
                     self.assertEqual(init_out["template"], expected_type)
-                    self.assertEqual(init_out["version"], 1)
+                    self.assertEqual(init_out["version"], 2)
 
                     spec_path = repo / "docs" / "specs" / f"{repo_name}.md"
                     spec_path.write_text(
@@ -245,12 +273,16 @@ check = "operator_custom"
                     )
                     commit_all(repo, "approve spec")
 
+                    defn = load_definition(gpath)
+                    self.assertTrue(defn.flows_synthesized)
+                    self.assertTrue(defn.triggers_synthesized)
+
                     doc_proc = run_cli(
                         "doctor", "--target", str(repo), "--skip-network", "--json"
                     )
                     self.assertEqual(doc_proc.returncode, 0, doc_proc.stdout + doc_proc.stderr)
 
-                    ok_proc = run_cli("run", "verify_only", "--target", str(repo), "--json")
+                    ok_proc = run_cli("run", "verify", "--target", str(repo), "--json")
                     self.assertEqual(ok_proc.returncode, 0, ok_proc.stderr)
                     self.assertEqual(json.loads(ok_proc.stdout)["verdict"], "SATISFIED")
 
@@ -262,10 +294,53 @@ check = "operator_custom"
                     )
                     commit_all(repo, "break check")
                     fail_proc = run_cli(
-                        "run", "verify_only", "--target", str(repo), "--force", "--json"
+                        "run", "verify", "--target", str(repo), "--force", "--json"
                     )
                     self.assertEqual(fail_proc.returncode, 1)
                     self.assertEqual(json.loads(fail_proc.stdout)["verdict"], "UNSATISFIED")
+
+    def test_v1_template_backwards_compatibility_and_real_v1_to_v2_upgrade(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = init_target_repo(Path(tmp) / "legacy-v1-cli")
+            (repo / "README.md").write_text("# legacy\n", encoding="utf-8")
+            commit_all(repo, "base")
+
+            init_proc = run_cli("init", "--target", str(repo), "--type", "cli", "--version", "1")
+            self.assertEqual(init_proc.returncode, 0, init_proc.stderr)
+            self.assertEqual(json.loads(init_proc.stdout)["version"], 1)
+
+            spec_path = repo / "docs" / "specs" / "legacy-v1-cli.md"
+            spec_path.write_text(
+                spec_path.read_text(encoding="utf-8").replace("status: draft", "status: approved"),
+                encoding="utf-8",
+            )
+            gpath = repo / ".garden" / "garden.toml"
+            gpath.write_text(
+                gpath.read_text(encoding="utf-8").replace(
+                    'covers = ["AC-001"]', 'covers = ["AC-001", "INV-001"]'
+                ),
+                encoding="utf-8",
+            )
+            commit_all(repo, "approve v1")
+
+            v1_def = load_definition(gpath)
+            self.assertFalse(v1_def.flows_synthesized)
+            self.assertIn("verify_only", v1_def.flows)
+
+            v1_run = run_cli("run", "verify_only", "--target", str(repo), "--json")
+            self.assertEqual(v1_run.returncode, 0, v1_run.stderr)
+            self.assertEqual(json.loads(v1_run.stdout)["verdict"], "SATISFIED")
+
+            upg = run_cli("upgrade", "--target", str(repo), "--apply")
+            self.assertEqual(upg.returncode, 0, upg.stderr)
+            upg_data = json.loads(upg.stdout)
+            self.assertEqual(upg_data["from_version"], 1)
+            self.assertEqual(upg_data["to_version"], 2)
+            commit_all(repo, "upgrade v1 to v2")
+
+            post_run = run_cli("run", "verify_only", "--target", str(repo), "--force", "--json")
+            self.assertEqual(post_run.returncode, 0, post_run.stderr)
+            self.assertEqual(json.loads(post_run.stdout)["verdict"], "SATISFIED")
 
     def test_init_supports_nursery_ref_version_pinning_and_rejects_invalid_ref(self):
         with tempfile.TemporaryDirectory() as tmp:

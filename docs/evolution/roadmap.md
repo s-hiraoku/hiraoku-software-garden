@@ -36,7 +36,7 @@ flowchart LR
 | **MVP-5** | 次の段階 | 複数型（Web / API / Library 追加） | `observe_only` | タグ付き版固定（`v0.1.0`）、運用ハードニング、複数ガーデン横断監視 |
 | **MVP-6** | 計画 | 共通の開発ハーネス＋対象固有のハーネス | `observe_only` | 必須スキル・必須 MCP の宣言スキーマ、`garden doctor` 厳格検査、導入導線の標準化 |
 | **MVP-7** | 中核実証済み（一部残作業は MVP-8 へ移記） | 実対象リポジトリ群 | `propose_pr`（最終マージは人） | 実 GitHub 自律ループ完走（HAB Issue #314 → PR #316 `garden:pr-ready`）、仕様リンク化・PR `verified` 分離、マニフェスト駆動 `harnesses/*.toml`（`mattpocock-skills` 追加）、3 段階 `garden:priority`（仕事分割と `spec-diff` CI 自動化は MVP-8 へ移記） |
-| **MVP-7.5（次期 `v0.3.0` 設計済み）** | 設計済み（未実装） | 全管理対象リポジトリ | `propose_pr`（極薄 TOML） | **Flow スキル ＋ 極薄 TOML**: 進め方・例外判断を Flow スキル＋道具箱（スキルカタログ）へ委譲し、`[flows.*]` 省略可能な極薄 `.garden/garden.toml` へ簡素化（[設計書](../design/flow-skill-and-thin-toml.md)） |
+| **MVP-7.5（`v0.3.0`）** | ナーサリー＋テンプレート `v2` 完了（実対象展開は随時） | 全管理対象リポジトリ | `observe_only` / `propose_pr`（極薄 TOML） | **Flow スキル ＋ 極薄 TOML**: 進め方・例外判断を標準 `garden-flow` スキル＋道具箱（スキルカタログ）へ委譲し、`[flows.*]` 省略可能な極薄 `.garden/garden.toml` と 4 型テンプレート `v2` を整備（[設計書](../design/flow-skill-and-thin-toml.md)） |
 | **MVP-8** | 計画 | 複数ガーデンとナーサリーの循環 | `propose_pr` / `auto_merge` | 介入知見のテンプレート還元（`v2`）、形式検証の横展開、追跡 Issue 仕事分割（`plan.json` / `garden:work`）・`spec-diff` CI 自動化、結実から収穫への連携 |
 | **最終形** | 目標 | 全管理対象リポジトリ | 仕事ごとの委譲ポリシー | 日常変更はイベント起点で結実まで自律進行し、人は仕様・収穫・例外判断に集中する |
 
@@ -133,14 +133,14 @@ flowchart LR
   - 1 つ以上の実対象リポジトリで、Issue 起点の実装・修正からガード検証、再検証 `SATISFIED`、証拠付き PR 提案、PR 監視（`garden:pr-ready`）までが人手なしで完走し、仕様判断が必要なケースでは `NEEDS_HUMAN` へ安全に停止することを実証済み。
   - `propose_pr` と `auto_merge` では、既定設定とフロー上書きの両方で空の `allowed_paths` が設定エラー（終了コード `2`）になることを確認済み。
 
-### MVP-7.5（`v0.3.0` 向け次期設計・未実装）: Flow スキルと極薄 TOML
+### MVP-7.5（`v0.3.0`・ナーサリー実装およびテンプレート `v2` 完了）: Flow スキルと極薄 TOML
 - **目的**: 実運用で見えた `[flows.*]` ボイラープレート肥大化と固定手順の硬直性を解消し、開発の進め方・例外処理は確率論的な **Flow スキル ＋ 道具箱（スキルカタログ）** に委ね、`.garden/garden.toml` は承認済み仕様・決定的チェック・権限境界だけの極薄契約にする。
 - **設計書**: [Flow スキルと極薄 TOML 設計書](../design/flow-skill-and-thin-toml.md)
-- **主な取り組み（4 段階・未実装）**:
-  1. 宣言済み共通の開発ハーネス・対象固有のハーネスから `name` / `description` / 解決済み `SKILL.md` パスを自動抽出し、`request.json` と `prompt.md` の道具箱カタログへ注入する。
-  2. 標準 Flow スキル（`skills/garden-flow/SKILL.md`）をナーサリーへ同梱し、対象リポジトリ上書き時の Trust Anchor 読み込みを実装する。
-  3. `[flows.*]` 省略時の標準モード（`verify` / `implement`）自動合成を `definition.py` に追加し、既存の明示 `[flows.*]` との 100% 後方互換および形式検証 8 不変条件を維持する。
-  4. テンプレートと HAB で極薄 TOML ＋ Flow スキル構成を実運用検証する。
+- **達成済みの取り組み（ナーサリー側 Step 1〜4 完了）**:
+  1. 宣言済み共通の開発ハーネス・対象固有のハーネスから `name` / `description` / 解決済み `SKILL.md` パスを自動抽出し、`request.json` と `prompt.md` の道具箱カタログへ注入（PR #43）。
+  2. 標準 Flow スキル（`skills/garden-flow/SKILL.md`）をナーサリーへ同梱し、`[workflow].flow_skill` と対象リポジトリ上書き時の Trust Anchor 読み込み・改ざん検知を実装（PR #44）。
+  3. `[flows.*]` / `[[triggers]]` 省略時の標準モード（`verify` / `implement`）自動合成を `definition.py` に追加し、`engine` / `work` / `worker` / `pr-watch` / `doctor` と形式検証 8 不変条件（`52,202` 状態）へ拡張（PR #45）。
+  4. 4 型の `templates/*/v2` を極薄 TOML ＋ Flow スキル構成（`v1` 後方互換維持）として公開ゲート（`garden template-gate --all`）を通過（実対象リポジトリ HAB 等への極薄 TOML 移行は対象側の判断で順次実施）。
 
 ### MVP-8: 工程⑦の改善循環・形式検証の深化・仕事分割・収穫連携
 - **目的**: 一つのガーデンで得た知見が他のガーデンを強くする循環（工程⑦）を回し、仕様改定連動・仕事分割・形式検証・結実から人の収穫（リリース）までの流れを定着させる。

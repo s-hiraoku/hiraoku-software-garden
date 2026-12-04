@@ -3,7 +3,7 @@
 この文書は、[ソフトウェアガーデン概要設計書](overview.md) の方針と 7 工程の流れを、最終形の技術仕様（アーキテクチャ、ファイル配置、スキーマ、ステートマシン、プロトコル、CLI）として定義したものです。用語は [用語集（ユビキタス言語）](../../GLOSSARY.md) に従います。
 
 > **文書の位置づけ**
-> この文書は最終形の技術仕様を定義します。現在の MVP における実装範囲・割り切り・制約は [現在の MVP 設計](../evolution/current-mvp.md)、段階的な育成計画と各段階の完了基準は [MVP 成長プラン](../evolution/roadmap.md)、開発手順を Flow スキル＋道具箱へ移し `.garden/garden.toml` を極薄化する `v0.3.0` アーキテクチャ設計（Step 1〜3 実装済み、Step 4 のテンプレート・実対象リポジトリ反映は未実装）は [Flow スキルと極薄 TOML 設計書](flow-skill-and-thin-toml.md) を参照してください。
+> この文書は最終形の技術仕様を定義します。現在の MVP における実装範囲・割り切り・制約は [現在の MVP 設計](../evolution/current-mvp.md)、段階的な育成計画と各段階の完了基準は [MVP 成長プラン](../evolution/roadmap.md)、開発手順を Flow スキル＋道具箱へ移し `.garden/garden.toml` を極薄化する `v0.3.0` アーキテクチャ設計（ナーサリー本体 Step 1〜3 および 4 型テンプレート `v2` 実装済み）は [Flow スキルと極薄 TOML 設計書](flow-skill-and-thin-toml.md) を参照してください。
 
 ---
 
@@ -70,17 +70,21 @@ hiraoku-software-garden/
 ├── harnesses/
 │   ├── pstack.toml                 # 共通の開発ハーネス（pstack）の配布マニフェスト
 │   └── mattpocock-skills.toml      # 共通の開発ハーネス（mattpocock-skills）の配布マニフェスト（任意追加可）
+├── skills/
+│   └── garden-flow/
+│       └── SKILL.md                # ナーサリー同梱の標準 Flow スキル（自律実装・PR 修正の進め方）
 ├── templates/                      # 育て方のテンプレート（版ごとに不変ディレクトリ）
 │   ├── cli/
-│   │   └── v1/
+│   │   ├── v1/                     # 明示フロー版（後方互換維持）
+│   │   └── v2/                     # 極薄 TOML ＋ Flow スキル対応版（既定）
 │   │       ├── template.toml       # 検出条件・既定設定・推奨スキル・変更履歴
 │   │       ├── garden.toml.tmpl    # .garden/garden.toml の生成雛形
 │   │       ├── spec.md.tmpl        # 仕様書のひな型
 │   │       ├── workflow.yml.tmpl   # GitHub Actions ワークフロー雛形
 │   │       └── release-evidence.json # 新版公開時の新規導入＋旧版更新検証記録
-│   ├── web-frontend/v1/
-│   ├── http-api/v1/
-│   └── library/v1/
+│   ├── web-frontend/{v1,v2}/
+│   ├── http-api/{v1,v2}/
+│   └── library/{v1,v2}/
 ├── src/
 │   └── garden/
 │       ├── __init__.py
@@ -144,7 +148,7 @@ hiraoku-software-garden/
 
 ## 2. ガーデン定義スキーマ（`.garden/garden.toml`）
 
-> 補足: 複数の共通の開発ハーネスを併用する場合は `[common_harness]` に加えて `[[common_harnesses]]`（各要素に `name`・`ref`・任意 `skills` / `required_skills`）を記述できます。また、`v0.3.0` 設計のうち道具箱カタログと `step.skill` / `step.skills` の自動注入（Step 1）、`[workflow]` と標準 Flow スキル `garden-flow` の Trust Anchor 読み込み・注入（Step 2）、および `[flows.*]` / `[[triggers]]` 省略時の標準 `verify` / `implement` 自動合成（Step 3）は実装済みです（テンプレート・実対象リポジトリへの反映である Step 4 のみ未実装）。詳細は [Flow スキルと極薄 TOML 設計書](flow-skill-and-thin-toml.md) を参照してください。
+> 補足: 複数の共通の開発ハーネスを併用する場合は `[common_harness]` に加えて `[[common_harnesses]]`（各要素に `name`・`ref`・任意 `skills` / `required_skills`）を記述できます。また、`v0.3.0` 設計の道具箱カタログと `step.skill` / `step.skills` の自動注入（Step 1）、`[workflow]` と標準 Flow スキル `garden-flow` の Trust Anchor 読み込み・注入（Step 2）、`[flows.*]` / `[[triggers]]` 省略時の標準 `verify` / `implement` 自動合成（Step 3）、および 4 型テンプレート `v2`（`templates/*/v2`）は実装済みです。詳細は [Flow スキルと極薄 TOML 設計書](flow-skill-and-thin-toml.md) を参照してください。
 
 ### 2.1 完全な記述例
 
