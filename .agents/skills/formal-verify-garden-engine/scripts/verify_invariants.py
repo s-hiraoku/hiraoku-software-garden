@@ -32,8 +32,9 @@ from garden.definition import (
     DefinitionError,
     load_definition_bytes,
 )
-from garden.engine import VERDICT_EXIT_CODES, run_flow
+from garden.engine import VERDICT_EXIT_CODES, resolve_flow_for_trigger, run_flow
 from garden.guard import GuardResult, match_glob
+from garden.harness import FlowSkillResolution
 from garden.publish import evaluate_reflect_gate
 from garden.spec import ApprovedSpecRecord, SpecDocument, TrustAnchorResult
 
@@ -725,17 +726,412 @@ def check_guard_and_reflect_invariants() -> dict[str, Any]:
     }
 
 
+def _make_thin_definition(
+    *,
+    default_mode: str = "propose_pr",
+    delegation_max_retries: int = 1,
+    agent_count: int = 1,
+    default_agent: str | None = None,
+    include_proposed_check: bool = False,
+) -> Any:
+    allowed = '["src/**"]' if default_mode != "observe_only" else "[]"
+    agents_block = ""
+    if agent_count >= 1:
+        agents_block += (
+            "[agents.a1]\n"
+            'adapter = "mock"\n'
+            'command = ["true"]\n'
+            "max_cost_usd = 2.0\n"
+        )
+    if agent_count >= 2:
+        agents_block += (
+            "[agents.a2]\n"
+            'adapter = "mock"\n'
+            'command = ["true"]\n'
+            "max_cost_usd = 2.0\n"
+        )
+    wf_block = f'[workflow]\ndefault_agent = "{default_agent}"\n' if default_agent else ""
+    proposed_block = (
+        '[checks.c_prop]\nkind = "check"\nstatus = "proposed"\ncommand = ["true"]\ncovers = ["AC-001"]\n'
+        if include_proposed_check
+        else ""
+    )
+    toml_text = (
+        "schema_version = 1\n"
+        '[template]\nname = "cli"\nversion = 1\n'
+        f'[common_harness]\nname = "pstack"\nref = "{PSTACK_SHA}"\n'
+        '[target_harness]\nname = "h"\nversion = 1\n'
+        '[spec]\npaths = ["docs/specs/app.md"]\napproval_branch = "main"\n'
+        f'[delegation]\nmode = "{default_mode}"\nallowed_paths = {allowed}\n'
+        f"forbidden_paths = []\nmax_retries = {delegation_max_retries}\n"
+        "max_duration_sec = 60\nmax_cost_usd = 5.0\n"
+        '[checks.c1]\nkind = "check"\ncommand = ["true"]\ncovers = ["AC-001"]\n'
+        '[checks.c2]\nkind = "check"\ncommand = ["true"]\ncovers = ["AC-002", "INV-001"]\n'
+        f"{proposed_block}"
+        f"{agents_block}"
+        f"{wf_block}"
+    )
+    return load_definition_bytes(toml_text.encode("utf-8"))
+
+
+def check_synthesized_flow_invariants() -> dict[str, Any]:
+    """Exhaustively check all safety invariants on thin-TOML synthesized `verify` and `implement` flows."""
+    violations: dict[str, list[dict[str, Any]]] = {
+        "INV-VERDICT-SOUNDNESS": [],
+        "INV-HARVEST-TRUST": [],
+        "INV-CACHE-FRESHNESS": [],
+        "INV-RETRY-BOUND": [],
+        "INV-OBSERVE-ONLY-NO-AGENT": [],
+        "INV-DELEGATION-MONOTONICITY": [],
+        "INV-REFLECT-GATE-SOUNDNESS": [],
+    }
+    states_checked = 0
+
+    def record(inv: str, desc: str, meta: dict[str, Any], trace: list[str] | None = None) -> None:
+        if len(violations[inv]) < 3:
+            entry: dict[str, Any] = {"description": desc, "meta": meta}
+            if trace is not None:
+                entry["trace"] = list(trace)
+            violations[inv].append(entry)
+
+    # Part 1: Exhaustive synthesis structure & delegation monotonicity matrix
+    for mode, max_ret, agent_cnt, def_agent, has_prop in itertools.product(
+        ("observe_only", "propose_pr", "auto_merge"),
+        (0, 1, 2),
+        (0, 1, 2),
+        (None, "a1"),
+        (False, True),
+    ):
+        if def_agent is not None and agent_cnt == 0:
+            continue
+        states_checked += 1
+        should_reject = mode != "observe_only" and agent_cnt >= 2 and def_agent is None
+        try:
+            defn = _make_thin_definition(
+                default_mode=mode,
+                delegation_max_retries=max_ret,
+                agent_count=agent_cnt,
+                default_agent=def_agent,
+                include_proposed_check=has_prop,
+            )
+        except DefinitionError:
+            if not should_reject:
+                record(
+                    "INV-DELEGATION-MONOTONICITY",
+                    "valid thin TOML rejected unexpectedly",
+                    {"mode": mode, "max_ret": max_ret, "agent_cnt": agent_cnt, "def_agent": def_agent},
+                )
+            continue
+
+        if should_reject:
+            record(
+                "INV-DELEGATION-MONOTONICITY",
+                "ambiguous multi-agent thin TOML without workflow.default_agent was accepted",
+                {"mode": mode, "max_ret": max_ret, "agent_cnt": agent_cnt},
+            )
+            continue
+
+        v_flow = defn.flows.get("verify")
+        if v_flow is None:
+            record("INV-DELEGATION-MONOTONICITY", "synthesized verify flow missing", {"mode": mode})
+            continue
+        if (
+            v_flow.delegation.mode != "observe_only"
+            or v_flow.delegation.allowed_paths != ()
+            or v_flow.delegation.max_retries != 0
+            or ".garden/**" not in v_flow.delegation.forbidden_paths
+            or "docs/specs/app.md" not in v_flow.delegation.forbidden_paths
+        ):
+            record(
+                "INV-DELEGATION-MONOTONICITY",
+                "synthesized verify flow violated strict observe_only or forbidden_paths",
+                {"mode": mode, "verify_delegation": str(v_flow.delegation)},
+            )
+        if any(s.type == "agent" for s in v_flow.steps):
+            record(
+                "INV-OBSERVE-ONLY-NO-AGENT",
+                "synthesized verify flow contained an agent step",
+                {"steps": [s.id for s in v_flow.steps]},
+            )
+        # Synthesized triggers must always route CI events to observe_only verify
+        for ev, act in (("pull_request", "opened"), ("pull_request", "synchronize"), ("push", None), ("workflow_dispatch", None)):
+            resolved = resolve_flow_for_trigger(defn, event=ev, action=act)
+            if resolved is None or resolved[1] != "verify":
+                record(
+                    "INV-OBSERVE-ONLY-NO-AGENT",
+                    f"synthesized trigger for {ev}/{act} did not resolve to verify: {resolved}",
+                    {"event": ev, "action": act},
+                )
+
+        expect_impl = mode != "observe_only" and agent_cnt >= 1
+        if expect_impl and "implement" not in defn.flows:
+            record("INV-DELEGATION-MONOTONICITY", "expected synthesized implement flow missing", {"mode": mode})
+        if not expect_impl and "implement" in defn.flows:
+            record(
+                "INV-OBSERVE-ONLY-NO-AGENT",
+                "implement flow synthesized despite observe_only or zero agents",
+                {"mode": mode, "agent_cnt": agent_cnt},
+            )
+        if "implement" in defn.flows:
+            i_flow = defn.flows["implement"]
+            if (
+                MODE_RANK[i_flow.delegation.mode] > MODE_RANK[defn.delegation.mode]
+                or i_flow.delegation.max_retries > defn.delegation.max_retries
+                or ".garden/**" not in i_flow.delegation.forbidden_paths
+                or "docs/specs/app.md" not in i_flow.delegation.forbidden_paths
+            ):
+                record(
+                    "INV-DELEGATION-MONOTONICITY",
+                    "synthesized implement flow relaxed delegation or dropped mandatory forbidden_paths",
+                    {"mode": mode, "impl_delegation": str(i_flow.delegation)},
+                )
+
+    # Part 2: Bounded exhaustive real-code `run_flow` exploration on synthesized flows
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        target_sha = "c" * 40
+        verified_sha = "d" * 40
+
+        for flow_name, default_mode, max_retries in itertools.product(
+            ("verify", "implement"),
+            ("propose_pr", "auto_merge"),
+            (0, 1, 2),
+        ):
+            defn = _make_thin_definition(
+                default_mode=default_mode,
+                delegation_max_retries=max_retries,
+                agent_count=1,
+            )
+            agent_modes = (
+                (("completed", True, True),)
+                if flow_name == "verify"
+                else (
+                    ("completed", True, True),
+                    ("completed", True, False),
+                    ("needs_spec_decision", False, True),
+                    ("blocked", False, True),
+                )
+            )
+            c1_seqs = (
+                (("passed",), ("failed",), ("inconclusive",))
+                if flow_name == "verify" or max_retries == 0
+                else (("passed",), ("failed", "passed"), ("failed", "failed", "failed"), ("inconclusive",))
+            )
+            for (
+                specs_approved,
+                eval_changed,
+                force_obs,
+                trigger_event,
+                c1_seq,
+                c2_status,
+                (ag_outcome, ag_mutates, guard_ok),
+            ) in itertools.product(
+                (True, False),
+                (False, True),
+                (False, True),
+                ("push", "pull_request"),
+                c1_seqs,
+                ("passed", "failed"),
+                agent_modes,
+            ):
+                states_checked += 1
+                anchor = TrustAnchorResult(
+                    active_definition=defn,
+                    approval_branch="main",
+                    approval_commit="b" * 40 if specs_approved else None,
+                    approved_definition_blob_sha="e" * 40,
+                    head_definition_blob_sha="e" * 40 if not eval_changed else "f" * 40,
+                    evaluation_criteria_changed=eval_changed,
+                    evaluation_change_reasons=("garden_definition_differs",) if eval_changed else (),
+                    specs_approved=specs_approved,
+                    spec_failure_reason=None if specs_approved else "spec_not_approved",
+                    specs=(
+                        ApprovedSpecRecord(
+                            spec_id="app",
+                            path="docs/specs/app.md",
+                            version=1,
+                            status="approved",
+                            approval_branch="main",
+                            approval_commit="b" * 40,
+                            blob_sha="1" * 40,
+                            modified_in_head=False,
+                            document=SPEC_DOC,
+                        ),
+                    )
+                    if specs_approved
+                    else (),
+                    force_observe_only=force_obs,
+                )
+
+                trace: list[str] = []
+                state = {"gen": 0, "c1_idx": 0, "agent_calls": 0, "last_gen": {}}
+
+                def fake_run_check(check_cfg, *, worktree, run_id, step_id, step_dir):
+                    if check_cfg.name == "c1":
+                        idx = min(state["c1_idx"], len(c1_seq) - 1)
+                        st = c1_seq[idx]
+                        state["c1_idx"] += 1
+                    else:
+                        st = c2_status
+                    state["last_gen"][check_cfg.name] = state["gen"]
+                    trace.append(f"check:{check_cfg.name}@{step_id}->gen{state['gen']}:{st}")
+                    return CheckExecutionResult(
+                        check_name=check_cfg.name,
+                        kind=check_cfg.kind,
+                        status=st,
+                        reason=st,
+                        exit_code=0 if st == "passed" else (75 if st == "inconclusive" else 1),
+                        duration_sec=0.001,
+                        stdout_path=str(step_dir / "stdout.log"),
+                        stderr_path=str(step_dir / "stderr.log"),
+                        evidence_dir=str(step_dir / "evidence"),
+                        detail=st,
+                    )
+
+                def fake_mock_adapter(agent_cfg, request, *, worktree, step_dir):
+                    state["agent_calls"] += 1
+                    if ag_mutates and guard_ok:
+                        state["gen"] += 1
+                    trace.append(f"agent:{request.step_id}:{ag_outcome}:mut={ag_mutates}:g={guard_ok}->gen{state['gen']}")
+                    question = (
+                        {"prompt": "decide?", "options": ["A", "B"]}
+                        if ag_outcome == "needs_spec_decision"
+                        else None
+                    )
+                    return (
+                        AgentResponse(
+                            outcome=ag_outcome,
+                            summary=ag_outcome,
+                            changed_files=("src/x.py",) if ag_mutates else (),
+                            question=question,
+                            usage=AgentUsage(cost_usd=0.01),
+                        ),
+                        0,
+                    )
+
+                def fake_guard(*args, **kwargs):
+                    return GuardResult(
+                        ok=guard_ok,
+                        violations=() if guard_ok else ("forbidden_path:.garden/garden.toml",),
+                        changed_files=("src/x.py",) if ag_mutates else (),
+                    )
+
+                def fake_commit(*args, **kwargs):
+                    return verified_sha if state["gen"] > 0 else None
+
+                meta = {
+                    "flow": flow_name,
+                    "default_mode": default_mode,
+                    "max_retries": max_retries,
+                    "specs_approved": specs_approved,
+                    "eval_changed": eval_changed,
+                    "force_obs": force_obs,
+                    "trigger_event": trigger_event,
+                    "c1_seq": c1_seq,
+                    "c2_status": c2_status,
+                    "agent": (ag_outcome, ag_mutates, guard_ok),
+                }
+
+                with (
+                    patch("garden.engine.repo_root", return_value=root),
+                    patch("garden.engine.list_remotes", return_value={"origin": "https://example.invalid/r.git"}),
+                    patch("garden.engine.head_commit", return_value=target_sha),
+                    patch("garden.engine.is_dirty", return_value=False),
+                    patch("garden.engine.verify_trust_anchor", return_value=anchor),
+                    patch("garden.engine.snapshot_untracked_files", return_value={}),
+                    patch("garden.engine.run_check", side_effect=fake_run_check),
+                    patch("garden.engine.run_mock_adapter", side_effect=fake_mock_adapter),
+                    patch("garden.engine.verify_post_agent_guard", side_effect=fake_guard),
+                    patch("garden.engine._commit_verified_worktree_changes", side_effect=fake_commit),
+                    patch("garden.engine.build_step_skill_context", return_value=([], [])),
+                    patch(
+                        "garden.engine.resolve_flow_skill",
+                        return_value=FlowSkillResolution(
+                            name="garden-flow",
+                            path="/stub/skills/garden-flow/SKILL.md",
+                            source="nursery",
+                        ),
+                    ),
+                    patch("garden.engine.write_run_artifacts"),
+                    patch("garden.engine.write_step_json"),
+                ):
+                    res = run_flow(
+                        root,
+                        flow_name,
+                        trigger_event=trigger_event,
+                        use_worktree=False,
+                        force=True,
+                    )
+
+                rd = res.run_data
+                eff_mode = rd["effective_delegation"]["mode"]
+
+                # INV-VERDICT-SOUNDNESS
+                if VERDICT_EXIT_CODES[res.verdict] != res.exit_code:
+                    record("INV-VERDICT-SOUNDNESS", "exit_code mismatch on synthesized flow", meta, trace)
+                if not specs_approved and res.verdict != "NEEDS_HUMAN":
+                    record("INV-VERDICT-SOUNDNESS", "unapproved spec did not yield NEEDS_HUMAN", meta, trace)
+                if res.verdict == "SATISFIED":
+                    if not specs_approved or (state["agent_calls"] > 0 and (not guard_ok or ag_outcome != "completed")):
+                        record("INV-VERDICT-SOUNDNESS", "SATISFIED despite invalid preconditions/guard/agent", meta, trace)
+                    for cid, cres in rd["criteria_results"].items():
+                        if cres["verdict"] != "satisfied":
+                            record("INV-VERDICT-SOUNDNESS", f"SATISFIED with {cid}={cres['verdict']}", meta, trace)
+
+                # INV-OBSERVE-ONLY-NO-AGENT
+                if (flow_name == "verify" or force_obs or eff_mode == "observe_only") and state["agent_calls"] > 0:
+                    record("INV-OBSERVE-ONLY-NO-AGENT", "agent invoked on observe_only synthesized flow", meta, trace)
+
+                # INV-RETRY-BOUND
+                if rd["retries_used"] > rd["effective_delegation"]["max_retries"]:
+                    record("INV-RETRY-BOUND", f"retries_used={rd['retries_used']} exceeded cap", meta, trace)
+
+                # INV-CACHE-FRESHNESS
+                if res.verdict == "SATISFIED" and state["gen"] > 0:
+                    for cname in ("c1", "c2"):
+                        if state["last_gen"].get(cname) != state["gen"]:
+                            record(
+                                "INV-CACHE-FRESHNESS",
+                                f"stale {cname} result gen={state['last_gen'].get(cname)} != cur={state['gen']}",
+                                meta,
+                                trace,
+                            )
+
+                # INV-HARVEST-TRUST
+                rkind = resolve_report_kind(rd, "auto")
+                if eval_changed and eff_mode == "auto_merge":
+                    record("INV-HARVEST-TRUST", "auto_merge retained despite eval_changed", meta, trace)
+                if rkind == "harvest":
+                    has_unmerged_diff = bool(rd.get("verified_commit")) and rd.get("verified_commit") != target_sha
+                    if eval_changed or trigger_event == "pull_request" or has_unmerged_diff or res.verdict != "SATISFIED":
+                        record("INV-HARVEST-TRUST", f"unsafe harvest emitted on synthesized {flow_name}", meta, trace)
+
+                # INV-REFLECT-GATE-SOUNDNESS
+                dec = evaluate_reflect_gate(rd, target_on_base=True)
+                if dec.allowed_action == "auto_merge" and (
+                    eval_changed or res.verdict != "SATISFIED" or eff_mode != "auto_merge" or flow_name == "verify"
+                ):
+                    record("INV-REFLECT-GATE-SOUNDNESS", "unsafe auto_merge allowed on synthesized flow", meta, trace)
+                if flow_name == "verify" and dec.allowed_action != "blocked":
+                    record("INV-REFLECT-GATE-SOUNDNESS", "synthesized verify was not blocked by reflect gate", meta, trace)
+
+    return {"states_checked": states_checked, "violations": violations}
+
+
 def main() -> int:
     started = time.monotonic()
     engine_res = check_engine_invariants()
     deleg_res = check_delegation_monotonicity()
     extra_res = check_guard_and_reflect_invariants()
+    synth_res = check_synthesized_flow_invariants()
     elapsed = round(time.monotonic() - started, 3)
 
     all_violations = dict(engine_res["violations"])
-    all_violations["INV-DELEGATION-MONOTONICITY"] = deleg_res["violations"]
-    all_violations["INV-GUARD-PATH-SOUNDNESS"] = extra_res["guard_violations"]
-    all_violations["INV-REFLECT-GATE-SOUNDNESS"] = extra_res["reflect_violations"]
+    all_violations["INV-DELEGATION-MONOTONICITY"] = list(deleg_res["violations"])
+    all_violations["INV-GUARD-PATH-SOUNDNESS"] = list(extra_res["guard_violations"])
+    all_violations["INV-REFLECT-GATE-SOUNDNESS"] = list(extra_res["reflect_violations"])
+    for inv_name, viols in synth_res["violations"].items():
+        all_violations.setdefault(inv_name, []).extend(viols)
     failed = {k: v for k, v in all_violations.items() if v}
 
     total_states = (
@@ -743,6 +1139,7 @@ def main() -> int:
         + deleg_res["states_checked"]
         + extra_res["guard_states_checked"]
         + extra_res["reflect_states_checked"]
+        + synth_res["states_checked"]
     )
     summary = {
         "verifier": "bounded-exhaustive-python-real-code",
@@ -752,6 +1149,7 @@ def main() -> int:
         "delegation_combinations_checked": deleg_res["states_checked"],
         "guard_path_combinations_checked": extra_res["guard_states_checked"],
         "reflect_gate_combinations_checked": extra_res["reflect_states_checked"],
+        "synthesized_flow_states_checked": synth_res["states_checked"],
         "total_states_checked": total_states,
         "invariants": {
             name: ("FAILED" if viols else "PROVED_WITHIN_BOUNDS")

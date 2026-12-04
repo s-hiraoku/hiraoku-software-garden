@@ -2,8 +2,8 @@
 
 この文書は、[ソフトウェアガーデンの思想](../philosophy.md) および [概要設計書](overview.md)・[詳細設計書](detailed-design.md) を土台に、実対象リポジトリ（HAB）での自律ループ実証から得た知見を踏まえて、**「開発の進め方（確率論的・柔軟）」** と **「安全境界・合否判定（決定論的・強制）」** を明確に分離する次期アーキテクチャ（`v0.3.0` 相当）を定義します。用語は [用語集（ユビキタス言語）](../../GLOSSARY.md) に従います。
 
-> **文書の状態（段階的実装中: Step 1〜2 実装済み / Step 3〜4 未実装）**
-> 本設計書のうち **Step 1（道具箱カタログ自動注入と `step.skill` / `step.skills` の実パス解決）** および **Step 2（標準 `garden-flow` スキル同梱、`[workflow].flow_skill`、承認ブランチ Trust Anchor 読み込み・注入）** は実装・テスト済みです。Step 3（`[flows.*]` 省略時の標準モード自動合成）〜 Step 4（テンプレート・実対象リポジトリ反映）は未実装であり、各段階の実装と検証が完了するまで完了扱いにはしません。現行の実装範囲は [現在の MVP 設計](../evolution/current-mvp.md) を参照してください。
+> **文書の状態（段階的実装中: Step 1〜3 実装済み / Step 4 未実装）**
+> 本設計書のうち **Step 1（道具箱カタログ自動注入と `step.skill` / `step.skills` の実パス解決）**・**Step 2（標準 `garden-flow` スキル同梱、`[workflow].flow_skill`、承認ブランチ Trust Anchor 読み込み・注入）**・**Step 3（`[flows.*]` / `[[triggers]]` 省略時の `verify` / `implement` 自動合成と形式検証 8 不変条件拡張）** は実装・テスト済みです。Step 4（テンプレート・実対象リポジトリ反映）は未実装であり、実装と検証が完了するまで完了扱いにはしません。現行の実装範囲は [現在の MVP 設計](../evolution/current-mvp.md) を参照してください。
 
 ---
 
@@ -213,14 +213,14 @@ flow_skill = "garden-flow"
 
 ### 5.2 `[flows.*]` 省略時の標準モード自動合成
 
-`.garden/garden.toml` に `[flows.*]` が定義されていない場合（または指定された標準名が存在しない場合）、`definition.py` が `[checks.*]`・`[delegation]`・`[agents.*]` から次の 2 つの決定論的フローを内部合成します。
+`.garden/garden.toml` に `[flows.*]` が定義されていない場合（全省略時）、`definition.py` が `[checks.*]`・`[delegation]`・`[agents.*]` から次の 2 つの決定論的フローを内部合成します（`[flows.*]` を明示定義した対象リポジトリでは部分合成を行わず、明示定義をそのまま優先します）。
 
 | 合成フロー名 | 主な起動元 | 委譲モード | 内部ステップ構成 |
 | --- | --- | --- | --- |
 | **`verify`** | CI（`pull_request` / `push` / `workflow_dispatch`）、`garden run verify` | 常に `observe_only`（`allowed_paths = []`, `max_retries = 0`） | 全 `active` チェックを定義順に実行 → `gate`（全 `active` チェック必須）→ `report`（`kind = "auto"`） |
-| **`implement`** | `garden work`、`garden worker`、`garden run implement` | `[delegation]` の設定（`observe_only` 時は起動時エラーで安全停止） | `agent`（`purpose = "implement"`, Flow スキル＋道具箱を注入）→ 事後ガード → 全 `active` チェック（失敗時は上限 `max_retries` まで `fix_and_retry`）→ `gate`（全 `active` チェック必須）→ `report`（`kind = "auto"`） |
+| **`implement`** | `garden work`、`garden worker`、`garden run implement` | `[delegation]` の設定（`observe_only` 時は起動時エラーで安全停止、`garden worker` は対象リポジトリ単位でスキップ） | `agent`（`purpose = "implement"`, Flow スキル＋道具箱を注入）→ 事後ガード → 全 `active` チェック（失敗時は上限 `max_retries` まで `fix_and_retry`）→ `gate`（全 `active` チェック必須）→ `report`（`kind = "auto"`） |
 
-- `[[triggers]]` も省略された場合、`pull_request`（`opened`, `synchronize`）と `push` に対して既定で `verify` を解決します。
+- `[flows.*]` と `[[triggers]]` の双方が省略された場合（かつ `verify` が合成された場合）、`pull_request`（`opened`, `synchronize`, `reopened`）・`push`・`workflow_dispatch` に対して既定で `verify` を解決します（明示 `[flows.verify]` のみの既存定義では `[[triggers]]` を自動合成せず後方互換を維持します）。
 - `[agents.*]` が 1 つだけ定義されている場合は `[workflow].default_agent` も省略可能です（複数定義時は `[workflow].default_agent` の明示または定義順先頭ではなく、曖昧さ防止のため明示必須とします）。
 
 ### 5.3 後方互換性
@@ -262,7 +262,7 @@ flow_skill = "garden-flow"
 | --- | --- | --- |
 | **Step 1: 道具箱カタログの自動注入（実装済み）** | 宣言済み共通の開発ハーネス＋対象固有のハーネスから `name` / `description` / 解決済み `SKILL.md` パスを抽出し、`request.json` と `prompt.md` へ注入する（`step.skill` / `step.skills` の実パス解決と `pr_watch` の `pr_fix` 経路も含む） | 単体・結合テストで `pstack`・`mattpocock-skills` の実パスと `description` が `prompt.md` に入ることを確認 |
 | **Step 2: 標準 Flow スキル（`garden-flow`）の導入（実装済み）** | ナーサリーに `skills/garden-flow/SKILL.md` を同梱し、`[workflow].flow_skill` と対象リポジトリ上書き時の Trust Anchor 読み込み・改ざん検知・`prompt.md` 注入を実装する（`engine.py`・`pr_watch.py` の双方対応） | 実エージェント / 結合テストで通常 Issue と曖昧仕様 Issue（`needs_spec_decision`）の両方で期待どおり分岐し、作業ブランチ改ざんが遮断されることを確認 |
-| **Step 3: `[flows.*]` 省略時の標準モード自動合成** | `definition.py` に `[workflow]` と `verify` / `implement` の自動合成を追加し、`garden work` / `garden worker` / `garden doctor` / `verify_invariants.py` を対応させる | `[flows.*]` なしの極薄 `.garden/garden.toml` で `doctor`・`run verify`・`run implement`・`work` と形式検証 8 不変条件がすべて通ることを確認 |
+| **Step 3: `[flows.*]` 省略時の標準モード自動合成（実装済み）** | `definition.py` に `[workflow]` と `verify` / `implement`（および既定 `[[triggers]]`）の自動合成を追加し、`engine.py` / `work.py` / `pr_watch.py` / `doctor.py` / `verify_invariants.py` を対応させる | `[flows.*]` なしの極薄 `.garden/garden.toml` で `doctor`・`run verify`・`run auto`・`run implement`・`work`・`pr-watch` と形式検証 8 不変条件（`52,202` 状態）がすべて通ることを確認 |
 | **Step 4: テンプレートと実対象リポジトリへの反映** | `templates/*/v1`（または公開ゲート通過後の `v2`）と HAB で極薄 TOML ＋ Flow スキル構成を実証し、`v0.3.0` として整理する | HAB での実 GitHub 自律ループ完走とドキュメント同期 |
 
 ---

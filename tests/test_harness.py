@@ -746,6 +746,7 @@ check = "c1"
 
             nursery = base / "nursery"
             (nursery / "harnesses").mkdir(parents=True)
+            _write_skill(nursery / "skills", "garden-flow")
             (nursery / "harnesses" / "pstack.toml").write_text(
                 f"""
 schema_version = 1
@@ -1339,6 +1340,7 @@ core = [
 
             nursery = base / "nursery"
             (nursery / "harnesses").mkdir(parents=True)
+            _write_skill(nursery / "skills", "garden-flow")
             (nursery / "harnesses" / "pstack.toml").write_text(
                 f"""
 schema_version = 1
@@ -1624,6 +1626,7 @@ core = [
 
             nursery = base / "nursery"
             (nursery / "harnesses").mkdir(parents=True)
+            _write_skill(nursery / "skills", "garden-flow")
             (nursery / "harnesses" / "pstack.toml").write_text(
                 f"""
 schema_version = 1
@@ -2070,6 +2073,7 @@ check = "smoke"
 
             nursery = base / "nursery"
             (nursery / "harnesses").mkdir(parents=True)
+            _write_skill(nursery / "skills", "garden-flow")
             (nursery / "harnesses" / "pstack.toml").write_text(
                 f'schema_version = 1\nname = "pstack"\nupstream = "{up_pstack}"\nsubpath = "pstack"\n'
                 f'pinned_ref = "{pstack_sha}"\n[skills]\ncore = ["poteto-mode", "correct"]\n'

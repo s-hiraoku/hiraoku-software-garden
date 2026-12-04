@@ -3,7 +3,7 @@
 この文書は、[ソフトウェアガーデン概要設計書](overview.md) の方針と 7 工程の流れを、最終形の技術仕様（アーキテクチャ、ファイル配置、スキーマ、ステートマシン、プロトコル、CLI）として定義したものです。用語は [用語集（ユビキタス言語）](../../GLOSSARY.md) に従います。
 
 > **文書の位置づけ**
-> この文書は最終形の技術仕様を定義します。現在の MVP における実装範囲・割り切り・制約は [現在の MVP 設計](../evolution/current-mvp.md)、段階的な育成計画と各段階の完了基準は [MVP 成長プラン](../evolution/roadmap.md)、開発手順を Flow スキル＋道具箱へ移し `.garden/garden.toml` を極薄化する次期アーキテクチャ設計（`v0.3.0` 相当: Step 1 の道具箱カタログ・`step.skills` 注入および Step 2 の標準 Flow スキル `garden-flow`・Trust Anchor 保護は実装済み、Step 3 以降は順次実装）は [Flow スキルと極薄 TOML 設計書](flow-skill-and-thin-toml.md) を参照してください。
+> この文書は最終形の技術仕様を定義します。現在の MVP における実装範囲・割り切り・制約は [現在の MVP 設計](../evolution/current-mvp.md)、段階的な育成計画と各段階の完了基準は [MVP 成長プラン](../evolution/roadmap.md)、開発手順を Flow スキル＋道具箱へ移し `.garden/garden.toml` を極薄化する `v0.3.0` アーキテクチャ設計（Step 1〜3 実装済み、Step 4 のテンプレート・実対象リポジトリ反映は未実装）は [Flow スキルと極薄 TOML 設計書](flow-skill-and-thin-toml.md) を参照してください。
 
 ---
 
@@ -144,7 +144,7 @@ hiraoku-software-garden/
 
 ## 2. ガーデン定義スキーマ（`.garden/garden.toml`）
 
-> 補足: 複数の共通の開発ハーネスを併用する場合は `[common_harness]` に加えて `[[common_harnesses]]`（各要素に `name`・`ref`・任意 `skills` / `required_skills`）を記述できます。また、`v0.3.0` 設計のうち道具箱カタログと `step.skill` / `step.skills` の自動注入（Step 1）および `[workflow]` と標準 Flow スキル `garden-flow` の Trust Anchor 読み込み・注入（Step 2）は実装済みであり、`[flows.*]` 省略時の極薄 `.garden/garden.toml` 自動合成（Step 3）へ順次移行予定です。詳細は [Flow スキルと極薄 TOML 設計書](flow-skill-and-thin-toml.md) を参照してください。
+> 補足: 複数の共通の開発ハーネスを併用する場合は `[common_harness]` に加えて `[[common_harnesses]]`（各要素に `name`・`ref`・任意 `skills` / `required_skills`）を記述できます。また、`v0.3.0` 設計のうち道具箱カタログと `step.skill` / `step.skills` の自動注入（Step 1）、`[workflow]` と標準 Flow スキル `garden-flow` の Trust Anchor 読み込み・注入（Step 2）、および `[flows.*]` / `[[triggers]]` 省略時の標準 `verify` / `implement` 自動合成（Step 3）は実装済みです（テンプレート・実対象リポジトリへの反映である Step 4 のみ未実装）。詳細は [Flow スキルと極薄 TOML 設計書](flow-skill-and-thin-toml.md) を参照してください。
 
 ### 2.1 完全な記述例
 

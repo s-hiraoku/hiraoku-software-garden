@@ -5,15 +5,15 @@ description: "Formally verify the safety invariants of hiraoku-software-garden's
 
 # Formally verify Garden engine & delegation invariants
 
-This skill runs a bounded exhaustive verifier directly against the real Python production code in `src/garden/engine.py`, `src/garden/artifacts.py`, `src/garden/definition.py`, `src/garden/guard.py`, and `src/garden/publish.py` (48,720 reachable scenarios and combinations in ~2 seconds, zero external dependencies).
+This skill runs a bounded exhaustive verifier directly against the real Python production code in `src/garden/engine.py`, `src/garden/artifacts.py`, `src/garden/definition.py`, `src/garden/guard.py`, and `src/garden/publish.py` (52,202 reachable scenarios and combinations including thin-TOML synthesized `verify` / `implement` flows, zero external dependencies).
 
 ## Covered code & sync record
 
-- **Last verified sync commit:** `df3624a`
+- **Last verified sync commit:** `861788e` (extended in Step 3 thin-TOML synthesis)
 - **Covered files and functions:**
-  - `src/garden/engine.py`: `run_flow`, `_evaluate_criteria`, `_apply_effective_delegation`, `VERDICT_EXIT_CODES`
+  - `src/garden/engine.py`: `run_flow`, `_evaluate_criteria`, `_apply_effective_delegation`, `resolve_flow_for_trigger`, `VERDICT_EXIT_CODES`
   - `src/garden/artifacts.py`: `resolve_report_kind`
-  - `src/garden/definition.py`: `load_definition_bytes`, `_merge_strict_delegation`, `MODE_RANK`
+  - `src/garden/definition.py`: `load_definition_bytes`, `_merge_strict_delegation`, `_synthesize_default_flows`, `_synthesize_default_triggers`, `MODE_RANK`
   - `src/garden/guard.py`: `match_glob`, `_strip_dot_slash`
   - `src/garden/publish.py`: `evaluate_reflect_gate`
 
@@ -45,6 +45,7 @@ If that command outputs any file, you **must** run the verifier below and confir
   - `definition.py`: 32,805 combinations across 3 modes, 3 `allowed_paths` sets, 3 `max_retries` values, 3 `max_cost_usd` values, and 3 `require_checks` sets.
   - `guard.py`: 195 `(path, pattern)` combinations across hidden directories (`.garden/**`, `.github/workflows/**`), lookalike directories (`garden/...`), `./` prefixes, and nested files.
   - `publish.py`: 2,880 combinations across 5 verdicts, 3 delegation modes, branch presence, 3 `verified_commit` states (`None`, `target_commit`, changed commit), `target_on_base ∈ {True, False}`, `evaluation_criteria_changed`, `flow_scope`, and 4 criteria-completeness shapes.
+  - Synthesized thin-TOML flows (`definition.py` / `engine.py` / `artifacts.py` / `publish.py`): 3,482 states across thin-TOML synthesis monotonicity, default trigger routing, and real-code `run_flow` exploration on synthesized `verify` and `implement`.
 - **Out of scope (not proved by this check):**
   - Subprocess I/O, Git CLI behavior, symlink/OS filesystem semantics, and real `git diff --no-renames` execution (covered instead by `tests/test_guard.py`, `tests/test_engine.py`, and `.agents/skills/verify-garden/`).
   - Multi-step flows with more than 2 distinct checks, `max_retries > 2`, or concurrent multi-process execution across separate OS processes.
@@ -56,7 +57,7 @@ If that command outputs any file, you **must** run the verifier below and confir
 .agents/skills/formal-verify-garden-engine/scripts/verify_invariants.py
 ```
 
-Expected passing output: exit code `0`, `"total_states_checked": 48720`, all eight invariants `"PROVED_WITHIN_BOUNDS"`, and `"counterexamples": {}`. When `GARDEN_EVIDENCE_DIR` is set, it also writes `$GARDEN_EVIDENCE_DIR/formal.json` for native `kind = "formal_check"` integration.
+Expected passing output: exit code `0`, `"total_states_checked": 52202`, all eight invariants `"PROVED_WITHIN_BOUNDS"`, and `"counterexamples": {}`. When `GARDEN_EVIDENCE_DIR` is set, it also writes `$GARDEN_EVIDENCE_DIR/formal.json` for native `kind = "formal_check"` integration.
 
 ## Interpreting failures (real bug vs verifier drift)
 

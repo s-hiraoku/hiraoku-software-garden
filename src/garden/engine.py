@@ -26,6 +26,7 @@ from garden.definition import (
     FlowConfig,
     GardenDefinition,
     StepConfig,
+    ensure_flow_available,
 )
 from garden.git_utils import (
     GitError,
@@ -434,9 +435,7 @@ def run_flow(
                 f"no matching [[triggers]] entry for event='{trigger_event}' action={trigger_action!r}"
             )
         trigger_id, flow_name = resolved
-    if flow_name not in definition.flows:
-        raise DefinitionError(f"unknown flow '{flow_name}'")
-    flow = definition.flows[flow_name]
+    flow = ensure_flow_available(definition, flow_name)
     eff_delegation = _apply_effective_delegation(flow.delegation, anchor)
 
     issue_key: str | None = None
