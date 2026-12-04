@@ -65,8 +65,8 @@ MVP-4 時点で意図的に割り切っている点と既知の制約をまと�
    `garden run` と `garden check` は各対象リポジトリ単体の作業ツリーを評価単位としており、複数リポジトリをまたぐ結合シナリオは未対応である。
 5. **PR 検証と結実の分離（一部実装済み・追跡 Issue 連携は MVP-8）**
    PR トリガー（`pull_request` / `pull_request_target` / `issue_comment`）および未マージ候補コミットでは `kind=verified`（`garden:harvest-ready` を付けず、条件 ID を承認コミット上の仕様行へリンク）を出力し、承認ブランチ上の統合版検証のみ `kind=harvest`（結実）とする分離は実装済みである。仕様フロントマターの `tracking_issue` 連動と `spec_results` 単位の結実通知は MVP-8 で扱う（[詳細設計書 §6.5](../design/detailed-design.md#65-結実の単位と判定する版)）。
-6. **仕事の分割と Flow スキル / 極薄 TOML（未実装）**
-   `garden:ready` / `garden:priority:high|middle|low` / `garden:paused` ラベルによる着手順制御と、HAB 実 GitHub 上での Issue #314 → 実 `agy` → PR #316（`garden:pr-ready`）自律ループ完走は確認済みである。一方、[詳細設計書 §4.5](../design/detailed-design.md#45-仕事の分割と着手順) の追跡 Issue による仕事分割（`plan.json` / `garden:work`）および [Flow スキルと極薄 TOML 設計書](../design/flow-skill-and-thin-toml.md)（道具箱カタログ自動注入・標準 `garden-flow` スキル・`[flows.*]` 省略時の自動合成）は未実装である。
+6. **仕事の分割と Flow スキル / 極薄 TOML（Step 1 実装済み・残りは未実装）**
+   `garden:ready` / `garden:priority:high|middle|low` / `garden:paused` ラベルによる着手順制御と、HAB 実 GitHub 上での Issue #314 → 実 `agy` → PR #316（`garden:pr-ready`）自律ループ完走は確認済みである。また、[Flow スキルと極薄 TOML 設計書](../design/flow-skill-and-thin-toml.md) の **Step 1（道具箱カタログ自動注入および `step.skill` / `step.skills` の解決パス注入）** は `engine.py`・`pr_watch.py` の双方で実装済みである。一方、[詳細設計書 §4.5](../design/detailed-design.md#45-仕事の分割と着手順) の追跡 Issue による仕事分割（`plan.json` / `garden:work`）および同設計書の Step 2〜4（標準 `garden-flow` スキル、`[flows.*]` 省略時の自動合成、テンプレート反映）は未実装である。
 7. **1 号目 HAB の対象固有のハーネス改善候補（対応予定: MVP-5）**
    HAB のデモスクリプトは失敗時に構造化 JSON を出力しないため、`UNSATISFIED` の要約から失敗段階まで直接読み取れない（詳細: [HAB 実証記録](evidence/mvp4-hab/README.md#今後の改善候補post-mvp)）。
 
