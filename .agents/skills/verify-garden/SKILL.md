@@ -70,8 +70,9 @@ Proof standards:
 - Exercise the real `python3 garden.py` entrypoint; never bypass it with internal Python imports for end-to-end verification.
 - Capture both the action and the resulting state: every `cli` invocation records the exact command array, exit code, stdout, stderr, and UTC timestamp in `$GARDEN_PROOF_DIR/<label>.json`.
 - Verify filesystem side effects alongside stdout by snapshotting generated artifacts (`run.json`, `summary.md`, `steps/`, `interventions/`, generated `.garden/garden.toml`) into `$GARDEN_PROOF_DIR` and inspecting them with a second read-only check.
+- When a change wires shared behavior across multiple CLI entry points (for example, both `garden run` and `garden pr-watch`), verify each entry point's persisted artifacts (`request.json`, `prompt.md`, `run.json`) independently rather than treating one entry point as proof for the others.
 - Use `mock` agent scripts only at the production `Agent Adapter Protocol` boundary (`GARDEN_AGENT_REQUEST` / `GARDEN_AGENT_RESPONSE` / `GARDEN_WORKTREE`); never mock `guard.py` or `git`.
-- Never execute live GitHub/upstream mutating commands against real repositories during local verification (`garden report --post-github-issue`/`--mark-running`/`--clear-running`, `garden reflect --execute`, `garden harness sync-pstack --apply` against upstream, live `garden pr-watch`, live `garden work --issue`, or live `garden worker` polling). Prove the offline contracts locally and report live GitHub/network paths explicitly as `verified-unreachable` with their unmet prerequisite.
+- Never execute live GitHub/upstream mutating commands against real repositories during local verification (`garden report --post-github-issue`/`--mark-running`/`--clear-running`, `garden reflect --execute`, `garden harness sync`/`sync-pstack --apply` against upstream, live `garden pr-watch`, live `garden work --issue`, or live `garden worker` polling). Prove the offline contracts locally and report live GitHub/network paths explicitly as `verified-unreachable` with their unmet prerequisite.
 
 ## Cleanup
 
