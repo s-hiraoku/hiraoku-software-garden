@@ -1652,11 +1652,6 @@ def _run_pr_fix_round(
                 }
                 for rec in anchor.specs
             ]
-            toolbox_skills = collect_skill_catalog(
-                wt_path,
-                definition,
-                adapter=agent_cfg.adapter,
-            )
             try:
                 flow_skill_res = resolve_flow_skill(
                     wt_path,
@@ -1673,6 +1668,12 @@ def _run_pr_fix_round(
                     "pushed": False,
                     "cost_usd": 0.0,
                 }
+            toolbox_skills = collect_skill_catalog(
+                wt_path,
+                definition,
+                adapter=agent_cfg.adapter,
+                trusted_flow_skill=flow_skill_res,
+            )
             request = AgentRequest(
                 run_id=round_dir.name,
                 step_id=f"pr_fix_r{round_num}",

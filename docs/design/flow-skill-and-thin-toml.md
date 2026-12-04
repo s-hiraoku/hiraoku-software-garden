@@ -76,11 +76,11 @@ Flow スキルは通常の Agent Skill と同じ `SKILL.md` 形式で定義し�
 
 | 優先順位 | 配置先 | 解決元（Trust Anchor） | 用途 |
 | --- | --- | --- | --- |
-| 1（最優先） | `.garden/garden.toml` の `[workflow].flow_skill` で明示したスキル名 | 対象リポジトリ内のスキルは **承認ブランチ（既定 `main`）の原本コミット** から解決（共通の開発ハーネスのスキルを指名した場合は `pinned_ref` 照合済みマニフェスト配下から解決） | 対象リポジトリや特定タスクで別の Flow スキルを指定したい場合 |
-| 2 | 対象リポジトリの `.agents/skills/garden-flow/SKILL.md`（または選択アダプターのスキルディレクトリ） | **承認ブランチ（既定 `main`）の原本コミット** から解決 | 対象リポジトリ固有の開発段取り・例外ルールで上書きしたい場合 |
+| 1（最優先） | `.garden/garden.toml` の `[workflow].flow_skill` で明示したスキル名 | 対象リポジトリ内のスキルは **承認ブランチ（既定 `main`）の原本コミット** から解決（共通の開発ハーネスのスキルを指名した場合は `pinned_ref` の Git コミット blob とディスク内容を突き合わせて一致検証し、隔離スナップショットへ実体化して解決） | 対象リポジトリや特定タスクで別の Flow スキルを指定したい場合 |
+| 2 | 対象リポジトリの `.agents/skills/garden-flow/SKILL.md`（全 4 候補ディレクトリ `.agents` / `.cursor` / `.claude` / `.gemini` を対象とし、選択アダプター配下を最優先） | **承認ブランチ（既定 `main`）の原本コミット** から解決 | 対象リポジトリ固有の開発段取り・例外ルールで上書きしたい場合 |
 | 3（既定） | ナーサリー同梱の標準 Flow スキル（`skills/garden-flow/SKILL.md`） | 実行中のナーサリー版（`nursery_ref` 固定版）から解決 | 特別な指定がない全対象リポジトリの共通既定 |
 
-> **Trust Anchor との整合**: 優先順位 1（`[workflow].flow_skill` 明示指定）および優先順位 2（`garden-flow` 上書き）のいずれであっても、対象リポジトリ内の Flow スキルファイルは必ず **承認ブランチの原本コミット** から読み込みます。作業ブランチ上の未承認変更は読み込まず、承認ブランチ版との差分があれば `evaluation_criteria_changed` として検知します（未承認 PR 上での Flow スキル改ざんによる Trust Anchor 回避を防止）。
+> **Trust Anchor との整合**: 優先順位 1（`[workflow].flow_skill` 明示指定）および優先順位 2（`garden-flow` 上書き）のいずれであっても、対象リポジトリ内の Flow スキルファイルは全 4 候補ディレクトリ（`.agents/skills`・`.cursor/skills`・`.claude/skills`・`.gemini/skills`）を改ざん検知と解決の双方で同一範囲として扱い、必ず **承認ブランチの原本コミット** から `step_dir/trusted-flow-skill/` へ実体化して読み込みます。作業ブランチ上の未承認変更は読み込まず、承認ブランチ版との差分があれば `evaluation_criteria_changed` として検知します。また、共通の開発ハーネス経由の Flow スキルも `GARDEN_SKILL_PATHS` や対象リポジトリ内への symlink を拒否し、`pinned_ref` の Git blob と一致検証した内容のみを実体化して渡します。予約された Flow スキル名は `available_skills` や `step.skill` / `step.skills` からも未承認作業ツリー版へ迂回できないよう遮断します。
 
 ### 3.2 標準 Flow スキルに書く内容
 

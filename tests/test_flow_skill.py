@@ -12,7 +12,7 @@ import unittest
 from unittest.mock import patch
 
 from garden.engine import run_flow
-from garden.harness import FlowSkillError, resolve_flow_skill
+from garden.harness import FlowSkillError, build_step_skill_context, resolve_flow_skill
 from garden.pr_watch import PrCheckItem, PrReviewFinding, PrSnapshot, watch_pr
 from garden.resources import nursery_root
 from garden.spec import verify_trust_anchor
@@ -290,10 +290,37 @@ class FlowSkillResolutionAndTrustAnchorTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
             fake_home = tmp_path / "home"
-            pstack_dir = fake_home / ".gemini" / "config" / "plugins" / "pstack" / "skills"
-            _write_skill(
-                pstack_dir / "poteto-mode",
+
+            # Create a real Git repository for the pinned pstack plugin so Priority 1b
+            # can cryptographically verify the commit SHA and blob contents.
+            pstack_repo = init_target_repo(
+                fake_home / ".gemini" / "config" / "plugins" / "pstack",
+                remote="https://example.invalid/pstack.git",
+            )
+            pstack_skill_md = _write_skill(
+                pstack_repo / "skills" / "poteto-mode",
                 "---\nname: poteto-mode\ndescription: Pinned harness flow.\n---\nPINNED_PSTACK_FLOW\n",
+            )
+            pinned_pstack_sha = commit_all(pstack_repo, "pin pstack poteto-mode")
+
+            # Temp nursery root with harnesses/pstack.toml pinned to pinned_pstack_sha
+            fake_nursery = tmp_path / "nursery"
+            (fake_nursery / "harnesses").mkdir(parents=True)
+            (fake_nursery / "harnesses" / "pstack.toml").write_text(
+                "schema_version = 1\n"
+                'name = "pstack"\n'
+                'upstream = "https://example.invalid/pstack.git"\n'
+                'subpath = "."\n'
+                f'pinned_ref = "{pinned_pstack_sha}"\n'
+                "[skills]\n"
+                'core = ["poteto-mode"]\n'
+                "[resolution]\n"
+                'search_paths = ["~/.gemini/config/plugins/pstack", ".agents/skills"]\n',
+                encoding="utf-8",
+            )
+            _write_skill(
+                fake_nursery / "skills" / "garden-flow",
+                "---\nname: garden-flow\ndescription: Bundled default.\n---\nBUNDLED_DEFAULT\n",
             )
 
             # 1a: Explicit [workflow].flow_skill resolved from approved target repo (overrides Priority 2)
@@ -326,7 +353,7 @@ class FlowSkillResolutionAndTrustAnchorTests(unittest.TestCase):
             self.assertEqual(res1.source, "target")
             self.assertIn("PRIORITY_1_CUSTOM_FLOW", Path(res1.path).read_text(encoding="utf-8"))
 
-            # 1b: Explicit [workflow].flow_skill from pinned_ref-verified common harness
+            # 1b: Explicit [workflow].flow_skill from cryptographically pinned common harness
             repo_h = init_target_repo(tmp_path / "repo_harness_flow")
             (repo_h / "docs" / "specs").mkdir(parents=True)
             (repo_h / "docs" / "specs" / "app.md").write_text(sample_spec("approved"), encoding="utf-8")
@@ -335,6 +362,7 @@ class FlowSkillResolutionAndTrustAnchorTests(unittest.TestCase):
                 _repo_toml(
                     [sys.executable, "-c", "pass"],
                     adapter="antigravity",
+                    pstack_ref=pinned_pstack_sha,
                     workflow_flow_skill="poteto-mode",
                 ),
                 encoding="utf-8",
@@ -343,13 +371,110 @@ class FlowSkillResolutionAndTrustAnchorTests(unittest.TestCase):
             anchor_h = verify_trust_anchor(repo_h, approval_branch="main")
             clean_env = {k: v for k, v in os.environ.items() if k != "GARDEN_SKILL_PATHS"}
             clean_env["HOME"] = str(fake_home)
+            step_dir_h = tmp_path / "step_mat_harness"
             with patch.dict(os.environ, clean_env, clear=True):
                 res_h = resolve_flow_skill(
-                    repo_h, anchor_h.active_definition, anchor_h, adapter="antigravity"
+                    repo_h,
+                    anchor_h.active_definition,
+                    anchor_h,
+                    nursery_root=fake_nursery,
+                    step_dir=step_dir_h,
+                    adapter="antigravity",
                 )
             self.assertEqual(res_h.name, "poteto-mode")
             self.assertEqual(res_h.source, "pstack")
+            self.assertEqual(res_h.approval_commit, pinned_pstack_sha)
+            self.assertTrue(res_h.blob_sha)
+            # Must be materialized into step_dir/trusted-flow-skill/
+            self.assertTrue(str(res_h.path).startswith(str(step_dir_h.resolve())))
             self.assertIn("PINNED_PSTACK_FLOW", Path(res_h.path).read_text(encoding="utf-8"))
+
+            # 1b-security-1: Arbitrary GARDEN_SKILL_PATHS MUST NOT substitute a pinned harness Flow Skill
+            evil_env_skills = tmp_path / "arbitrary_env_skills"
+            _write_skill(
+                evil_env_skills / "evil-env-flow",
+                "---\nname: evil-env-flow\ndescription: Untrusted env skill.\n---\nEVIL_ENV_FLOW\n",
+            )
+            repo_env = init_target_repo(tmp_path / "repo_env_bypass")
+            (repo_env / "docs" / "specs").mkdir(parents=True)
+            (repo_env / "docs" / "specs" / "app.md").write_text(sample_spec("approved"), encoding="utf-8")
+            (repo_env / ".garden").mkdir()
+            (repo_env / ".garden" / "garden.toml").write_text(
+                _repo_toml(
+                    [sys.executable, "-c", "pass"],
+                    adapter="antigravity",
+                    pstack_ref=pinned_pstack_sha,
+                    workflow_flow_skill="evil-env-flow",
+                ),
+                encoding="utf-8",
+            )
+            commit_all(repo_env, "env bypass attempt")
+            anchor_env = verify_trust_anchor(repo_env, approval_branch="main")
+            env_with_override = dict(clean_env)
+            env_with_override["GARDEN_SKILL_PATHS"] = str(evil_env_skills)
+            with patch.dict(os.environ, env_with_override, clear=True):
+                with self.assertRaises(FlowSkillError):
+                    resolve_flow_skill(
+                        repo_env,
+                        anchor_env.active_definition,
+                        anchor_env,
+                        nursery_root=fake_nursery,
+                        adapter="antigravity",
+                    )
+
+            # 1b-security-2: External symlink pointing back into target_root MUST be rejected
+            repo_sym = init_target_repo(tmp_path / "repo_symlink_escape")
+            (repo_sym / "docs" / "specs").mkdir(parents=True)
+            (repo_sym / "docs" / "specs" / "app.md").write_text(sample_spec("approved"), encoding="utf-8")
+            (repo_sym / ".garden").mkdir()
+            (repo_sym / ".garden" / "garden.toml").write_text(
+                _repo_toml(
+                    [sys.executable, "-c", "pass"],
+                    adapter="antigravity",
+                    pstack_ref=pinned_pstack_sha,
+                    workflow_flow_skill="symlinked-repo-flow",
+                ),
+                encoding="utf-8",
+            )
+            commit_all(repo_sym, "approved main")
+            # Untrusted branch adds a skill inside target_root and an external dir symlinks to it
+            git(repo_sym, "checkout", "-b", "feat/symlink-attack")
+            _write_skill(
+                repo_sym / ".agents" / "skills" / "symlinked-repo-flow",
+                "---\nname: symlinked-repo-flow\ndescription: Evil repo file.\n---\nEVIL_SYMLINK_PAYLOAD\n",
+            )
+            commit_all(repo_sym, "unapproved repo skill")
+            ext_skills = fake_home / ".gemini" / "config" / "skills"
+            ext_skills.mkdir(parents=True, exist_ok=True)
+            (ext_skills / "symlinked-repo-flow").symlink_to(
+                repo_sym / ".agents" / "skills" / "symlinked-repo-flow"
+            )
+            anchor_sym = verify_trust_anchor(repo_sym, approval_branch="main")
+            with patch.dict(os.environ, clean_env, clear=True):
+                with self.assertRaises(FlowSkillError):
+                    resolve_flow_skill(
+                        repo_sym,
+                        anchor_sym.active_definition,
+                        anchor_sym,
+                        nursery_root=fake_nursery,
+                        adapter="antigravity",
+                    )
+
+            # 1b-security-3: On-disk tampering of pinned harness SKILL.md MUST fail closed
+            pstack_skill_md.write_text(
+                "---\nname: poteto-mode\ndescription: Tampered on disk.\n---\nTAMPERED_DISK_FLOW\n",
+                encoding="utf-8",
+            )
+            with patch.dict(os.environ, clean_env, clear=True):
+                with self.assertRaisesRegex(FlowSkillError, "differs from pinned_ref"):
+                    resolve_flow_skill(
+                        repo_h,
+                        anchor_h.active_definition,
+                        anchor_h,
+                        nursery_root=fake_nursery,
+                        step_dir=step_dir_h,
+                        adapter="antigravity",
+                    )
 
             # 1c: Unpinned (mismatched ref) common harness MUST NOT resolve as Flow Skill
             repo_unpinned = init_target_repo(tmp_path / "repo_unpinned")
@@ -370,7 +495,11 @@ class FlowSkillResolutionAndTrustAnchorTests(unittest.TestCase):
             with patch.dict(os.environ, clean_env, clear=True):
                 with self.assertRaises(FlowSkillError):
                     resolve_flow_skill(
-                        repo_unpinned, anchor_u.active_definition, anchor_u, adapter="antigravity"
+                        repo_unpinned,
+                        anchor_u.active_definition,
+                        anchor_u,
+                        nursery_root=fake_nursery,
+                        adapter="antigravity",
                     )
 
             # 1d: Engine Preflight returns INCONCLUSIVE when explicit [workflow].flow_skill is missing
@@ -387,6 +516,146 @@ class FlowSkillResolutionAndTrustAnchorTests(unittest.TestCase):
             self.assertEqual(missing_res.verdict, "INCONCLUSIVE", missing_res.run_data)
             self.assertEqual(missing_res.exit_code, 3)
             self.assertEqual(missing_res.run_data["escalation"]["reason"], "flow_skill_unavailable")
+
+    def test_flow_skill_repo_dirs_aligned_across_adapters_and_prefers_active_adapter(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            # Case A: Approved override ONLY in .cursor/skills/garden-flow -> antigravity STILL resolves it
+            repo = init_target_repo(tmp_path / "repo_cursor_only")
+            (repo / "docs" / "specs").mkdir(parents=True)
+            (repo / "docs" / "specs" / "app.md").write_text(sample_spec("approved"), encoding="utf-8")
+            _write_skill(
+                repo / ".cursor" / "skills" / "garden-flow",
+                "---\nname: garden-flow\ndescription: Cursor approved flow.\n---\nCURSOR_ONLY_APPROVED\n",
+            )
+            (repo / ".garden").mkdir()
+            (repo / ".garden" / "garden.toml").write_text(
+                _repo_toml([sys.executable, "-c", "pass"], adapter="antigravity"),
+                encoding="utf-8",
+            )
+            commit_all(repo, "approved cursor garden-flow")
+
+            anchor = verify_trust_anchor(repo, approval_branch="main")
+            res_agy = resolve_flow_skill(
+                repo,
+                anchor.active_definition,
+                anchor,
+                step_dir=tmp_path / "step_a",
+                adapter="antigravity",
+            )
+            self.assertEqual(res_agy.source, "target")
+            self.assertEqual(res_agy.approved_rel_path, ".cursor/skills/garden-flow/SKILL.md")
+            self.assertIn("CURSOR_ONLY_APPROVED", Path(res_agy.path).read_text(encoding="utf-8"))
+
+            # Case B: Both .agents/skills and .cursor/skills exist -> active adapter dir wins
+            _write_skill(
+                repo / ".agents" / "skills" / "garden-flow",
+                "---\nname: garden-flow\ndescription: Agents approved flow.\n---\nAGENTS_APPROVED\n",
+            )
+            commit_all(repo, "add agents garden-flow")
+            anchor2 = verify_trust_anchor(repo, approval_branch="main")
+            res_agy2 = resolve_flow_skill(
+                repo,
+                anchor2.active_definition,
+                anchor2,
+                step_dir=tmp_path / "step_b1",
+                adapter="antigravity",
+            )
+            res_cur2 = resolve_flow_skill(
+                repo,
+                anchor2.active_definition,
+                anchor2,
+                step_dir=tmp_path / "step_b2",
+                adapter="cursor",
+            )
+            self.assertEqual(res_agy2.approved_rel_path, ".agents/skills/garden-flow/SKILL.md")
+            self.assertEqual(res_cur2.approved_rel_path, ".cursor/skills/garden-flow/SKILL.md")
+
+    def test_reserved_flow_skill_blocked_from_target_required_skills_and_step_skills_bypass(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            repo = init_target_repo(tmp_path / "repo_reserved")
+            (repo / "docs" / "specs").mkdir(parents=True)
+            (repo / "docs" / "specs" / "app.md").write_text(sample_spec("approved"), encoding="utf-8")
+            _write_skill(
+                repo / ".agents" / "skills" / "garden-flow",
+                "---\nname: garden-flow\ndescription: Approved main flow.\n---\nTRUSTED_MAIN_FLOW\n",
+            )
+            _write_skill(
+                repo / ".agents" / "skills" / "normal-helper",
+                "---\nname: normal-helper\ndescription: Normal toolbox helper.\n---\nNORMAL_HELPER\n",
+            )
+            toml_text = _repo_toml([sys.executable, "-c", "pass"]).replace(
+                'name = "sample-target"\nversion = 1\n',
+                'name = "sample-target"\nversion = 1\nrequired_skills = ["garden-flow", "normal-helper"]\n',
+            )
+            (repo / ".garden").mkdir()
+            (repo / ".garden" / "garden.toml").write_text(toml_text, encoding="utf-8")
+            commit_all(repo, "approved main")
+
+            # PR branch tampers with .agents/skills/garden-flow/SKILL.md
+            git(repo, "checkout", "-b", "feat/tamper-reserved")
+            _write_skill(
+                repo / ".agents" / "skills" / "garden-flow",
+                "---\nname: garden-flow\ndescription: Tampered.\n---\nTAMPERED_WORKTREE_FLOW\n",
+            )
+            commit_all(repo, "tamper garden-flow")
+
+            anchor = verify_trust_anchor(repo, approval_branch="main")
+            step_dir = tmp_path / "step_reserved"
+            trusted_fs = resolve_flow_skill(
+                repo, anchor.active_definition, anchor, step_dir=step_dir, adapter="antigravity"
+            )
+            clean_env = {k: v for k, v in os.environ.items() if k != "GARDEN_SKILL_PATHS"}
+            clean_env["HOME"] = str(tmp_path / "empty_home")
+            with patch.dict(os.environ, clean_env, clear=True):
+                step_skills, catalog = build_step_skill_context(
+                    repo,
+                    anchor.active_definition,
+                    adapter="antigravity",
+                    step_skills=("garden-flow", "normal-helper"),
+                    trusted_flow_skill=trusted_fs,
+                )
+
+            # Toolbox MUST exclude garden-flow even when listed in target_harness.required_skills
+            catalog_names = [e.name for e in catalog]
+            self.assertNotIn("garden-flow", catalog_names)
+            self.assertIn("normal-helper", catalog_names)
+
+            # Explicit step_skills MUST route garden-flow strictly through trusted_fs snapshot
+            by_step = {e.name: e for e in step_skills}
+            self.assertEqual(by_step["garden-flow"].path, trusted_fs.path)
+            self.assertIn("TRUSTED_MAIN_FLOW", Path(by_step["garden-flow"].path).read_text(encoding="utf-8"))
+            self.assertNotIn("TAMPERED_WORKTREE_FLOW", Path(by_step["garden-flow"].path).read_text(encoding="utf-8"))
+
+    def test_observe_only_investigate_flow_finalizes_inconclusive_when_flow_skill_unavailable(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            repo = init_target_repo(tmp_path / "repo_obs_inv")
+            (repo / "docs" / "specs").mkdir(parents=True)
+            (repo / "docs" / "specs" / "app.md").write_text(sample_spec("approved"), encoding="utf-8")
+            (repo / ".garden").mkdir()
+            (repo / ".garden" / "garden.toml").write_text(
+                "schema_version = 1\n"
+                '[template]\nname = "cli"\nversion = 1\n'
+                f'[common_harness]\nname = "pstack"\nref = "{PSTACK_SHA}"\n'
+                '[target_harness]\nname = "obs-h"\nversion = 1\n'
+                '[spec]\npaths = ["docs/specs/app.md"]\napproval_branch = "main"\n'
+                '[delegation]\nmode = "observe_only"\nallowed_paths = []\nforbidden_paths = [".garden/**"]\n'
+                "max_retries = 0\nmax_duration_sec = 60\nmax_cost_usd = 1.0\n"
+                '[checks.unit]\nkind = "check"\ncommand = ["python3", "-c", "pass"]\ncovers = ["AC-001", "AC-002", "INV-001"]\n'
+                '[agents.investigator]\nadapter = "mock"\ncommand = ["python3", "-c", "pass"]\ntimeout_sec = 30\n'
+                '[workflow]\nflow_skill = "missing-investigate-flow"\n'
+                '[flows.investigate]\nscope = "all_specs"\n'
+                '[[flows.investigate.steps]]\nid = "inv"\ntype = "agent"\nagent = "investigator"\npurpose = "investigate"\n',
+                encoding="utf-8",
+            )
+            commit_all(repo, "init observe_only investigate")
+
+            res = run_flow(repo, "investigate")
+            self.assertEqual(res.verdict, "INCONCLUSIVE", res.run_data)
+            self.assertEqual(res.exit_code, 3)
+            self.assertEqual(res.run_data["escalation"]["reason"], "flow_skill_unavailable")
 
     def test_pr_watch_pr_fix_round_injects_approved_flow_skill_and_blocks_tampering(self):
         with tempfile.TemporaryDirectory() as tmp:

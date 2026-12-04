@@ -19,6 +19,7 @@ from urllib import parse as urllib_parse
 from urllib import request as urllib_request
 
 from garden.definition import HARNESS_NAME_RE, FlowConfig, GardenDefinition
+from garden.git_utils import GitError, blob_sha_at, read_file_at, repo_root
 from garden.resources import nursery_root as resolve_nursery_root
 from garden.spec import (
     DEFAULT_FLOW_SKILL_NAME,
@@ -2247,6 +2248,7 @@ def collect_skill_catalog(
     *,
     nursery_root: Path | None = None,
     adapter: str | None = None,
+    trusted_flow_skill: FlowSkillResolution | None = None,
 ) -> list[SkillCatalogEntry]:
     """Collect Toolbox skills from declared common harnesses and target harness."""
     _, catalog = build_step_skill_context(
@@ -2255,6 +2257,7 @@ def collect_skill_catalog(
         nursery_root=nursery_root,
         adapter=adapter,
         step_skills=(),
+        trusted_flow_skill=trusted_flow_skill,
     )
     return catalog
 
@@ -2266,11 +2269,21 @@ def build_step_skill_context(
     nursery_root: Path | None = None,
     adapter: str | None = None,
     step_skills: tuple[str, ...] = (),
+    trusted_flow_skill: FlowSkillResolution | None = None,
 ) -> tuple[list[SkillCatalogEntry], list[SkillCatalogEntry]]:
     """Resolve explicit step skills and the declared Toolbox catalog for one agent step.
 
     Returns `(resolved_step_skills, available_skills)`.
+    Reserved Flow Skill names (`garden-flow` and `[workflow].flow_skill`) are
+    excluded from every Toolbox catalog path and, when named in `step.skill` /
+    `step.skills`, are routed strictly through `trusted_flow_skill` so an
+    unapproved or PR-modified worktree Flow Skill can never leak alongside the
+    Trust Anchor snapshot.
     """
+    reserved_flow_skills = {DEFAULT_FLOW_SKILL_NAME}
+    if definition.workflow.flow_skill:
+        reserved_flow_skills.add(definition.workflow.flow_skill)
+
     declared_harnesses = definition.all_common_harnesses
     harness_names = tuple(ch.name for ch in declared_harnesses)
     loaded_manifests: dict[str, dict[str, Any] | None] = {
@@ -2313,7 +2326,7 @@ def build_step_skill_context(
             all_discovered=all_discovered,
         )
         for sname in ch_declared_names:
-            if sname in catalog_by_name:
+            if sname in catalog_by_name or sname in reserved_flow_skills:
                 continue
             raw_path = ch_discovered.get(sname)
             if not raw_path:
@@ -2328,7 +2341,7 @@ def build_step_skill_context(
 
     # Target-harness required skills
     for sname in definition.target_harness.required_skills:
-        if sname in catalog_by_name:
+        if sname in catalog_by_name or sname in reserved_flow_skills:
             continue
         raw_path = all_discovered.get(sname)
         if not raw_path:
@@ -2342,12 +2355,6 @@ def build_step_skill_context(
         catalog_by_name[sname] = entry
 
     # Target-repo-local custom skills (e.g. .agents/skills/<name>/SKILL.md)
-    # Exclude reserved Flow Skill names so an unapproved worktree Flow Skill
-    # cannot leak into the Toolbox catalog outside Trust Anchor verification.
-    reserved_flow_skills = {DEFAULT_FLOW_SKILL_NAME}
-    if definition.workflow.flow_skill:
-        reserved_flow_skills.add(definition.workflow.flow_skill)
-
     repo_roots = _repo_local_skill_roots(
         target_root, adapter=adapter, harness_names=harness_names
     )
@@ -2370,6 +2377,26 @@ def build_step_skill_context(
     # Explicit step.skill / step.skills resolution
     resolved_step_skills: list[SkillCatalogEntry] = []
     for sname in _dedupe([s.strip() for s in step_skills if isinstance(s, str) and s.strip()]):
+        if sname in reserved_flow_skills:
+            if trusted_flow_skill is not None and trusted_flow_skill.name == sname:
+                resolved_step_skills.append(
+                    SkillCatalogEntry(
+                        name=trusted_flow_skill.name,
+                        description=trusted_flow_skill.description,
+                        path=trusted_flow_skill.path,
+                        source=trusted_flow_skill.source,
+                    )
+                )
+            else:
+                resolved_step_skills.append(
+                    SkillCatalogEntry(
+                        name=sname,
+                        description="",
+                        path=None,
+                        source=None,
+                    )
+                )
+            continue
         existing = catalog_by_name.get(sname)
         if existing is not None:
             resolved_step_skills.append(existing)
@@ -2430,29 +2457,42 @@ class FlowSkillResolution:
 
 
 def _flow_skill_repo_dirs_for_adapter(adapter: str | None) -> tuple[str, ...]:
+    """Order all canonical Flow Skill repo directories with the active adapter's dir(s) first.
+
+    Uses the exact same directory set (`FLOW_SKILL_REPO_DIRS`) inspected by
+    `verify_trust_anchor` so tamper detection and approved-branch resolution
+    never diverge across adapters.
+    """
+    preferred: list[str] = []
     if adapter in ADAPTER_SKILL_DIRS:
-        preferred = [
+        preferred.extend(
             raw
             for raw in _adapter_skill_dirs(adapter)
             if not raw.startswith("~") and not Path(raw).is_absolute()
-        ]
-        if ".agents/skills" not in preferred:
-            preferred.append(".agents/skills")
-        return _dedupe(preferred)
-    return FLOW_SKILL_REPO_DIRS
+        )
+    preferred.extend(FLOW_SKILL_REPO_DIRS)
+    return _dedupe(preferred)
+
+
+def _materialize_flow_skill_bytes(
+    skill_name: str,
+    content: bytes,
+    step_dir: Path | None,
+) -> Path | None:
+    if step_dir is None:
+        return None
+    snapshot_dir = step_dir / "trusted-flow-skill" / skill_name
+    snapshot_dir.mkdir(parents=True, exist_ok=True)
+    snapshot_path = snapshot_dir / "SKILL.md"
+    snapshot_path.write_bytes(content)
+    return snapshot_path.resolve()
 
 
 def _materialize_approved_flow_skill(
     record: ApprovedFlowSkillRecord,
     step_dir: Path | None,
 ) -> Path | None:
-    if step_dir is None:
-        return None
-    snapshot_dir = step_dir / "trusted-flow-skill" / record.name
-    snapshot_dir.mkdir(parents=True, exist_ok=True)
-    snapshot_path = snapshot_dir / "SKILL.md"
-    snapshot_path.write_bytes(record.content)
-    return snapshot_path.resolve()
+    return _materialize_flow_skill_bytes(record.name, record.content, step_dir)
 
 
 def _resolve_approved_repo_flow_skill(
@@ -2490,10 +2530,18 @@ def _resolve_pinned_harness_flow_skill(
     definition: GardenDefinition,
     *,
     nursery_root: Path | None,
+    step_dir: Path | None,
     adapter: str | None,
 ) -> FlowSkillResolution | None:
-    """Resolve an explicitly named Flow Skill from a pinned_ref-verified common harness."""
-    env_override = os.environ.get("GARDEN_SKILL_PATHS")
+    """Resolve an explicitly named Flow Skill from a cryptographically pinned common harness.
+
+    Enforces Trust Anchor parity with target-repo Flow Skills:
+    - Ignores `GARDEN_SKILL_PATHS` so arbitrary directories cannot substitute a Flow Skill.
+    - Rejects any root or resolved symlink file located inside `target_root`.
+    - Requires the harness checkout to be a Git repository containing `pinned_ref`
+      and verifies the on-disk `SKILL.md` bytes match `git show <pinned_ref>:<rel>`
+      before materializing the pinned blob into `step_dir/trusted-flow-skill/`.
+    """
     for ch in definition.all_common_harnesses:
         mf = (
             load_pstack_manifest(nursery_root)
@@ -2505,33 +2553,33 @@ def _resolve_pinned_harness_flow_skill(
         pinned_ref = mf.get("pinned_ref")
         if not isinstance(pinned_ref, str) or pinned_ref.strip() != ch.ref:
             continue
+        pinned_sha = pinned_ref.strip()
 
         root_subpaths, unrestricted_roots = _build_root_subpath_scopes(
             target_root, [mf]
         )
-        if env_override is not None:
-            raw_roots = [
-                _expand_path(p.strip(), target_root)
-                for p in env_override.split(os.pathsep)
-                if p.strip()
-            ]
-        elif adapter in ADAPTER_SKILL_DIRS:
-            raw_roots = _skill_search_roots(
-                target_root,
-                mf,
-                manifests=[mf],
-                raw_dirs=_adapter_skill_dirs(adapter, (ch.name,)),
+        candidate_raw_dirs: list[str] = []
+        if adapter in ADAPTER_SKILL_DIRS:
+            candidate_raw_dirs.extend(_adapter_skill_dirs(adapter, (ch.name,)))
+        res_tbl = mf.get("resolution")
+        if isinstance(res_tbl, dict) and isinstance(res_tbl.get("search_paths"), list):
+            candidate_raw_dirs.extend(
+                str(p).strip() for p in res_tbl["search_paths"] if str(p).strip()
             )
-        else:
-            raw_roots = _skill_search_roots(target_root, mf, manifests=[mf])
 
-        # Strictly exclude any repo-local root so an unapproved worktree file
-        # cannot masquerade as a pinned common-harness Flow Skill.
-        external_roots = [
-            r for r in raw_roots if not _is_lexically_within(r, target_root)
-        ]
+        # Strictly exclude any repo-local root (both lexically and after symlink resolution)
+        external_roots: list[Path] = []
+        for raw in _dedupe(candidate_raw_dirs):
+            expanded = _expand_path(raw, target_root)
+            if _is_lexically_within(expanded, target_root) or _is_within(
+                expanded, target_root
+            ):
+                continue
+            if expanded not in external_roots:
+                external_roots.append(expanded)
         if not external_roots:
             continue
+
         found = _apply_gemini_filter(
             target_root,
             _scan_skill_roots(
@@ -2542,16 +2590,63 @@ def _resolve_pinned_harness_flow_skill(
             adapter,
         )
         raw_path = found.get(skill_name)
-        if raw_path:
-            meta = extract_skill_metadata(
-                Path(raw_path), fallback_name=skill_name, source=ch.name
+        if not raw_path:
+            continue
+
+        try:
+            resolved_skill_md = Path(raw_path).resolve()
+        except OSError:
+            continue
+        if not resolved_skill_md.is_file() or _is_within(resolved_skill_md, target_root):
+            continue
+
+        # Verify against the pinned Git commit object in the external harness repository
+        try:
+            harness_git_root = repo_root(resolved_skill_md.parent)
+        except GitError:
+            continue
+        if _is_within(harness_git_root, target_root) or _is_within(
+            target_root, harness_git_root
+        ):
+            continue
+        try:
+            rel_in_git = resolved_skill_md.relative_to(
+                harness_git_root.resolve()
+            ).as_posix()
+        except ValueError:
+            continue
+
+        pinned_bytes = read_file_at(harness_git_root, pinned_sha, rel_in_git)
+        pinned_blob = blob_sha_at(harness_git_root, pinned_sha, rel_in_git)
+        if pinned_bytes is None or pinned_blob is None:
+            continue
+
+        try:
+            disk_bytes = resolved_skill_md.read_bytes()
+        except OSError as error:
+            raise FlowSkillError(
+                f"failed to read pinned harness '{ch.name}' Flow Skill '{skill_name}': {error}"
+            ) from error
+        if disk_bytes != pinned_bytes:
+            raise FlowSkillError(
+                f"pinned common harness '{ch.name}' Flow Skill '{skill_name}' on disk "
+                f"differs from pinned_ref {pinned_sha[:12]}"
             )
-            return FlowSkillResolution(
-                name=meta.name,
-                path=meta.path or raw_path,
-                source=ch.name,
-                description=meta.description,
-            )
+
+        mat_path = _materialize_flow_skill_bytes(skill_name, pinned_bytes, step_dir)
+        fm = _parse_skill_frontmatter(pinned_bytes.decode("utf-8", errors="replace"))
+        desc = _sanitize_skill_text(
+            fm.get("description", ""), max_chars=MAX_SKILL_DESCRIPTION_CHARS
+        )
+        return FlowSkillResolution(
+            name=skill_name,
+            path=str(mat_path) if mat_path is not None else str(resolved_skill_md),
+            source=ch.name,
+            description=desc,
+            blob_sha=pinned_blob,
+            approval_commit=pinned_sha,
+            approved_rel_path=rel_in_git,
+        )
     return None
 
 
@@ -2589,6 +2684,7 @@ def resolve_flow_skill(
             target_root,
             definition,
             nursery_root=n_root,
+            step_dir=step_dir,
             adapter=adapter,
         )
         if harness_res is not None:

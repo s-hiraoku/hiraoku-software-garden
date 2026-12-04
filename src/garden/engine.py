@@ -745,7 +745,7 @@ def run_flow(
     def _exec_agent(
         agent_step: StepConfig, context: dict[str, Any]
     ) -> tuple[AgentResponse, bool]:
-        nonlocal needs_human, escalation
+        nonlocal needs_human, inconclusive_occurred, escalation
         assert agent_step.agent is not None
         agent_cfg = definition.agents[agent_step.agent]
         sdir, rel_step = _next_step_dir(agent_step.id)
@@ -763,18 +763,29 @@ def run_flow(
         if resolved_issue is not None and "issue" not in enriched_context:
             enriched_context["issue"] = resolved_issue
 
+        try:
+            flow_skill_res = resolve_flow_skill(
+                worktree_path,
+                definition,
+                anchor,
+                step_dir=sdir,
+                adapter=agent_cfg.adapter,
+            )
+        except FlowSkillError as error:
+            inconclusive_occurred = True
+            escalation = {
+                "kind": "escalation",
+                "reason": "flow_skill_unavailable",
+                "detail": str(error),
+            }
+            return AgentResponse(outcome="failed", summary=str(error)), False
+
         resolved_step_skills, toolbox_skills = build_step_skill_context(
             worktree_path,
             definition,
             adapter=agent_cfg.adapter,
             step_skills=agent_step.all_skills,
-        )
-        flow_skill_res = resolve_flow_skill(
-            worktree_path,
-            definition,
-            anchor,
-            step_dir=sdir,
-            adapter=agent_cfg.adapter,
+            trusted_flow_skill=flow_skill_res,
         )
         primary_skill = agent_step.skill or (
             agent_step.skills[0] if agent_step.skills else None
@@ -926,37 +937,42 @@ def run_flow(
                 requested_report_kind="escalation",
             )
 
-        # Preflight Flow Skill Trust Anchor check for flows that can invoke agents
-        if eff_delegation.mode != "observe_only":
-            agent_adapters_in_flow: list[str] = []
-            for st in flow.steps:
-                if st.type == "agent" and st.agent and st.agent in definition.agents:
-                    ad = definition.agents[st.agent].adapter
-                    if ad not in agent_adapters_in_flow:
-                        agent_adapters_in_flow.append(ad)
-            for ad in agent_adapters_in_flow:
-                try:
-                    resolve_flow_skill(
-                        worktree_path,
-                        definition,
-                        anchor,
-                        step_dir=None,
-                        adapter=ad,
-                    )
-                except FlowSkillError as error:
-                    return _finalize(
-                        verdict="INCONCLUSIVE",
-                        step_records=[],
-                        criteria_results={},
-                        retries_used=0,
-                        usage_totals=usage_totals,
-                        escalation={
-                            "kind": "escalation",
-                            "reason": "flow_skill_unavailable",
-                            "detail": str(error),
-                        },
-                        requested_report_kind="escalation",
-                    )
+        # Preflight Flow Skill Trust Anchor check for all runnable agent steps
+        # (including `purpose = "investigate"` agent steps in `observe_only` mode).
+        agent_adapters_in_flow: list[str] = []
+        for st in flow.steps:
+            if (
+                st.type == "agent"
+                and st.agent
+                and st.agent in definition.agents
+                and (eff_delegation.mode != "observe_only" or st.purpose == "investigate")
+            ):
+                ad = definition.agents[st.agent].adapter
+                if ad not in agent_adapters_in_flow:
+                    agent_adapters_in_flow.append(ad)
+        for ad in agent_adapters_in_flow:
+            try:
+                resolve_flow_skill(
+                    worktree_path,
+                    definition,
+                    anchor,
+                    step_dir=None,
+                    adapter=ad,
+                )
+            except FlowSkillError as error:
+                return _finalize(
+                    verdict="INCONCLUSIVE",
+                    step_records=[],
+                    criteria_results={},
+                    retries_used=0,
+                    usage_totals=usage_totals,
+                    escalation={
+                        "kind": "escalation",
+                        "reason": "flow_skill_unavailable",
+                        "detail": str(error),
+                    },
+                    requested_report_kind="escalation",
+                )
 
         for step in flow.steps:
             if step.run_on_demand:
