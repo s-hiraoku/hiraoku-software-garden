@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -20,6 +21,7 @@ from garden.harness import (
     collect_skill_catalog,
     extract_skill_metadata,
 )
+from garden.pr_watch import PrCheckItem, PrReviewFinding, PrSnapshot, watch_pr
 from tests.helpers import PSTACK_SHA, commit_all, init_target_repo, sample_spec
 
 
@@ -476,6 +478,176 @@ class PromptAndEngineSkillInjectionTests(unittest.TestCase):
             self.assertIn("code-review", avail_by_name)
             self.assertIn("diagnosing-bugs", avail_by_name)
             self.assertIn("target-helper", avail_by_name)
+            self.assertIn(avail_by_name["poteto-mode"]["path"], prompt_text)
+            self.assertIn(avail_by_name["tdd"]["path"], prompt_text)
+            self.assertIn(avail_by_name["target-helper"]["path"], prompt_text)
+
+    def test_pr_watch_pr_fix_round_injects_toolbox_into_request_and_prompt(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            fake_home = tmp_path / "home"
+            pstack_skills = fake_home / ".gemini" / "config" / "plugins" / "pstack" / "skills"
+            for name, desc in [
+                ("poteto-mode", "Concise verified delivery."),
+                ("correct", "Address review comments."),
+                ("create-verification-skill", "Create verification skill."),
+                ("maintain-verification-skill", "Maintain verification skill."),
+            ]:
+                _write_skill(pstack_skills / name, f"---\nname: {name}\ndescription: {desc}\n---\n")
+
+            mp_root = fake_home / ".gemini" / "config" / "plugins" / "mattpocock-skills"
+            for name, desc in [
+                ("grill-with-docs", "Grill with docs."),
+                ("codebase-design", "Design deep modules."),
+                ("domain-modeling", "Model domain language."),
+                ("tdd", "Red-green-refactor TDD loop."),
+                ("code-review", "Two-axis code review."),
+                ("diagnosing-bugs", "Diagnose root cause bugs."),
+            ]:
+                _write_skill(
+                    mp_root / "skills" / "engineering" / name,
+                    f"---\nname: {name}\ndescription: {desc}\n---\n",
+                )
+
+            bare = tmp_path / "origin.git"
+            subprocess.run(["git", "init", "--bare", "--quiet", str(bare)], check=True)
+            repo = init_target_repo(tmp_path / "repo", remote=str(bare))
+            (repo / "docs" / "specs").mkdir(parents=True)
+            (repo / "docs" / "specs" / "app.md").write_text(sample_spec("approved"), encoding="utf-8")
+            (repo / "src").mkdir()
+            (repo / "src" / "out.txt").write_text("pending\n", encoding="utf-8")
+            _write_skill(
+                repo / ".agents" / "skills" / "target-helper",
+                "---\nname: target-helper\ndescription: Target-specific PR helper.\n---\n",
+            )
+
+            stub = tmp_path / "pr_fix_stub.py"
+            stub.write_text(
+                "import json, os, pathlib\n"
+                "req = json.loads(pathlib.Path(os.environ['GARDEN_AGENT_REQUEST']).read_text(encoding='utf-8'))\n"
+                "prompt = pathlib.Path(os.environ['GARDEN_AGENT_PROMPT']).read_text(encoding='utf-8')\n"
+                "avail = {s['name']: s for s in req['available_skills']}\n"
+                "assert avail['poteto-mode']['source'] == 'pstack', avail\n"
+                "assert avail['tdd']['source'] == 'mattpocock-skills', avail\n"
+                "assert avail['diagnosing-bugs']['source'] == 'mattpocock-skills', avail\n"
+                "assert avail['target-helper']['source'] == 'target', avail\n"
+                "assert '## Available Skills (Toolbox)' in prompt\n"
+                "assert avail['tdd']['path'] in prompt\n"
+                "assert 'Target-specific PR helper.' in prompt\n"
+                "pathlib.Path(os.environ['GARDEN_WORKTREE'], 'src/out.txt').write_text('ok\\n', encoding='utf-8')\n"
+                "out = {\n"
+                "  'schema_version': 1,\n"
+                "  'outcome': 'completed',\n"
+                "  'summary': 'fixed PR using toolbox',\n"
+                "  'changed_files': ['src/out.txt'],\n"
+                "  'usage': {'input_tokens': 15, 'output_tokens': 8, 'cost_usd': 0.01},\n"
+                "}\n"
+                "pathlib.Path(os.environ['GARDEN_AGENT_RESPONSE']).write_text(json.dumps(out), encoding='utf-8')\n",
+                encoding="utf-8",
+            )
+
+            (repo / ".garden").mkdir()
+            (repo / ".garden" / ".gitignore").write_text("runs/\nworktrees/\n", encoding="utf-8")
+            (repo / ".garden" / "garden.toml").write_text(
+                _multi_harness_definition_toml(
+                    adapter="antigravity",
+                    agent_cmd=[sys.executable, str(stub), "{prompt}"],
+                ),
+                encoding="utf-8",
+            )
+            commit_all(repo, "init main")
+            subprocess.run(["git", "-C", str(repo), "push", "-u", "origin", "main"], check=True, capture_output=True)
+
+            subprocess.run(["git", "-C", str(repo), "checkout", "-b", "feat/pr-77"], check=True, capture_output=True)
+            (repo / "src" / "out.txt").write_text("broken\n", encoding="utf-8")
+            commit_all(repo, "pr branch commit")
+            pr_head = subprocess.run(
+                ["git", "-C", str(repo), "rev-parse", "HEAD"],
+                check=True,
+                capture_output=True,
+                text=True,
+            ).stdout.strip()
+            subprocess.run(["git", "-C", str(repo), "push", "-u", "origin", "feat/pr-77"], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(repo), "checkout", "main"], check=True, capture_output=True)
+
+            poll_count = {"n": 0}
+
+            def _fake_fetch(pr_num, *, cwd, gh_repo, trusted_bots, trusted_reviewers, permission_cache, fetch_failed_logs=True):
+                poll_count["n"] += 1
+                cur_remote = subprocess.run(
+                    ["git", "--git-dir", str(bare), "rev-parse", "refs/heads/feat/pr-77"],
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                ).stdout.strip()
+                if poll_count["n"] == 1:
+                    return PrSnapshot(
+                        number=77,
+                        url="https://github.com/example/app/pull/77",
+                        state="OPEN",
+                        is_draft=False,
+                        is_cross_repository=False,
+                        mergeable="MERGEABLE",
+                        merge_state_status="UNSTABLE",
+                        head_ref_name="feat/pr-77",
+                        base_ref_name="main",
+                        head_ref_oid=pr_head,
+                        checks=(PrCheckItem("unit", "failed", "FAILURE", "", "AssertionError"),),
+                        findings=(
+                            PrReviewFinding(
+                                finding_id="t77",
+                                author="coderabbitai",
+                                author_association="NONE",
+                                path="src/out.txt",
+                                line=1,
+                                body="Set src/out.txt to ok.",
+                            ),
+                        ),
+                    )
+                return PrSnapshot(
+                    number=77,
+                    url="https://github.com/example/app/pull/77",
+                    state="OPEN",
+                    is_draft=False,
+                    is_cross_repository=False,
+                    mergeable="MERGEABLE",
+                    merge_state_status="CLEAN",
+                    head_ref_name="feat/pr-77",
+                    base_ref_name="main",
+                    head_ref_oid=cur_remote,
+                    checks=(PrCheckItem("unit", "passed", "SUCCESS"),),
+                    findings=(),
+                )
+
+            def _fake_label(pr_num, target_label, *, cwd, gh_repo=None):
+                return {"added_labels": [target_label] if target_label else [], "removed_labels": [], "label_warning": None}
+
+            clean_env = {k: v for k, v in os.environ.items() if k != "GARDEN_SKILL_PATHS"}
+            clean_env["HOME"] = str(fake_home)
+            with (
+                patch.dict(os.environ, clean_env, clear=True),
+                patch("garden.pr_watch.fetch_pr_snapshot", side_effect=_fake_fetch),
+                patch("garden.pr_watch._set_pr_managed_label", side_effect=_fake_label),
+                patch("garden.pr_watch.time.sleep"),
+            ):
+                res = watch_pr(repo, 77, poll_interval_sec=1, max_rounds=2, trust_pr_code=True)
+
+            self.assertEqual(res["exit_code"], 0, res)
+            self.assertEqual(res["status"], "merge_ready", res)
+            self.assertEqual(res["rounds_used"], 1)
+
+            # Inspect persisted pr_fix round artifacts
+            req_files = list((repo / ".garden" / "runs").glob("pr-watch-77-*-r1/agent/request.json"))
+            prompt_files = list((repo / ".garden" / "runs").glob("pr-watch-77-*-r1/agent/prompt.md"))
+            self.assertEqual(len(req_files), 1)
+            self.assertEqual(len(prompt_files), 1)
+            req_data = json.loads(req_files[0].read_text(encoding="utf-8"))
+            prompt_text = prompt_files[0].read_text(encoding="utf-8")
+            avail_by_name = {s["name"]: s for s in req_data["available_skills"]}
+            self.assertIn("poteto-mode", avail_by_name)
+            self.assertIn("tdd", avail_by_name)
+            self.assertIn("target-helper", avail_by_name)
+            self.assertIn("## Available Skills (Toolbox)", prompt_text)
             self.assertIn(avail_by_name["poteto-mode"]["path"], prompt_text)
             self.assertIn(avail_by_name["tdd"]["path"], prompt_text)
             self.assertIn(avail_by_name["target-helper"]["path"], prompt_text)
