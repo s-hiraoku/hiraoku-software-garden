@@ -91,6 +91,22 @@ def _sanitize_inline_prose(text: str, *, max_chars: int = 240) -> str:
     return cleaned
 
 
+def _inline_code_preserve_spaces(text: str) -> str:
+    """Wrap a path or exact identifier in inline Markdown code without collapsing spaces."""
+    chars: list[str] = []
+    for ch in str(text or ""):
+        if unicodedata.category(ch).startswith("C"):
+            chars.append(f"\\x{ord(ch):02x}" if ord(ch) < 0x100 else f"\\u{ord(ch):04x}")
+        else:
+            chars.append(ch)
+    clean = "".join(chars)
+    longest = max((len(m.group(0)) for m in re.finditer(r"`+", clean)), default=0)
+    delim = "`" * (longest + 1)
+    if clean.startswith("`") or clean.endswith("`") or clean.startswith(" ") or clean.endswith(" "):
+        return f"{delim} {clean} {delim}"
+    return f"{delim}{clean}{delim}"
+
+
 def _format_skill_bullet(entry: dict[str, Any]) -> str | None:
     name = _sanitize_inline_prose(str(entry.get("name") or ""), max_chars=80)
     if not name:
@@ -98,14 +114,14 @@ def _format_skill_bullet(entry: dict[str, Any]) -> str | None:
     source = _sanitize_inline_prose(str(entry.get("source") or ""), max_chars=80)
     desc = _sanitize_inline_prose(str(entry.get("description") or ""), max_chars=240)
     raw_path = entry.get("path")
-    path_str = _sanitize_inline_prose(str(raw_path or ""), max_chars=1024) if raw_path else ""
+    path_str = str(raw_path) if isinstance(raw_path, str) and raw_path.strip() else ""
 
     head = f"{_inline_code(name)} ({_inline_code(source)})" if source else _inline_code(name)
     if not path_str:
         return f"- {head} (not found locally; verify skill installation if needed)"
     if desc:
-        return f"- {head}: {desc} — {_inline_code(path_str)}"
-    return f"- {head} — {_inline_code(path_str)}"
+        return f"- {head}: {desc} — {_inline_code_preserve_spaces(path_str)}"
+    return f"- {head} — {_inline_code_preserve_spaces(path_str)}"
 
 
 def build_agent_prompt(request: AgentRequest) -> str:

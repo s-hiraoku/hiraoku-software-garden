@@ -1899,8 +1899,40 @@ def _has_closing_single_quote(text: str) -> bool:
     return (quotes % 2) == 1
 
 
-def _parse_yaml_scalar(raw_value: str) -> str:
+def _strip_quoted_trailing_comment(raw_value: str) -> str:
+    """Strip YAML `# ...` comments following a closed single- or double-quoted scalar."""
     val = raw_value.strip()
+    if len(val) < 2 or val[0] not in ('"', "'"):
+        return val
+    quote = val[0]
+    i = 1
+    n = len(val)
+    while i < n:
+        ch = val[i]
+        if quote == '"':
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch == '"':
+                tail = val[i + 1 :]
+                if not tail or tail.isspace() or (tail[0].isspace() and tail.lstrip().startswith("#")):
+                    return val[: i + 1]
+                return val
+        else:
+            if ch == "'":
+                if i + 1 < n and val[i + 1] == "'":
+                    i += 2
+                    continue
+                tail = val[i + 1 :]
+                if not tail or tail.isspace() or (tail[0].isspace() and tail.lstrip().startswith("#")):
+                    return val[: i + 1]
+                return val
+        i += 1
+    return val
+
+
+def _parse_yaml_scalar(raw_value: str) -> str:
+    val = _strip_quoted_trailing_comment(raw_value)
     if not val:
         return ""
     if val.startswith('"') and _has_closing_double_quote(val):
@@ -1914,13 +1946,13 @@ def _parse_skill_frontmatter(text: str) -> dict[str, str]:
     """Extract top-level string fields from SKILL.md YAML frontmatter using stdlib only."""
     normalized = text.lstrip("\ufeff").replace("\r\n", "\n").replace("\r", "\n")
     lines = normalized.split("\n")
-    if not lines or lines[0].strip() != "---":
+    if not lines or lines[0].rstrip() != "---":
         return {}
 
     end_idx: int | None = None
     for idx in range(1, len(lines)):
-        stripped = lines[idx].strip()
-        if stripped in ("---", "..."):
+        raw_line = lines[idx]
+        if not raw_line[:1].isspace() and raw_line.rstrip() in ("---", "..."):
             end_idx = idx
             break
     if end_idx is None:
@@ -1982,7 +2014,8 @@ def _parse_skill_frontmatter(text: str) -> dict[str, str]:
             result[key] = " ".join(part for part in block_parts if part)
             continue
 
-        if rest.startswith('"') and not _has_closing_double_quote(rest):
+        cleaned_rest = _strip_quoted_trailing_comment(rest)
+        if cleaned_rest.startswith('"') and not _has_closing_double_quote(cleaned_rest):
             parts = [rest]
             while i < len(fm_lines):
                 nxt = fm_lines[i]
@@ -1992,14 +2025,15 @@ def _parse_skill_frontmatter(text: str) -> dict[str, str]:
                 elif nxt[0].isspace():
                     parts.append(nxt.strip())
                     i += 1
-                    if _has_closing_double_quote(" ".join(parts)):
+                    candidate = _strip_quoted_trailing_comment(" ".join(parts))
+                    if _has_closing_double_quote(candidate):
                         break
                 else:
                     break
             result[key] = _parse_yaml_scalar(" ".join(parts))
             continue
 
-        if rest.startswith("'") and not _has_closing_single_quote(rest):
+        if cleaned_rest.startswith("'") and not _has_closing_single_quote(cleaned_rest):
             parts = [rest]
             while i < len(fm_lines):
                 nxt = fm_lines[i]
@@ -2009,7 +2043,8 @@ def _parse_skill_frontmatter(text: str) -> dict[str, str]:
                 elif nxt[0].isspace():
                     parts.append(nxt.strip())
                     i += 1
-                    if _has_closing_single_quote(" ".join(parts)):
+                    candidate = _strip_quoted_trailing_comment(" ".join(parts))
+                    if _has_closing_single_quote(candidate):
                         break
                 else:
                     break
