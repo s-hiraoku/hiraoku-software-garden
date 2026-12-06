@@ -81,10 +81,10 @@ def find_spec_harvest_marker(
     return None
 
 
-def fetch_github_issue_comments(
+def _fetch_github_issue_comments_checked(
     issue_number: int, *, cwd: Path | None = None, gh_repo: str | None = None
-) -> list[str]:
-    """Fetch comment bodies from a GitHub Issue or PR using `gh issue view`."""
+) -> list[str] | None:
+    """Fetch comment bodies from a GitHub Issue or PR; returns None on lookup failure."""
     proc = subprocess.run(
         _with_repo(["gh", "issue", "view", str(issue_number), "--json", "comments"], gh_repo),
         cwd=cwd,
@@ -94,19 +94,26 @@ def fetch_github_issue_comments(
         check=False,
     )
     if proc.returncode != 0:
-        return []
+        return None
     try:
         data = json.loads(proc.stdout)
     except json.JSONDecodeError:
-        return []
-    raw_comments = data.get("comments") if isinstance(data, dict) else []
+        return None
+    raw_comments = data.get("comments") if isinstance(data, dict) else None
     if not isinstance(raw_comments, list):
-        return []
+        return None
     return [
         str(item.get("body") or "")
         for item in raw_comments
         if isinstance(item, dict)
     ]
+
+
+def fetch_github_issue_comments(
+    issue_number: int, *, cwd: Path | None = None, gh_repo: str | None = None
+) -> list[str]:
+    """Fetch comment bodies from a GitHub Issue or PR using `gh issue view`."""
+    return _fetch_github_issue_comments_checked(issue_number, cwd=cwd, gh_repo=gh_repo) or []
 
 
 def load_run_data(run_dir: Path) -> dict[str, Any]:
@@ -326,6 +333,19 @@ def notify_tracking_issues(
     """Notify per-spec tracking Issues for harvest or harvest withdrawal per Detailed Design §6.5."""
     data = load_run_data(run_dir)
     decisions = resolve_spec_harvest_decisions(data)
+
+    # Enforce 1 spec = 1 tracking_issue deterministically before any GitHub side effect
+    seen_tracking: dict[int, str] = {}
+    for spec_id, dec in decisions.items():
+        ti = dec["tracking_issue"]
+        if ti is not None:
+            prev = seen_tracking.get(ti)
+            if prev is not None and prev != spec_id:
+                raise ValueError(
+                    f"duplicate tracking_issue #{ti} referenced by specs '{prev}' and '{spec_id}'"
+                )
+            seen_tracking[ti] = spec_id
+
     notifications: list[dict[str, Any]] = []
 
     for spec_id, dec in decisions.items():
@@ -370,12 +390,14 @@ def notify_tracking_issues(
                 )
                 continue
 
-            existing_comments = fetch_github_issue_comments(
+            existing_comments = _fetch_github_issue_comments_checked(
                 tracking_issue, cwd=cwd, gh_repo=gh_repo
             )
-            existing_labels = _fetch_attached_labels(
-                tracking_issue, cwd=cwd, gh_repo=gh_repo
-            )
+            if existing_comments is None:
+                raise RuntimeError(
+                    f"gh issue view comments failed for tracking issue #{tracking_issue}; "
+                    "refusing to post potential duplicate harvest notification"
+                )
             dup_marker = find_spec_harvest_marker(
                 existing_comments,
                 spec_id=spec_id,
@@ -383,9 +405,7 @@ def notify_tracking_issues(
                 spec_blob=dec["blob_sha"],
                 commit=dec["commit"],
             )
-            if dup_marker is not None and (
-                existing_labels is None or "garden:harvest-ready" in existing_labels
-            ):
+            if dup_marker is not None:
                 notifications.append(
                     {
                         "spec_id": spec_id,
@@ -396,6 +416,9 @@ def notify_tracking_issues(
                     }
                 )
                 continue
+            existing_labels = _fetch_attached_labels(
+                tracking_issue, cwd=cwd, gh_repo=gh_repo
+            )
 
             comment_proc = subprocess.run(
                 _with_repo(

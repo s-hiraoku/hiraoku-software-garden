@@ -230,21 +230,17 @@ def compute_spec_results(
     *,
     overall_verdict: str,
 ) -> dict[str, dict[str, Any]]:
-    """Aggregate per-spec verdicts from criteria_results per Detailed Design §6.5.
+    """Aggregate per-spec verdicts strictly from each spec's own criteria (§6.5).
 
-    A run-wide `NEEDS_HUMAN` (or `ABORTED`) blocks every spec from being marked
-    `satisfied`. Otherwise each spec aggregates only its own criteria so an
-    unrelated failing sibling spec does not prevent a fully verified spec from
-    reaching `satisfied` on an integrated branch run.
+    Run-wide harvest gating (`NEEDS_HUMAN` / `INCONCLUSIVE` / `ABORTED`) is enforced
+    separately in `resolve_spec_harvest_decisions` so an already-satisfied spec is
+    neither harvested during an inconclusive/aborted run nor falsely withdrawn.
     """
+    _ = overall_verdict
     spec_results: dict[str, dict[str, Any]] = {}
     for rec in anchor.specs:
         cids = list(rec.document.all_criteria_ids)
-        if overall_verdict == "NEEDS_HUMAN":
-            s_verdict = "needs_human"
-        elif overall_verdict == "ABORTED":
-            s_verdict = "aborted"
-        elif not cids:
+        if not cids:
             s_verdict = "inconclusive"
         else:
             c_verdicts = [

@@ -44,8 +44,8 @@ _FINGERPRINT_BEGIN = "# BEGIN SOURCE_FINGERPRINTS"
 _FINGERPRINT_END = "# END SOURCE_FINGERPRINTS"
 # BEGIN SOURCE_FINGERPRINTS
 SOURCE_FINGERPRINTS: dict[str, str] = {
-    "src/garden/engine.py": "0900ce6b9e5643a20759000a14116d6f183646dbf10690febc9df94c65311092",
-    "src/garden/artifacts.py": "9db9f3359789d9212c217279c851809352bc6e9e492ae3b06382c22070511632",
+    "src/garden/engine.py": "a0716ad6c1d3f3a997b6beea0a3134a66f45f361d5650b9834cccf7a6a5ce361",
+    "src/garden/artifacts.py": "d87615e4963a6633901f7a12261048982b508e522dd26e80cbaf7510ae66866b",
     "src/garden/definition.py": "017ef139511c3b7ad2240a663b6f546a5a29c29a1758323186f75454beed78f9",
     "src/garden/guard.py": "c57f5e1d28d497ba88054bf6702bf5d38ac6a1c74deb08815083b6dbcf83654b",
     "src/garden/publish.py": "fb8b7c70dbd7b6417e09d789fd4bda33718edee084f1a3efaaf4871f32998368",
@@ -1264,7 +1264,7 @@ def check_synthesized_flow_invariants() -> dict[str, Any]:
 
 
 def check_per_spec_harvest_invariants() -> dict[str, Any]:
-    """Exhaustively verify INV-HARVEST-TRUST on per-spec `resolve_spec_harvest_decisions` (§6.5)."""
+    """Exhaustively verify INV-HARVEST-TRUST on per-spec `resolve_spec_harvest_decisions` (§4.3 & §6.5)."""
     violations: list[dict[str, Any]] = []
     states_checked = 0
 
@@ -1273,6 +1273,7 @@ def check_per_spec_harvest_invariants() -> dict[str, Any]:
         eval_changed,
         trigger_event,
         has_unmerged,
+        head_matches_approval,
         overall_verdict,
         spec_a_verdict,
         spec_b_verdict,
@@ -1282,13 +1283,15 @@ def check_per_spec_harvest_invariants() -> dict[str, Any]:
         (False, True),
         ("push", "workflow_dispatch", "pull_request", "pull_request_target", "issue_comment"),
         (False, True),
+        (True, False),
         ("SATISFIED", "UNSATISFIED", "INCONCLUSIVE", "NEEDS_HUMAN", "ABORTED"),
-        ("satisfied", "unsatisfied", "inconclusive", "not_evaluated", "needs_human"),
+        ("satisfied", "unsatisfied", "inconclusive", "not_evaluated"),
         ("satisfied", "unsatisfied"),
         (True, False),
     ):
         states_checked += 1
         target_sha = "a" * 40
+        approval_sha = target_sha if head_matches_approval else ("e" * 40)
         verified_sha = ("b" * 40) if has_unmerged else None
         run_data = {
             "flow_scope": flow_scope,
@@ -1299,6 +1302,12 @@ def check_per_spec_harvest_invariants() -> dict[str, Any]:
             },
             "trigger": {"event": trigger_event},
             "verified_commit": verified_sha,
+            "versions": {
+                "specs": [
+                    {"spec_id": "spec_a", "approval_commit": approval_sha},
+                    {"spec_id": "spec_b", "approval_commit": approval_sha},
+                ]
+            },
             "spec_results": {
                 "spec_a": {
                     "spec_version": 1,
@@ -1323,11 +1332,18 @@ def check_per_spec_harvest_invariants() -> dict[str, Any]:
             and not eval_changed
             and trigger_event not in ("pull_request", "pull_request_target", "issue_comment")
             and not has_unmerged
+            and head_matches_approval
         )
-        run_allows_harvest = overall_verdict not in ("NEEDS_HUMAN", "ABORTED")
+        run_allows_harvest = overall_verdict in ("SATISFIED", "UNSATISFIED")
         expect_harvest_a = (
             integrated_ok
             and run_allows_harvest
+            and spec_a_verdict == "satisfied"
+            and spec_a_has_criteria
+        )
+        expect_no_withdraw_a = (
+            integrated_ok
+            and not run_allows_harvest
             and spec_a_verdict == "satisfied"
             and spec_a_has_criteria
         )
@@ -1342,6 +1358,7 @@ def check_per_spec_harvest_invariants() -> dict[str, Any]:
                             "eval_changed": eval_changed,
                             "trigger_event": trigger_event,
                             "has_unmerged": has_unmerged,
+                            "head_matches_approval": head_matches_approval,
                         },
                     }
                 )
@@ -1355,6 +1372,7 @@ def check_per_spec_harvest_invariants() -> dict[str, Any]:
                             "eval_changed": eval_changed,
                             "trigger_event": trigger_event,
                             "has_unmerged": has_unmerged,
+                            "head_matches_approval": head_matches_approval,
                             "overall_verdict": overall_verdict,
                             "spec_a_verdict": spec_a_verdict,
                             "spec_a_has_criteria": spec_a_has_criteria,
@@ -1369,6 +1387,17 @@ def check_per_spec_harvest_invariants() -> dict[str, Any]:
                         "meta": {
                             "overall_verdict": overall_verdict,
                             "spec_b_verdict": spec_b_verdict,
+                        },
+                    }
+                )
+        if expect_no_withdraw_a and dec_a["action"] != "none":
+            if len(violations) < 3:
+                violations.append(
+                    {
+                        "description": f"satisfied spec_a falsely withdrawn during {overall_verdict} (action={dec_a['action']})",
+                        "meta": {
+                            "overall_verdict": overall_verdict,
+                            "spec_a_verdict": spec_a_verdict,
                         },
                     }
                 )

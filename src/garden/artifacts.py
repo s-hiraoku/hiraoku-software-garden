@@ -94,7 +94,9 @@ def detect_workflow_run_url() -> str | None:
     return None
 
 
-def is_integrated_base_run(run_data: dict[str, Any]) -> bool:
+def is_integrated_base_run(
+    run_data: dict[str, Any], *, require_approval_commit_match: bool = False
+) -> bool:
     """Return True when run_data represents a trusted, clean, integrated approval-branch run."""
     flow_scope = run_data.get("flow_scope")
     target = run_data.get("target") or {}
@@ -103,12 +105,30 @@ def is_integrated_base_run(run_data: dict[str, Any]) -> bool:
     target_commit = str(target.get("commit") or "").strip()
     verified_commit = str(run_data.get("verified_commit") or "").strip()
     has_unmerged_candidate = bool(verified_commit and verified_commit != target_commit)
-    return (
-        flow_scope == "all_specs"
-        and not eval_changed
-        and trigger_event not in PR_TRIGGER_EVENTS
-        and not has_unmerged_candidate
-    )
+    if (
+        flow_scope != "all_specs"
+        or eval_changed
+        or trigger_event in PR_TRIGGER_EVENTS
+        or has_unmerged_candidate
+    ):
+        return False
+
+    raw_specs = (run_data.get("versions") or {}).get("specs") or []
+    approval_commits = [
+        str(s.get("approval_commit") or "").strip()
+        for s in raw_specs
+        if isinstance(s, dict)
+    ]
+    if require_approval_commit_match:
+        if not target_commit or not approval_commits:
+            return False
+        if any(not ac or ac != target_commit for ac in approval_commits):
+            return False
+    else:
+        non_empty = [ac for ac in approval_commits if ac]
+        if non_empty and target_commit and any(ac != target_commit for ac in non_empty):
+            return False
+    return True
 
 
 def resolve_report_kind(run_data: dict[str, Any], requested_kind: str = "auto") -> str:
@@ -126,22 +146,27 @@ def resolve_report_kind(run_data: dict[str, Any], requested_kind: str = "auto") 
 
 
 def resolve_spec_harvest_decisions(run_data: dict[str, Any]) -> dict[str, dict[str, Any]]:
-    """Determine per-spec harvest or withdrawal actions per Detailed Design §6.5.
+    """Determine per-spec harvest or withdrawal actions per Detailed Design §4.3 & §6.5.
 
     Invariants enforced:
-      - Only an integrated approval-branch run (`is_integrated_base_run(run_data)`)
-        may ever emit `action == "harvest"` or `action == "withdraw_or_escalate"`.
-      - Run-wide `NEEDS_HUMAN` or `ABORTED` blocks every spec from harvesting.
+      - Only an integrated approval-branch run (`target.commit == approval_commit`,
+        `all_specs`, no evaluation-criteria change, non-PR trigger, no unmerged
+        `verified_commit`) may ever emit `harvest` or `withdraw_or_escalate`.
+      - Run-wide `NEEDS_HUMAN`, `INCONCLUSIVE`, or `ABORTED` blocks any new `harvest`
+        (returning `none` for specs whose own criteria passed so they are neither
+        harvested nor falsely withdrawn).
       - A spec requires `verdict == "satisfied"` and at least one criterion to harvest.
-      - An unrelated failing sibling spec does not block a satisfied spec from harvesting.
+      - When `overall_verdict == "UNSATISFIED"`, an unrelated failing sibling spec does
+        not block a satisfied spec from harvesting, while the failing spec itself
+        receives `withdraw_or_escalate`.
     """
     raw_spec_results = run_data.get("spec_results")
     if not isinstance(raw_spec_results, dict):
         return {}
 
-    integrated = is_integrated_base_run(run_data)
+    integrated = is_integrated_base_run(run_data, require_approval_commit_match=True)
     overall_verdict = str(run_data.get("verdict") or "")
-    run_blocks_harvest = overall_verdict in ("NEEDS_HUMAN", "ABORTED")
+    run_allows_harvest = overall_verdict in ("SATISFIED", "UNSATISFIED")
     target_commit = str((run_data.get("target") or {}).get("commit") or "").strip()
 
     decisions: dict[str, dict[str, Any]] = {}
@@ -164,8 +189,8 @@ def resolve_spec_harvest_decisions(run_data: dict[str, Any]) -> dict[str, dict[s
 
         if not integrated:
             action = "none"
-        elif not run_blocks_harvest and spec_verdict == "satisfied" and criteria:
-            action = "harvest"
+        elif spec_verdict == "satisfied" and criteria:
+            action = "harvest" if run_allows_harvest else "none"
         else:
             action = "withdraw_or_escalate"
 

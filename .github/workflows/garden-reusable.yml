@@ -236,7 +236,7 @@ jobs:
             --post-github-issue "${{ inputs.issue_number }}"
 
       - name: Notify spec tracking issues (harvest / withdrawal)
-        if: always() && github.event_name != 'pull_request' && github.event_name != 'pull_request_target' && github.event_name != 'issue_comment' && steps.garden_run.outputs.run_dir != '' && steps.garden_run.outputs.skipped_duplicate != 'true'
+        if: always() && github.event_name != 'pull_request' && github.event_name != 'pull_request_target' && github.event_name != 'issue_comment' && github.ref_name == inputs.approval_branch && steps.garden_run.outputs.run_dir != '' && steps.garden_run.outputs.skipped_duplicate != 'true'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |

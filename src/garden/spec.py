@@ -197,9 +197,18 @@ def validate_covers(
 ) -> None:
     known_ac: set[str] = set()
     known_inv: set[str] = set()
+    seen_tracking: dict[int, str] = {}
     for doc in specs:
         known_ac.update(doc.acceptance_criteria.keys())
         known_inv.update(doc.invariants.keys())
+        if doc.tracking_issue is not None:
+            prev = seen_tracking.get(doc.tracking_issue)
+            if prev is not None and prev != doc.spec_id:
+                raise SpecError(
+                    f"duplicate tracking_issue #{doc.tracking_issue} referenced by specs "
+                    f"'{prev}' and '{doc.spec_id}'"
+                )
+            seen_tracking[doc.tracking_issue] = doc.spec_id
     known_all = known_ac | known_inv
 
     for check in definition.checks.values():

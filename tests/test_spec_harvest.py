@@ -12,15 +12,17 @@ from unittest.mock import patch
 
 from garden.artifacts import (
     render_spec_harvest_markdown,
+    resolve_report_kind,
     resolve_spec_harvest_decisions,
 )
+from garden.definition import DefinitionError
 from garden.engine import run_flow
 from garden.report import (
     find_spec_harvest_marker,
     notify_tracking_issues,
 )
 from garden.spec import SpecError, parse_spec_markdown
-from tests.helpers import PSTACK_SHA, commit_all, init_target_repo, run_cli
+from tests.helpers import PSTACK_SHA, commit_all, git, init_target_repo, run_cli
 
 
 def _make_multi_spec_repo(
@@ -311,6 +313,155 @@ class PerSpecHarvestAndNotificationTests(unittest.TestCase):
             md = render_spec_harvest_markdown(res.run_data, "alpha", action="harvest")
             self.assertIn("https://github.com/example/app/blob/", md)
             self.assertIn("spec_id=alpha", md)
+
+    def test_duplicate_marker_skips_even_if_human_removed_label_and_comment_fetch_error_fails_closed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = _make_multi_spec_repo(Path(tmp), check_b_passes=True)
+            res = run_flow(repo, "verify", trigger_event="push", force=True)
+            posted: dict[int, list[str]] = {40: [], 41: []}
+            labels: dict[int, set[str]] = {40: set(), 41: set()}
+
+            def _fake_ok(cmd, **kwargs):
+                if cmd[:3] == ["gh", "issue", "view"] and "comments" in cmd:
+                    num = int(cmd[3])
+                    return subprocess.CompletedProcess(
+                        cmd, 0, stdout=json.dumps({"comments": [{"body": b} for b in posted[num]]}), stderr=""
+                    )
+                if cmd[:3] == ["gh", "issue", "view"] and "labels" in cmd:
+                    num = int(cmd[3])
+                    return subprocess.CompletedProcess(
+                        cmd, 0, stdout=json.dumps({"labels": [{"name": l} for l in sorted(labels[num])]}), stderr=""
+                    )
+                if cmd[:3] == ["gh", "issue", "comment"]:
+                    num = int(cmd[3])
+                    posted[num].append(cmd[cmd.index("--body") + 1])
+                    return subprocess.CompletedProcess(cmd, 0, stdout=f"url#{num}\n", stderr="")
+                if cmd[:3] == ["gh", "label", "create"]:
+                    return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+                if cmd[:3] == ["gh", "issue", "edit"]:
+                    num = int(cmd[3])
+                    if "--add-label" in cmd:
+                        labels[num].add(cmd[cmd.index("--add-label") + 1])
+                    return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+                raise AssertionError(f"unexpected cmd: {cmd}")
+
+            with patch("garden.report.subprocess.run", side_effect=_fake_ok):
+                notify_tracking_issues(res.run_dir)
+                self.assertEqual(len(posted[40]), 1)
+                self.assertIn("garden:harvest-ready", labels[40])
+
+                # Human removes garden:harvest-ready while marker comment remains -> MUST skip_duplicate
+                labels[40].discard("garden:harvest-ready")
+                second = notify_tracking_issues(res.run_dir)
+
+            sec_by_spec = {n["spec_id"]: n for n in second["notifications"]}
+            self.assertEqual(sec_by_spec["alpha"]["action"], "skipped_duplicate")
+            self.assertEqual(len(posted[40]), 1)
+            self.assertNotIn("garden:harvest-ready", labels[40])
+
+            # Comment fetch failure must fail closed (RuntimeError) without posting a duplicate
+            def _fake_fail_comments(cmd, **kwargs):
+                if cmd[:3] == ["gh", "issue", "view"] and "comments" in cmd:
+                    return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="api error")
+                raise AssertionError(f"should not run {cmd} after comment lookup error")
+
+            with patch("garden.report.subprocess.run", side_effect=_fake_fail_comments):
+                with self.assertRaisesRegex(RuntimeError, "gh issue view comments failed"):
+                    notify_tracking_issues(res.run_dir)
+
+    def test_non_approval_branch_workflow_dispatch_never_harvests_or_withdraws(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = _make_multi_spec_repo(Path(tmp), check_b_passes=True)
+            git(repo, "checkout", "-b", "feat/unrelated")
+            (repo / "notes.txt").write_text("feature branch commit\n", encoding="utf-8")
+            commit_all(repo, "commit ahead of main")
+
+            res = run_flow(repo, "verify", trigger_event="workflow_dispatch", force=True)
+            self.assertEqual(res.verdict, "SATISFIED")
+            self.assertNotEqual(
+                res.run_data["target"]["commit"],
+                res.run_data["versions"]["specs"][0]["approval_commit"],
+            )
+            self.assertEqual(resolve_report_kind(res.run_data, "auto"), "verified")
+            decisions = resolve_spec_harvest_decisions(res.run_data)
+            self.assertEqual(decisions["alpha"]["action"], "none")
+            self.assertEqual(decisions["beta"]["action"], "none")
+
+    def test_inconclusive_and_aborted_runs_block_new_harvest_without_withdrawing_satisfied_spec(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = _make_multi_spec_repo(Path(tmp), check_b_passes=False)
+            # Replace thin TOML with a custom flow where beta uses on_fail = "abort"
+            gpath = repo / ".garden" / "garden.toml"
+            gpath.write_text(
+                gpath.read_text(encoding="utf-8")
+                + "\n[flows.verify_abort]\n"
+                + 'scope = "all_specs"\n'
+                + "[[flows.verify_abort.steps]]\n"
+                + 'id = "s_alpha"\ntype = "check"\ncheck = "alpha_chk"\non_fail = "escalate"\n'
+                + "[[flows.verify_abort.steps]]\n"
+                + 'id = "s_beta"\ntype = "check"\ncheck = "beta_chk"\non_fail = "abort"\n',
+                encoding="utf-8",
+            )
+            commit_all(repo, "add abort flow")
+
+            res = run_flow(repo, "verify_abort", trigger_event="push", force=True)
+            self.assertEqual(res.verdict, "ABORTED")
+            self.assertEqual(res.run_data["spec_results"]["alpha"]["verdict"], "satisfied")
+            decisions = resolve_spec_harvest_decisions(res.run_data)
+            # alpha passed -> neither harvested nor falsely withdrawn during ABORTED
+            self.assertEqual(decisions["alpha"]["action"], "none")
+            # beta failed -> eligible for withdrawal if previously harvested
+            self.assertEqual(decisions["beta"]["action"], "withdraw_or_escalate")
+
+            # Also verify overall INCONCLUSIVE blocks harvest for a satisfied spec without withdrawing it
+            inconclusive_run = json.loads(json.dumps(res.run_data))
+            inconclusive_run["verdict"] = "INCONCLUSIVE"
+            inc_decisions = resolve_spec_harvest_decisions(inconclusive_run)
+            self.assertEqual(inc_decisions["alpha"]["action"], "none")
+
+    def test_duplicate_tracking_issue_rejected_at_validation_and_notification(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = _make_multi_spec_repo(Path(tmp), check_b_passes=True)
+            beta_path = repo / "docs" / "specs" / "beta.md"
+            beta_path.write_text(
+                beta_path.read_text(encoding="utf-8").replace("tracking_issue: 41", "tracking_issue: 40"),
+                encoding="utf-8",
+            )
+            commit_all(repo, "duplicate tracking issue 40")
+
+            with self.assertRaisesRegex(DefinitionError, "duplicate tracking_issue #40"):
+                run_flow(repo, "verify", trigger_event="push", force=True)
+
+            # Defensive check in notify_tracking_issues on a crafted run.json
+            fake_run_dir = Path(tmp) / "fake_run"
+            fake_run_dir.mkdir()
+            (fake_run_dir / "run.json").write_text(
+                json.dumps(
+                    {
+                        "schema_version": 1,
+                        "run_id": "r1",
+                        "idempotency_key": "k1",
+                        "flow": "verify",
+                        "flow_scope": "all_specs",
+                        "verdict": "SATISFIED",
+                        "trigger": {"event": "push"},
+                        "target": {"commit": "a" * 40, "evaluation_criteria_changed": False},
+                        "versions": {
+                            "specs": [
+                                {"spec_id": "alpha", "approval_commit": "a" * 40},
+                                {"spec_id": "beta", "approval_commit": "a" * 40},
+                            ]
+                        },
+                        "spec_results": {
+                            "alpha": {"spec_version": 1, "blob_sha": "1" * 40, "tracking_issue": 40, "verdict": "satisfied", "criteria": ["AC-001"]},
+                            "beta": {"spec_version": 1, "blob_sha": "2" * 40, "tracking_issue": 40, "verdict": "unsatisfied", "criteria": ["AC-002"]},
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(ValueError, "duplicate tracking_issue #40"):
+                notify_tracking_issues(fake_run_dir, dry_run=True)
 
 
 if __name__ == "__main__":

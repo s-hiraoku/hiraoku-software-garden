@@ -844,7 +844,7 @@ CLI は `response.json` の `changed_files` を信頼せず、必ずワークツ
 
 - **判定する版**: 一つの機能を複数の仕事・PR に分けた場合、途中の変更は委譲範囲内で承認ブランチへ取り込める。結実は、それらを取り込んだ**承認ブランチ上のコミット（統合版）**で判定する。統合版の検証は、承認ブランチへの `push`、スケジュール、`workflow_dispatch` のいずれかのトリガーから `scope = "all_specs"` のフローで起動する。
 - **仕様ごとの判定**: `run.json` の `spec_results` に、仕様ごとの判定（その仕様に属する全条件の判定を §4.3 の規則で集約したもの）を記録する。
-- **結実の条件**: 統合版の実行で、ある仕様の `spec_results.<spec_id>.verdict == "satisfied"` であり、かつ実行全体に `NEEDS_HUMAN` の事由（委譲違反、履歴改変、上限超過など）がない場合に、その仕様について結実を通知する。同じ実行で別の仕様が未充足でも、充足した仕様の結実は妨げない。
+- **結実の条件**: 承認ブランチ上の統合版（`target.commit == approval_commit`）の実行で、ある仕様の `spec_results.<spec_id>.verdict == "satisfied"` であり、かつ実行全体に `NEEDS_HUMAN`・`INCONCLUSIVE`・`ABORTED` の事由がない場合（§4.3 の `INCONCLUSIVE` 結実禁止と整合）に、その仕様について結実を通知する。同じ実行で別の仕様が未充足（実行全体 `UNSATISFIED`）でも、充足した仕様の結実は妨げない。また、実行全体の `NEEDS_HUMAN`・`INCONCLUSIVE`・`ABORTED` により新規結実が抑止されただけでは、すでに条件を通過している仕様の `garden:harvest-ready` を取り下げない。
 - **PR 上の検証との違い**: PR 上で `scope = "all_specs"` のフローが `SATISFIED` になっても、それは取り込みの根拠（`verified`）であり、結実とはしない。人が収穫を判断する対象は、承認ブランチに取り込まれた版だけとする。
 - **通知先と冪等性**: 結実は仕様の `tracking_issue` に投稿し、ラベル `garden:harvest-ready` を付ける。HTML マーカーには `spec_id`・`spec_version`・仕様の blob SHA・統合版のコミットを含め、同じ組み合わせの結実を重ねて通知しない。`tracking_issue` がない仕様は、実行記録と Workflow Artifacts に結実を残すだけとする。
 - **結実の取り下げ**: 結実を通知した後に、同じ仕様の統合版の検証が `satisfied` でなくなった場合は、追跡 Issue から `garden:harvest-ready` を外し、`escalation` として報告する。
