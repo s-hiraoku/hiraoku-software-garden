@@ -31,8 +31,8 @@ flowchart LR
 | --- | --- | --- | --- | --- |
 | **MVP-1〜3** | 完了 | フィクスチャ・ナーサリー自身 | `observe_only`（テストでは `propose_pr` も検証） | コアエンジン、事後ガード、4 型テンプレート、再利用ワークフロー、形式検証基盤 |
 | **MVP-4** | 完了 | 1 号目（HAB: CLI 型） | `observe_only` | 実対象での 3 条件実証と実 GitHub Actions 継続稼働 |
-| **MVP-5** | 次の段階 | 複数型（Web / API / Library 追加） | `observe_only` | タグ付き版固定（`v0.1.0`）、運用ハードニング、複数ガーデン横断監視 |
-| **MVP-6** | 計画 | 共通の開発ハーネス＋対象固有のハーネス | `observe_only` | 必須スキル・必須 MCP の宣言スキーマ、`garden doctor` 厳格検査、導入導線の標準化 |
+| **MVP-5** | 中核完了（残りは実 CI 細部確認） | 複数型（Web / API / Library 追加） | `observe_only` | タグ付き版固定（`v0.1.0`〜`v0.3.0`）、運用ハードニング実装、複数ガーデン稼働・横断監視 |
+| **MVP-6** | 実装完了（残りは複数実リポ横断確認） | 共通の開発ハーネス＋対象固有のハーネス | `observe_only` | 必須スキル・必須 MCP の宣言スキーマ、`garden doctor` 厳格検査、導入導線の標準化 |
 | **MVP-7** | 中核実証済み（一部残作業は MVP-8 へ移記） | 実対象リポジトリ群 | `propose_pr`（最終マージは人） | 実 GitHub 自律ループ完走（HAB Issue #314 → PR #316 `garden:pr-ready`）、仕様リンク化・PR `verified` 分離、マニフェスト駆動 `harnesses/*.toml`（`mattpocock-skills` 追加）、3 段階 `garden:priority`（仕事分割と `spec-diff` CI 自動化は MVP-8 へ移記） |
 | **MVP-7.5（`v0.3.0`）** | 完了（`v0.3.0` 発行・HAB 実証済み） | 全管理対象リポジトリ | `observe_only` / `propose_pr`（極薄 TOML） | **Flow スキル ＋ 極薄 TOML**: 進め方・例外判断を標準 `garden-flow` スキル＋道具箱（スキルカタログ）へ委譲し、`[flows.*]` 省略可能な極薄 `.garden/garden.toml` と 4 型テンプレート `v2` を整備。HAB PR #321 で極薄移行・実 Actions（Run `47360570653`）および隔離クローン上の実 `agy` 自律実装（`SATISFIED`）を実証（[設計書](../design/flow-skill-and-thin-toml.md)） |
 | **MVP-8** | 次の段階 | 複数ガーデンとナーサリーの循環 | `propose_pr` / `auto_merge` | 介入知見のテンプレート還元、形式検証の横展開、追跡 Issue 仕事分割（`plan.json` / `garden:work`）・`spec-diff` CI 自動化、結実から収穫への連携 |
@@ -85,9 +85,9 @@ flowchart LR
 
 ---
 
-## 4. 今後の成長フェーズ（MVP-5〜MVP-8 と最終形）
+## 4. 今後の成長フェーズ（MVP-5〜MVP-9 と最終形）
 
-### MVP-5: 安定運用と多リポジトリ展開（次の段階）
+### MVP-5: 安定運用と多リポジトリ展開（中核完了）
 - **目的**: ナーサリーの配布・版管理と運用信頼性を固め、CLI 以外の型を含む複数リポジトリで日常的に継続稼働させる。
 - **主な取り組み**
   1. **ナーサリーの版固定リリース運用（`v0.1.0` 発行済み）**: 初回タグ（`v0.1.0`）を発行し、対象リポジトリの `garden init --nursery-ref v0.1.0` および再利用ワークフローのタグ固定運用を標準化する。
