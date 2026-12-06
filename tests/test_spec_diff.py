@@ -291,3 +291,78 @@ on_inconclusive = "escalate"
             self.assertFalse(data["impact"]["requires_garden_update"])
             spec_a_diff = next(s for s in data["specs"] if s["spec_id"] == "spec-a")
             self.assertEqual([r["id"] for r in spec_a_diff["removed"]], ["AC-001"])
+
+    def test_spec_diff_markdown_format_and_auto_embedding_in_spec_revision_pr_run(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "drafts-pr"
+            _build_spec_repo(repo)
+
+            # Create a spec revision branch (simulating a PR editing docs/specs/drafts.md)
+            git(repo, "checkout", "-b", "feat/spec-v2")
+            (repo / "docs" / "specs" / "drafts.md").write_text(SPEC_V2, encoding="utf-8")
+            commit_all(repo, "revise drafts spec to v2")
+
+            # 1. CLI --format md outputs human-readable impact analysis
+            md_proc = run_cli("spec-diff", "--target", str(repo), "--base", "main", "--format", "md")
+            self.assertEqual(md_proc.returncode, 1)
+            self.assertIn("#### 仕様改定の影響解析（spec-diff）", md_proc.stdout)
+            self.assertIn("`AC-003`", md_proc.stdout)
+            self.assertIn("`cleanup_check`", md_proc.stdout)
+            self.assertIn("`full_verify`", md_proc.stdout)
+
+            # 2. Running a PR flow automatically records spec_diff in run.json and renders it in summary.md
+            run_proc = run_cli(
+                "run",
+                "full_verify",
+                "--target",
+                str(repo),
+                "--trigger-event",
+                "pull_request",
+                "--trigger-action",
+                "opened",
+                "--json",
+            )
+            self.assertEqual(run_proc.returncode, 0, run_proc.stderr)
+            payload = json.loads(run_proc.stdout)
+            run_data = payload["run"]
+            self.assertTrue(run_data["target"]["evaluation_criteria_changed"])
+            self.assertIn("spec_diff", run_data)
+            self.assertTrue(run_data["spec_diff"]["has_spec_changes"])
+            self.assertEqual(
+                run_data["spec_diff"]["impact"]["uncovered_added_criteria"], ["AC-003"]
+            )
+            self.assertEqual(
+                [o["check"] for o in run_data["spec_diff"]["impact"]["orphaned_checks"]],
+                ["cleanup_check"],
+            )
+
+            summary_md = (Path(payload["run_dir"]) / "summary.md").read_text(encoding="utf-8")
+            self.assertIn("#### 仕様改定の影響解析（spec-diff）", summary_md)
+            self.assertIn("未カバーの追加条件: `AC-003`", summary_md)
+            self.assertIn("削除条件を参照するチェック: `cleanup_check`", summary_md)
+            self.assertNotIn("結実しました", summary_md)
+
+            # 3. Broken spec on PR branch does not crash Trust Anchor run; records spec_diff_error
+            (repo / "docs" / "specs" / "drafts.md").write_text(
+                "not valid frontmatter\n", encoding="utf-8"
+            )
+            commit_all(repo, "break spec frontmatter on PR branch")
+            broken_proc = run_cli(
+                "run",
+                "full_verify",
+                "--target",
+                str(repo),
+                "--trigger-event",
+                "pull_request",
+                "--trigger-action",
+                "synchronize",
+                "--force",
+                "--json",
+            )
+            self.assertEqual(broken_proc.returncode, 0, broken_proc.stderr)
+            broken_payload = json.loads(broken_proc.stdout)
+            self.assertIn("spec_diff_error", broken_payload["run"])
+            broken_summary = (Path(broken_payload["run_dir"]) / "summary.md").read_text(
+                encoding="utf-8"
+            )
+            self.assertIn("仕様差分の解析エラー", broken_summary)

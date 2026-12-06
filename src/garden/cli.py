@@ -43,7 +43,7 @@ from garden.report import (
     post_github_report,
 )
 from garden.spec import SpecError
-from garden.spec_diff import analyze_spec_diff
+from garden.spec_diff import analyze_spec_diff, render_spec_diff_markdown
 from garden.templates import apply_upgrade, init_garden, plan_upgrade
 from garden.work import work_issue
 from garden.worker import (
@@ -514,6 +514,7 @@ def build_parser() -> argparse.ArgumentParser:
     sdiff_cmd.add_argument("--target", type=Path, default=Path.cwd())
     sdiff_cmd.add_argument("--base", default="main")
     sdiff_cmd.add_argument("--head", default=None)
+    sdiff_cmd.add_argument("--format", dest="fmt", choices=("json", "md"), default="json")
 
     return parser
 
@@ -945,7 +946,10 @@ def main(argv: list[str] | None = None) -> int:
         except (OSError, ValueError, DefinitionError, GitError, SpecError) as error:
             print(f"error: {error}", file=sys.stderr)
             return 2
-        print(json.dumps(diff_report, ensure_ascii=False, indent=2))
+        if args.fmt == "md":
+            print(render_spec_diff_markdown(diff_report))
+        else:
+            print(json.dumps(diff_report, ensure_ascii=False, indent=2))
         return 1 if diff_report["impact"]["requires_garden_update"] else 0
 
     if args.action == "pr-watch":

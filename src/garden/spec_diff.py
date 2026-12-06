@@ -223,3 +223,73 @@ def analyze_spec_diff(
             "requires_garden_update": bool(uncovered_added_criteria or orphaned_checks),
         },
     }
+
+
+def render_spec_diff_markdown(diff_data: dict[str, Any]) -> str:
+    """Render a concise human-readable Markdown impact summary for a spec revision."""
+    summary = diff_data.get("summary") or {}
+    impact = diff_data.get("impact") or {}
+    specs = diff_data.get("specs") or []
+
+    lines = [
+        "#### 仕様改定の影響解析（spec-diff）",
+        (
+            f"- **条件差分**: 追加 {int(summary.get('added_count', 0))} / "
+            f"変更 {int(summary.get('modified_count', 0))} / "
+            f"削除 {int(summary.get('removed_count', 0))} / "
+            f"変更なし {int(summary.get('unchanged_count', 0))}"
+        ),
+    ]
+
+    for sp in specs:
+        if not isinstance(sp, dict) or not sp.get("changed"):
+            continue
+        sid = sp.get("spec_id") or sp.get("path") or "unknown"
+        parts: list[str] = []
+        if sp.get("is_new_spec"):
+            parts.append("新規仕様")
+        elif sp.get("base_version") != sp.get("head_version"):
+            parts.append(f"v{sp.get('base_version')} -> v{sp.get('head_version')}")
+        if sp.get("base_status") != sp.get("head_status"):
+            parts.append(f"status: {sp.get('base_status')} -> {sp.get('head_status')}")
+        added_ids = [a["id"] for a in (sp.get("added") or []) if isinstance(a, dict) and a.get("id")]
+        mod_ids = [m["id"] for m in (sp.get("modified") or []) if isinstance(m, dict) and m.get("id")]
+        rem_ids = [r["id"] for r in (sp.get("removed") or []) if isinstance(r, dict) and r.get("id")]
+        if added_ids:
+            parts.append("追加: " + ", ".join(f"`{cid}`" for cid in added_ids))
+        if mod_ids:
+            parts.append("変更: " + ", ".join(f"`{cid}`" for cid in mod_ids))
+        if rem_ids:
+            parts.append("削除: " + ", ".join(f"`{cid}`" for cid in rem_ids))
+        lines.append(f"- **仕様 `{sid}`**: {' / '.join(parts) or 'メタデータ変更'}")
+
+    imp_checks = [
+        f"`{c['check']}`"
+        for c in (impact.get("impacted_checks") or [])
+        if isinstance(c, dict) and c.get("check")
+    ]
+    imp_flows = [
+        f"`{f['flow']}`"
+        for f in (impact.get("impacted_flows") or [])
+        if isinstance(f, dict) and f.get("flow")
+    ]
+    lines.append(f"- **影響チェック**: {', '.join(imp_checks) if imp_checks else 'なし'}")
+    lines.append(f"- **影響フロー**: {', '.join(imp_flows) if imp_flows else 'なし'}")
+
+    uncovered = [str(cid) for cid in (impact.get("uncovered_added_criteria") or [])]
+    orphaned = [
+        f"`{o['check']}` ({', '.join(o.get('removed_criteria') or [])})"
+        for o in (impact.get("orphaned_checks") or [])
+        if isinstance(o, dict) and o.get("check")
+    ]
+    if impact.get("requires_garden_update"):
+        reasons: list[str] = []
+        if uncovered:
+            reasons.append("未カバーの追加条件: " + ", ".join(f"`{cid}`" for cid in uncovered))
+        if orphaned:
+            reasons.append("削除条件を参照するチェック: " + ", ".join(orphaned))
+        lines.append(
+            f"- **ガーデン定義の更新が必要**: {'; '.join(reasons)}"
+        )
+
+    return "\n".join(lines)

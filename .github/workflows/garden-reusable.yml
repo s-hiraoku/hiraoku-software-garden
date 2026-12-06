@@ -226,6 +226,13 @@ jobs:
           name: garden-run-${{ inputs.flow }}-${{ github.run_id }}
           path: ${{ steps.garden_run.outputs.run_dir }}
 
+      - name: Publish run summary to Job Summary
+        if: always() && steps.garden_run.outputs.run_dir != '' && steps.garden_run.outputs.skipped_duplicate != 'true'
+        run: |
+          if [ -f "${{ steps.garden_run.outputs.run_dir }}/summary.md" ]; then
+            cat "${{ steps.garden_run.outputs.run_dir }}/summary.md" >> "${GITHUB_STEP_SUMMARY}"
+          fi
+
       - name: Post report to GitHub Issue / PR
         if: always() && inputs.issue_number != 0 && steps.garden_run.outputs.run_dir != '' && steps.garden_run.outputs.skipped_duplicate != 'true'
         env:
