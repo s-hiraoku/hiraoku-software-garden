@@ -18,6 +18,7 @@ from urllib import error as urllib_error
 from urllib import parse as urllib_parse
 from urllib import request as urllib_request
 
+from garden import __version__ as _GARDEN_VERSION
 from garden.definition import HARNESS_NAME_RE, FlowConfig, GardenDefinition
 from garden.git_utils import GitError, blob_sha_at, read_file_at, repo_root
 from garden.resources import nursery_root as resolve_nursery_root
@@ -946,7 +947,7 @@ _MCP_INITIALIZE_PAYLOAD = json.dumps(
         "params": {
             "protocolVersion": "2024-11-05",
             "capabilities": {},
-            "clientInfo": {"name": "garden-doctor", "version": "0.1.0"},
+            "clientInfo": {"name": "garden-doctor", "version": _GARDEN_VERSION},
         },
     }
 )
