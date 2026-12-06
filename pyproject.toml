@@ -4,7 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "hiraoku-software-garden"
-version = "0.1.0"
+# 版の唯一のリテラルは src/garden/__init__.py の __version__。
+dynamic = ["version"]
 description = "Nursery CLI and deterministic verification core for Software Garden."
 readme = "README.md"
 requires-python = ">=3.11"
@@ -33,3 +34,6 @@ packages = [
 "garden._nursery.templates" = ["**/*"]
 "garden._nursery.harnesses" = ["*.toml"]
 "garden._nursery.skills" = ["**/*"]
+
+[tool.setuptools.dynamic]
+version = {attr = "garden.__version__"}
