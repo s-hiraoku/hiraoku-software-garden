@@ -17,7 +17,7 @@
 | [SenseNova-RoboRSI](https://huggingface.co/blog/sensenova/roborsi)（2026-11-25） | ロボットの動作を生成するモデルと、検査・制御を提供するHarnessを反復して共同改善する。良質な履歴を学習へ還元する。 | ロボット操作の研究であり、コーディングエージェントへの効果は未検証。 |
 | [Co-Harness](https://arxiv.org/abs/2607.22688)（2026-07-17） | HarnessCriticが失敗を分析し、検証済みの環境変更後に得た履歴でモデルを学習する。固定Harnessでの追加学習から共進化へ。 | プレプリント。自律AI研究環境での200時間超の事例は一般化の保証ではない。 |
 | [Perplexity: Self-improving skills](https://www.perplexity.ai/en-GB/hub/blog/self-improving-skills) | タスク履歴・人間の修正から再利用可能なSkillsを生成・更新し、変更の品質を評価する。 | 製品提供元の報告。個人用手順と共通Skillsの評価・適用範囲を区別する。 |
-| [Inkling-2-Mini-pi-adapted-preview](https://huggingface.co/harness-hub/Inkling-2-Mini-pi-adapted-preview) | 特定のHarnessへのモデル適応。SWE-bench Proの両モデル成功タスクで生成トークン47%、ツール呼び出し39%削減と報告。 | 選別された成功タスクの比較。成功率差には統計的不確実性があり、他Harnessへの転用は未検証。 |
+| [Inkling-2-Mini-pi-adapted-preview](https://huggingface.co/harness-hub/Inkling-2-Mini-pi-adapted-preview) | 特定のHarnessへのモデル適応。SWE-bench Pro hard 51の共通成功タスクで生成トークン47%、ツール呼び出し39%削減（Terminal-Bench 2.1では37%、27%削減）と報告。 | 選別された成功タスクの比較。成功率差には統計的不確実性があり、他Harnessへの転用は未検証。 |
 | [Google Gemini Deep Research Skill](https://github.com/google-gemini/demolab/blob/main/skills/deep-research/SKILL.md) | 調査やサブエージェント協調の手順をSkillsとして外部化する。 | 実験的な手順の例であり、自己改善の実証ではない。 |
 | [Together AI: Distilling Kimi-K3.1-Pro into Qwen3.8-27B](https://www.together.ai/blog/distilling-kimi-into-qwen)（2026-11-26） | 特定の能力を蒸留で追加する例。ラオ語翻訳の評価で教師の93%に到達、実験合計260ドルと報告。 | 翻訳タスクの事例で、コーディング能力の蒸留コストを示さない。 |
 
