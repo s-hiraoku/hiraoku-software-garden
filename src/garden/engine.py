@@ -224,6 +224,48 @@ def _evaluate_criteria(
     return results, any_inconclusive, any_unsatisfied
 
 
+def compute_spec_results(
+    anchor: TrustAnchorResult,
+    criteria_results: dict[str, dict[str, Any]],
+    *,
+    overall_verdict: str,
+) -> dict[str, dict[str, Any]]:
+    """Aggregate per-spec verdicts strictly from each spec's own criteria (§6.5).
+
+    Run-wide harvest gating (`NEEDS_HUMAN` / `INCONCLUSIVE` / `ABORTED`) is enforced
+    separately in `resolve_spec_harvest_decisions` so an already-satisfied spec is
+    neither harvested during an inconclusive/aborted run nor falsely withdrawn.
+    """
+    _ = overall_verdict
+    spec_results: dict[str, dict[str, Any]] = {}
+    for rec in anchor.specs:
+        cids = list(rec.document.all_criteria_ids)
+        if not cids:
+            s_verdict = "inconclusive"
+        else:
+            c_verdicts = [
+                str((criteria_results.get(cid) or {}).get("verdict") or "not_evaluated")
+                for cid in cids
+            ]
+            if "inconclusive" in c_verdicts:
+                s_verdict = "inconclusive"
+            elif "unsatisfied" in c_verdicts:
+                s_verdict = "unsatisfied"
+            elif "not_evaluated" in c_verdicts:
+                s_verdict = "not_evaluated"
+            else:
+                s_verdict = "satisfied"
+
+        spec_results[rec.spec_id] = {
+            "spec_version": rec.version,
+            "blob_sha": rec.blob_sha,
+            "tracking_issue": rec.document.tracking_issue,
+            "verdict": s_verdict,
+            "criteria": cids,
+        }
+    return spec_results
+
+
 def _setup_worktree(
     root: Path,
     run_id: str,
@@ -554,6 +596,7 @@ def run_flow(
                 "blob_sha": rec.blob_sha,
                 "modified_in_head": rec.modified_in_head,
                 "criteria_lines": dict(rec.document.criteria_lines),
+                "tracking_issue": rec.document.tracking_issue,
             }
             for rec in anchor.specs
         ],
@@ -611,6 +654,9 @@ def run_flow(
             "usage": usage_totals,
             "verdict": verdict,
             "criteria_results": criteria_results,
+            "spec_results": compute_spec_results(
+                anchor, criteria_results, overall_verdict=verdict
+            ),
             "escalation": escalation,
             "steps": step_records,
         }
