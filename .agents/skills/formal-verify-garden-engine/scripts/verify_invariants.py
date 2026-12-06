@@ -44,8 +44,8 @@ _FINGERPRINT_BEGIN = "# BEGIN SOURCE_FINGERPRINTS"
 _FINGERPRINT_END = "# END SOURCE_FINGERPRINTS"
 # BEGIN SOURCE_FINGERPRINTS
 SOURCE_FINGERPRINTS: dict[str, str] = {
-    "src/garden/engine.py": "ec022b9abbf602016a9c9f341defbb31b751c7172226eff1e70abb5467eb18e9",
-    "src/garden/artifacts.py": "37211b962f427f95d0e6aafd732ae50446b50c3f92e6b0891fe904ca21976555",
+    "src/garden/engine.py": "0900ce6b9e5643a20759000a14116d6f183646dbf10690febc9df94c65311092",
+    "src/garden/artifacts.py": "9db9f3359789d9212c217279c851809352bc6e9e492ae3b06382c22070511632",
     "src/garden/definition.py": "017ef139511c3b7ad2240a663b6f546a5a29c29a1758323186f75454beed78f9",
     "src/garden/guard.py": "c57f5e1d28d497ba88054bf6702bf5d38ac6a1c74deb08815083b6dbcf83654b",
     "src/garden/publish.py": "fb8b7c70dbd7b6417e09d789fd4bda33718edee084f1a3efaaf4871f32998368",
@@ -170,7 +170,7 @@ if __name__ == "__main__":
         raise SystemExit(_preflight_code)
 
 from garden.adapters.base import AgentResponse, AgentUsage
-from garden.artifacts import resolve_report_kind
+from garden.artifacts import resolve_report_kind, resolve_spec_harvest_decisions
 from garden.checks import CheckExecutionResult
 from garden.definition import (
     MODE_RANK,
@@ -1263,12 +1263,126 @@ def check_synthesized_flow_invariants() -> dict[str, Any]:
     return {"states_checked": states_checked, "violations": violations}
 
 
+def check_per_spec_harvest_invariants() -> dict[str, Any]:
+    """Exhaustively verify INV-HARVEST-TRUST on per-spec `resolve_spec_harvest_decisions` (§6.5)."""
+    violations: list[dict[str, Any]] = []
+    states_checked = 0
+
+    for (
+        flow_scope,
+        eval_changed,
+        trigger_event,
+        has_unmerged,
+        overall_verdict,
+        spec_a_verdict,
+        spec_b_verdict,
+        spec_a_has_criteria,
+    ) in itertools.product(
+        ("all_specs", "flow_checks"),
+        (False, True),
+        ("push", "workflow_dispatch", "pull_request", "pull_request_target", "issue_comment"),
+        (False, True),
+        ("SATISFIED", "UNSATISFIED", "INCONCLUSIVE", "NEEDS_HUMAN", "ABORTED"),
+        ("satisfied", "unsatisfied", "inconclusive", "not_evaluated", "needs_human"),
+        ("satisfied", "unsatisfied"),
+        (True, False),
+    ):
+        states_checked += 1
+        target_sha = "a" * 40
+        verified_sha = ("b" * 40) if has_unmerged else None
+        run_data = {
+            "flow_scope": flow_scope,
+            "verdict": overall_verdict,
+            "target": {
+                "commit": target_sha,
+                "evaluation_criteria_changed": eval_changed,
+            },
+            "trigger": {"event": trigger_event},
+            "verified_commit": verified_sha,
+            "spec_results": {
+                "spec_a": {
+                    "spec_version": 1,
+                    "blob_sha": "1" * 40,
+                    "tracking_issue": 40,
+                    "verdict": spec_a_verdict,
+                    "criteria": ["AC-001"] if spec_a_has_criteria else [],
+                },
+                "spec_b": {
+                    "spec_version": 1,
+                    "blob_sha": "2" * 40,
+                    "tracking_issue": 41,
+                    "verdict": spec_b_verdict,
+                    "criteria": ["AC-002"],
+                },
+            },
+        }
+        decisions = resolve_spec_harvest_decisions(run_data)
+        dec_a = decisions["spec_a"]
+        integrated_ok = (
+            flow_scope == "all_specs"
+            and not eval_changed
+            and trigger_event not in ("pull_request", "pull_request_target", "issue_comment")
+            and not has_unmerged
+        )
+        run_allows_harvest = overall_verdict not in ("NEEDS_HUMAN", "ABORTED")
+        expect_harvest_a = (
+            integrated_ok
+            and run_allows_harvest
+            and spec_a_verdict == "satisfied"
+            and spec_a_has_criteria
+        )
+
+        if not integrated_ok and dec_a["action"] != "none":
+            if len(violations) < 3:
+                violations.append(
+                    {
+                        "description": f"non-integrated run emitted action={dec_a['action']} for spec_a",
+                        "meta": {
+                            "flow_scope": flow_scope,
+                            "eval_changed": eval_changed,
+                            "trigger_event": trigger_event,
+                            "has_unmerged": has_unmerged,
+                        },
+                    }
+                )
+        if dec_a["action"] == "harvest" and not expect_harvest_a:
+            if len(violations) < 3:
+                violations.append(
+                    {
+                        "description": "unsafe per-spec harvest allowed for spec_a",
+                        "meta": {
+                            "flow_scope": flow_scope,
+                            "eval_changed": eval_changed,
+                            "trigger_event": trigger_event,
+                            "has_unmerged": has_unmerged,
+                            "overall_verdict": overall_verdict,
+                            "spec_a_verdict": spec_a_verdict,
+                            "spec_a_has_criteria": spec_a_has_criteria,
+                        },
+                    }
+                )
+        if expect_harvest_a and dec_a["action"] != "harvest":
+            if len(violations) < 3:
+                violations.append(
+                    {
+                        "description": f"eligible satisfied spec_a blocked (action={dec_a['action']})",
+                        "meta": {
+                            "overall_verdict": overall_verdict,
+                            "spec_b_verdict": spec_b_verdict,
+                        },
+                    }
+                )
+
+    return {"states_checked": states_checked, "violations": violations}
+
+
 def main() -> int:
     started = time.monotonic()
     engine_res = check_engine_invariants()
     deleg_res = check_delegation_monotonicity()
     extra_res = check_guard_and_reflect_invariants()
     synth_res = check_synthesized_flow_invariants()
+    spec_harvest_res = check_per_spec_harvest_invariants()
     elapsed = round(time.monotonic() - started, 3)
 
     all_violations = dict(engine_res["violations"])
@@ -1277,6 +1391,7 @@ def main() -> int:
     all_violations["INV-REFLECT-GATE-SOUNDNESS"] = list(extra_res["reflect_violations"])
     for inv_name, viols in synth_res["violations"].items():
         all_violations.setdefault(inv_name, []).extend(viols)
+    all_violations["INV-HARVEST-TRUST"].extend(spec_harvest_res["violations"])
     failed = {k: v for k, v in all_violations.items() if v}
 
     total_states = (
@@ -1285,6 +1400,7 @@ def main() -> int:
         + extra_res["guard_states_checked"]
         + extra_res["reflect_states_checked"]
         + synth_res["states_checked"]
+        + spec_harvest_res["states_checked"]
     )
     summary = {
         "verifier": "bounded-exhaustive-python-real-code",
@@ -1295,6 +1411,7 @@ def main() -> int:
         "guard_path_combinations_checked": extra_res["guard_states_checked"],
         "reflect_gate_combinations_checked": extra_res["reflect_states_checked"],
         "synthesized_flow_states_checked": synth_res["states_checked"],
+        "per_spec_harvest_states_checked": spec_harvest_res["states_checked"],
         "total_states_checked": total_states,
         "invariants": {
             name: ("FAILED" if viols else "PROVED_WITHIN_BOUNDS")

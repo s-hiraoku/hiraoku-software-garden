@@ -224,6 +224,52 @@ def _evaluate_criteria(
     return results, any_inconclusive, any_unsatisfied
 
 
+def compute_spec_results(
+    anchor: TrustAnchorResult,
+    criteria_results: dict[str, dict[str, Any]],
+    *,
+    overall_verdict: str,
+) -> dict[str, dict[str, Any]]:
+    """Aggregate per-spec verdicts from criteria_results per Detailed Design §6.5.
+
+    A run-wide `NEEDS_HUMAN` (or `ABORTED`) blocks every spec from being marked
+    `satisfied`. Otherwise each spec aggregates only its own criteria so an
+    unrelated failing sibling spec does not prevent a fully verified spec from
+    reaching `satisfied` on an integrated branch run.
+    """
+    spec_results: dict[str, dict[str, Any]] = {}
+    for rec in anchor.specs:
+        cids = list(rec.document.all_criteria_ids)
+        if overall_verdict == "NEEDS_HUMAN":
+            s_verdict = "needs_human"
+        elif overall_verdict == "ABORTED":
+            s_verdict = "aborted"
+        elif not cids:
+            s_verdict = "inconclusive"
+        else:
+            c_verdicts = [
+                str((criteria_results.get(cid) or {}).get("verdict") or "not_evaluated")
+                for cid in cids
+            ]
+            if "inconclusive" in c_verdicts:
+                s_verdict = "inconclusive"
+            elif "unsatisfied" in c_verdicts:
+                s_verdict = "unsatisfied"
+            elif "not_evaluated" in c_verdicts:
+                s_verdict = "not_evaluated"
+            else:
+                s_verdict = "satisfied"
+
+        spec_results[rec.spec_id] = {
+            "spec_version": rec.version,
+            "blob_sha": rec.blob_sha,
+            "tracking_issue": rec.document.tracking_issue,
+            "verdict": s_verdict,
+            "criteria": cids,
+        }
+    return spec_results
+
+
 def _setup_worktree(
     root: Path,
     run_id: str,
@@ -554,6 +600,7 @@ def run_flow(
                 "blob_sha": rec.blob_sha,
                 "modified_in_head": rec.modified_in_head,
                 "criteria_lines": dict(rec.document.criteria_lines),
+                "tracking_issue": rec.document.tracking_issue,
             }
             for rec in anchor.specs
         ],
@@ -611,6 +658,9 @@ def run_flow(
             "usage": usage_totals,
             "verdict": verdict,
             "criteria_results": criteria_results,
+            "spec_results": compute_spec_results(
+                anchor, criteria_results, overall_verdict=verdict
+            ),
             "escalation": escalation,
             "steps": step_records,
         }

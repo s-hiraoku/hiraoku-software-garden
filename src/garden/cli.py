@@ -39,6 +39,7 @@ from garden.report import (
     clear_github_running,
     format_report,
     mark_github_running,
+    notify_tracking_issues,
     post_github_report,
 )
 from garden.spec import SpecError
@@ -280,6 +281,16 @@ def build_parser() -> argparse.ArgumentParser:
     rep_cmd.add_argument("run_dir", nargs="?", type=Path, default=None)
     rep_cmd.add_argument("--format", dest="fmt", choices=("md", "json"), default="md")
     rep_cmd.add_argument("--post-github-issue", type=int, default=None)
+    rep_cmd.add_argument(
+        "--notify-tracking-issues",
+        action="store_true",
+        help="post per-spec harvest or harvest-withdrawal notifications to spec tracking_issue(s)",
+    )
+    rep_cmd.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="preview --notify-tracking-issues without calling GitHub",
+    )
     rep_cmd.add_argument("--mark-running", type=int, default=None)
     rep_cmd.add_argument("--clear-running", type=int, default=None)
 
@@ -783,6 +794,10 @@ def main(argv: list[str] | None = None) -> int:
                 return 0
             if args.run_dir is None:
                 raise ValueError("run_dir is required unless --mark-running or --clear-running is set")
+            if args.notify_tracking_issues:
+                notified = notify_tracking_issues(args.run_dir, dry_run=args.dry_run)
+                print(json.dumps(notified, ensure_ascii=False, indent=2))
+                return 0
             if args.post_github_issue is not None:
                 posted = post_github_report(args.run_dir, args.post_github_issue)
                 print(json.dumps(posted, ensure_ascii=False, indent=2))

@@ -235,6 +235,15 @@ jobs:
             "${{ steps.garden_run.outputs.run_dir }}" \
             --post-github-issue "${{ inputs.issue_number }}"
 
+      - name: Notify spec tracking issues (harvest / withdrawal)
+        if: always() && github.event_name != 'pull_request' && github.event_name != 'pull_request_target' && github.event_name != 'issue_comment' && steps.garden_run.outputs.run_dir != '' && steps.garden_run.outputs.skipped_duplicate != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 "${RUNNER_TEMP}/garden-nursery/garden.py" report \
+            "${{ steps.garden_run.outputs.run_dir }}" \
+            --notify-tracking-issues
+
       - name: Clear garden:running when report is skipped
         if: always() && inputs.issue_number != 0 && (steps.garden_run.outputs.run_dir == '' || steps.garden_run.outputs.skipped_duplicate == 'true')
         continue-on-error: true

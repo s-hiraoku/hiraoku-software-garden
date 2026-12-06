@@ -47,6 +47,7 @@ class SpecDocument:
     acceptance_criteria: dict[str, str]
     invariants: dict[str, str]
     criteria_lines: dict[str, int] = field(default_factory=dict)
+    tracking_issue: int | None = None
 
     @property
     def all_criteria_ids(self) -> tuple[str, ...]:
@@ -148,6 +149,15 @@ def parse_spec_markdown(text: str, path: str) -> SpecDocument:
 
     owner = fm.get("owner", "").strip() or None
 
+    tracking_issue: int | None = None
+    raw_tracking = fm.get("tracking_issue", "").strip()
+    if raw_tracking:
+        if not raw_tracking.isdigit() or int(raw_tracking) < 1:
+            raise SpecError(
+                f"{path}: frontmatter 'tracking_issue' must be a positive integer"
+            )
+        tracking_issue = int(raw_tracking)
+
     acceptance_criteria: dict[str, str] = {}
     invariants: dict[str, str] = {}
     criteria_lines: dict[str, int] = {}
@@ -178,6 +188,7 @@ def parse_spec_markdown(text: str, path: str) -> SpecDocument:
         acceptance_criteria=acceptance_criteria,
         invariants=invariants,
         criteria_lines=criteria_lines,
+        tracking_issue=tracking_issue,
     )
 
 

@@ -8,7 +8,12 @@ import re
 import subprocess
 from typing import Any
 
-from garden.artifacts import render_summary_markdown, resolve_report_kind
+from garden.artifacts import (
+    render_spec_harvest_markdown,
+    render_summary_markdown,
+    resolve_report_kind,
+    resolve_spec_harvest_decisions,
+)
 
 
 KIND_TO_LABEL = {
@@ -51,12 +56,37 @@ def find_satisfied_marker(
     return None
 
 
+def find_spec_harvest_marker(
+    comments: list[str],
+    *,
+    spec_id: str,
+    spec_version: int | str,
+    spec_blob: str,
+    commit: str,
+) -> dict[str, str] | None:
+    """Return the most recent per-spec harvest marker matching (spec_id, version, blob, commit)."""
+    want_ver = str(spec_version)
+    want_blob = spec_blob[:12]
+    want_commit = commit[:12]
+    for body in reversed(comments):
+        for marker in reversed(parse_garden_markers(body)):
+            if (
+                marker.get("kind") == "harvest"
+                and marker.get("spec_id") == spec_id
+                and marker.get("spec_version") == want_ver
+                and marker.get("spec_blob") == want_blob
+                and marker.get("commit") == want_commit
+            ):
+                return marker
+    return None
+
+
 def fetch_github_issue_comments(
-    issue_number: int, *, cwd: Path | None = None
+    issue_number: int, *, cwd: Path | None = None, gh_repo: str | None = None
 ) -> list[str]:
     """Fetch comment bodies from a GitHub Issue or PR using `gh issue view`."""
     proc = subprocess.run(
-        ["gh", "issue", "view", str(issue_number), "--json", "comments"],
+        _with_repo(["gh", "issue", "view", str(issue_number), "--json", "comments"], gh_repo),
         cwd=cwd,
         capture_output=True,
         text=True,
@@ -283,4 +313,286 @@ def post_github_report(
         "added_labels": actually_added,
         "removed_labels": actually_removed,
         "label_warning": label_warning,
+    }
+
+
+def notify_tracking_issues(
+    run_dir: Path,
+    *,
+    cwd: Path | None = None,
+    gh_repo: str | None = None,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """Notify per-spec tracking Issues for harvest or harvest withdrawal per Detailed Design §6.5."""
+    data = load_run_data(run_dir)
+    decisions = resolve_spec_harvest_decisions(data)
+    notifications: list[dict[str, Any]] = []
+
+    for spec_id, dec in decisions.items():
+        tracking_issue = dec["tracking_issue"]
+        action = dec["action"]
+        if tracking_issue is None:
+            notifications.append(
+                {
+                    "spec_id": spec_id,
+                    "tracking_issue": None,
+                    "verdict": dec["verdict"],
+                    "action": "artifact_only",
+                    "reason": "no_tracking_issue",
+                }
+            )
+            continue
+
+        if action == "none":
+            notifications.append(
+                {
+                    "spec_id": spec_id,
+                    "tracking_issue": tracking_issue,
+                    "verdict": dec["verdict"],
+                    "action": "skipped",
+                    "reason": "not_integrated_harvest_run",
+                }
+            )
+            continue
+
+        if action == "harvest":
+            body = render_spec_harvest_markdown(data, spec_id, action="harvest")
+            if dry_run:
+                notifications.append(
+                    {
+                        "spec_id": spec_id,
+                        "tracking_issue": tracking_issue,
+                        "verdict": dec["verdict"],
+                        "action": "harvest",
+                        "dry_run": True,
+                        "body": body,
+                    }
+                )
+                continue
+
+            existing_comments = fetch_github_issue_comments(
+                tracking_issue, cwd=cwd, gh_repo=gh_repo
+            )
+            existing_labels = _fetch_attached_labels(
+                tracking_issue, cwd=cwd, gh_repo=gh_repo
+            )
+            dup_marker = find_spec_harvest_marker(
+                existing_comments,
+                spec_id=spec_id,
+                spec_version=dec["spec_version"],
+                spec_blob=dec["blob_sha"],
+                commit=dec["commit"],
+            )
+            if dup_marker is not None and (
+                existing_labels is None or "garden:harvest-ready" in existing_labels
+            ):
+                notifications.append(
+                    {
+                        "spec_id": spec_id,
+                        "tracking_issue": tracking_issue,
+                        "verdict": dec["verdict"],
+                        "action": "skipped_duplicate",
+                        "marker": dup_marker,
+                    }
+                )
+                continue
+
+            comment_proc = subprocess.run(
+                _with_repo(
+                    ["gh", "issue", "comment", str(tracking_issue), "--body", body],
+                    gh_repo,
+                ),
+                cwd=cwd,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if comment_proc.returncode != 0:
+                raise RuntimeError(
+                    f"gh issue comment failed for tracking issue #{tracking_issue}: "
+                    f"{comment_proc.stderr.strip() or comment_proc.stdout.strip()}"
+                )
+
+            label_warnings: list[str] = []
+            _ensure_managed_label("garden:harvest-ready", cwd=cwd, gh_repo=gh_repo)
+            add_proc = subprocess.run(
+                _with_repo(
+                    [
+                        "gh",
+                        "issue",
+                        "edit",
+                        str(tracking_issue),
+                        "--add-label",
+                        "garden:harvest-ready",
+                    ],
+                    gh_repo,
+                ),
+                cwd=cwd,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            added: list[str] = []
+            removed: list[str] = []
+            if add_proc.returncode == 0:
+                added.append("garden:harvest-ready")
+                rem_candidates = [
+                    lbl for lbl in ("garden:needs-human", "garden:running")
+                    if existing_labels is None or lbl in existing_labels
+                ]
+                if rem_candidates:
+                    rem_args = ["gh", "issue", "edit", str(tracking_issue)]
+                    for lbl in rem_candidates:
+                        rem_args.extend(["--remove-label", lbl])
+                    rem_proc = subprocess.run(
+                        _with_repo(rem_args, gh_repo),
+                        cwd=cwd,
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+                    if rem_proc.returncode == 0:
+                        removed = rem_candidates
+                    else:
+                        label_warnings.append(
+                            rem_proc.stderr.strip() or "remove-label failed"
+                        )
+            else:
+                label_warnings.append(add_proc.stderr.strip() or "add-label failed")
+
+            notifications.append(
+                {
+                    "spec_id": spec_id,
+                    "tracking_issue": tracking_issue,
+                    "verdict": dec["verdict"],
+                    "action": "harvest",
+                    "comment_url": comment_proc.stdout.strip(),
+                    "added_labels": added,
+                    "removed_labels": removed,
+                    "label_warning": "; ".join(label_warnings) if label_warnings else None,
+                }
+            )
+            continue
+
+        # action == "withdraw_or_escalate"
+        body = render_spec_harvest_markdown(data, spec_id, action="withdraw_or_escalate")
+        if dry_run:
+            notifications.append(
+                {
+                    "spec_id": spec_id,
+                    "tracking_issue": tracking_issue,
+                    "verdict": dec["verdict"],
+                    "action": "withdraw_if_harvest_ready",
+                    "dry_run": True,
+                    "body": body,
+                }
+            )
+            continue
+
+        existing_labels = _fetch_attached_labels(
+            tracking_issue, cwd=cwd, gh_repo=gh_repo
+        )
+        if existing_labels is None:
+            notifications.append(
+                {
+                    "spec_id": spec_id,
+                    "tracking_issue": tracking_issue,
+                    "verdict": dec["verdict"],
+                    "action": "skipped",
+                    "reason": "label_lookup_failed",
+                }
+            )
+            continue
+        if "garden:harvest-ready" not in existing_labels:
+            notifications.append(
+                {
+                    "spec_id": spec_id,
+                    "tracking_issue": tracking_issue,
+                    "verdict": dec["verdict"],
+                    "action": "skipped",
+                    "reason": "not_previously_harvested",
+                }
+            )
+            continue
+
+        comment_proc = subprocess.run(
+            _with_repo(
+                ["gh", "issue", "comment", str(tracking_issue), "--body", body],
+                gh_repo,
+            ),
+            cwd=cwd,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if comment_proc.returncode != 0:
+            raise RuntimeError(
+                f"gh issue comment failed for tracking issue #{tracking_issue}: "
+                f"{comment_proc.stderr.strip() or comment_proc.stdout.strip()}"
+            )
+
+        label_warnings = []
+        added = []
+        removed = []
+        _ensure_managed_label("garden:needs-human", cwd=cwd, gh_repo=gh_repo)
+        add_proc = subprocess.run(
+            _with_repo(
+                [
+                    "gh",
+                    "issue",
+                    "edit",
+                    str(tracking_issue),
+                    "--add-label",
+                    "garden:needs-human",
+                ],
+                gh_repo,
+            ),
+            cwd=cwd,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if add_proc.returncode == 0:
+            added.append("garden:needs-human")
+        else:
+            label_warnings.append(add_proc.stderr.strip() or "add-label failed")
+
+        # Always remove stale garden:harvest-ready when withdrawing harvest
+        rem_candidates = [
+            lbl for lbl in ("garden:harvest-ready", "garden:running")
+            if lbl in existing_labels
+        ]
+        if rem_candidates:
+            rem_args = ["gh", "issue", "edit", str(tracking_issue)]
+            for lbl in rem_candidates:
+                rem_args.extend(["--remove-label", lbl])
+            rem_proc = subprocess.run(
+                _with_repo(rem_args, gh_repo),
+                cwd=cwd,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if rem_proc.returncode == 0:
+                removed = rem_candidates
+            else:
+                label_warnings.append(rem_proc.stderr.strip() or "remove-label failed")
+
+        notifications.append(
+            {
+                "spec_id": spec_id,
+                "tracking_issue": tracking_issue,
+                "verdict": dec["verdict"],
+                "action": "withdrawn",
+                "comment_url": comment_proc.stdout.strip(),
+                "added_labels": added,
+                "removed_labels": removed,
+                "label_warning": "; ".join(label_warnings) if label_warnings else None,
+            }
+        )
+
+    return {
+        "run_id": data.get("run_id"),
+        "dry_run": dry_run,
+        "notifications": notifications,
     }

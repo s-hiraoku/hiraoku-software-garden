@@ -94,30 +94,201 @@ def detect_workflow_run_url() -> str | None:
     return None
 
 
+def is_integrated_base_run(run_data: dict[str, Any]) -> bool:
+    """Return True when run_data represents a trusted, clean, integrated approval-branch run."""
+    flow_scope = run_data.get("flow_scope")
+    target = run_data.get("target") or {}
+    eval_changed = bool(target.get("evaluation_criteria_changed"))
+    trigger_event = str((run_data.get("trigger") or {}).get("event") or "").strip().lower()
+    target_commit = str(target.get("commit") or "").strip()
+    verified_commit = str(run_data.get("verified_commit") or "").strip()
+    has_unmerged_candidate = bool(verified_commit and verified_commit != target_commit)
+    return (
+        flow_scope == "all_specs"
+        and not eval_changed
+        and trigger_event not in PR_TRIGGER_EVENTS
+        and not has_unmerged_candidate
+    )
+
+
 def resolve_report_kind(run_data: dict[str, Any], requested_kind: str = "auto") -> str:
     if requested_kind != "auto":
         return requested_kind
     verdict = run_data.get("verdict")
     escalation = run_data.get("escalation") or {}
     if verdict == "SATISFIED":
-        flow_scope = run_data.get("flow_scope")
-        target = run_data.get("target") or {}
-        eval_changed = bool(target.get("evaluation_criteria_changed"))
-        trigger_event = str((run_data.get("trigger") or {}).get("event") or "").strip().lower()
-        target_commit = str(target.get("commit") or "").strip()
-        verified_commit = str(run_data.get("verified_commit") or "").strip()
-        has_unmerged_candidate = bool(verified_commit and verified_commit != target_commit)
-        if (
-            flow_scope == "all_specs"
-            and not eval_changed
-            and trigger_event not in PR_TRIGGER_EVENTS
-            and not has_unmerged_candidate
-        ):
+        if is_integrated_base_run(run_data):
             return "harvest"
         return "verified"
     if escalation.get("kind") == "spec_question":
         return "spec_question"
     return "escalation"
+
+
+def resolve_spec_harvest_decisions(run_data: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    """Determine per-spec harvest or withdrawal actions per Detailed Design §6.5.
+
+    Invariants enforced:
+      - Only an integrated approval-branch run (`is_integrated_base_run(run_data)`)
+        may ever emit `action == "harvest"` or `action == "withdraw_or_escalate"`.
+      - Run-wide `NEEDS_HUMAN` or `ABORTED` blocks every spec from harvesting.
+      - A spec requires `verdict == "satisfied"` and at least one criterion to harvest.
+      - An unrelated failing sibling spec does not block a satisfied spec from harvesting.
+    """
+    raw_spec_results = run_data.get("spec_results")
+    if not isinstance(raw_spec_results, dict):
+        return {}
+
+    integrated = is_integrated_base_run(run_data)
+    overall_verdict = str(run_data.get("verdict") or "")
+    run_blocks_harvest = overall_verdict in ("NEEDS_HUMAN", "ABORTED")
+    target_commit = str((run_data.get("target") or {}).get("commit") or "").strip()
+
+    decisions: dict[str, dict[str, Any]] = {}
+    for spec_id, info in raw_spec_results.items():
+        if not isinstance(spec_id, str) or not isinstance(info, dict):
+            continue
+        spec_verdict = str(info.get("verdict") or "not_evaluated")
+        raw_criteria = info.get("criteria")
+        criteria = [str(c) for c in raw_criteria] if isinstance(raw_criteria, list) else []
+        raw_tracking = info.get("tracking_issue")
+        tracking_issue = (
+            raw_tracking
+            if isinstance(raw_tracking, int)
+            and not isinstance(raw_tracking, bool)
+            and raw_tracking > 0
+            else None
+        )
+        spec_version = info.get("spec_version")
+        blob_sha = str(info.get("blob_sha") or "").strip()
+
+        if not integrated:
+            action = "none"
+        elif not run_blocks_harvest and spec_verdict == "satisfied" and criteria:
+            action = "harvest"
+        else:
+            action = "withdraw_or_escalate"
+
+        decisions[spec_id] = {
+            "spec_id": spec_id,
+            "spec_version": spec_version,
+            "blob_sha": blob_sha,
+            "tracking_issue": tracking_issue,
+            "verdict": spec_verdict,
+            "criteria": criteria,
+            "commit": target_commit,
+            "action": action,
+        }
+    return decisions
+
+
+def render_spec_harvest_markdown(
+    run_data: dict[str, Any], spec_id: str, *, action: str
+) -> str:
+    """Render a per-spec harvest or harvest-withdrawal comment for a spec's tracking_issue."""
+    decisions = resolve_spec_harvest_decisions(run_data)
+    if spec_id not in decisions:
+        raise ValueError(f"spec_id {spec_id!r} not found in run spec_results")
+    dec = decisions[spec_id]
+    run_id = run_data["run_id"]
+    idem = run_data["idempotency_key"]
+    target = run_data.get("target") or {}
+    commit_full = str(target.get("commit") or "").strip()
+    commit_marker = commit_full[:12]
+    commit_short = commit_full[:7]
+    flow = run_data.get("flow") or ""
+    spec_version = dec["spec_version"]
+    blob_sha = dec["blob_sha"]
+    spec_blob_marker = blob_sha[:12]
+    spec_blob_short = blob_sha[:7]
+    spec_verdict = dec["verdict"]
+
+    is_harvest = action == "harvest"
+    kind = "harvest" if is_harvest else "escalation"
+    verdict_token = "SATISFIED" if is_harvest else str(run_data.get("verdict") or "UNSATISFIED")
+
+    marker = (
+        f"<!-- garden:v1 kind={kind} spec_id={spec_id} spec_version={spec_version} "
+        f"spec_blob={spec_blob_marker} run_id={run_id} idempotency_key={idem} "
+        f"verdict={verdict_token} commit={commit_marker} -->"
+    )
+    if is_harvest:
+        heading = f"### [Garden] 結実しました — 収穫の準備ができました（`{spec_id}` v{spec_version} / `{flow}`）"
+    else:
+        heading = f"### [Garden] 結実を取り下げました — 人の確認が必要です（`{spec_id}` v{spec_version} / `{spec_verdict}`）"
+
+    web_base = _remote_web_base_url(target.get("remote"))
+    specs = (run_data.get("versions") or {}).get("specs") or []
+    spec_meta = next(
+        (s for s in specs if isinstance(s, dict) and s.get("spec_id") == spec_id),
+        None,
+    )
+    criterion_urls: dict[str, str] = {}
+    spec_label = f"`{spec_id}`"
+    if isinstance(spec_meta, dict):
+        spec_url = _spec_blob_url(web_base, spec_meta)
+        if spec_url:
+            spec_label = f"[`{spec_id}`]({spec_url})"
+        raw_lines = spec_meta.get("criteria_lines")
+        if isinstance(raw_lines, dict):
+            for cid, line_no in raw_lines.items():
+                if isinstance(cid, str):
+                    c_url = _spec_blob_url(web_base, spec_meta, line=line_no)
+                    if c_url:
+                        criterion_urls[cid] = c_url
+
+    lines = [
+        marker,
+        heading,
+        "",
+        f"- **統合版コミット**: `{commit_short}` / **承認済み仕様**: {spec_label} v{spec_version} (`{spec_blob_short}`)",
+        f"- **仕様判定**: `{spec_verdict}`（実行全体: `{run_data.get('verdict')}` / フロー: `{flow}`）",
+    ]
+
+    criteria_map = run_data.get("criteria_results") or {}
+    if dec["criteria"]:
+        lines.extend(
+            [
+                "",
+                "| 条件 ID | 判定 | 根拠チェック | 備考 / 未確認の点 |",
+                "| --- | --- | --- | --- |",
+            ]
+        )
+        for cid in dec["criteria"]:
+            info = criteria_map.get(cid) or {}
+            c_verdict = info.get("verdict", "not_evaluated")
+            checks = ", ".join(f"`{c}`" for c in (info.get("checks") or [])) or "なし"
+            note = info.get("note") or "なし"
+            cid_url = criterion_urls.get(cid)
+            cid_cell = f"[`{cid}`]({cid_url})" if cid_url else f"`{cid}`"
+            lines.append(f"| {cid_cell} | `{c_verdict}` | {checks} | {note} |")
+
+    if not is_harvest:
+        escalation = run_data.get("escalation")
+        if isinstance(escalation, dict):
+            lines.extend(["", "#### 取り下げ理由 / 詳細"])
+            if escalation.get("reason"):
+                lines.append(f"- **理由**: `{escalation['reason']}`")
+            if escalation.get("detail"):
+                lines.append(f"- **詳細**: {escalation['detail']}")
+
+    artifacts_url = run_data.get("artifacts_url")
+    if isinstance(artifacts_url, str) and artifacts_url.strip():
+        lines.extend(["", f"- **証拠 Artifacts**: {artifacts_url.strip()}"])
+
+    if is_harvest:
+        lines.extend(
+            ["", "- **次の判断**: 成果物と証拠を確認し、完成・出荷（収穫）を判断してください。"]
+        )
+    else:
+        lines.extend(
+            [
+                "",
+                "- **次の判断**: 統合版で未充足または判定不能が発生したため `garden:harvest-ready` を外しました。原因を確認してください。",
+            ]
+        )
+
+    return "\n".join(lines) + "\n"
 
 
 def render_summary_markdown(
@@ -187,6 +358,19 @@ def render_summary_markdown(
         lines.append(
             f"- **評価条件の変更**: あり（`auto_merge` 禁止 / 理由: {reasons or 'definition_or_spec_changed'}）"
         )
+
+    spec_results = run_data.get("spec_results")
+    if isinstance(spec_results, dict) and spec_results:
+        per_spec_parts: list[str] = []
+        for sid, sinfo in spec_results.items():
+            if not isinstance(sinfo, dict):
+                continue
+            sv = sinfo.get("verdict", "not_evaluated")
+            ti = sinfo.get("tracking_issue")
+            ti_note = f" / 追跡 Issue #{ti}" if isinstance(ti, int) and not isinstance(ti, bool) else ""
+            per_spec_parts.append(f"`{sid}`=`{sv}`{ti_note}")
+        if per_spec_parts:
+            lines.append(f"- **仕様ごとの判定**: {', '.join(per_spec_parts)}")
 
     criteria = run_data.get("criteria_results") or {}
     if criteria:
