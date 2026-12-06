@@ -5,10 +5,14 @@ Directly exercises the real production functions in `src/garden/engine.py`,
 `src/garden/artifacts.py`, and `src/garden/definition.py` across every reachable
 state combination within explicit bounds, emitting minimal counterexamples in
 plain code terms whenever an invariant breaks.
+
+Before that exploration, the script exits if the sha256 fingerprints of the
+watched production modules do not match the files on disk.
 """
 
 from __future__ import annotations
 
+import hashlib
 import itertools
 import json
 import os
@@ -16,13 +20,151 @@ from pathlib import Path
 import sys
 import tempfile
 import time
-from typing import Any
+from typing import Any, Mapping
 from unittest.mock import patch
 
 REPO_ROOT = Path(__file__).resolve().parents[4]
 SRC_DIR = REPO_ROOT / "src"
 if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
+
+# Production modules this verifier models. CI runs this script, so a byte
+# change here fails the run until the invariants are revisited and the
+# fingerprints below are regenerated with --update-fingerprint.
+WATCHED_SOURCE_FILES: tuple[str, ...] = (
+    "src/garden/engine.py",
+    "src/garden/artifacts.py",
+    "src/garden/definition.py",
+    "src/garden/guard.py",
+    "src/garden/publish.py",
+)
+
+# --update-fingerprint rewrites the dict between these two comment lines.
+_FINGERPRINT_BEGIN = "# BEGIN SOURCE_FINGERPRINTS"
+_FINGERPRINT_END = "# END SOURCE_FINGERPRINTS"
+# BEGIN SOURCE_FINGERPRINTS
+SOURCE_FINGERPRINTS: dict[str, str] = {
+    "src/garden/engine.py": "ec022b9abbf602016a9c9f341defbb31b751c7172226eff1e70abb5467eb18e9",
+    "src/garden/artifacts.py": "37211b962f427f95d0e6aafd732ae50446b50c3f92e6b0891fe904ca21976555",
+    "src/garden/definition.py": "017ef139511c3b7ad2240a663b6f546a5a29c29a1758323186f75454beed78f9",
+    "src/garden/guard.py": "c57f5e1d28d497ba88054bf6702bf5d38ac6a1c74deb08815083b6dbcf83654b",
+    "src/garden/publish.py": "fb8b7c70dbd7b6417e09d789fd4bda33718edee084f1a3efaaf4871f32998368",
+}
+# END SOURCE_FINGERPRINTS
+
+
+def _sha256_file(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def source_fingerprint_drift(
+    root: Path,
+    stored: Mapping[str, str] | None = None,
+) -> list[tuple[str, str | None, str | None]]:
+    """Return (relative path, stored hash, actual hash) for every mismatch.
+
+    ``actual`` is None when the watched file is missing. ``stored`` is None
+    when that path has no fingerprint yet.
+    """
+    expected = SOURCE_FINGERPRINTS if stored is None else stored
+    drifts: list[tuple[str, str | None, str | None]] = []
+    for rel in WATCHED_SOURCE_FILES:
+        path = root / rel
+        actual = _sha256_file(path) if path.is_file() else None
+        recorded = expected.get(rel)
+        if actual != recorded:
+            drifts.append((rel, recorded, actual))
+    return drifts
+
+
+def _format_fingerprint_block(hashes: Mapping[str, str]) -> str:
+    lines = [_FINGERPRINT_BEGIN, "SOURCE_FINGERPRINTS: dict[str, str] = {"]
+    for rel in WATCHED_SOURCE_FILES:
+        lines.append(f'    "{rel}": "{hashes[rel]}",')
+    lines.append("}")
+    lines.append(_FINGERPRINT_END)
+    return "\n".join(lines)
+
+
+def _replace_fingerprint_block(source: str, replacement: str) -> str:
+    begin_token = f"\n{_FINGERPRINT_BEGIN}\n"
+    end_token = f"\n{_FINGERPRINT_END}\n"
+    start = source.find(begin_token)
+    if start < 0:
+        raise RuntimeError("SOURCE_FINGERPRINTS begin marker not found")
+    end = source.find(end_token, start + len(begin_token))
+    if end < 0:
+        raise RuntimeError("SOURCE_FINGERPRINTS end marker not found")
+    end += len(end_token)
+    return source[: start + 1] + replacement + "\n" + source[end:]
+
+
+def _report_fingerprint_drift(drifts: list[tuple[str, str | None, str | None]]) -> None:
+    script = ".agents/skills/formal-verify-garden-engine/scripts/verify_invariants.py"
+    print(
+        "error: watched source fingerprints changed. "
+        "The formal invariants may no longer match the code.\n"
+        "Revisit the invariants, then update the stored fingerprints:\n"
+        f"  python3 {script} --update-fingerprint",
+        file=sys.stderr,
+    )
+    for rel, stored, actual in drifts:
+        print(f"  {rel}", file=sys.stderr)
+        print(f"    stored: {stored or '(none)'}", file=sys.stderr)
+        print(f"    actual: {actual or '(missing file)'}", file=sys.stderr)
+
+
+def update_source_fingerprints() -> int:
+    hashes: dict[str, str] = {}
+    missing: list[str] = []
+    for rel in WATCHED_SOURCE_FILES:
+        path = REPO_ROOT / rel
+        if not path.is_file():
+            missing.append(rel)
+            continue
+        hashes[rel] = _sha256_file(path)
+    if missing:
+        print("error: cannot update fingerprints; missing watched files:", file=sys.stderr)
+        for rel in missing:
+            print(f"  {rel}", file=sys.stderr)
+        return 1
+    script = Path(__file__).resolve()
+    source = script.read_text(encoding="utf-8")
+    updated = _replace_fingerprint_block(source, _format_fingerprint_block(hashes))
+    if updated == source:
+        print("fingerprints already match the watched source files.")
+        return 0
+    script.write_text(updated, encoding="utf-8")
+    print("Updated source fingerprints. Revisit the invariants if you have not already, then re-run the verifier.")
+    for rel in WATCHED_SOURCE_FILES:
+        print(f"  {rel} {hashes[rel]}")
+    return 0
+
+
+def _preflight(argv: list[str]) -> int | None:
+    """Exit early on fingerprint drift or --update-fingerprint.
+
+    Returns None when the exhaustive check should run.
+    """
+    if argv == ["--update-fingerprint"]:
+        return update_source_fingerprints()
+    if argv:
+        print(
+            "usage: python3 .agents/skills/formal-verify-garden-engine/scripts/verify_invariants.py [--update-fingerprint]",
+            file=sys.stderr,
+        )
+        return 2
+    drifts = source_fingerprint_drift(REPO_ROOT)
+    if drifts:
+        _report_fingerprint_drift(drifts)
+        return 1
+    return None
+
+
+if __name__ == "__main__":
+    _preflight_code = _preflight(sys.argv[1:])
+    if _preflight_code is not None:
+        raise SystemExit(_preflight_code)
 
 from garden.adapters.base import AgentResponse, AgentUsage
 from garden.artifacts import resolve_report_kind

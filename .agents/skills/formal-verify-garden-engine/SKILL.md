@@ -7,9 +7,8 @@ description: "Formally verify the safety invariants of hiraoku-software-garden's
 
 This skill runs a bounded exhaustive verifier directly against the real Python production code in `src/garden/engine.py`, `src/garden/artifacts.py`, `src/garden/definition.py`, `src/garden/guard.py`, and `src/garden/publish.py` (52,202 reachable scenarios and combinations including thin-TOML synthesized `verify` / `implement` flows, zero external dependencies).
 
-## Covered code & sync record
+## Covered code
 
-- **Last verified sync commit:** `861788e` (extended in Step 3 thin-TOML synthesis)
 - **Covered files and functions:**
   - `src/garden/engine.py`: `run_flow`, `_evaluate_criteria`, `_apply_effective_delegation`, `resolve_flow_for_trigger`, `VERDICT_EXIT_CODES`
   - `src/garden/artifacts.py`: `resolve_report_kind`
@@ -17,13 +16,7 @@ This skill runs a bounded exhaustive verifier directly against the real Python p
   - `src/garden/guard.py`: `match_glob`, `_strip_dot_slash`
   - `src/garden/publish.py`: `evaluate_reflect_gate`
 
-Check whether your change touches covered code before deciding to skip:
-
-```sh
-git diff --name-only df3624a -- src/garden/engine.py src/garden/artifacts.py src/garden/definition.py src/garden/guard.py src/garden/publish.py
-```
-
-If that command outputs any file, you **must** run the verifier below and confirm whether the verifier still matches the code at your new commit.
+`scripts/verify_invariants.py` stores a sha256 fingerprint of each covered file. CI runs that script with no arguments. When a fingerprint does not match the file on disk, the script exits `1` before exploring states and tells you to revisit the invariants, then refresh the fingerprints with `--update-fingerprint`. There is no sync-commit SHA to copy forward.
 
 ## Invariants checked (plain English)
 
@@ -61,18 +54,22 @@ Expected passing output: exit code `0`, `"total_states_checked": 52202`, all eig
 
 ## Interpreting failures (real bug vs verifier drift)
 
-When the verifier exits `1`, inspect `"counterexamples"` in the JSON output. Each entry lists:
+A fingerprint mismatch exits `1` with no JSON body: follow that error, revisit the invariants, and refresh the fingerprints. When the verifier exits `1` after exploring states, inspect `"counterexamples"` in the JSON output. Each entry lists:
 - `description`: the exact invariant violated.
 - `trace`: the ordered sequence of check, agent, and guard events (`check:c2@s_c2_pre->gen0:passed`, `agent:completed:mutates=True->gen1`, ...).
 - `meta`: the exact flow parameters and outcome sequences that reproduced it.
 
 Distinguish real bugs from verifier drift:
 - **Real bug:** The trace violates one of the eight plain-English promises above under current design rules (`docs/design/detailed-design.md`). Fix the production code (or report the finding without weakening the invariant).
-- **Verifier drift:** You intentionally changed a function signature, patched symbol name, or new valid verdict/mode in `src/garden/`. Update `scripts/verify_invariants.py` to match the new contract, confirm the updated invariant catches a deliberately broken variant, and then advance **Last verified sync commit** above to the new commit SHA.
+- **Verifier drift:** You intentionally changed a function signature, patched symbol name, or new valid verdict/mode in `src/garden/`. Update `scripts/verify_invariants.py` to match the new contract, confirm the updated invariant catches a deliberately broken variant, and then refresh the stored fingerprints with `--update-fingerprint`.
 
 ## Updating after intended changes
 
 1. Update `scripts/verify_invariants.py` so every invariant and boundary stub remains true to the code.
 2. Temporarily introduce a one-line regression (e.g., disable `check_cache.clear()` or relax a delegation check) and verify the script exits `1` with a counterexample; revert the scratch regression immediately.
-3. Re-run `.agents/skills/formal-verify-garden-engine/scripts/verify_invariants.py` and confirm exit `0`.
-4. Update **Last verified sync commit** in this `SKILL.md` only after confirming the verifier matches the code at the new commit.
+3. Re-run `.agents/skills/formal-verify-garden-engine/scripts/verify_invariants.py` and confirm exit `0`. A fingerprint mismatch exits `1` before the state exploration and names the files; revisit the invariants for those files before refreshing the fingerprints.
+4. Refresh the stored fingerprints only after that confirmation:
+
+```sh
+.agents/skills/formal-verify-garden-engine/scripts/verify_invariants.py --update-fingerprint
+```
