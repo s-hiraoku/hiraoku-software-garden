@@ -18,7 +18,6 @@ from garden.harness import _MCP_INITIALIZE_PAYLOAD
 
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-_SKIP_DIRS = {".git", "__pycache__", ".venv", "venv"}
 
 
 def _load_check_module():
@@ -31,11 +30,27 @@ def _load_check_module():
     return module
 
 
+def _tracked_python_files(root: Path) -> list[Path]:
+    """Tracked ``*.py`` paths. Ignored build and worktree copies stay out."""
+    proc = subprocess.run(
+        ["git", "ls-files", "-z", "--", "*.py"],
+        cwd=root,
+        check=False,
+        capture_output=True,
+    )
+    if proc.returncode != 0:
+        detail = proc.stderr.decode("utf-8", errors="replace").strip()
+        raise RuntimeError(detail or "git ls-files failed")
+    files: list[Path] = []
+    for raw in proc.stdout.split(b"\0"):
+        if raw:
+            files.append(root / raw.decode("utf-8"))
+    return files
+
+
 def _literal_version_files(root: Path) -> list[Path]:
     found: list[Path] = []
-    for path in sorted(root.rglob("*.py")):
-        if any(part in _SKIP_DIRS for part in path.relative_to(root).parts):
-            continue
+    for path in _tracked_python_files(root):
         tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
         for node in ast.walk(tree):
             targets: list[ast.expr] = []
@@ -53,7 +68,7 @@ def _literal_version_files(root: Path) -> list[Path]:
             for target in targets:
                 if isinstance(target, ast.Name) and target.id == "__version__":
                     found.append(path)
-    return found
+    return sorted(found)
 
 
 class VersionSourceTests(unittest.TestCase):
@@ -64,6 +79,41 @@ class VersionSourceTests(unittest.TestCase):
     def test_only_package_init_assigns_a_version_literal(self) -> None:
         files = _literal_version_files(REPO_ROOT)
         self.assertEqual(files, [REPO_ROOT / "src" / "garden" / "__init__.py"])
+
+    def test_ignored_build_and_worktree_copies_are_not_version_sources(self) -> None:
+        copies = [
+            REPO_ROOT / "build" / "lib" / "garden" / "__init__.py",
+            REPO_ROOT / ".garden" / "worktrees" / "version-scan" / "src" / "garden" / "__init__.py",
+        ]
+        parents: list[Path] = []
+        try:
+            for path in copies:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text('__version__ = "9.9.9"\n', encoding="utf-8")
+                parent = path.parent
+                while parent != REPO_ROOT:
+                    parents.append(parent)
+                    parent = parent.parent
+            files = _literal_version_files(REPO_ROOT)
+            self.assertEqual(files, [REPO_ROOT / "src" / "garden" / "__init__.py"])
+        finally:
+            for path in copies:
+                path.unlink(missing_ok=True)
+            for directory in sorted(set(parents), key=lambda item: len(item.parts), reverse=True):
+                try:
+                    directory.rmdir()
+                except OSError:
+                    pass
+
+    def test_shim_parser_and_tag_check_parser_agree(self) -> None:
+        import garden
+
+        parsed = self.check.version_from_source(
+            (REPO_ROOT / "src" / "garden" / "__init__.py").read_text(encoding="utf-8"),
+            origin="src/garden/__init__.py",
+        )
+        self.assertEqual(garden._read_canonical_version(), parsed)
+        self.assertEqual(garden.__version__, parsed)
 
     def test_pyproject_reads_version_from_attr(self) -> None:
         config = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
