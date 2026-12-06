@@ -44,6 +44,7 @@ from garden.catalog import read_catalog
 from garden.definition import DefinitionError, ensure_flow_available
 from garden.git_utils import GitError, repo_root
 from garden.issues import _is_bot_author, parse_repo_identity
+from garden.planner import parse_work_marker
 from garden.pr_watch import (
     DEFAULT_TRUSTED_REVIEW_BOTS,
     _WRITE_PERMISSIONS,
@@ -125,9 +126,10 @@ class CandidateIssue:
     priority: bool
     priority_level: str | None = None
     priority_rank: int = PRIORITY_LEVEL_RANKS[None]
+    work_marker: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "number": self.number,
             "title": self.title,
             "url": self.url,
@@ -137,6 +139,13 @@ class CandidateIssue:
             "priority_level": self.priority_level,
             "priority_rank": self.priority_rank,
         }
+        if self.work_marker is not None:
+            payload["work_marker"] = {
+                **self.work_marker,
+                "criteria": list(self.work_marker["criteria"]),
+                "depends_on": list(self.work_marker["depends_on"]),
+            }
+        return payload
 
 
 def resolve_issue_priority(
@@ -362,11 +371,15 @@ def select_candidate_issues(
     ready_label: str = DEFAULT_READY_LABEL,
     priority_label: str = DEFAULT_PRIORITY_LABEL,
     paused_label: str = DEFAULT_PAUSED_LABEL,
+    paused_tracking_issues: set[int] = frozenset(),  # type: ignore[assignment]
+    unresolved_dependency_issues: set[int] = frozenset(),  # type: ignore[assignment]
 ) -> tuple[list[CandidateIssue], list[dict[str, Any]]]:
     """Filter and prioritize open Issues deterministically.
 
     Returns `(eligible_sorted, skipped_items)`.
     Priority order: `priority_label` first, then oldest `createdAt`, then lowest `number`.
+    Work Issues carrying `<!-- garden:work v1 ... -->` also respect their tracking Issue's
+    `garden:paused` state and unresolved `depends_on` Issue numbers (§4.5).
     """
     blocking = DEFAULT_BLOCKING_LABELS | {paused_label}
     eligible: list[CandidateIssue] = []
@@ -395,6 +408,20 @@ def select_candidate_issues(
             skipped.append({"number": num, "reason": "open_pr_exists"})
             continue
 
+        work_marker = parse_work_marker(str(item.get("body") or ""))
+        if work_marker is not None:
+            ti = work_marker.get("tracking_issue")
+            if isinstance(ti, int) and ti in paused_tracking_issues:
+                skipped.append({"number": num, "reason": f"tracking_issue_paused:#{ti}"})
+                continue
+            blocking_deps = [
+                dep for dep in work_marker.get("depends_on", ()) if dep in unresolved_dependency_issues
+            ]
+            if blocking_deps:
+                dep_desc = ",".join(f"#{d}" for d in blocking_deps)
+                skipped.append({"number": num, "reason": f"waiting_on_dependencies:{dep_desc}"})
+                continue
+
         prio_level, prio_rank = resolve_issue_priority(
             label_set, priority_label=priority_label
         )
@@ -408,6 +435,7 @@ def select_candidate_issues(
                 priority=prio_rank < PRIORITY_LEVEL_RANKS[None],
                 priority_level=prio_level,
                 priority_rank=prio_rank,
+                work_marker=work_marker,
             )
         )
 
@@ -905,6 +933,72 @@ def _check_worker_target_flow_ready(
     return None
 
 
+def _inspect_work_issue_gates(
+    target: WorkerTarget,
+    raw_issues: list[dict[str, Any]],
+    *,
+    paused_label: str,
+) -> tuple[set[int], set[int], list[str]]:
+    """Inspect tracking Issues (`garden:paused`) and `depends_on` Issues for work-marker candidates.
+
+    Performs zero GitHub API calls when no Issue carries a `<!-- garden:work v1 ... -->` marker.
+    Fails closed: if a lookup errors, treats a tracking Issue as paused and a dependency as
+    unresolved so blocked/paused work is never launched on API error.
+    """
+    tracking_nums: set[int] = set()
+    dep_nums: set[int] = set()
+    for item in raw_issues:
+        if not isinstance(item, dict):
+            continue
+        marker = parse_work_marker(str(item.get("body") or ""))
+        if marker is None:
+            continue
+        ti = marker.get("tracking_issue")
+        if isinstance(ti, int):
+            tracking_nums.add(ti)
+        dep_nums.update(marker.get("depends_on", ()))
+
+    if not tracking_nums and not dep_nums:
+        return set(), set(), []
+
+    paused_tracking: set[int] = set()
+    unresolved_deps: set[int] = set()
+    errors: list[str] = []
+    cache: dict[int, tuple[str, set[str]] | None] = {}
+
+    for num in sorted(tracking_nums | dep_nums):
+        try:
+            proc = _run_gh(
+                ["issue", "view", str(num), "--json", "state,labels"],
+                cwd=target.root,
+                gh_repo=target.gh_repo,
+                timeout=20,
+            )
+            if proc.returncode != 0:
+                raise RuntimeError(proc.stderr.strip() or proc.stdout.strip() or "gh issue view failed")
+            parsed = json.loads(proc.stdout)
+            if not isinstance(parsed, dict):
+                raise ValueError("gh issue view returned non-dict JSON")
+            state = str(parsed.get("state") or "OPEN").strip().upper()
+            lbls = set(_extract_label_names(parsed.get("labels")))
+            cache[num] = (state, lbls)
+        except (RuntimeError, json.JSONDecodeError, ValueError) as error:
+            cache[num] = None
+            errors.append(f"work_gate_lookup_failed:#{num}: {error}")
+
+    for ti in tracking_nums:
+        info = cache.get(ti)
+        if info is None or paused_label in info[1]:
+            paused_tracking.add(ti)
+
+    for dep in dep_nums:
+        info = cache.get(dep)
+        if info is None or info[0] != "CLOSED" or "garden:needs-human" in info[1]:
+            unresolved_deps.add(dep)
+
+    return paused_tracking, unresolved_deps, errors
+
+
 def poll_worker_once(
     resolved_targets: list[WorkerTarget],
     *,
@@ -975,12 +1069,20 @@ def poll_worker_once(
             )
             continue
 
+        paused_tracking, unresolved_deps, gate_errs = _inspect_work_issue_gates(
+            target, raw_issues, paused_label=paused_label
+        )
+        for gerr in gate_errs:
+            repo_errors.append({"repo": target.repo_id, "error": gerr})
+
         candidates, skipped = select_candidate_issues(
             raw_issues,
             open_pr_issue_numbers=linked_prs,
             ready_label=ready_label,
             priority_label=priority_label,
             paused_label=paused_label,
+            paused_tracking_issues=paused_tracking,
+            unresolved_dependency_issues=unresolved_deps,
         )
         for sk in skipped:
             skipped_issues.append({"repo": target.repo_id, **sk})

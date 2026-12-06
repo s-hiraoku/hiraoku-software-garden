@@ -44,7 +44,7 @@ _FINGERPRINT_BEGIN = "# BEGIN SOURCE_FINGERPRINTS"
 _FINGERPRINT_END = "# END SOURCE_FINGERPRINTS"
 # BEGIN SOURCE_FINGERPRINTS
 SOURCE_FINGERPRINTS: dict[str, str] = {
-    "src/garden/engine.py": "9f3595494e741f5f1271bf30184c476bdc413603f7d353fb6fc4ad2c4665775c",
+    "src/garden/engine.py": "16ae9bdef8abc8a084a0f6408a9ed51fd6f8f53bb354ab44bf5130c1d63d6ff6",
     "src/garden/artifacts.py": "fcbe50806f328f83d959717949b6013351b60d9326795053fe566c3b49a6d6e5",
     "src/garden/definition.py": "017ef139511c3b7ad2240a663b6f546a5a29c29a1758323186f75454beed78f9",
     "src/garden/guard.py": "c57f5e1d28d497ba88054bf6702bf5d38ac6a1c74deb08815083b6dbcf83654b",
@@ -1405,6 +1405,157 @@ def check_per_spec_harvest_invariants() -> dict[str, Any]:
     return {"states_checked": states_checked, "violations": violations}
 
 
+def check_work_plan_invariants() -> dict[str, Any]:
+    """Exhaustively check §4.5 deterministic work-plan validation over all 3-node graphs & orderings.
+
+    Proves within bounded 3-node work-item space that `validate_work_plan` accepts a plan
+    if and only if:
+      - metadata matches approved spec (spec_id, spec_version, spec_blob_sha)
+      - union of item criteria equals exact spec criteria (no missing, no unknown)
+      - dependency graph is acyclic (no self-deps or cycles)
+      - `order` is a valid topological ordering of the dependency DAG
+    """
+    from garden.planner import PlanValidationError, validate_work_plan
+    from garden.spec import ApprovedSpecRecord, SpecDocument
+
+    doc = SpecDocument(
+        path=".garden/specs/plan.md",
+        spec_id="plan-spec",
+        version=1,
+        status="approved",
+        title="Plan Spec",
+        owner="verifier",
+        acceptance_criteria={"AC-001": "c1", "AC-002": "c2"},
+        invariants={"INV-001": "i1"},
+    )
+    spec_rec = ApprovedSpecRecord(
+        spec_id="plan-spec",
+        path=doc.path,
+        version=1,
+        status="approved",
+        approval_branch="main",
+        approval_commit="b" * 40,
+        blob_sha="a" * 40,
+        modified_in_head=False,
+        document=doc,
+    )
+
+    nodes = ("w1", "w2", "w3")
+    node_criteria = {"w1": ["AC-001"], "w2": ["AC-002"], "w3": ["INV-001"]}
+    # All 6 possible directed non-self edges among 3 nodes -> 2^6 = 64 graphs
+    directed_edges = [(u, v) for u in nodes for v in nodes if u != v]
+    all_orders = list(itertools.permutations(nodes))
+
+    states_checked = 0
+    violations: list[dict[str, Any]] = []
+
+    def _is_acyclic_and_topo(edges: set[tuple[str, str]], order: tuple[str, ...]) -> bool:
+        pos = {k: i for i, k in enumerate(order)}
+        # Edge (u, v) means u depends_on v, so v must appear strictly before u
+        return all(pos[v] < pos[u] for (u, v) in edges)
+
+    for mask in range(1 << len(directed_edges)):
+        edges = {
+            directed_edges[i] for i in range(len(directed_edges)) if (mask >> i) & 1
+        }
+        deps_by_node = {
+            u: sorted(v for (a, v) in edges if a == u) for u in nodes
+        }
+        for order in all_orders:
+            states_checked += 1
+            raw = {
+                "schema_version": 1,
+                "spec_id": "plan-spec",
+                "spec_version": 1,
+                "spec_blob_sha": "a" * 40,
+                "work_items": [
+                    {
+                        "key": k,
+                        "title": f"Work {k}",
+                        "criteria": node_criteria[k],
+                        "depends_on": deps_by_node[k],
+                    }
+                    for k in nodes
+                ],
+                "order": list(order),
+                "order_rationale": "bounded formal check",
+                "human_priority_applied": False,
+            }
+            expected_valid = _is_acyclic_and_topo(edges, order)
+            try:
+                validate_work_plan(raw, spec_rec)
+                actual_valid = True
+                err_msg = None
+            except PlanValidationError as error:
+                actual_valid = False
+                err_msg = str(error)
+
+            if actual_valid != expected_valid and len(violations) < 3:
+                violations.append(
+                    {
+                        "description": (
+                            f"validate_work_plan returned valid={actual_valid}, "
+                            f"expected {expected_valid} (error={err_msg})"
+                        ),
+                        "meta": {"edges": sorted(edges), "order": list(order)},
+                    }
+                )
+
+    # Also exhaustively probe criteria coverage & metadata mutations over valid base DAG
+    base_plan = {
+        "schema_version": 1,
+        "spec_id": "plan-spec",
+        "spec_version": 1,
+        "spec_blob_sha": "a" * 40,
+        "work_items": [
+            {"key": "w1", "title": "W1", "criteria": ["AC-001"], "depends_on": []},
+            {"key": "w2", "title": "W2", "criteria": ["AC-002"], "depends_on": ["w1"]},
+            {"key": "w3", "title": "W3", "criteria": ["INV-001"], "depends_on": ["w2"]},
+        ],
+        "order": ["w1", "w2", "w3"],
+        "order_rationale": "linear chain",
+        "human_priority_applied": False,
+    }
+    for blob_ok, ver_ok, missing_crit, extra_crit, self_dep in itertools.product(
+        (True, False), (True, False), (False, True), (False, True), (False, True)
+    ):
+        states_checked += 1
+        mut = json.loads(json.dumps(base_plan))
+        if not blob_ok:
+            mut["spec_blob_sha"] = "f" * 40
+        if not ver_ok:
+            mut["spec_version"] = 2
+        if missing_crit:
+            mut["work_items"][2]["criteria"] = ["AC-001"]  # omits INV-001
+        if extra_crit:
+            mut["work_items"][0]["criteria"].append("AC-999")
+        if self_dep:
+            mut["work_items"][0]["depends_on"] = ["w1"]
+        expected_valid = (
+            blob_ok and ver_ok and not missing_crit and not extra_crit and not self_dep
+        )
+        try:
+            validate_work_plan(mut, spec_rec)
+            actual_valid = True
+        except PlanValidationError:
+            actual_valid = False
+        if actual_valid != expected_valid and len(violations) < 3:
+            violations.append(
+                {
+                    "description": f"metadata/criteria mutation returned valid={actual_valid}, expected {expected_valid}",
+                    "meta": {
+                        "blob_ok": blob_ok,
+                        "ver_ok": ver_ok,
+                        "missing_crit": missing_crit,
+                        "extra_crit": extra_crit,
+                        "self_dep": self_dep,
+                    },
+                }
+            )
+
+    return {"states_checked": states_checked, "violations": violations}
+
+
 def main() -> int:
     started = time.monotonic()
     engine_res = check_engine_invariants()
@@ -1412,6 +1563,7 @@ def main() -> int:
     extra_res = check_guard_and_reflect_invariants()
     synth_res = check_synthesized_flow_invariants()
     spec_harvest_res = check_per_spec_harvest_invariants()
+    work_plan_res = check_work_plan_invariants()
     elapsed = round(time.monotonic() - started, 3)
 
     all_violations = dict(engine_res["violations"])
@@ -1421,6 +1573,7 @@ def main() -> int:
     for inv_name, viols in synth_res["violations"].items():
         all_violations.setdefault(inv_name, []).extend(viols)
     all_violations["INV-HARVEST-TRUST"].extend(spec_harvest_res["violations"])
+    all_violations["INV-VERDICT-SOUNDNESS"].extend(work_plan_res["violations"])
     failed = {k: v for k, v in all_violations.items() if v}
 
     total_states = (
@@ -1430,6 +1583,7 @@ def main() -> int:
         + extra_res["reflect_states_checked"]
         + synth_res["states_checked"]
         + spec_harvest_res["states_checked"]
+        + work_plan_res["states_checked"]
     )
     summary = {
         "verifier": "bounded-exhaustive-python-real-code",
@@ -1441,6 +1595,7 @@ def main() -> int:
         "reflect_gate_combinations_checked": extra_res["reflect_states_checked"],
         "synthesized_flow_states_checked": synth_res["states_checked"],
         "per_spec_harvest_states_checked": spec_harvest_res["states_checked"],
+        "work_plan_states_checked": work_plan_res["states_checked"],
         "total_states_checked": total_states,
         "invariants": {
             name: ("FAILED" if viols else "PROVED_WITHIN_BOUNDS")
