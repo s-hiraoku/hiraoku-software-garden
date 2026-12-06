@@ -54,7 +54,10 @@ SOURCE_FINGERPRINTS: dict[str, str] = {
 
 
 def _sha256_file(path: Path) -> str:
-    return hashlib.sha256(path.read_bytes()).hexdigest()
+    # CRLF and LF are the same source text. Hashing raw bytes would fail a
+    # Windows checkout (core.autocrlf) against fingerprints stored from LF.
+    data = path.read_bytes().replace(b"\r\n", b"\n")
+    return hashlib.sha256(data).hexdigest()
 
 
 def source_fingerprint_drift(

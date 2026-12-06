@@ -29,6 +29,17 @@ class FormalFingerprintTests(unittest.TestCase):
     def test_current_tree_matches_stored_fingerprints(self) -> None:
         self.assertEqual(self.mod.source_fingerprint_drift(REPO_ROOT), [])
 
+    def test_crlf_checkout_matches_lf_fingerprint(self) -> None:
+        with self._tree() as root:
+            target = root / "src/garden/engine.py"
+            lf = target.read_bytes().replace(b"\r\n", b"\n")
+            self.assertIn(b"\n", lf)
+            target.write_bytes(lf.replace(b"\n", b"\r\n"))
+            self.assertEqual(self.mod.source_fingerprint_drift(root), [])
+            target.write_bytes(target.read_bytes() + b"# drift\r\n")
+            drifts = self.mod.source_fingerprint_drift(root)
+        self.assertEqual([item[0] for item in drifts], ["src/garden/engine.py"])
+
     def test_changed_bytes_are_reported(self) -> None:
         with self._tree() as root:
             target = root / "src/garden/engine.py"

@@ -16,7 +16,9 @@ This skill runs a bounded exhaustive verifier directly against the real Python p
   - `src/garden/guard.py`: `match_glob`, `_strip_dot_slash`
   - `src/garden/publish.py`: `evaluate_reflect_gate`
 
-`scripts/verify_invariants.py` stores a sha256 fingerprint of each covered file. CI runs that script with no arguments. When a fingerprint does not match the file on disk, the script exits `1` before exploring states and tells you to revisit the invariants, then refresh the fingerprints with `--update-fingerprint`. There is no sync-commit SHA to copy forward.
+`scripts/verify_invariants.py` stores a sha256 fingerprint of each covered file. The hash is taken after converting CRLF to LF, so a checkout that rewrites line endings does not fail the gate when the text is unchanged. CI runs that script with no arguments. When a fingerprint does not match the file on disk, the script exits `1` before exploring states and tells you to revisit the invariants, then refresh the fingerprints with `--update-fingerprint`. There is no sync-commit SHA to copy forward.
+
+Fingerprints cover only those five modules. The verifier also imports types from `garden.harness`, `garden.spec`, `garden.checks`, and `garden.adapters`. Those modules are outside the fingerprint. A signature change there fails at import or at runtime.
 
 ## Invariants checked (plain English)
 
@@ -68,7 +70,7 @@ Distinguish real bugs from verifier drift:
 1. Update `scripts/verify_invariants.py` so every invariant and boundary stub remains true to the code.
 2. Temporarily introduce a one-line regression (e.g., disable `check_cache.clear()` or relax a delegation check) and verify the script exits `1` with a counterexample; revert the scratch regression immediately.
 3. Re-run `.agents/skills/formal-verify-garden-engine/scripts/verify_invariants.py` and confirm exit `0`. A fingerprint mismatch exits `1` before the state exploration and names the files; revisit the invariants for those files before refreshing the fingerprints.
-4. Refresh the stored fingerprints only after that confirmation:
+4. Refresh the stored fingerprints only after that confirmation. The flag only rewrites the hashes. In the commit message or pull request body, name the invariants you revisited:
 
 ```sh
 .agents/skills/formal-verify-garden-engine/scripts/verify_invariants.py --update-fingerprint
