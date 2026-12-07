@@ -164,10 +164,10 @@ flowchart LR
 
 ### MVP-10（設計中・未実装）: 外部エージェント連携（外の世界からの提案の受け口）
 - **目的**: 運用担当者がメールや HAB の受信箱を読んで Issue に書き写している「運び屋」の仕事を、ソフトウェアガーデンの外側にある外部エージェント（Grok Bot など）に任せられるよう、どの外部エージェントとも連携できる受け口を用意する。人は提案の採否だけを判断する。
-- **設計書**: [外部エージェント連携設計書](../design/external-agent.md)
+- **設計書**: [外部エージェント連携設計書](../design/external-agent.md)・[詳細設計書](../design/external-agent-detailed.md)（段階ごとの完了の確かめ方は詳細設計書 §1）
 - **取り組み（段階）**
   1. **提案の受付境界**: `proposal.json` v1 スキーマ、`garden proposal submit|context|status`（決定論的検証・重複追記・件数上限）、コントロールプレーンの提案 Issue（`garden:proposal`）、`[intake]` 受付設定。
-  2. **人の採否と仕事への変換**: `/garden proposal adopt fix|spec|investigate` と `reject`、採用元マーカー `garden:proposal-origin` をワーカーが GitHub API で検証してから着手する仕組み、仕様変更の下書きフロー（`purpose = "spec"`）。
+  2. **人の採否と仕事への変換**: `/garden proposal adopt fix|spec|investigate` と `reject`、採用元マーカー `garden:proposal-origin` をワーカーが GitHub API で検証してから着手する仕組み、`investigate` フローの指定、仕様化 Issue（`garden:spec-draft`）の作成。
   3. **HAB での連携**: `garden worker --hab-intake` による文脈・提案・受付結果・状態の通知のやり取りと、連携スキル `garden-proposal`。
   4. **最初の連携**: 既に HAB に接続済みの Grok Bot を外部エージェントとして、HAB（1 号目の対象リポジトリ）向けの提案を受け付ける。
   5. **改善の循環**: 送り手ごとの提案の採用率・却下理由・重複率・再発を `garden metrics` で集計する。

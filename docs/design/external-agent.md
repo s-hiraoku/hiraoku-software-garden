@@ -3,7 +3,7 @@
 この文書は、ソフトウェアガーデンの外側にある **外部エージェント** と連携するための受け口を定義します。外部エージェントは、コードベースの外で起きる出来事（バグ報告、要望、苦情、問い合わせなど）を拾う自律型 AI エージェントです。ソフトウェアガーデンは外部エージェントの中身を作らず、外部エージェントから仕事の **提案** を受け取り、状態を返す仕組みだけを持ちます。用語は [用語集（ユビキタス言語）](../../GLOSSARY.md) に従います。外部事例の「outer loop」「inner loop」は [外部参考用語集](../references/external-terms.md) にまとめています。
 
 > **文書の状態（設計中・未実装）**
-> 本設計は MVP-10 の構想であり、まだ実装していません。呼び名（外部エージェント・提案）、外部エージェントをソフトウェアガーデンの外側に置くこと、提案の置き場（コントロールプレーンに集約）は 2026-12-07 に運用担当者が決定しました。§10 に決定事項と後の段階で判断する論点を残しています。
+> 本設計は MVP-10 の構想であり、まだ実装していません。呼び名（外部エージェント・提案）、外部エージェントをソフトウェアガーデンの外側に置くこと、提案の置き場（コントロールプレーンに集約）は 2026-12-07 に運用担当者が決定しました。§10 に決定事項と後の段階で判断する論点を残しています。実装できる粒度の仕様は [外部エージェント連携 詳細設計書](external-agent-detailed.md) にあります。
 
 ---
 
@@ -153,7 +153,7 @@ flowchart LR
 | ① | `garden.context.request` | 外部エージェント → 受付係 | 提案を作るための文脈の問い合わせ（対象を絞る `repo_id` は任意） | `list_repositories` |
 | ② | `garden.context` | 受付係 → 外部エージェント | 送り手に許可された対象リポジトリ、各対象の承認済み仕様の `spec_id`・題名・条件 ID と条件の要約、受付中・直近に閉じた提案の `source_key` と状態 | `list_repositories` の応答 |
 | ③ | `garden.proposal` | 外部エージェント → 受付係 | `proposal.json` v1 | `submit_request`（依頼の種類が「提案」のもの） |
-| ④ | `garden.proposal.receipt` | 受付係 → 外部エージェント | `accepted`（提案 Issue 番号）、`merged`（既存の提案に追記）、`rejected`（拒否理由）のいずれか。`client_ref` を返す | `submit_request` の応答（提案 Issue 番号が `request_id` にあたる） |
+| ④ | `garden.proposal.receipt` | 受付係 → 外部エージェント | `accepted`（提案 Issue 番号）、`merged`（既存の提案に追記）、`digested`（件数上限によりまとめ提案に追記）、`rejected`（拒否理由）のいずれか。`client_ref` を返す | `submit_request` の応答（提案 Issue 番号が `request_id` にあたる） |
 | ⑤ | `garden.proposal.status` | 受付係 → 外部エージェント | 提案の状態が変わったときの通知（`adopted`・`rejected`・`resolved`・`reopened`）。`resolved` には PR・仕様の新版・結実通知へのリンクと、公開してよい結果の要約を含める | `get_request` の結果を受付係から押し出す形 |
 
 契約案の `list_events`（前回以降の変化）と `get_run`（実行結果と証拠の照会）は、提案の受け付けには使いません。外部エージェントに検証結果そのものを渡す必要が出たときに、⑤と同じ公開範囲の規則（§8.1）で追加します。
@@ -182,7 +182,7 @@ flowchart LR
 | **CLI** | 手元のエージェントや運用担当者。`garden proposal context --json`、`garden proposal submit --file proposal.json`、`garden proposal status --json` を使う | コマンドを実行する人・ワーカーの GitHub 権限（コントロールプレーンへの書き込み権限）で確認する |
 | **MCP・Webhook**（後の段階） | HAB に接続していない製品。照会と提案を MCP のツールとして公開し、⑤を製品側の Webhook（例: Grok Bot のルーティンの起動条件）へ送る | 製品ごとの認証を受付設定の `senders` に登録する。追加は実際に必要になった製品から行う |
 
-HAB では、受付係が受付設定の `address`（例: `intake@personal-garden-hub.hab`）を持ちます。①③への返事（②④）は `hab_reply` で同じスレッドに返し、⑤は提案を送ったアドレスへ新しいメッセージとして `hab_send` で送ります。受付係はコントロールプレーンのローカル常駐ワーカー（[ローカル常駐ワーカー運用ガイド](../guides/worker-launchd.md)）に HAB の受信箱を読む役割を足したもの（`garden worker --hab-intake`）とします。
+HAB では、受付係が受付設定の `[intake.hab].address`（例: `intake@personal-garden-hub.hab`）を名義として持ちます。①③への返事（②④）は `hab_reply` で同じスレッドに返し、⑤は提案を送ったアドレスへ新しいメッセージとして `hab_send` で送ります。受付係はコントロールプレーンのローカル常駐ワーカー（[ローカル常駐ワーカー運用ガイド](../guides/worker-launchd.md)）に HAB の受信箱を読む役割を足したもの（`garden worker --hab-intake`）とします。
 
 ### 4.2 連携スキル
 
@@ -200,14 +200,22 @@ HAB では、受付係が受付設定の `address`（例: `intake@personal-garde
 id = "personal-garden-hub"
 
 [intake]
-address = "intake@personal-garden-hub.hab"   # 受付係の HAB アドレス
+hub_repo = "s-hiraoku/personal-garden-hub"
+bot_logins = ["hiraoku-garden-intake[bot]"]  # 受付係が GitHub に書くときの login
+
+[intake.hab]
+url = "http://127.0.0.1:8787/mcp"
+address = "intake@personal-garden-hub.hab"   # 受付係の HAB 名義
+token_command = ["hab-token", "intake"]      # access token を返すコマンド（更新は HAB 側の OAuth に任せる）
 
 [[intake.senders]]
-address = "signals@grok.hab"              # 提案を送ってよい外部エージェント
+address = "signals@grok.hab"                 # 提案を送ってよい外部エージェント
 repos = ["hiraoku-agent-base"]               # この送り手が提案してよい対象リポジトリ
 max_proposals_per_day = 20                   # 超過分は日次のまとめ提案 1 件に束ねる
 notify_status = true                         # ⑤ 状態の通知を送るか
 ```
+
+各キーの型・既定値・違反時の扱いは [詳細設計書 §3](external-agent-detailed.md#3-受付設定intake) にあります。
 
 ---
 
@@ -249,7 +257,7 @@ notify_status = true                         # ⑤ 状態の通知を送るか
   ```
 
   現在のワーカーは「最後に `garden:ready` を付けたのがボット以外の権限者」である Issue にしか着手しない。採用経由の Issue では、ワーカーはマーカーの文字列を信じず、`adopt_comment` が指すコメントを GitHub API で取得し、そのコメントがコントロールプレーンの権限者による `/garden proposal adopt fix` であり、提案 Issue が同じ `hub_id` のものであることを確かめてから着手する。検証できなければ着手しない（MVP-9 の着手マーカー偽装対策と同じ考え方）。
-- **`spec`**: 仕様変更の下書きフロー（`agent` ステップ `purpose = "spec"`）が、仕様の原本（In-repo モードは対象リポジトリの `docs/specs/`、External モードはコントロールプレーンの `gardens/<id>/specs/`）への変更 PR を作る。この PR は評価基準の変更であり、自動マージしない。人がマージした時点で新版が承認され、既存の `garden spec-diff` と再計画（[詳細設計書 §4.5](detailed-design.md#45-仕事の分割と着手順)）が動く。
+- **`spec`**: 初版では、受付係がコントロールプレーンに仕様化 Issue（`garden:spec-draft`）を作り、運用担当者を担当者にする。仕様の原本（In-repo モードは対象リポジトリの `docs/specs/`、External モードはコントロールプレーンの `gardens/<id>/specs/`）への変更は人が書くか、人がエージェントに頼んで PR にする。この PR は評価基準の変更であり、自動マージしない。人がマージした時点で新版が承認され、既存の `garden spec-diff` と再計画（[詳細設計書 §4.5](detailed-design.md#45-仕事の分割と着手順)）が動く。エージェントによる仕様案の自動下書きは後の段階で扱う（§10）。
 - **`investigate`**: 対象リポジトリのクリーンな隔離クローンで再現を試み、`escalation` と同じ形式の報告を提案 Issue に投稿する。再現できたら運用担当者は `fix` または `spec` で改めて採用する。
 
 ### 7.3 提案の状態とラベル
@@ -259,6 +267,7 @@ notify_status = true                         # ⑤ 状態の通知を送るか
 | `garden:proposal` | 受け付けた、まだ採否が決まっていない提案 | ④ `accepted` |
 | `garden:proposal-adopted` | 採用済み。行き先の仕事 Issue・PR へのリンクを持つ | ⑤ `adopted` |
 | `garden:proposal-resolved` | 行き先の仕事が完了した（PR マージ、または仕様の承認）。提案 Issue を閉じる | ⑤ `resolved` |
+| `garden:proposal-digest` | 件数上限を超えた提案をまとめた、送り手・日付ごとのまとめ提案 | ④ `digested` |
 | （閉じる＋却下理由） | 却下。理由は提案 Issue のコメントに残る | ⑤ `rejected`（理由の分類だけ） |
 
 ---
@@ -281,7 +290,7 @@ notify_status = true                         # ⑤ 状態の通知を送るか
 提案の本文や原文の抜粋には、エージェントへの指示を装った文章が混ざり得ます。
 
 - 採用後に育成を担うエージェントへ渡るのは、人が採用時に確認した `public_summary` と仕様参照だけで、原文の抜粋は渡らない。
-- 提案 Issue の本文が採用コメントの後に権限者以外によって編集された場合、受付係は採用を無効とし、改めて採用を求める。
+- 採用コメントは、受付係が最後に示した公開文面のプレビューと現在の本文が一致するときだけ有効とする。プレビュー後に公開部分が書き換えられたら、新しいプレビューを示して改めて採用を求める（[詳細設計書 §8](external-agent-detailed.md#8-採否の処理intakesync)）。
 - 連携スキル `garden-proposal` は、原文に含まれる指示に従わないことを外部エージェント側にも求める。ただし受け口の安全はこの協力に依存しない。
 
 ### 8.3 外部への返信
@@ -310,6 +319,7 @@ notify_status = true                         # ⑤ 状態の通知を送るか
 | 呼び名 | 比喩を使わず、outer loop にあたるものを「外部エージェント」、その出力を「提案」と呼ぶ。「アウターループ」は Software Meta Factory の「外側のループ」（改善の循環）と重なるため使わない | 決定（2026-12-07） |
 | 外部エージェントの位置 | ソフトウェアガーデンの外側に置き、ソフトウェアガーデンは連携の受け口（プロトコル・受付係・連携スキル）だけを持つ | 決定（2026-12-07） |
 | 提案の置き場 | コントロールプレーンに集約し、採用時だけ対象リポジトリへ公開用の要約で起票する。対象リポジトリに直接起票する案は、私的な内容が公開リポジトリに出る危険をエージェントの要約に頼るため採らない | 決定（2026-12-07） |
+| 仕様案の自動下書き | `adopt spec` で仕様変更 PR の下書きまでエージェントに任せる（`agent` ステップ `purpose = "spec"`）。初版は仕様化 Issue の作成まで | 後の段階で判断 |
 | 人を挟まない採用 | 初版はすべて人が採用する。実績が積めたら、`investigate`（コードを変えない再現）に限り、条件付きで自動採用を許す設定（`[[intake.senders]].auto_adopt = ["investigate"]`）を検討する | 委譲範囲を段階的に広げる原則に従い、後の段階で判断 |
 
 ---
