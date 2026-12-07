@@ -390,7 +390,12 @@ on_inconclusive = "escalate"
                 "impacted_checks": [{"check": "chk`\n<b>bad</b>"}],
                 "impacted_flows": [{"flow": "flw`\n<!-- x -->"}],
                 "uncovered_added_criteria": ["AC-001"],
-                "orphaned_checks": [],
+                "orphaned_checks": [
+                    {
+                        "check": "orphan`\n# H1",
+                        "removed_criteria": ["[label](https://example.com)`\n@all"],
+                    }
+                ],
                 "requires_garden_update": True,
             },
         }
@@ -398,8 +403,11 @@ on_inconclusive = "escalate"
         self.assertNotIn("<!--", md)
         self.assertNotIn("<", md)
         self.assertNotIn(">", md)
-        # No injected line starting with @everyone
+        # No injected line starting with @everyone or # H1
         self.assertFalse(any(line.strip().startswith("@everyone") for line in md.splitlines()))
+        self.assertFalse(any(line.strip().startswith("# H1") for line in md.splitlines()))
+        # Orphaned criterion ID is wrapped in an inline code span so Markdown link syntax stays literal
+        self.assertIn("(`[label](https://example.com)' @all`)", md)
         spec_line = next(line for line in md.splitlines() if line.startswith("- **仕様 "))
         self.assertEqual(spec_line.count("`"), 4)  # spec_id + AC-001 only (no unescaped backtick breakout)
 

@@ -322,7 +322,7 @@ def render_spec_diff_markdown(diff_data: dict[str, Any]) -> str:
 
     uncovered = [str(cid) for cid in (impact.get("uncovered_added_criteria") or [])]
     orphaned = [
-        f"{_md_code(o['check'])} ({', '.join(sanitize_markdown_inline(c) for c in (o.get('removed_criteria') or []))})"
+        f"{_md_code(o['check'])} ({', '.join(_md_code(c) for c in (o.get('removed_criteria') or []))})"
         for o in (impact.get("orphaned_checks") or [])
         if isinstance(o, dict) and o.get("check")
     ]
