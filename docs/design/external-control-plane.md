@@ -134,4 +134,4 @@ garden --catalog garden.toml worker --clean-clone-cache .garden/clones --once --
 
 ---
 
-[ドキュメント案内](../README.md) · [ソフトウェアガーデンの思想](../philosophy.md) · [概要設計書](overview.md) · [Flow スキルと極薄 TOML 設計書](flow-skill-and-thin-toml.md) · [MVP 成長プラン](../evolution/roadmap.md) · [用語集](../../GLOSSARY.md)
+[ドキュメント案内](../README.md) · [ソフトウェアガーデンの思想](../philosophy.md) · [概要設計書](overview.md) · [Flow スキルと極薄 TOML 設計書](flow-skill-and-thin-toml.md) · [外部エージェント連携設計書](external-agent.md) · [MVP 成長プラン](../evolution/roadmap.md) · [用語集](../../GLOSSARY.md)
