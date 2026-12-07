@@ -17,24 +17,62 @@ _REPO_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]*$")
 
 def read_catalog(path: Path) -> dict[str, dict]:
     with path.open("rb") as file:
-        repositories = tomllib.load(file).get("repositories")
+        data = tomllib.load(file)
+    repositories = data.get("repositories")
     if not isinstance(repositories, dict):
         raise ValueError("catalog needs a [repositories] table")
     for repo_id, entry in repositories.items():
         if not isinstance(entry, dict):
             raise ValueError(f"{repo_id}: expected a repository table")
-        for field in ("path", "remote", "description"):
+        mode = entry.get("mode", "in_repo")
+        if mode not in ("in_repo", "external"):
+            raise ValueError(f"{repo_id}: mode must be 'in_repo' or 'external'")
+        for field in ("remote", "description"):
             if not isinstance(entry.get(field), str) or not entry[field].strip():
                 raise ValueError(f"{repo_id}: {field} must be a non-empty string")
-        command = entry.get("check")
-        if not isinstance(command, list) or not command or not all(
-            isinstance(arg, str) and arg for arg in command
-        ):
-            raise ValueError(f"{repo_id}: check must be a non-empty array of strings")
+        if mode == "external":
+            gdir = entry.get("garden_dir")
+            if not isinstance(gdir, str) or not gdir.strip():
+                raise ValueError(f"{repo_id}: external mode requires non-empty garden_dir")
+            if "path" in entry and (
+                not isinstance(entry["path"], str) or not entry["path"].strip()
+            ):
+                raise ValueError(f"{repo_id}: path must be a non-empty string when set")
+            if "check" in entry:
+                command = entry["check"]
+                if not isinstance(command, list) or not command or not all(
+                    isinstance(arg, str) and arg for arg in command
+                ):
+                    raise ValueError(
+                        f"{repo_id}: check must be a non-empty array of strings"
+                    )
+        else:
+            if not isinstance(entry.get("path"), str) or not entry["path"].strip():
+                raise ValueError(f"{repo_id}: path must be a non-empty string")
+            command = entry.get("check")
+            if not isinstance(command, list) or not command or not all(
+                isinstance(arg, str) and arg for arg in command
+            ):
+                raise ValueError(
+                    f"{repo_id}: check must be a non-empty array of strings"
+                )
     return repositories
 
 
 def check_repository(repo_id: str, entry: dict, workspace: Path) -> dict:
+    if entry.get("mode") == "external" and (
+        not entry.get("path") or not entry.get("check")
+    ):
+        return {
+            "repo": repo_id,
+            "mode": "external",
+            "garden_dir": entry.get("garden_dir"),
+            "status": "unavailable",
+            "detail": (
+                "external control plane entry has no local path/check; "
+                "run 'garden doctor --target <checkout> --garden-dir <garden_dir>' instead"
+            ),
+        }
     path = (workspace / entry["path"]).resolve()
     result = {"repo": repo_id, "path": str(path), "command": entry["check"]}
     try:

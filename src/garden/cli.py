@@ -30,6 +30,7 @@ from garden.harness_setup import (
     sync_harnesses,
     sync_pstack,
 )
+from garden.hub import VALID_REPO_MODES, add_hub_target, init_hub
 from garden.issues import load_issue_context_file
 from garden.metrics import collect_garden_metrics
 from garden.planner import (
@@ -118,6 +119,12 @@ def build_parser() -> argparse.ArgumentParser:
     doc_cmd.add_argument("--target", type=Path, default=Path.cwd())
     doc_cmd.add_argument("--approval-branch", default="main")
     doc_cmd.add_argument("--json", action="store_true", dest="as_json")
+    doc_cmd.add_argument(
+        "--garden-dir",
+        type=Path,
+        default=None,
+        help="external Control Plane garden directory (External mode; keeps target repository unpolluted)",
+    )
     doc_cmd.add_argument(
         "--skip-network",
         action="store_true",
@@ -258,6 +265,12 @@ def build_parser() -> argparse.ArgumentParser:
     run_cmd = commands.add_parser("run", help="execute a Garden flow deterministically")
     run_cmd.add_argument("flow", help="flow name defined in .garden/garden.toml (or 'auto' via [[triggers]])")
     run_cmd.add_argument("--target", type=Path, default=Path.cwd())
+    run_cmd.add_argument(
+        "--garden-dir",
+        type=Path,
+        default=None,
+        help="external Control Plane garden directory (External mode; keeps target repository unpolluted)",
+    )
     run_cmd.add_argument("--approval-branch", default="main")
     run_cmd.add_argument("--trigger-event", default="manual")
     run_cmd.add_argument("--trigger-id", default="manual")
@@ -571,6 +584,36 @@ def build_parser() -> argparse.ArgumentParser:
         help="JSON file containing existing garden:work Issues (list of {number,title,body})",
     )
 
+    hub_cmd = commands.add_parser(
+        "hub",
+        help="initialize a user-created Control Plane repository or register External targets (MVP-9)",
+    )
+    hub_sub = hub_cmd.add_subparsers(dest="hub_action", required=True)
+
+    hub_init = hub_sub.add_parser(
+        "init",
+        help="initialize a Control Plane repository (garden.toml, gardens/, .gitignore, hub-watch.yml)",
+    )
+    hub_init.add_argument("--target", type=Path, default=Path.cwd())
+    hub_init.add_argument("--hub-id", default=None)
+    hub_init.add_argument("--nursery-ref", default="main")
+    hub_init.add_argument("--force", action="store_true")
+
+    hub_add = hub_sub.add_parser(
+        "add",
+        help="register a target repository into the Control Plane (External mode by default)",
+    )
+    hub_add.add_argument("remote", help="target repository Git remote URL")
+    hub_add.add_argument("--hub", type=Path, default=Path.cwd(), help="Control Plane root directory")
+    hub_add.add_argument("--id", dest="repo_id", default=None)
+    hub_add.add_argument("--type", dest="template_type", default="cli")
+    hub_add.add_argument("--version", type=int, default=None)
+    hub_add.add_argument("--mode", choices=VALID_REPO_MODES, default="external")
+    hub_add.add_argument("--path", default=None, help="local checkout path (required for --mode in_repo)")
+    hub_add.add_argument("--description", default=None)
+    hub_add.add_argument("--check", dest="check_command", nargs=argparse.REMAINDER, default=None)
+    hub_add.add_argument("--force", action="store_true")
+
     return parser
 
 
@@ -648,6 +691,7 @@ def main(argv: list[str] | None = None) -> int:
             strict_harness=args.strict_harness,
             probe_mcp=args.probe_mcp,
             trust_project_mcp=args.trust_project_mcp,
+            garden_dir=args.garden_dir,
         )
         if args.as_json:
             print(
@@ -803,6 +847,7 @@ def main(argv: list[str] | None = None) -> int:
                 check_github_markers=args.check_github_markers,
                 issue_context=issue_context,
                 fetch_issue=args.fetch_issue,
+                garden_dir=args.garden_dir,
             )
         except (DefinitionError, GitError, ValueError, OSError) as error:
             print(f"error: {error}", file=sys.stderr)
@@ -1225,6 +1270,40 @@ def main(argv: list[str] | None = None) -> int:
                 return 2
             print(json.dumps(scope, ensure_ascii=False, indent=2))
             return 1 if scope["needs_replan"] else 0
+
+    if args.action == "hub":
+        try:
+            if args.hub_action == "init":
+                res = init_hub(
+                    args.target,
+                    hub_id=args.hub_id,
+                    nursery_ref=args.nursery_ref,
+                    force=args.force,
+                )
+            elif args.hub_action == "add":
+                check_cmd = args.check_command
+                if check_cmd and check_cmd[0] == "--":
+                    check_cmd = check_cmd[1:]
+                res = add_hub_target(
+                    args.hub,
+                    args.remote,
+                    repo_id=args.repo_id,
+                    template_type=args.template_type,
+                    template_version=args.version,
+                    mode=args.mode,
+                    path=args.path,
+                    description=args.description,
+                    check_command=check_cmd or None,
+                    force=args.force,
+                )
+            else:
+                parser.error(f"unknown hub action: {args.hub_action}")
+                return 2
+        except (OSError, ValueError, DefinitionError, GitError) as error:
+            print(f"error: {error}", file=sys.stderr)
+            return 2
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+        return 0
 
     if args.action == "pr-watch":
         trusted_bots = DEFAULT_TRUSTED_REVIEW_BOTS | frozenset(

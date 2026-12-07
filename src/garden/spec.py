@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import re
 
 from garden.definition import (
@@ -225,12 +225,27 @@ def validate_covers(
                     )
 
 
+def _resolve_repo_spec_path(spec_base_rel_dir: str, spec_path: str) -> str:
+    raw = PurePosixPath(spec_path)
+    if raw.is_absolute() or ".." in raw.parts:
+        raise DefinitionError(
+            f"spec path must be a relative path without '..': {spec_path!r}"
+        )
+    if not spec_base_rel_dir:
+        return raw.as_posix()
+    base = PurePosixPath(spec_base_rel_dir)
+    if base.is_absolute() or ".." in base.parts:
+        raise DefinitionError(f"invalid spec_base_rel_dir: {spec_base_rel_dir!r}")
+    return (base / raw).as_posix()
+
+
 def verify_trust_anchor(
     repo_root: Path,
     definition_rel_path: str = GARDEN_DEF_REL_PATH,
     *,
     approval_branch: str = "main",
     prefer_remote: bool = False,
+    spec_base_rel_dir: str = "",
 ) -> TrustAnchorResult:
     """Resolve and validate approved garden definition and specs against a trusted approval_branch.
 
@@ -284,15 +299,16 @@ def verify_trust_anchor(
     force_observe_only = False
 
     for spec_path in active_definition.spec.paths:
-        approved_bytes = read_file_at(repo_root, approval_commit, spec_path)
-        approved_sha = blob_sha_at(repo_root, approval_commit, spec_path)
+        repo_spec_path = _resolve_repo_spec_path(spec_base_rel_dir, spec_path)
+        approved_bytes = read_file_at(repo_root, approval_commit, repo_spec_path)
+        approved_sha = blob_sha_at(repo_root, approval_commit, repo_spec_path)
         if approved_bytes is None or approved_sha is None:
             specs_approved = False
-            spec_failure_reason = f"spec_not_approved: '{spec_path}' not found on {approval_branch}"
+            spec_failure_reason = f"spec_not_approved: '{repo_spec_path}' not found on {approval_branch}"
             break
         try:
             doc = parse_spec_markdown(
-                approved_bytes.decode("utf-8"), f"{approval_branch}:{spec_path}"
+                approved_bytes.decode("utf-8"), f"{approval_branch}:{repo_spec_path}"
             )
         except (UnicodeDecodeError, SpecError) as error:
             specs_approved = False
@@ -302,24 +318,24 @@ def verify_trust_anchor(
         if doc.status != "approved":
             specs_approved = False
             spec_failure_reason = (
-                f"spec_not_approved: '{spec_path}' has status='{doc.status}' on {approval_branch}"
+                f"spec_not_approved: '{repo_spec_path}' has status='{doc.status}' on {approval_branch}"
             )
             break
 
-        worktree_spec_file = repo_root / spec_path
+        worktree_spec_file = repo_root / repo_spec_path
         worktree_spec_bytes = (
             worktree_spec_file.read_bytes() if worktree_spec_file.is_file() else None
         )
-        head_spec_sha = blob_sha_at(repo_root, "HEAD", spec_path)
+        head_spec_sha = blob_sha_at(repo_root, "HEAD", repo_spec_path)
         modified = (head_spec_sha != approved_sha) or (worktree_spec_bytes != approved_bytes)
         if modified:
-            change_reasons.append(f"spec_modified:{spec_path}")
+            change_reasons.append(f"spec_modified:{repo_spec_path}")
             force_observe_only = True
 
         approved_specs.append(
             ApprovedSpecRecord(
                 spec_id=doc.spec_id,
-                path=spec_path,
+                path=repo_spec_path,
                 version=doc.version,
                 status=doc.status,
                 approval_branch=approval_branch,
