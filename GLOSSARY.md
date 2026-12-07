@@ -52,13 +52,13 @@ flowchart LR
 | **Software Meta Factory（ソフトウェアメタファクトリー）** | 実行経験・検証結果からSoftware Factoryそのものを改善する仕組み | 本プロジェクトの設計概念。現行実装の完成を意味しない。承認済み仕様・Trust Anchor・人の収穫判断は維持する。[参考資料](docs/references/model-skills-harness-coevolution.md) |
 | **テンプレート（育て方）** | ソフトウェアの種類ごとの検証観点・委譲既定値・推奨スキル・雛形一式 | `templates/{cli,web-frontend,http-api,library}/v1/`（版ごとに不変） |
 | **共通の開発ハーネス** | 全対象リポジトリで共通して使える開発・検証スキル集（複数併用可） | `harnesses/*.toml`（現在は `pstack`・`mattpocock-skills`）で固定 SHA 版を管理（`garden harness list` / `sync`） |
-| **対象固有のハーネス** | その製品固有の起動・操作・成否判定・再発防止チェックの実装 | 対象リポジトリに置く（ナーサリーには置かない） |
+| **対象固有のハーネス** | その製品固有の起動・操作・成否判定・再発防止チェックの実装 | In-repo モードでは対象リポジトリ、External モードではコントロールプレーンの対象別ディレクトリに置く |
 | **カタログ** | ナーサリーまたはコントロールプレーンに登録した対象リポジトリの一覧と代表チェック | 直下の [garden.toml](garden.toml)（`[repositories.<id>]`） |
 | **コントロールプレーン** | 利用者・チームが作成し、複数対象リポジトリのカタログ・外部ガーデン定義・承認済み仕様・介入レコードを管理する専用 Git リポジトリ（複数並走可） | `garden hub init` / `add`（[外部コントロールプレーン設計書](docs/design/external-control-plane.md)） |
 | **External モード / In-repo モード** | ガーデン定義と仕様の配置方式。External モードはコントロールプレーン側へ外部配置して対象リポジトリを無汚染に保ち、In-repo モードは対象リポジトリ内（`.garden/`）へ配置する | `--garden-dir` およびカタログの `mode = "external" \| "in_repo"` |
 | **受付ラベル** | ワーカーやワークフローが着手を判断するための GitHub ラベル（既定 `garden:ready`）。複数コントロールプレーン並走時はラベルを分けて棲み分ける | `garden worker --ready-label` |
 | **`hub_id`** | コントロールプレーンを一意に識別する明示 ID（`[hub].id`）。GitHub 側マーカーやローカル状態の分離に使う | `garden.toml` の `[hub].id`（英小文字・数字・`-`・`_`） |
-| **ガーデン定義** | 対象リポジトリ固有のテンプレート版・仕様パス・チェック・トリガー・フロー・委譲範囲の設定 | 対象リポジトリの `.garden/garden.toml`（カタログとは別物） |
+| **ガーデン定義** | 対象リポジトリ固有のテンプレート版・仕様パス・チェック・トリガー・フロー・委譲範囲の設定 | In-repo モードは対象リポジトリの `.garden/garden.toml`、External モードはハブの `gardens/<repo-id>/garden.toml` |
 | **運用担当者** | ガーデンに任せる仕事・トリガー・フロー・委譲範囲を設定し保守する人 | 製品の利用者とは別。仕様承認や出荷判断はそれぞれの責任者が行う |
 
 ---
