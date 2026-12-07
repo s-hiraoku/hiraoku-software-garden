@@ -153,6 +153,55 @@ def collect_fleet_status(
         )
 
     for repo_id, entry in repositories.items():
+        if entry.get("mode") == "external" and not entry.get("path"):
+            gdir = (catalog_path.resolve().parent / entry["garden_dir"]).resolve()
+            def_path = gdir / "garden.toml"
+            if not def_path.is_file():
+                gardens.append(
+                    {
+                        "repo": repo_id,
+                        "mode": "external",
+                        "garden_dir": str(gdir),
+                        "garden_configured": False,
+                        "health": "unavailable",
+                        "detail": f"external garden definition not found: {def_path}",
+                    }
+                )
+                continue
+            try:
+                definition = load_definition(def_path)
+                n_root = nursery_root or default_nursery_root()
+                available_vers = available_template_versions(definition.template.name, n_root)
+                latest_ver = available_vers[-1] if available_vers else definition.template.version
+                gardens.append(
+                    {
+                        "repo": repo_id,
+                        "mode": "external",
+                        "garden_dir": str(gdir),
+                        "remote": entry.get("remote"),
+                        "garden_configured": True,
+                        "health": "ok",
+                        "template": {
+                            "name": definition.template.name,
+                            "version": definition.template.version,
+                            "latest_version": latest_ver,
+                            "upgrade_available": latest_ver > definition.template.version,
+                        },
+                        "latest_run": None,
+                    }
+                )
+            except (DefinitionError, OSError) as exc:
+                gardens.append(
+                    {
+                        "repo": repo_id,
+                        "mode": "external",
+                        "garden_dir": str(gdir),
+                        "garden_configured": True,
+                        "health": "error",
+                        "detail": f"invalid external garden definition: {exc}",
+                    }
+                )
+            continue
         repo_path = (workspace / entry["path"]).resolve()
         gardens.append(
             inspect_garden_status(

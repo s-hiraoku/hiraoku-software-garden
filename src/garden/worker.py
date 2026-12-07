@@ -43,6 +43,12 @@ except ImportError:  # pragma: no cover - non-POSIX fallback
 from garden.catalog import read_catalog
 from garden.definition import DefinitionError, ensure_flow_available
 from garden.git_utils import GitError, repo_root
+from garden.hub import (
+    default_plane_lock_file,
+    read_hub_config,
+    resolve_garden_layout,
+    sync_clean_clone,
+)
 from garden.issues import _is_bot_author, parse_repo_identity
 from garden.planner import parse_work_marker
 from garden.pr_watch import (
@@ -52,6 +58,12 @@ from garden.pr_watch import (
     _resolve_origin_repo,
     _run_gh,
     validate_watch_options,
+)
+from garden.report import (
+    filter_trusted_claim_comments,
+    find_earlier_foreign_active_claim,
+    find_foreign_active_claim,
+    post_github_claim_marker,
 )
 from garden.spec import verify_trust_anchor
 from garden.work import work_issue
@@ -114,6 +126,8 @@ class WorkerTarget:
     root: Path
     repo_identity: str
     gh_repo: str
+    garden_dir: Path | None = None
+    hub_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -255,6 +269,8 @@ def resolve_worker_targets(
     catalog_path: Path | None = None,
     workspace: Path | None = None,
     repo_ids: list[str] | None = None,
+    clean_clone_cache: Path | None = None,
+    base_branch: str | None = None,
 ) -> tuple[list[WorkerTarget], list[dict[str, str]]]:
     """Resolve target Git repositories and their verified GitHub repo identities.
 
@@ -293,10 +309,11 @@ def resolve_worker_targets(
             )
         return valid, skipped
 
-    if catalog_path is None or workspace is None:
-        raise ValueError("either --target or a valid catalog_path/workspace is required")
+    if catalog_path is None:
+        raise ValueError("either --target or a valid catalog_path is required")
 
     catalog = read_catalog(catalog_path)
+    hub_cfg = read_hub_config(catalog_path)
     selected_ids = list(repo_ids) if repo_ids else sorted(catalog.keys())
     unknown = [rid for rid in selected_ids if rid not in catalog]
     if unknown:
@@ -304,7 +321,47 @@ def resolve_worker_targets(
 
     for rid in selected_ids:
         entry = catalog[rid]
-        candidate_dir = (workspace / entry["path"]).resolve()
+        entry_mode = entry.get("mode", "in_repo")
+        ext_garden_dir: Path | None = None
+
+        if entry_mode == "external":
+            ext_garden_dir = (catalog_path.resolve().parent / entry["garden_dir"]).resolve()
+            if not (ext_garden_dir / "garden.toml").is_file():
+                skipped.append(
+                    {
+                        "repo": rid,
+                        "reason": f"external garden_dir missing garden.toml: {ext_garden_dir}",
+                    }
+                )
+                continue
+            if clean_clone_cache is not None:
+                try:
+                    candidate_dir = sync_clean_clone(
+                        entry["remote"],
+                        clean_clone_cache / hub_cfg.local_namespace,
+                        rid,
+                        branch=base_branch,
+                    )
+                except (GitError, ValueError) as error:
+                    skipped.append(
+                        {"repo": rid, "reason": f"clean_clone_failed: {error}"}
+                    )
+                    continue
+            elif entry.get("path") and workspace is not None:
+                candidate_dir = (workspace / entry["path"]).resolve()
+            else:
+                skipped.append(
+                    {
+                        "repo": rid,
+                        "reason": "external_requires_clean_clone_cache_or_path",
+                    }
+                )
+                continue
+        else:
+            if workspace is None:
+                raise ValueError("either --target or a valid catalog_path/workspace is required")
+            candidate_dir = (workspace / entry["path"]).resolve()
+
         if not candidate_dir.is_dir():
             skipped.append({"repo": rid, "reason": f"directory not found: {candidate_dir}"})
             continue
@@ -343,6 +400,8 @@ def resolve_worker_targets(
                 root=root,
                 repo_identity=origin_id,
                 gh_repo=gh_repo,
+                garden_dir=ext_garden_dir,
+                hub_id=hub_cfg.hub_id,
             )
         )
 
@@ -627,14 +686,16 @@ def _verify_issue_still_eligible(
     *,
     ready_label: str,
     paused_label: str,
+    trusted_bots: frozenset[str] = DEFAULT_TRUSTED_REVIEW_BOTS,
+    trusted_reviewers: frozenset[str] = frozenset(),
 ) -> tuple[bool, str, bool]:
-    """Re-fetch live Issue state and labels immediately before launching `work_issue`.
+    """Re-fetch live Issue state, labels, and claim comments immediately before launching `work_issue`.
 
     Returns `(eligible, reason, is_error)`.
     """
     try:
         proc = _run_gh(
-            ["issue", "view", str(issue_number), "--json", "state,labels"],
+            ["issue", "view", str(issue_number), "--json", "state,labels,comments"],
             cwd=target.root,
             gh_repo=target.gh_repo,
             timeout=20,
@@ -663,6 +724,19 @@ def _verify_issue_still_eligible(
     blocked_by = sorted(labels & blocking)
     if blocked_by:
         return False, f"pre_exec_blocked_by_labels:{','.join(blocked_by)}", False
+
+    raw_comments = data.get("comments")
+    if isinstance(raw_comments, list):
+        trusted_bodies = filter_trusted_claim_comments(
+            raw_comments,
+            trusted_bots=trusted_bots,
+            trusted_reviewers=trusted_reviewers,
+        )
+        foreign_hub = find_foreign_active_claim(
+            trusted_bodies, own_hub_id=target.hub_id
+        )
+        if foreign_hub is not None:
+            return False, f"claimed_by_other_hub:{foreign_hub}", False
 
     return True, "eligible", False
 
@@ -755,6 +829,7 @@ def _admit_issue_for_launch(
     *,
     ready_label: str,
     paused_label: str,
+    trusted_bots: frozenset[str] = DEFAULT_TRUSTED_REVIEW_BOTS,
     trusted_reviewers: frozenset[str],
     require_authorized_labeler: bool,
 ) -> tuple[bool, str, bool]:
@@ -789,6 +864,8 @@ def _admit_issue_for_launch(
         issue_number,
         ready_label=ready_label,
         paused_label=paused_label,
+        trusted_bots=trusted_bots,
+        trusted_reviewers=trusted_reviewers,
     )
     if not still_ok:
         return False, reason, is_error
@@ -916,12 +993,24 @@ def _check_worker_target_flow_ready(
     Synthetic test targets without `.garden/garden.toml` are not pre-filtered so existing
     unit tests that mock `work_issue` directly continue to exercise polling logic.
     """
-    if not (target.root / ".garden" / "garden.toml").is_file():
-        return None
-    try:
-        anchor = verify_trust_anchor(target.root, approval_branch=approval_branch)
-    except (DefinitionError, GitError) as error:
-        return ("error", f"trust_anchor_failed: {error}")
+    if target.garden_dir is not None:
+        try:
+            layout = resolve_garden_layout(target.root, garden_dir=target.garden_dir)
+            anchor = verify_trust_anchor(
+                layout.config_repo_root,
+                layout.definition_rel_path,
+                approval_branch=approval_branch,
+                spec_base_rel_dir=layout.spec_base_rel_dir,
+            )
+        except (DefinitionError, GitError) as error:
+            return ("error", f"trust_anchor_failed: {error}")
+    else:
+        if not (target.root / ".garden" / "garden.toml").is_file():
+            return None
+        try:
+            anchor = verify_trust_anchor(target.root, approval_branch=approval_branch)
+        except (DefinitionError, GitError) as error:
+            return ("error", f"trust_anchor_failed: {error}")
     definition = anchor.active_definition
     try:
         if flow_name:
@@ -1107,8 +1196,6 @@ def poll_worker_once(
 
     now = clock()
     for item in all_candidates:
-        if not dry_run and len(discovered) >= max_issues:
-            break
         target = item["target"]
         cand = item["candidate"]
         backoff = failure_state.get(_failure_key(target, cand.number))
@@ -1151,8 +1238,8 @@ def poll_worker_once(
                 continue
         discovered.append(item)
 
-    selected = discovered[:max_issues]
     if dry_run:
+        selected = discovered[:max_issues]
         return {
             "status": "dry_run",
             "dry_run": True,
@@ -1169,7 +1256,10 @@ def poll_worker_once(
             "exit_code": 1 if repo_errors else 0,
         }
 
-    for item in selected:
+    launched = 0
+    for item in discovered:
+        if launched >= max_issues:
+            break
         target: WorkerTarget = item["target"]
         cand: CandidateIssue = item["candidate"]
         if should_stop is not None and should_stop():
@@ -1183,6 +1273,7 @@ def poll_worker_once(
             cand.number,
             ready_label=ready_label,
             paused_label=paused_label,
+            trusted_bots=trusted_bots,
             trusted_reviewers=trusted_reviewers,
             require_authorized_labeler=require_authorized_labeler,
         )
@@ -1211,7 +1302,60 @@ def poll_worker_once(
             )
             continue
         key = _failure_key(target, cand.number)
+        claim_posted = False
         try:
+            if target.hub_id is not None:
+                _, claim_ts = post_github_claim_marker(
+                    cand.number,
+                    hub_id=target.hub_id,
+                    status="active",
+                    cwd=target.root,
+                    gh_repo=target.gh_repo,
+                )
+                claim_posted = True
+                # Post-claim race arbitration (§4.3): re-read comments and yield if
+                # another Control Plane posted an active claim earlier than ours.
+                recheck_proc = _run_gh(
+                    ["issue", "view", str(cand.number), "--json", "comments"],
+                    cwd=target.root,
+                    gh_repo=target.gh_repo,
+                    timeout=20,
+                )
+                if recheck_proc.returncode == 0:
+                    try:
+                        recheck_data = json.loads(recheck_proc.stdout)
+                        raw_cmts = (
+                            recheck_data.get("comments")
+                            if isinstance(recheck_data, dict)
+                            else None
+                        )
+                        if isinstance(raw_cmts, list):
+                            trusted_bodies = filter_trusted_claim_comments(
+                                raw_cmts,
+                                trusted_bots=trusted_bots,
+                                trusted_reviewers=trusted_reviewers,
+                            )
+                            earlier_hub = find_earlier_foreign_active_claim(
+                                trusted_bodies,
+                                own_hub_id=target.hub_id,
+                                own_ts=claim_ts,
+                            )
+                            if earlier_hub is not None:
+                                skipped_issues.append(
+                                    {
+                                        "repo": target.repo_id,
+                                        "number": cand.number,
+                                        "reason": f"claimed_by_other_hub_race:{earlier_hub}",
+                                    }
+                                )
+                                continue
+                    except (json.JSONDecodeError, ValueError):
+                        pass
+
+            launched += 1
+            work_extra: dict[str, Any] = (
+                {"garden_dir": target.garden_dir} if target.garden_dir is not None else {}
+            )
             work_res = work_issue(
                 target.root,
                 issue_number=cand.number,
@@ -1229,6 +1373,7 @@ def poll_worker_once(
                 trusted_reviewers=trusted_reviewers,
                 sandbox_cmd=sandbox_cmd,
                 trust_pr_code=trust_pr_code,
+                **work_extra,
             )
             blocked = _reflect_blocked(work_res)
             exit_code = int(work_res.get("exit_code", 0))
@@ -1277,6 +1422,18 @@ def poll_worker_once(
                     "exit_code": 1,
                 }
             )
+        finally:
+            if claim_posted and target.hub_id is not None:
+                try:
+                    post_github_claim_marker(
+                        cand.number,
+                        hub_id=target.hub_id,
+                        status="released",
+                        cwd=target.root,
+                        gh_repo=target.gh_repo,
+                    )
+                except Exception:
+                    pass
 
     has_error = bool(repo_errors) or any(
         int(p.get("exit_code", 0)) not in (0, 4) for p in processed
@@ -1360,7 +1517,8 @@ def run_worker(
     watch_max_rounds: int = 3,
     watch_max_wait_sec: int = 1800,
     dry_run: bool = False,
-    lock_file: Path = DEFAULT_LOCK_FILE,
+    lock_file: Path | None = None,
+    clean_clone_cache: Path | None = None,
     trusted_bots: frozenset[str] = DEFAULT_TRUSTED_REVIEW_BOTS,
     trusted_reviewers: frozenset[str] = frozenset(),
     sandbox_cmd: tuple[str, ...] = (),
@@ -1381,36 +1539,50 @@ def run_worker(
         watch_max_wait_sec=watch_max_wait_sec,
     )
 
-    resolved_targets, skipped_targets = resolve_worker_targets(
-        targets=targets,
-        catalog_path=catalog_path,
-        workspace=workspace,
-        repo_ids=repo_ids,
+    effective_lock_file = (
+        lock_file
+        if lock_file is not None
+        else (
+            default_plane_lock_file(catalog_path)
+            if catalog_path is not None and not targets
+            else DEFAULT_LOCK_FILE
+        )
     )
-    if not resolved_targets:
-        return {
-            "status": "no_targets",
-            "targets_checked": [],
-            "skipped_targets": skipped_targets,
-            "cycles": 0,
-            "exit_code": 1,
-        }
 
-    with _acquire_worker_lock(lock_file) as acquired:
+    # Acquire the plane lock BEFORE resolving targets so a `locked` worker never
+    # runs `sync_clean_clone` on the shared clean-clone cache while another run is active.
+    with _acquire_worker_lock(effective_lock_file) as acquired:
         if not acquired:
             return {
                 "status": "locked",
-                "detail": f"another garden worker holds {lock_file}",
-                "targets_checked": [t.repo_id for t in resolved_targets],
-                "skipped_targets": skipped_targets,
+                "detail": f"another garden worker holds {effective_lock_file}",
+                "targets_checked": [],
+                "skipped_targets": [],
                 "cycles": 0,
                 "exit_code": 0,
+            }
+
+        resolved_targets, skipped_targets = resolve_worker_targets(
+            targets=targets,
+            catalog_path=catalog_path,
+            workspace=workspace,
+            repo_ids=repo_ids,
+            clean_clone_cache=clean_clone_cache,
+            base_branch=base_branch,
+        )
+        if not resolved_targets:
+            return {
+                "status": "no_targets",
+                "targets_checked": [],
+                "skipped_targets": skipped_targets,
+                "cycles": 0,
+                "exit_code": 1,
             }
 
         stop = _StopRequest()
         # Persisted next to the lock so the recommended launchd `--once` schedule
         # also skips a repeatedly failing Issue instead of retrying it every launch.
-        state_path = _failure_state_path(lock_file)
+        state_path = _failure_state_path(effective_lock_file)
         failure_state = _load_failure_state(state_path, now=time.time())
 
         def _cycle(*, is_dry_run: bool) -> dict[str, Any]:

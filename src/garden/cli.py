@@ -366,6 +366,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="run Issue -> verified PR -> PR watch until mergeable in one command (never auto-merges)",
     )
     work_cmd.add_argument("--target", type=Path, default=Path.cwd())
+    work_cmd.add_argument(
+        "--garden-dir",
+        type=Path,
+        default=None,
+        help="external Control Plane garden directory (External mode)",
+    )
     work_cmd.add_argument("--issue", type=int, default=None)
     work_cmd.add_argument("--issue-file", type=Path, default=None)
     work_cmd.add_argument("--flow", default=None)
@@ -441,7 +447,22 @@ def build_parser() -> argparse.ArgumentParser:
     worker_cmd.add_argument("--watch-poll-sec", type=int, default=30)
     worker_cmd.add_argument("--watch-max-rounds", type=int, default=3)
     worker_cmd.add_argument("--watch-max-wait-sec", type=int, default=1800)
-    worker_cmd.add_argument("--lock-file", type=Path, default=DEFAULT_LOCK_FILE)
+    worker_cmd.add_argument(
+        "--lock-file",
+        type=Path,
+        default=None,
+        help=(
+            "explicit lock file path (catalog mode defaults to per-Control-Plane "
+            "~/.cache/hiraoku-software-garden/<hub-ns>/worker.lock; explicit --target "
+            "mode defaults to the shared ~/.cache/hiraoku-software-garden/worker.lock)"
+        ),
+    )
+    worker_cmd.add_argument(
+        "--clean-clone-cache",
+        type=Path,
+        default=None,
+        help="directory for clean isolated target clones used by External Control Plane entries",
+    )
     worker_cmd.add_argument("--dry-run", action="store_true")
     worker_cmd.add_argument(
         "--trusted-review-bot",
@@ -1375,6 +1396,7 @@ def main(argv: list[str] | None = None) -> int:
                 trusted_reviewers=trusted_reviewers,
                 sandbox_cmd=sandbox_cmd,
                 trust_pr_code=args.trust_pr_code,
+                garden_dir=args.garden_dir,
             )
         except (DefinitionError, GitError, ValueError, OSError) as error:
             print(f"error: {error}", file=sys.stderr)
@@ -1422,6 +1444,7 @@ def main(argv: list[str] | None = None) -> int:
                 watch_max_wait_sec=args.watch_max_wait_sec,
                 dry_run=args.dry_run,
                 lock_file=args.lock_file,
+                clean_clone_cache=args.clean_clone_cache,
                 trusted_bots=trusted_bots,
                 trusted_reviewers=trusted_reviewers,
                 sandbox_cmd=sandbox_cmd,
