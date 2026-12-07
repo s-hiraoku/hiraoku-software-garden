@@ -44,8 +44,8 @@ _FINGERPRINT_BEGIN = "# BEGIN SOURCE_FINGERPRINTS"
 _FINGERPRINT_END = "# END SOURCE_FINGERPRINTS"
 # BEGIN SOURCE_FINGERPRINTS
 SOURCE_FINGERPRINTS: dict[str, str] = {
-    "src/garden/engine.py": "9c684003d020a230b90709ad4d06547795e5650fa7a04c64d17cf1e455f4b318",
-    "src/garden/artifacts.py": "841712f72df23a6644c3cad3ea5b2a1ea7644e994b05bd03fc85ad3ac8c9d541",
+    "src/garden/engine.py": "7a7896c9cc993073b8f981f27782bfc8a22ce0e26929773f41db600c53440b87",
+    "src/garden/artifacts.py": "f2fca6a48276cbfe5cd65f130b7bbdeaa25d137176d5bcda1b7d854be6fa9b76",
     "src/garden/definition.py": "017ef139511c3b7ad2240a663b6f546a5a29c29a1758323186f75454beed78f9",
     "src/garden/guard.py": "c57f5e1d28d497ba88054bf6702bf5d38ac6a1c74deb08815083b6dbcf83654b",
     "src/garden/publish.py": "fb8b7c70dbd7b6417e09d789fd4bda33718edee084f1a3efaaf4871f32998368",
@@ -170,7 +170,11 @@ if __name__ == "__main__":
         raise SystemExit(_preflight_code)
 
 from garden.adapters.base import AgentResponse, AgentUsage
-from garden.artifacts import resolve_report_kind, resolve_spec_harvest_decisions
+from garden.artifacts import (
+    _spec_web_base_url,
+    resolve_report_kind,
+    resolve_spec_harvest_decisions,
+)
 from garden.checks import CheckExecutionResult
 from garden.definition import (
     MODE_RANK,
@@ -1405,6 +1409,171 @@ def check_per_spec_harvest_invariants() -> dict[str, Any]:
     return {"states_checked": states_checked, "violations": violations}
 
 
+def check_external_harvest_invariants() -> dict[str, Any]:
+    """Exhaustively check External Control Plane harvest gating & spec-link provenance.
+
+    Proves within the bounded External-mode state space that:
+      - `resolve_report_kind` emits `harvest` iff target commit matches `target.base_commit`,
+        every spec's `approval_commit` matches `control_plane.approval_commit`, `flow_scope == "all_specs"`,
+        `not evaluation_criteria_changed`, non-PR trigger, no unmerged candidate, and `verdict == "SATISFIED"`.
+      - `resolve_spec_harvest_decisions` emits `harvest` for a satisfied spec iff the run is
+        External-integrated and `verdict in ("SATISFIED", "UNSATISFIED")`, and never emits
+        harvest/withdraw on non-integrated runs.
+      - `_spec_web_base_url` uses `control_plane.remote` exclusively in External mode and
+        never falls back to `target.remote`.
+    """
+    violations: list[dict[str, Any]] = []
+    states_checked = 0
+
+    target_sha = "a" * 40
+    cp_sha = "c" * 40
+    other_sha = "d" * 40
+
+    for (
+        verdict,
+        flow_scope,
+        eval_changed,
+        trigger_event,
+        target_base_state,
+        cp_anchor_state,
+        has_unmerged,
+        cp_remote_state,
+    ) in itertools.product(
+        ("SATISFIED", "UNSATISFIED", "INCONCLUSIVE", "NEEDS_HUMAN"),
+        ("all_specs", "flow_checks"),
+        (False, True),
+        ("schedule", "push", "pull_request"),
+        ("matches", "differs", "missing"),
+        ("matches", "differs", "missing"),
+        (False, True),
+        ("valid", "none"),
+    ):
+        states_checked += 1
+        target_base = (
+            target_sha
+            if target_base_state == "matches"
+            else (other_sha if target_base_state == "differs" else None)
+        )
+        cp_approval = cp_sha if cp_anchor_state != "missing" else None
+        spec_approval = (
+            cp_sha
+            if cp_anchor_state == "matches"
+            else (other_sha if cp_anchor_state == "differs" else "")
+        )
+        verified_sha = ("b" * 40) if has_unmerged else None
+        cp_remote = (
+            "https://github.com/org/control-plane.git"
+            if cp_remote_state == "valid"
+            else None
+        )
+
+        run_data = {
+            "flow_scope": flow_scope,
+            "verdict": verdict,
+            "target": {
+                "remote": "https://github.com/org/target-app.git",
+                "commit": target_sha,
+                "base_commit": target_base,
+                "evaluation_criteria_changed": eval_changed,
+            },
+            "control_plane": {
+                "mode": "external",
+                "hub_id": "hub-formal",
+                "remote": cp_remote,
+                "approval_branch": "main",
+                "approval_commit": cp_approval,
+            },
+            "trigger": {"event": trigger_event},
+            "verified_commit": verified_sha,
+            "versions": {
+                "specs": [
+                    {
+                        "spec_id": "ext_spec",
+                        "path": "gardens/target-app/specs/main.md",
+                        "approval_commit": spec_approval,
+                    }
+                ]
+            },
+            "spec_results": {
+                "ext_spec": {
+                    "spec_version": 1,
+                    "blob_sha": "1" * 40,
+                    "tracking_issue": 10,
+                    "verdict": "satisfied",
+                    "criteria": ["AC-001"],
+                }
+            },
+        }
+
+        expected_integrated = (
+            flow_scope == "all_specs"
+            and not eval_changed
+            and trigger_event != "pull_request"
+            and not has_unmerged
+            and target_base_state == "matches"
+            and cp_anchor_state == "matches"
+        )
+
+        kind = resolve_report_kind(run_data)
+        expected_kind_harvest = expected_integrated and verdict == "SATISFIED"
+        if (kind == "harvest") != expected_kind_harvest and len(violations) < 3:
+            violations.append(
+                {
+                    "description": f"External resolve_report_kind returned {kind!r}, expected harvest={expected_kind_harvest}",
+                    "meta": {
+                        "verdict": verdict,
+                        "flow_scope": flow_scope,
+                        "eval_changed": eval_changed,
+                        "trigger_event": trigger_event,
+                        "target_base_state": target_base_state,
+                        "cp_anchor_state": cp_anchor_state,
+                        "has_unmerged": has_unmerged,
+                    },
+                }
+            )
+
+        decisions = resolve_spec_harvest_decisions(run_data)
+        dec = decisions["ext_spec"]
+        expected_spec_harvest = expected_integrated and verdict in ("SATISFIED", "UNSATISFIED")
+        if not expected_integrated and dec["action"] != "none" and len(violations) < 3:
+            violations.append(
+                {
+                    "description": f"non-integrated External run emitted per-spec action={dec['action']!r}",
+                    "meta": {
+                        "target_base_state": target_base_state,
+                        "cp_anchor_state": cp_anchor_state,
+                        "trigger_event": trigger_event,
+                        "has_unmerged": has_unmerged,
+                    },
+                }
+            )
+        if (dec["action"] == "harvest") != expected_spec_harvest and len(violations) < 3:
+            violations.append(
+                {
+                    "description": f"External per-spec harvest mismatch: action={dec['action']!r}, expected_harvest={expected_spec_harvest}",
+                    "meta": {
+                        "verdict": verdict,
+                        "target_base_state": target_base_state,
+                        "cp_anchor_state": cp_anchor_state,
+                    },
+                }
+            )
+
+        web_base = _spec_web_base_url(run_data)
+        expected_web_base = (
+            "https://github.com/org/control-plane" if cp_remote_state == "valid" else None
+        )
+        if web_base != expected_web_base and len(violations) < 3:
+            violations.append(
+                {
+                    "description": f"External _spec_web_base_url returned {web_base!r}, expected {expected_web_base!r}",
+                    "meta": {"cp_remote_state": cp_remote_state},
+                }
+            )
+
+    return {"states_checked": states_checked, "violations": violations}
+
+
 def check_work_plan_invariants() -> dict[str, Any]:
     """Exhaustively check §4.5 deterministic work-plan validation over all 3-node graphs & orderings.
 
@@ -1563,6 +1732,7 @@ def main() -> int:
     extra_res = check_guard_and_reflect_invariants()
     synth_res = check_synthesized_flow_invariants()
     spec_harvest_res = check_per_spec_harvest_invariants()
+    ext_harvest_res = check_external_harvest_invariants()
     work_plan_res = check_work_plan_invariants()
     elapsed = round(time.monotonic() - started, 3)
 
@@ -1573,6 +1743,7 @@ def main() -> int:
     for inv_name, viols in synth_res["violations"].items():
         all_violations.setdefault(inv_name, []).extend(viols)
     all_violations["INV-HARVEST-TRUST"].extend(spec_harvest_res["violations"])
+    all_violations["INV-HARVEST-TRUST"].extend(ext_harvest_res["violations"])
     all_violations["INV-VERDICT-SOUNDNESS"].extend(work_plan_res["violations"])
     failed = {k: v for k, v in all_violations.items() if v}
 
@@ -1583,6 +1754,7 @@ def main() -> int:
         + extra_res["reflect_states_checked"]
         + synth_res["states_checked"]
         + spec_harvest_res["states_checked"]
+        + ext_harvest_res["states_checked"]
         + work_plan_res["states_checked"]
     )
     summary = {
@@ -1595,6 +1767,7 @@ def main() -> int:
         "reflect_gate_combinations_checked": extra_res["reflect_states_checked"],
         "synthesized_flow_states_checked": synth_res["states_checked"],
         "per_spec_harvest_states_checked": spec_harvest_res["states_checked"],
+        "external_harvest_states_checked": ext_harvest_res["states_checked"],
         "work_plan_states_checked": work_plan_res["states_checked"],
         "total_states_checked": total_states,
         "invariants": {
