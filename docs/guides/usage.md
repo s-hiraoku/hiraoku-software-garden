@@ -186,7 +186,7 @@ python3 garden.py --workspace "$PWD/../projects" --catalog my-garden.toml check 
 
 ```sh
 # 1. 空のコントロールプレーンリポジトリを初期化（[hub].id・gardens/・hub-watch.yml を生成）
-garden hub init --target . --hub-id personal-hub --nursery-ref main
+garden hub init --target . --hub-id personal-hub --nursery-ref v0.4.0
 
 # 2. 対象リポジトリを External（無汚染）モードで登録
 garden hub add https://github.com/you/my-cli.git --type cli
