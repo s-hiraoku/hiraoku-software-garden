@@ -80,8 +80,8 @@ garden hub init --target . --nursery-ref v0.x.y
 garden hub add https://github.com/s-hiraoku/hiraoku-agent-base.git --type cli
 
 # 3. 外部定義を使って対象リポジトリのクリーンな隔離クローン上で診断・実行・監視・書き戻し
-garden doctor --target <target-repo-or-id> --garden-dir gardens/hiraoku-agent-base
-garden run verify --target <target-repo-or-id> --garden-dir gardens/hiraoku-agent-base
+garden doctor --target <target-checkout-path> --garden-dir gardens/hiraoku-agent-base
+garden run verify --target <target-checkout-path> --garden-dir gardens/hiraoku-agent-base
 garden report gardens/hiraoku-agent-base/runs/<run-id> --post-commit-status --repo s-hiraoku/hiraoku-agent-base
 garden worker --catalog garden.toml --clean-clone-cache ~/.cache/hiraoku-software-garden/<hub-id>/clones
 ```

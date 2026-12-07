@@ -300,6 +300,60 @@ class TestExternalFeedbackMetricsAndStatus(unittest.TestCase):
             self.assertEqual(entry["health"], "warn")
             self.assertFalse(fleet["has_errors"])
 
+    def test_pathless_external_fleet_status_warns_not_errors_on_target_relative_script(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            hub = tmp_path / "hub"
+            _init_git_repo(hub)
+            init_hub(hub, hub_id="hub-remote")
+            add_hub_target(
+                hub,
+                "https://github.com/example/remote-app.git",
+                repo_id="remote-app",
+                template_type="cli",
+                mode="external",
+                force=True,
+            )
+            gdir = hub / "gardens" / "remote-app"
+            _write_external_spec_and_def(
+                hub,
+                gdir,
+                garden_toml=(
+                    "schema_version = 1\n\n"
+                    "[template]\n"
+                    'name = "cli"\n'
+                    "version = 2\n\n"
+                    "[common_harness]\n"
+                    'name = "pstack"\n'
+                    'ref = "f09950273196c873301500390bc6626a59705779"\n\n'
+                    "[target_harness]\n"
+                    'name = "remote-app"\n'
+                    "version = 1\n\n"
+                    "[spec]\n"
+                    'paths = ["specs/main.md"]\n\n'
+                    "[delegation]\n"
+                    'mode = "observe_only"\n'
+                    "max_retries = 0\n"
+                    "max_duration_sec = 60\n"
+                    "max_cost_usd = 0.0\n\n"
+                    "[checks.target_script]\n"
+                    'command = ["./scripts/verify.sh"]\n'
+                    'covers = ["AC-001"]\n'
+                    'status = "active"\n'
+                ),
+            )
+            fleet = collect_fleet_status(
+                hub / "garden.toml",
+                tmp_path,
+                include_self=False,
+                skip_network=True,
+            )
+            self.assertFalse(fleet["has_errors"], msg=fleet)
+            entry = fleet["gardens"][0]
+            self.assertEqual(entry["doctor"]["exit_code"], 0)
+            self.assertIn("check_commands", entry["doctor"]["warnings"])
+            self.assertEqual(entry["health"], "warn")
+
 
 class TestExternalSpecDiffAndPlan(unittest.TestCase):
     def test_spec_diff_and_plan_validate_work_against_external_garden_dir(self) -> None:
@@ -363,6 +417,45 @@ class TestExternalSpecDiffAndPlan(unittest.TestCase):
                 )
             self.assertEqual(rc_plan, 0)
             self.assertTrue(json.loads(buf_plan.getvalue())["valid"])
+
+            # `plan apply --garden-dir` with --target pointing at hub (no --gh-repo) fails closed
+            err_apply = io.StringIO()
+            with contextlib.redirect_stderr(err_apply):
+                rc_apply_hub = cli_main(
+                    [
+                        "plan",
+                        "apply",
+                        "--target",
+                        str(hub),
+                        "--garden-dir",
+                        str(gdir),
+                        "--plan-file",
+                        str(plan_file),
+                    ]
+                )
+            self.assertEqual(rc_apply_hub, 2)
+            self.assertIn("Control Plane", err_apply.getvalue())
+
+            # With distinct --target checkout, `plan apply` passes target root as cwd (not hub!)
+            buf_apply = io.StringIO()
+            with mock.patch(
+                "garden.cli.materialize_work_plan",
+                return_value={"executed": False, "created_issues": []},
+            ) as mock_mat, contextlib.redirect_stdout(buf_apply):
+                rc_apply_ok = cli_main(
+                    [
+                        "plan",
+                        "apply",
+                        "--target",
+                        str(target),
+                        "--garden-dir",
+                        str(gdir),
+                        "--plan-file",
+                        str(plan_file),
+                    ]
+                )
+            self.assertEqual(rc_apply_ok, 0)
+            self.assertEqual(mock_mat.call_args.kwargs["cwd"], target.resolve())
 
             # Edit External spec in Control Plane working tree -> add uncovered AC-2
             spec_path = gdir / "specs" / "main.md"
@@ -457,7 +550,7 @@ class TestExternalPrWatchAndCommitStatus(unittest.TestCase):
                     "max_cost_usd = 5.0\n\n"
                     "[agents.mock_fixer]\n"
                     'adapter = "mock"\n'
-                    'command = ["python3", "-c", "import json, os, pathlib; pathlib.Path(\'app.txt\').write_text(\'fixed-by-external-pr-watch\\\\n\'); pathlib.Path(os.environ[\'GARDEN_AGENT_RESPONSE\']).write_text(json.dumps({\'schema_version\': 1, \'outcome\': \'completed\', \'summary\': \'fixed app.txt\', \'changed_files\': [\'app.txt\'], \'usage\': {\'cost_usd\': 0.01}}))"]\n'
+                    'command = ["python3", "-c", "import json, os, pathlib; p = pathlib.Path(\'app.txt\'); p.write_text(p.read_text() + \'fixed-by-external-pr-watch\\\\n\'); pathlib.Path(os.environ[\'GARDEN_AGENT_RESPONSE\']).write_text(json.dumps({\'schema_version\': 1, \'outcome\': \'completed\', \'summary\': \'fixed app.txt\', \'changed_files\': [\'app.txt\'], \'usage\': {\'cost_usd\': 0.01}}))"]\n'
                     "timeout_sec = 30\n"
                     "max_cost_usd = 1.0\n\n"
                     "[checks.ext_check]\n"
@@ -518,7 +611,68 @@ class TestExternalPrWatchAndCommitStatus(unittest.TestCase):
             # Target repository must remain completely unpolluted (no .garden/)!
             self.assertFalse((target / ".garden").exists())
             # Run artifacts live inside the Control Plane repo!
-            self.assertTrue(list((gdir / "runs").glob("pr-watch-7-*")))
+            pr_runs = list((gdir / "runs").glob("pr-watch-7-*"))
+            self.assertTrue(pr_runs)
+            # External PR-fix agent received approved spec snapshot path & content in request/prompt!
+            req_json = json.loads((pr_runs[0] / "agent" / "request.json").read_text(encoding="utf-8"))
+            self.assertTrue(req_json["specs"][0].get("resolved_path"))
+            self.assertTrue(Path(req_json["specs"][0]["resolved_path"]).is_file())
+            self.assertIn("AC-001", req_json["specs"][0].get("content", ""))
+            prompt_md = (pr_runs[0] / "agent" / "prompt.md").read_text(encoding="utf-8")
+            self.assertIn("Approved Specification Snapshots", prompt_md)
+            self.assertIn("AC-001", prompt_md)
+
+            # Mid-round Control Plane approval advance must be rejected by candidate recheck!
+            new_pr_head = res["new_head_oid"]
+            snapshot_mid = PrSnapshot(
+                number=7,
+                url="https://github.com/example/target/pull/7",
+                state="OPEN",
+                is_draft=False,
+                is_cross_repository=False,
+                mergeable="MERGEABLE",
+                merge_state_status="UNSTABLE",
+                head_ref_name="fix-pr",
+                base_ref_name="main",
+                head_ref_oid=new_pr_head,
+                checks=(
+                    PrCheckItem(
+                        name="ci",
+                        status="failed",
+                        conclusion="FAILURE",
+                        details_url="",
+                    ),
+                ),
+                findings=(),
+            )
+            # Mutate hub's approval branch commit during the agent step to simulate mid-round advance
+            _orig_verify = __import__("garden.pr_watch", fromlist=["verify_trust_anchor"]).verify_trust_anchor
+            call_count = {"n": 0}
+
+            def _advance_hub_on_second_call(*args, **kwargs):
+                call_count["n"] += 1
+                if call_count["n"] == 2:
+                    (hub / "README.md").write_text("advanced approval\n", encoding="utf-8")
+                    _git(hub, "add", "README.md")
+                    _git(hub, "commit", "-m", "advance control plane main mid-round")
+                return _orig_verify(*args, **kwargs)
+
+            with mock.patch("garden.pr_watch.verify_trust_anchor", side_effect=_advance_hub_on_second_call):
+                res_adv = _run_pr_fix_round(
+                    target,
+                    snapshot_mid,
+                    round_num=2,
+                    flow_name="implement",
+                    agent_name="mock_fixer",
+                    approval_branch="main",
+                    cumulative_cost_known=0.0,
+                    unaddressed_findings=[],
+                    trust_pr_code=True,
+                    garden_dir=gdir,
+                )
+            self.assertEqual(res_adv["outcome"], "needs_human")
+            self.assertEqual(res_adv["reason"], "evaluation_criteria_changed_in_candidate")
+            self.assertFalse(res_adv["pushed"])
 
             # Also verify watch_pr includes hub=<hub_id> in marker comments on max_rounds cap
             with mock.patch("garden.pr_watch.fetch_pr_snapshot", return_value=snapshot), mock.patch(
@@ -629,6 +783,38 @@ class TestExternalPrWatchAndCommitStatus(unittest.TestCase):
             nh_preview = post_github_commit_status(nh_dir, gh_repo="example/app", dry_run=True)
             self.assertEqual(nh_preview["state"], "error")
             self.assertIn("human decision required", nh_preview["description"])
+
+            # Inferred from run.json target.remote (without --repo) pins --hostname github.com!
+            remote_dir = Path(tmp) / "run-remote"
+            remote_dir.mkdir()
+            (remote_dir / "run.json").write_text(
+                json.dumps(
+                    {
+                        "schema_version": 1,
+                        "run_id": "run-remote",
+                        "flow": "verify",
+                        "verdict": "SATISFIED",
+                        "control_plane": {"mode": "external", "hub_id": "hub-prod"},
+                        "target": {
+                            "commit": sha,
+                            "approval_commit": sha,
+                            "remote": "https://github.com/example/my.app.git",
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            fake_gh_proc = subprocess.CompletedProcess(
+                args=[], returncode=0, stdout=json.dumps({"url": "https://api.github.com/s/1"}), stderr=""
+            )
+            with mock.patch("garden.report.subprocess.run", return_value=fake_gh_proc) as mock_gh_run:
+                res_rem = post_github_commit_status(remote_dir, dry_run=False)
+            self.assertTrue(res_rem["posted"])
+            self.assertEqual(res_rem["repository"], "github.com/example/my.app")
+            rem_cmd = mock_gh_run.call_args.args[0]
+            self.assertIn("--hostname", rem_cmd)
+            self.assertIn("github.com", rem_cmd)
+            self.assertIn(f"repos/example/my.app/statuses/{sha}", rem_cmd)
 
             # Invalid repo selectors (path traversal / flag-like hostname) fail closed
             with self.assertRaises(ValueError):

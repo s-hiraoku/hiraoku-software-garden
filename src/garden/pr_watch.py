@@ -21,6 +21,7 @@ import os
 from pathlib import Path
 import platform
 import re
+import secrets
 import shutil
 import subprocess
 import tempfile
@@ -47,7 +48,7 @@ from garden.engine import (
     _apply_effective_delegation,
     _referenced_active_checks,
 )
-from garden.git_utils import git_run, head_commit, list_remotes, repo_root
+from garden.git_utils import git_run, head_commit, list_remotes, read_file_at, repo_root
 from garden.guard import snapshot_untracked_files, verify_post_agent_guard
 from garden.harness import (
     FlowSkillError,
@@ -1423,12 +1424,16 @@ def _run_pr_fix_round(
     round_started_mono = time.monotonic()
     layout = resolve_garden_layout(root, garden_dir=garden_dir)
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-    round_dir = layout.runs_root / f"pr-watch-{snapshot.number}-{stamp}-r{round_num}"
+    target_tag = hashlib.sha256(str(root.resolve()).encode("utf-8")).hexdigest()[:8]
+    round_nonce = secrets.token_hex(4)
+    round_dir = layout.runs_root / f"pr-watch-{snapshot.number}-{stamp}-r{round_num}-{round_nonce}"
     round_dir.mkdir(parents=True, exist_ok=True)
     wt_root = layout.worktrees_root
     wt_root.mkdir(parents=True, exist_ok=True)
-    wt_path = wt_root / f"pr-{snapshot.number}-{stamp}-r{round_num}"
-    verify_wt_path = wt_root / f"pr-verify-{snapshot.number}-{stamp}-r{round_num}"
+    wt_path = wt_root / f"pr-{target_tag}-{snapshot.number}-{stamp}-r{round_num}-{round_nonce}"
+    verify_wt_path = (
+        wt_root / f"pr-verify-{target_tag}-{snapshot.number}-{stamp}-r{round_num}-{round_nonce}"
+    )
 
     # 1) Fetch PR head, base branch, AND approval_branch from origin (require approval_branch fetch!)
     anchor_prefer_remote = True
@@ -1681,15 +1686,30 @@ def _run_pr_fix_round(
                 if agent_cfg.max_cost_usd is not None
                 else remaining_budget
             )
-            specs_block = [
-                {
+            specs_block: list[dict[str, Any]] = []
+            approved_specs_dir: Path | None = None
+            if layout.mode == "external" and anchor.approval_commit:
+                approved_specs_dir = agent_step_dir / "approved_specs"
+                approved_specs_dir.mkdir(parents=True, exist_ok=True)
+            for spec_idx, rec in enumerate(anchor.specs, 1):
+                entry: dict[str, Any] = {
                     "spec_id": rec.spec_id,
                     "path": rec.path,
                     "version": rec.version,
                     "blob_sha": rec.blob_sha,
                 }
-                for rec in anchor.specs
-            ]
+                if approved_specs_dir is not None and anchor.approval_commit:
+                    raw_spec = read_file_at(
+                        layout.config_repo_root, anchor.approval_commit, rec.path
+                    )
+                    if raw_spec is not None:
+                        spec_text = raw_spec.decode("utf-8", errors="replace")
+                        safe_sid = re.sub(r"[^A-Za-z0-9._-]+", "_", rec.spec_id).strip("_") or f"spec-{spec_idx}"
+                        snap_path = approved_specs_dir / f"{spec_idx:02d}-{safe_sid}.md"
+                        snap_path.write_text(spec_text, encoding="utf-8")
+                        entry["resolved_path"] = str(snap_path.resolve())
+                        entry["content"] = spec_text
+                specs_block.append(entry)
             try:
                 flow_skill_res = resolve_flow_skill(
                     layout.config_repo_root if layout.mode == "external" else wt_path,
@@ -1893,6 +1913,21 @@ def _run_pr_fix_round(
 
         # Re-verify Trust Anchor on the frozen candidate commit (catches upstream criteria edits)
         if layout.mode == "external":
+            if anchor_prefer_remote:
+                refetch_approval = git_run(
+                    layout.config_repo_root,
+                    "fetch",
+                    "origin",
+                    f"+refs/heads/{approval_branch}:refs/remotes/origin/{approval_branch}",
+                )
+                if refetch_approval.returncode != 0:
+                    return {
+                        "outcome": "needs_human",
+                        "reason": "approval_branch_fetch_failed",
+                        "detail": refetch_approval.stderr.strip() or refetch_approval.stdout.strip(),
+                        "pushed": False,
+                        "cost_usd": step_cost_usd,
+                    }
             post_anchor = verify_trust_anchor(
                 layout.config_repo_root,
                 layout.definition_rel_path,
@@ -1900,18 +1935,33 @@ def _run_pr_fix_round(
                 prefer_remote=anchor_prefer_remote,
                 spec_base_rel_dir=layout.spec_base_rel_dir,
             )
+            if (
+                post_anchor.evaluation_criteria_changed
+                or not post_anchor.specs_approved
+                or post_anchor.approval_commit != anchor.approval_commit
+            ):
+                return {
+                    "outcome": "needs_human",
+                    "reason": "evaluation_criteria_changed_in_candidate",
+                    "detail": (
+                        "Control Plane approved evaluation criteria changed during fix round "
+                        f"({(anchor.approval_commit or '')[:12]} -> {(post_anchor.approval_commit or '')[:12]})"
+                    ),
+                    "pushed": False,
+                    "cost_usd": step_cost_usd,
+                }
         else:
             post_anchor = verify_trust_anchor(
                 verify_wt_path, approval_branch=approval_branch, prefer_remote=True
             )
-        if post_anchor.evaluation_criteria_changed:
-            return {
-                "outcome": "needs_human",
-                "reason": "evaluation_criteria_changed_in_candidate",
-                "detail": "candidate commit differs from approved evaluation criteria on approval_branch",
-                "pushed": False,
-                "cost_usd": step_cost_usd,
-            }
+            if post_anchor.evaluation_criteria_changed:
+                return {
+                    "outcome": "needs_human",
+                    "reason": "evaluation_criteria_changed_in_candidate",
+                    "detail": "candidate commit differs from approved evaluation criteria on approval_branch",
+                    "pushed": False,
+                    "cost_usd": step_cost_usd,
+                }
 
         scrubbed_check_env = _build_scrubbed_env(kind="check")
         checks_to_run = _checks_to_verify_before_push(definition, flow_cfg, eff_delegation)

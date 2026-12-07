@@ -836,10 +836,38 @@ def commit_status_state_for_verdict(verdict: str) -> str:
     return "error"
 
 
+def _parse_remote_url_for_status(remote_url: str) -> tuple[str, str] | None:
+    """Parse `(hostname, 'owner/repo')` from a Git remote URL (always keeping hostname)."""
+    raw = (remote_url or "").strip()
+    if not raw:
+        return None
+    m = _GITHUB_HOST_REPO_RE.match(raw)
+    if not m:
+        return None
+    host = m.group(1).strip()
+    owner_repo = m.group(2).strip()
+    if _HOSTNAME_RE.match(host) and _OWNER_REPO_RE.match(owner_repo):
+        return host, owner_repo
+    return None
+
+
 def _parse_gh_repo_for_status(
-    gh_repo: str | None, *, cwd: Path | None = None
+    gh_repo: str | None,
+    *,
+    recorded_remote: str | None = None,
+    cwd: Path | None = None,
 ) -> tuple[str | None, str]:
-    """Return `(hostname_or_none, 'owner/repo')` for Commit Status API calls."""
+    """Return `(hostname_or_none, 'owner/repo')` for Commit Status API calls.
+
+    Precedence:
+    1. Explicit `gh_repo` (`OWNER/REPO` or `HOST/OWNER/REPO`).
+    2. `target.remote` recorded in `run.json` (never falls back to `cwd` when present,
+       so External runs invoked from a Control Plane repo never post to the hub repo).
+    3. `git remote get-url origin` in `cwd` (only when `target.remote` was not recorded).
+
+    For inferred remotes, the parsed hostname (including `github.com`) is preserved so
+    `gh api --hostname <host>` cannot be hijacked by an enterprise `GH_HOST` env var.
+    """
     if gh_repo and gh_repo.strip():
         raw = gh_repo.strip()
         parts = raw.split("/")
@@ -853,6 +881,15 @@ def _parse_gh_repo_for_status(
             f"invalid repository selector for commit status: {gh_repo!r} (expected OWNER/REPO or HOST/OWNER/REPO)"
         )
 
+    if recorded_remote is not None and recorded_remote.strip():
+        parsed = _parse_remote_url_for_status(recorded_remote)
+        if parsed is not None:
+            return parsed
+        raise ValueError(
+            f"could not resolve target repository from run.json target.remote ({recorded_remote!r}); "
+            "pass --repo OWNER/REPO"
+        )
+
     proc = subprocess.run(
         ["git", "remote", "get-url", "origin"],
         cwd=cwd,
@@ -861,12 +898,9 @@ def _parse_gh_repo_for_status(
         check=False,
     )
     if proc.returncode == 0 and proc.stdout.strip():
-        m = _GITHUB_HOST_REPO_RE.match(proc.stdout.strip())
-        if m:
-            host = m.group(1)
-            owner_repo = m.group(2)
-            if _HOSTNAME_RE.match(host) and _OWNER_REPO_RE.match(owner_repo):
-                return (None if host.lower() == "github.com" else host), owner_repo
+        parsed = _parse_remote_url_for_status(proc.stdout.strip())
+        if parsed is not None:
+            return parsed
     raise ValueError(
         "could not resolve target repository for commit status; pass --repo OWNER/REPO"
     )
@@ -918,7 +952,12 @@ def post_github_commit_status(
         if isinstance(raw_tpath, str) and raw_tpath.strip() and Path(raw_tpath).is_dir():
             effective_cwd = Path(raw_tpath)
 
-    hostname, owner_repo = _parse_gh_repo_for_status(gh_repo, cwd=effective_cwd)
+    recorded_remote = target_info.get("remote")
+    hostname, owner_repo = _parse_gh_repo_for_status(
+        gh_repo,
+        recorded_remote=recorded_remote if isinstance(recorded_remote, str) else None,
+        cwd=effective_cwd,
+    )
     endpoint = f"repos/{owner_repo}/statuses/{commit_sha}"
     payload: dict[str, Any] = {
         "run_id": data.get("run_id"),

@@ -221,6 +221,7 @@ def inspect_external_garden_status(
         skip_network=skip_network,
         approval_branch=approval_branch,
         garden_dir=resolved_gdir,
+        has_target_checkout=target_path is not None,
     )
     doc_errors = [i.id for i in doc_items if i.status == "error"]
     doc_warnings = [i.id for i in doc_items if i.status == "warn"]

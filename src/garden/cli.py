@@ -1168,16 +1168,24 @@ def main(argv: list[str] | None = None) -> int:
             try:
                 if args.garden_dir is not None:
                     layout = resolve_garden_layout(args.target, garden_dir=args.garden_dir)
-                    root = layout.config_repo_root
+                    config_root = layout.config_repo_root
                     anchor = verify_trust_anchor(
                         layout.config_repo_root,
                         layout.definition_rel_path,
                         approval_branch=args.approval_branch,
                         spec_base_rel_dir=layout.spec_base_rel_dir,
                     )
+                    target_cwd: Path | None = None
+                    try:
+                        resolved_target_root = repo_root(args.target).resolve()
+                        if resolved_target_root != config_root.resolve():
+                            target_cwd = resolved_target_root
+                    except GitError:
+                        target_cwd = None
                 else:
-                    root = repo_root(args.target)
-                    anchor = verify_trust_anchor(root, approval_branch=args.approval_branch)
+                    config_root = repo_root(args.target)
+                    target_cwd = config_root
+                    anchor = verify_trust_anchor(config_root, approval_branch=args.approval_branch)
                 if not anchor.specs_approved or not anchor.specs:
                     raise SpecError(
                         anchor.spec_failure_reason or "approved spec not available"
@@ -1275,6 +1283,14 @@ def main(argv: list[str] | None = None) -> int:
                     )
                 else:
                     effective_mode = active_def.delegation.mode
+            if args.garden_dir is not None and not args.gh_repo and target_cwd is None:
+                print(
+                    "error: External mode `garden plan apply` requires --target <target-checkout> "
+                    "(distinct from the Control Plane repo) or --gh-repo OWNER/REPO so Issues are "
+                    "never written to the Control Plane repository",
+                    file=sys.stderr,
+                )
+                return 2
             try:
                 apply_result = materialize_work_plan(
                     validated,
@@ -1282,7 +1298,7 @@ def main(argv: list[str] | None = None) -> int:
                     delegation_mode=effective_mode,
                     dry_run=not args.execute,
                     previous_order=previous_order,
-                    cwd=root,
+                    cwd=target_cwd or config_root,
                     gh_repo=args.gh_repo,
                 )
             except PlanApplyError as error:

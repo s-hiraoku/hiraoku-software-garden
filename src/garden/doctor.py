@@ -102,6 +102,7 @@ def run_doctor(
     probe_mcp: bool = False,
     trust_project_mcp: bool = False,
     garden_dir: Path | None = None,
+    has_target_checkout: bool = True,
 ) -> tuple[int, list[DiagnosticItem]]:
     """Run all diagnostic checks. Returns (exit_code, items)."""
     items: list[DiagnosticItem] = []
@@ -219,20 +220,35 @@ def run_doctor(
 
     # 4. Check command executables exist
     missing_bins: list[str] = []
+    unverified_target_bins: list[str] = []
     for check in definition.checks.values():
         exe = check.command[0]
         if (
             shutil.which(exe) is None
-            and not (root / exe).exists()
             and not (layout.garden_dir / exe).exists()
+            and not (has_target_checkout and (root / exe).exists())
         ):
-            missing_bins.append(f"{check.name}({exe})")
+            if not has_target_checkout:
+                unverified_target_bins.append(f"{check.name}({exe})")
+            else:
+                missing_bins.append(f"{check.name}({exe})")
     if missing_bins:
         items.append(
             DiagnosticItem(
                 id="check_commands",
                 status="error",
                 detail=f"executable(s) not found: {', '.join(missing_bins)}",
+            )
+        )
+    elif unverified_target_bins:
+        items.append(
+            DiagnosticItem(
+                id="check_commands",
+                status="warn",
+                detail=(
+                    "target checkout not present locally; target-relative check executable(s) "
+                    f"unverified: {', '.join(unverified_target_bins)}"
+                ),
             )
         )
     else:
