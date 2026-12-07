@@ -1426,7 +1426,7 @@ def _run_pr_fix_round(
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     target_tag = hashlib.sha256(str(root.resolve()).encode("utf-8")).hexdigest()[:8]
     round_nonce = secrets.token_hex(4)
-    round_dir = layout.runs_root / f"pr-watch-{snapshot.number}-{stamp}-r{round_num}-{round_nonce}"
+    round_dir = layout.runs_root / f"pr-watch-{snapshot.number}-{stamp}-r{round_num}"
     round_dir.mkdir(parents=True, exist_ok=True)
     wt_root = layout.worktrees_root
     wt_root.mkdir(parents=True, exist_ok=True)
