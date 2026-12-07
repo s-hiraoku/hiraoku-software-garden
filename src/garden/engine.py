@@ -46,7 +46,8 @@ from garden.harness import (
 )
 from garden.issues import fetch_github_issue
 from garden.report import fetch_github_issue_comments, find_satisfied_marker
-from garden.spec import TrustAnchorResult, verify_trust_anchor
+from garden.spec import SpecError, TrustAnchorResult, verify_trust_anchor
+from garden.spec_diff import analyze_spec_diff
 
 
 VERDICT_EXIT_CODES = {
@@ -602,6 +603,24 @@ def run_flow(
         ],
     }
 
+    spec_diff_payload: dict[str, Any] | None = None
+    spec_diff_error: str | None = None
+    if (
+        anchor.evaluation_criteria_changed
+        and anchor.approval_commit
+        and (root / ".git").exists()
+    ):
+        try:
+            analyzed = analyze_spec_diff(
+                root,
+                base_ref=anchor.approval_commit,
+                head_ref=None if dirty_before else target_commit,
+            )
+            if analyzed.get("has_spec_changes"):
+                spec_diff_payload = analyzed
+        except (OSError, ValueError, DefinitionError, GitError, SpecError) as error:
+            spec_diff_error = str(error)
+
     def _finalize(
         *,
         verdict: str,
@@ -667,6 +686,10 @@ def run_flow(
                 "url": resolved_issue.get("url") or "",
                 "repository": resolved_issue.get("repository"),
             }
+        if spec_diff_payload is not None:
+            run_data["spec_diff"] = spec_diff_payload
+        if spec_diff_error is not None:
+            run_data["spec_diff_error"] = spec_diff_error
         write_run_artifacts(
             run_dir, run_data, requested_report_kind=requested_report_kind
         )

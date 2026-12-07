@@ -9,6 +9,8 @@ import re
 from typing import Any
 from urllib import parse as urllib_parse
 
+from garden.spec_diff import render_spec_diff_markdown, sanitize_markdown_inline
+
 
 PR_TRIGGER_EVENTS: frozenset[str] = frozenset(
     {"pull_request", "pull_request_target", "issue_comment"}
@@ -413,6 +415,15 @@ def render_summary_markdown(
             cid_url = criterion_urls.get(cid)
             cid_cell = f"[`{cid}`]({cid_url})" if cid_url else f"`{cid}`"
             lines.append(f"| {cid_cell} | `{c_verdict}` | {checks} | {note} |")
+
+    spec_diff = run_data.get("spec_diff")
+    if isinstance(spec_diff, dict) and spec_diff.get("has_spec_changes"):
+        lines.extend(["", render_spec_diff_markdown(spec_diff)])
+    elif run_data.get("spec_diff_error"):
+        safe_err = sanitize_markdown_inline(run_data["spec_diff_error"])
+        lines.extend(
+            ["", f"- **仕様差分の解析エラー**: `{safe_err}`"]
+        )
 
     escalation = run_data.get("escalation")
     if isinstance(escalation, dict):

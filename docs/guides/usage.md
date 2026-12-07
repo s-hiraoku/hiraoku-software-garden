@@ -188,7 +188,7 @@ python3 garden.py --workspace "$PWD/../projects" --catalog my-garden.toml check 
 | `garden harness guide [--target <path>] [--adapter all\|antigravity\|cursor\|claude\|codex\|gemini] [--strict-harness] [--probe-mcp] [--json]` | 不足している必須スキル・必須 MCP とテンプレート推奨パターン、環境別の導入手順を表示する |
 | `garden harness sync [--name <名前> \| --all] [--target <path>] [--adapter auto\|antigravity\|cursor\|claude\|codex\|gemini\|repo] [--dest <path>] [--apply] [--json]` | `harnesses/<名前>.toml` の固定 SHA 版共通の開発ハーネスを検証付きで同期する（既定はドライラン。`sync-pstack` は `pstack` 専用の後方互換エイリアス） |
 | `garden upgrade --target <path> [--to <版>] [--apply]` | テンプレートの新しい版との差分を示し、`--apply` で独自の設定を保ったまま更新する |
-| `garden spec-diff --target <path> [--base main] [--head REF]` | 承認済み仕様との条件単位差分と影響チェック・フローを解析する |
+| `garden spec-diff --target <path> [--base main] [--head REF] [--format json\|md]` | 承認済み仕様との条件単位差分と影響チェック・フローを解析する |
 | `garden template-gate (--type TYPE \| --all) [--version N] [--output PATH]` | テンプレート公開ゲートを実行し `release-evidence.json` を生成する（`--type` または `--all` のどちらか必須） |
 | `garden reflect <run-dir> [--base main] [--execute]` | 工程⑥の反映ゲートを評価する（既定はドライラン） |
 | `garden feedback add\|from-comment\|update\|summary --target <path>` | 人の介入レコードの記録、状態更新、集計を行う |
