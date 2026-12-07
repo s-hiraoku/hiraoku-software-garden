@@ -8,7 +8,11 @@ import re
 import tomllib
 from typing import Any
 
-from garden.env_sanitize import ENV_VAR_NAME_RE, FORBIDDEN_ENV_ALLOW_KEYS
+from garden.env_sanitize import (
+    ENV_VAR_NAME_RE,
+    FORBIDDEN_CHECK_ENV_ALLOW_KEYS,
+    FORBIDDEN_ENV_ALLOW_KEYS,
+)
 
 
 class DefinitionError(ValueError):
@@ -264,8 +268,13 @@ def _dedupe_preserve(items: tuple[str, ...] | list[str]) -> tuple[str, ...]:
     return tuple(dict.fromkeys(items))
 
 
-def _validate_env_allow(value: Any, ctx: str) -> tuple[str, ...]:
+def _validate_env_allow(
+    value: Any, ctx: str, *, kind: str = "agent"
+) -> tuple[str, ...]:
     raw_items = _validate_str_list(value, ctx, allow_empty=True)
+    forbidden = (
+        FORBIDDEN_CHECK_ENV_ALLOW_KEYS if kind == "check" else FORBIDDEN_ENV_ALLOW_KEYS
+    )
     cleaned: list[str] = []
     for item in raw_items:
         name = item.strip()
@@ -273,9 +282,9 @@ def _validate_env_allow(value: Any, ctx: str) -> tuple[str, ...]:
             raise DefinitionError(
                 f"{ctx}: invalid environment variable name {item!r} (expected {ENV_VAR_NAME_RE.pattern})"
             )
-        if name.upper() in FORBIDDEN_ENV_ALLOW_KEYS:
+        if name.upper() in forbidden:
             raise DefinitionError(
-                f"{ctx}: environment variable {name!r} is forbidden in env_allow"
+                f"{ctx}: environment variable {name!r} is forbidden in {kind} env_allow"
             )
         if name not in cleaned:
             cleaned.append(name)
@@ -963,7 +972,7 @@ def load_definition_bytes(raw: bytes, source: str = GARDEN_DEF_REL_PATH) -> Gard
                     )
 
         env_allow = (
-            _validate_env_allow(entry["env_allow"], f"{ctx}.env_allow")
+            _validate_env_allow(entry["env_allow"], f"{ctx}.env_allow", kind="check")
             if "env_allow" in entry
             else ()
         )
@@ -1020,7 +1029,7 @@ def load_definition_bytes(raw: bytes, source: str = GARDEN_DEF_REL_PATH) -> Gard
                 )
             env_allow_declared = "env_allow" in entry
             agent_env_allow = (
-                _validate_env_allow(entry["env_allow"], f"{ctx}.env_allow")
+                _validate_env_allow(entry["env_allow"], f"{ctx}.env_allow", kind="agent")
                 if env_allow_declared
                 else ()
             )

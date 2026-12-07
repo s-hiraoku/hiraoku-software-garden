@@ -86,6 +86,9 @@ default_agent = "claude"
             '[checks.unit]\ncommand = ["true"]\nenv_allow = ["GARDEN_TARGET_TOKEN"]\n',
             '[checks.unit]\ncommand = ["true"]\nenv_allow = ["GARDEN_STATE_TOKEN"]\n',
             '[checks.unit]\ncommand = ["true"]\nenv_allow = ["SSH_AUTH_SOCK"]\n',
+            '[checks.unit]\ncommand = ["true"]\nenv_allow = ["ANTHROPIC_API_KEY"]\n',
+            '[checks.unit]\ncommand = ["true"]\nenv_allow = ["OPENAI_API_KEY"]\n',
+            '[checks.unit]\ncommand = ["true"]\nenv_allow = ["GEMINI_API_KEY"]\n',
             '[checks.unit]\ncommand = ["true"]\nenv_allow = ["1INVALID"]\n',
             '[checks.unit]\ncommand = ["true"]\n[agents.a]\nadapter = "claude"\ncommand = ["true"]\nenv_allow = ["GH_TOKEN"]\n',
             '[checks.unit]\ncommand = ["true"]\n[agents.a]\nadapter = "claude"\ncommand = ["true"]\nenv_allow = ["BAD=NAME"]\n',
@@ -109,9 +112,11 @@ default_agent = "claude"
             "UNLISTED_VAR": "nope",
             "CHECK_OPT": "yes",
         }
-        # 1. Check receives ONLY baseline + explicit check env_allow (never provider keys or tokens)
+        # 1. Check receives ONLY baseline + explicit non-credential env_allow (never provider keys or tokens)
         chk = build_allowed_env(
-            kind="check", env_allow=("CHECK_OPT", "GH_TOKEN"), source_env=fake_env
+            kind="check",
+            env_allow=("CHECK_OPT", "GH_TOKEN", "ANTHROPIC_API_KEY", "OPENAI_API_KEY"),
+            source_env=fake_env,
         )
         self.assertEqual(chk, {"PATH": "/usr/bin", "HOME": "/home/runner", "CHECK_OPT": "yes"})
 
@@ -351,6 +356,10 @@ class TestCloudWorkerPrCareAndNoWatchSplit(unittest.TestCase):
         }
 
         def fake_run_gh(args, *, cwd, gh_repo=None, timeout=30):
+            if args[:2] == ["pr", "view"]:
+                return subprocess.CompletedProcess(
+                    ["gh", *args], 0, json.dumps({"state": "OPEN", "labels": []}), ""
+                )
             if args[:2] == ["issue", "view"]:
                 num = int(args[2])
                 payload = {
@@ -461,16 +470,29 @@ class TestCloudWorkerPrCareAndNoWatchSplit(unittest.TestCase):
         ]
         watched: list[int] = []
 
+        ready_issue_30 = {
+            "number": 30,
+            "title": "Issue 30 whose PR 301 is already open",
+            "url": "https://github.com/s-hiraoku/app/issues/30",
+            "state": "OPEN",
+            "createdAt": "2026-12-01T05:00:00Z",
+            "labels": [{"name": "garden:ready"}],
+        }
+
+        def fake_run_gh_30(args, *, cwd, gh_repo=None, timeout=30):
+            if args[:2] == ["pr", "view"]:
+                return subprocess.CompletedProcess(
+                    ["gh", *args], 0, json.dumps({"state": "OPEN", "labels": []}), ""
+                )
+            return subprocess.CompletedProcess(
+                ["gh", *args], 0, json.dumps({"comments": issue_30_comments}), ""
+            )
+
         with (
             patch("garden.worker._fetch_open_prs_for_care", return_value=(open_prs, True, None)),
             patch("garden.worker._fetch_open_linked_issue_numbers", return_value=({30}, True, None)),
-            patch("garden.worker._fetch_ready_issues", return_value=([], True, None)),
-            patch(
-                "garden.worker._run_gh",
-                return_value=subprocess.CompletedProcess(
-                    ["gh"], 0, json.dumps({"comments": issue_30_comments}), ""
-                ),
-            ),
+            patch("garden.worker._fetch_ready_issues", return_value=([ready_issue_30], True, None)),
+            patch("garden.worker._run_gh", side_effect=fake_run_gh_30),
             patch(
                 "garden.worker.watch_pr",
                 side_effect=lambda root, num, **kw: watched.append(num)
@@ -487,6 +509,10 @@ class TestCloudWorkerPrCareAndNoWatchSplit(unittest.TestCase):
 
         self.assertEqual(watched, [301])
         mock_work.assert_not_called()
+        self.assertIn(
+            {"repo": "app", "number": 30, "reason": "open_pr_exists"},
+            res["skipped_issues"],
+        )
         self.assertEqual(res["status"], "processed")
         self.assertEqual(res["pr_care"]["processed"][0]["status"], "merge_ready")
 
@@ -606,6 +632,8 @@ class TestCloudWorkerPrCareAndNoWatchSplit(unittest.TestCase):
             line=10,
         )
 
+        pr_commits: list[dict] = []
+
         def fake_post_comment(pr_num, body, *, cwd, gh_repo=None):
             pr_comments.append(
                 {
@@ -614,12 +642,15 @@ class TestCloudWorkerPrCareAndNoWatchSplit(unittest.TestCase):
                     "body": body,
                 }
             )
-            return None
+            return "https://github.com/s-hiraoku/app/pull/77#c"
 
         def fake_run_gh(args, *, cwd, gh_repo=None, timeout=30):
-            if args[:2] == ["issue", "view"]:
+            if args[:2] == ["pr", "view"]:
                 return subprocess.CompletedProcess(
-                    ["gh", *args], 0, json.dumps({"comments": list(pr_comments)}), ""
+                    ["gh", *args],
+                    0,
+                    json.dumps({"comments": list(pr_comments), "commits": list(pr_commits)}),
+                    "",
                 )
             raise AssertionError(f"unexpected gh call: {args}")
 
@@ -706,9 +737,23 @@ class TestCloudWorkerPrCareAndNoWatchSplit(unittest.TestCase):
         self.assertEqual(r2["status"], "needs_human")
         self.assertEqual(r2["reasons"], ["awaiting_review_thread_resolution"])
 
-        # Run 3 (fresh once=True, CI still failing, max_rounds=1): hydrates round=1 -> hits max_rounds_exceeded!
+        # Run 3 (fresh once=True, CI still failing on new head 'b'*40, max_rounds=1): hydrates round=1 -> hits max_rounds_exceeded!
+        snap_needs_fix_new_head = PrSnapshot(
+            number=77,
+            url="https://github.com/s-hiraoku/app/pull/77",
+            state="OPEN",
+            is_draft=False,
+            is_cross_repository=False,
+            head_ref_name="garden/r1",
+            head_ref_oid="b" * 40,
+            base_ref_name="main",
+            mergeable="MERGEABLE",
+            merge_state_status="CLEAN",
+            checks=(PrCheckItem(name="ci", status="failed", conclusion="FAILURE"),),
+            findings=(finding,),
+        )
         with (
-            patch("garden.pr_watch.fetch_pr_snapshot", return_value=snap_needs_fix),
+            patch("garden.pr_watch.fetch_pr_snapshot", return_value=snap_needs_fix_new_head),
             patch("garden.pr_watch._run_gh", side_effect=fake_run_gh),
             patch("garden.pr_watch._run_pr_fix_round") as mock_round3,
             patch("garden.pr_watch._post_pr_comment", side_effect=fake_post_comment),
@@ -725,6 +770,217 @@ class TestCloudWorkerPrCareAndNoWatchSplit(unittest.TestCase):
         mock_round3.assert_not_called()
         self.assertEqual(r3["status"], "needs_human")
         self.assertIn("max_rounds_exceeded", r3["reasons"])
+
+        # Run 4 (stale head 'a'*40 from prev_head in marker): skips agent and returns waiting!
+        with (
+            patch("garden.pr_watch.fetch_pr_snapshot", return_value=snap_needs_fix),
+            patch("garden.pr_watch._run_gh", side_effect=fake_run_gh),
+            patch("garden.pr_watch._run_pr_fix_round") as mock_round4,
+        ):
+            r4 = watch_pr(
+                self.repo,
+                77,
+                once=True,
+                max_rounds=3,
+                claim_trusted_bots=frozenset({"garden-runner[bot]"}),
+                hub_id="personal-hub",
+            )
+        mock_round4.assert_not_called()
+        self.assertEqual(r4["status"], "waiting")
+        self.assertEqual(r4["reasons"], ["awaiting_refresh_after_push"])
+
+        # Run 5: hydration lookup failure fails closed with INCONCLUSIVE (never resets to 0!)
+        with (
+            patch(
+                "garden.pr_watch._run_gh",
+                return_value=subprocess.CompletedProcess(["gh"], 1, "", "HTTP 502"),
+            ),
+            patch("garden.pr_watch._run_pr_fix_round") as mock_round5,
+        ):
+            r5 = watch_pr(
+                self.repo,
+                77,
+                once=True,
+                max_rounds=1,
+                claim_trusted_bots=frozenset({"garden-runner[bot]"}),
+                hub_id="personal-hub",
+            )
+        mock_round5.assert_not_called()
+        self.assertEqual(r5["status"], "inconclusive")
+        self.assertEqual(r5["reasons"], ["pr_watch_round_hydration_failed"])
+
+        # Run 6: crash after push (0 markers, but pushed commit has "(round 1)") STILL enforces max_rounds=1!
+        pr_comments.clear()
+        pr_commits.append(
+            {"messageHeadline": "fix(garden): address PR #77 CI/review feedback (round 1)"}
+        )
+        with (
+            patch("garden.pr_watch.fetch_pr_snapshot", return_value=snap_needs_fix_new_head),
+            patch("garden.pr_watch._run_gh", side_effect=fake_run_gh),
+            patch("garden.pr_watch._run_pr_fix_round") as mock_round6,
+            patch("garden.pr_watch._post_pr_comment", side_effect=fake_post_comment),
+            patch("garden.pr_watch._set_pr_managed_label", return_value={"added_labels": ["garden:needs-human"]}),
+        ):
+            r6 = watch_pr(
+                self.repo,
+                77,
+                once=True,
+                max_rounds=1,
+                claim_trusted_bots=frozenset({"garden-runner[bot]"}),
+                hub_id="personal-hub",
+            )
+        mock_round6.assert_not_called()
+        self.assertEqual(r6["status"], "needs_human")
+        self.assertIn("max_rounds_exceeded", r6["reasons"])
+
+    def test_pr_care_rotates_overflow_prs_rechecks_paused_and_keeps_failed_handoff_retryable(self) -> None:
+        # 1. Rotation across 3 PRs with max_prs_per_run=2: cycle 1 picks #1,#2; cycle 2 picks #3 first!
+        open_prs = [
+            {
+                "number": n,
+                "url": f"https://github.com/s-hiraoku/app/pull/{n}",
+                "created_at": f"2026-12-01T0{n}:00:00Z",
+                "author": {"login": "garden-runner", "__typename": "Bot"},
+                "labels": (),
+                "linked_issues": [n],
+            }
+            for n in (1, 2, 3)
+        ]
+        pr_labels_live = {1: [], 2: [], 3: []}
+        care_state: dict[str, float] = {}
+        now = [1000.0]
+        watched_cycles: list[list[int]] = []
+
+        def fake_gh_rot(args, *, cwd, gh_repo=None, timeout=30):
+            if args[:2] == ["pr", "view"]:
+                num = int(args[2])
+                return subprocess.CompletedProcess(
+                    ["gh", *args],
+                    0,
+                    json.dumps({"state": "OPEN", "labels": [{"name": l} for l in pr_labels_live[num]]}),
+                    "",
+                )
+            num = int(args[2])
+            body = f"<!-- garden:v1 kind=work_pr_created run_id=r{num} pr={num} hub=personal-hub -->\n"
+            return subprocess.CompletedProcess(
+                ["gh", *args],
+                0,
+                json.dumps(
+                    {
+                        "comments": [
+                            {"author": {"login": "garden-runner", "is_bot": True}, "authorAssociation": "NONE", "body": body}
+                        ]
+                    }
+                ),
+                "",
+            )
+
+        for _ in range(2):
+            cycle_watched: list[int] = []
+            now[0] += 10.0
+            with (
+                patch("garden.worker._fetch_open_prs_for_care", return_value=(open_prs, True, None)),
+                patch("garden.worker._fetch_open_linked_issue_numbers", return_value=({1, 2, 3}, True, None)),
+                patch("garden.worker._fetch_ready_issues", return_value=([], True, None)),
+                patch("garden.worker._run_gh", side_effect=fake_gh_rot),
+                patch(
+                    "garden.worker.watch_pr",
+                    side_effect=lambda root, num, **kw: cycle_watched.append(num)
+                    or {"pr_number": num, "pr_url": "u", "status": "waiting", "reasons": ["ci_pending"], "rounds_used": 0, "exit_code": 0},
+                ),
+            ):
+                worker.poll_worker_once(
+                    [self.target],
+                    runner_id="cloud-ci",
+                    max_prs_per_run=2,
+                    own_pr_authors=frozenset({"garden-runner[bot]"}),
+                    claim_trusted_bots=frozenset({"garden-runner[bot]"}),
+                    pr_care_state=care_state,
+                    clock=lambda: now[0],
+                )
+            watched_cycles.append(cycle_watched)
+        self.assertEqual(watched_cycles[0], [1, 2])
+        self.assertEqual(watched_cycles[1][0], 3)
+
+        # 2. Pre-dispatch pause check stops watch_pr if PR is paused mid-cycle
+        pr_labels_live[3] = ["garden:paused"]
+        with (
+            patch("garden.worker._fetch_open_prs_for_care", return_value=([open_prs[2]], True, None)),
+            patch("garden.worker._fetch_open_linked_issue_numbers", return_value=({3}, True, None)),
+            patch("garden.worker._fetch_ready_issues", return_value=([], True, None)),
+            patch("garden.worker._run_gh", side_effect=fake_gh_rot),
+            patch("garden.worker.watch_pr") as mock_watch_paused,
+        ):
+            res_paused = worker.poll_worker_once(
+                [self.target],
+                runner_id="cloud-ci",
+                own_pr_authors=frozenset({"garden-runner[bot]"}),
+                claim_trusted_bots=frozenset({"garden-runner[bot]"}),
+            )
+        mock_watch_paused.assert_not_called()
+        self.assertTrue(
+            any(
+                s["pr_number"] == 3 and s["reason"] == "pr_pre_exec_blocked_by_labels:garden:paused"
+                for s in res_paused["pr_care"]["skipped"]
+            )
+        )
+
+        # 3. Failed work_pr_created handoff in --no-watch mode returns exit_code=1 and repairs on resume
+        fake_run_res = type(
+            "R",
+            (),
+            {
+                "verdict": "SATISFIED",
+                "run_id": "20261207T000000Z-12345678",
+                "run_dir": self.repo / ".garden" / "runs" / "r1",
+                "run_data": {"flow": "implement", "worktree_branch": "garden/r1"},
+                "skipped_duplicate": False,
+                "exit_code": 0,
+            },
+        )()
+        with (
+            patch("garden.work.fetch_github_issue", return_value={"number": 60, "title": "t", "body": "b"}),
+            patch("garden.work._resolve_work_flow_name", return_value="implement"),
+            patch("garden.work.mark_github_running"),
+            patch("garden.work.clear_github_running", return_value={"label_warning": None}),
+            patch("garden.work.run_flow", return_value=fake_run_res),
+            patch("garden.work._find_existing_open_pr", return_value=None),
+            patch(
+                "garden.work.reflect_run",
+                return_value={
+                    "allowed_action": "propose_pr",
+                    "executed": True,
+                    "pr_url": "https://github.com/s-hiraoku/app/pull/600",
+                },
+            ),
+            patch("garden.work._post_issue_note", return_value="HTTP 502 comment failed"),
+        ):
+            fail_handoff = work_issue(
+                self.repo, issue_number=60, watch=False, hub_id="personal-hub"
+            )
+        self.assertEqual(fail_handoff["exit_code"], 1)
+        self.assertEqual(fail_handoff["issue_note_warning"], "HTTP 502 comment failed")
+
+        # On resume of existing PR #600 with missing marker, work_issue repairs the marker!
+        repaired_notes: list[str] = []
+        with (
+            patch("garden.work.fetch_github_issue", return_value={"number": 60, "title": "t", "body": "b"}),
+            patch("garden.work._resolve_work_flow_name", return_value="implement"),
+            patch("garden.work.mark_github_running"),
+            patch("garden.work.clear_github_running", return_value={"label_warning": None}),
+            patch("garden.work.run_flow", return_value=fake_run_res),
+            patch("garden.work._find_existing_open_pr", return_value=(600, "https://github.com/s-hiraoku/app/pull/600")),
+            patch("garden.work.fetch_github_issue_comments", return_value=[]),
+            patch("garden.work._post_issue_note", side_effect=lambda num, body, **kw: repaired_notes.append(body) or None),
+        ):
+            res_repaired = work_issue(
+                self.repo, issue_number=60, watch=False, hub_id="personal-hub"
+            )
+        self.assertEqual(res_repaired["exit_code"], 0)
+        self.assertEqual(len(repaired_notes), 1)
+        self.assertIn("kind=work_pr_created", repaired_notes[0])
+        self.assertIn("pr=600", repaired_notes[0])
+        self.assertIn("hub=personal-hub", repaired_notes[0])
 
     def test_pr_author_bot_user_parity_and_review_bots_excluded_from_claim_trust(self) -> None:
         # Bot/User parity in _pr_author_matches_self

@@ -1770,6 +1770,12 @@ def main(argv: list[str] | None = None) -> int:
                     f"repo_error [{err.get('repo')}]: {err.get('error')}",
                     file=sys.stderr,
                 )
+            for item in pr_care_processed:
+                if item.get("error"):
+                    print(
+                        f"pr_care_error [{item.get('repo')}] #{item.get('pr_number')}: {item['error']}",
+                        file=sys.stderr,
+                    )
             for item in processed:
                 if item.get("error"):
                     print(

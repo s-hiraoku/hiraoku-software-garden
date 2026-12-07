@@ -541,6 +541,12 @@ class PrWatchAndWorkIntegrationTests(unittest.TestCase):
             )
             with (
                 patch("garden.pr_watch.fetch_pr_snapshot", return_value=conflict_snap),
+                patch(
+                    "garden.pr_watch._hydrate_pr_watch_round_state",
+                    return_value=(0, set(), None, True, None),
+                ),
+                patch("garden.pr_watch._fetch_authenticated_pr_watch_login", return_value=None),
+                patch("garden.pr_watch._post_pr_comment", return_value="https://github.com/example/app/pull/45#c1"),
                 patch("garden.pr_watch._set_pr_managed_label", return_value={}),
             ):
                 res_conf = watch_pr(

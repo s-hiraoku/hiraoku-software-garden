@@ -121,6 +121,13 @@ DEFAULT_ADAPTER_ALLOWED_ENV_KEYS: dict[str, tuple[str, ...]] = {
     "mock": (),
 }
 
+# Agent provider auth/endpoint keys must NEVER be granted to untrusted `[checks.*]` subprocesses (§9.1).
+FORBIDDEN_CHECK_ENV_ALLOW_KEYS: frozenset[str] = FORBIDDEN_ENV_ALLOW_KEYS | frozenset(
+    key.upper()
+    for keys in DEFAULT_ADAPTER_ALLOWED_ENV_KEYS.values()
+    for key in keys
+)
+
 
 def build_allowed_env(
     *,
@@ -153,9 +160,10 @@ def build_allowed_env(
     else:
         allowed.update(explicit)
 
+    forbidden = FORBIDDEN_CHECK_ENV_ALLOW_KEYS if kind == "check" else FORBIDDEN_ENV_ALLOW_KEYS
     result: dict[str, str] = {}
     for key, val in env_src.items():
-        if key.upper() in FORBIDDEN_ENV_ALLOW_KEYS:
+        if key.upper() in forbidden:
             continue
         if key in allowed:
             result[key] = val

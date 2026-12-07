@@ -1482,6 +1482,95 @@ def _issue_has_trusted_work_pr_marker(
     return False
 
 
+def _pr_care_state_path(lock_path: Path) -> Path:
+    resolved = lock_path.expanduser()
+    return resolved.with_name(resolved.name + ".pr_care.json")
+
+
+def _load_pr_care_state(path: Path, *, now: float) -> dict[str, float]:
+    if path.is_symlink():
+        raise ValueError(f"refusing to use symlink worker state file: {path}")
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    entries = raw.get("pr_care") if isinstance(raw, dict) else None
+    state: dict[str, float] = {}
+    if not isinstance(entries, dict):
+        return state
+    cutoff = now - 7 * 24 * 3600
+    for key, ts_val in entries.items():
+        if (
+            isinstance(key, str)
+            and not isinstance(ts_val, bool)
+            and isinstance(ts_val, (int, float))
+            and float(ts_val) >= cutoff
+        ):
+            state[key] = float(ts_val)
+    return state
+
+
+def _save_pr_care_state(path: Path, state: dict[str, float]) -> None:
+    if path.is_symlink():
+        raise ValueError(f"refusing to use symlink worker state file: {path}")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    payload = json.dumps(
+        {"schema_version": 1, "pr_care": dict(sorted(state.items()))},
+        indent=2,
+    )
+    tmp_path = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    fd = os.open(
+        str(tmp_path),
+        os.O_CREAT | os.O_WRONLY | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0),
+        0o600,
+    )
+    try:
+        os.write(fd, (payload + "\n").encode("utf-8"))
+    finally:
+        os.close(fd)
+    os.replace(tmp_path, path)
+
+
+def _pr_care_key(target: WorkerTarget, pr_number: int) -> str:
+    return f"{target.repo_identity}#pr{pr_number}"
+
+
+def _verify_pr_still_care_eligible(
+    target: WorkerTarget,
+    pr_number: int,
+    *,
+    paused_label: str,
+) -> tuple[bool, str, bool]:
+    """Re-fetch live PR state and blocking labels immediately before launching `watch_pr`."""
+    try:
+        proc = _run_gh(
+            ["pr", "view", str(pr_number), "--json", "state,labels"],
+            cwd=target.root,
+            gh_repo=target.gh_repo,
+            timeout=20,
+        )
+    except RuntimeError as error:
+        return False, f"pr_pre_exec_fetch_failed: {error}", True
+    if proc.returncode != 0:
+        detail = proc.stderr.strip() or proc.stdout.strip() or "gh pr view failed"
+        return False, f"pr_pre_exec_fetch_failed: {detail}", True
+    try:
+        data = json.loads(proc.stdout)
+    except json.JSONDecodeError as error:
+        return False, f"pr_pre_exec_invalid_json: {error}", True
+    if not isinstance(data, dict):
+        return False, "pr_pre_exec_invalid_json: non-dict payload", True
+    state = str(data.get("state") or "").strip().upper()
+    if state != "OPEN":
+        return False, f"pr_pre_exec_state_{state.lower() or 'unknown'}", False
+    labels = set(_extract_label_names(data.get("labels")))
+    blocking = _PR_CARE_BLOCKING_LABELS | {paused_label}
+    blocked_by = sorted(labels & blocking)
+    if blocked_by:
+        return False, f"pr_pre_exec_blocked_by_labels:{','.join(blocked_by)}", False
+    return True, "eligible", False
+
+
 def _care_for_open_prs(
     resolved_targets: list[WorkerTarget],
     *,
@@ -1502,6 +1591,8 @@ def _care_for_open_prs(
     sandbox_cmd: tuple[str, ...],
     trust_pr_code: bool,
     should_stop: Callable[[], bool] | None,
+    pr_care_state: dict[str, float] | None = None,
+    clock: Callable[[], float] = time.time,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]], list[dict[str, str]], bool]:
     """Run one `watch_pr(..., once=True)` pass over this plane's open PRs before Issue pickup (§6.6).
 
@@ -1598,8 +1689,10 @@ def _care_for_open_prs(
                 continue
             eligible.append({"target": target, "pr": pr})
 
+    care_state = pr_care_state if pr_care_state is not None else {}
     eligible.sort(
         key=lambda item: (
+            care_state.get(_pr_care_key(item["target"], item["pr"]["number"]), 0.0),
             item["pr"]["created_at"],
             item["pr"]["number"],
             item["target"].repo_id,
@@ -1638,6 +1731,18 @@ def _care_for_open_prs(
                 {"repo": target.repo_id, "pr_number": pr_num, "reason": "stop_requested"}
             )
             continue
+        still_ok, pre_reason, pre_is_err = _verify_pr_still_care_eligible(
+            target, pr_num, paused_label=paused_label
+        )
+        if not still_ok:
+            skipped.append(
+                {"repo": target.repo_id, "pr_number": pr_num, "reason": pre_reason}
+            )
+            if pre_is_err:
+                errors.append(
+                    {"repo": target.repo_id, "error": f"pr #{pr_num} {pre_reason}"}
+                )
+            continue
         watch_extra: dict[str, Any] = {}
         if target.garden_dir is not None:
             watch_extra["garden_dir"] = target.garden_dir
@@ -1663,6 +1768,7 @@ def _care_for_open_prs(
                 trust_pr_code=trust_pr_code,
                 **watch_extra,
             )
+            care_state[_pr_care_key(target, pr_num)] = clock()
             processed.append(
                 {
                     "repo": target.repo_id,
@@ -1673,10 +1779,12 @@ def _care_for_open_prs(
                     "rounds_used": int(wres.get("rounds_used", 0)),
                     "cost_usd": wres.get("cost_usd"),
                     "cost_unknown": bool(wres.get("cost_unknown", False)),
+                    "round_marker_warning": wres.get("round_marker_warning"),
                     "exit_code": int(wres.get("exit_code", 0)),
                 }
             )
         except (DefinitionError, GitError, ValueError, RuntimeError, OSError) as error:
+            care_state[_pr_care_key(target, pr_num)] = clock()
             processed.append(
                 {
                     "repo": target.repo_id,
@@ -1724,6 +1832,7 @@ def poll_worker_once(
     max_prs_per_run: int = DEFAULT_MAX_PRS_PER_RUN,
     own_pr_authors: frozenset[str] = frozenset(),
     own_pr_authors_by_host: dict[str, frozenset[str]] | None = None,
+    pr_care_state: dict[str, float] | None = None,
 ) -> dict[str, Any]:
     """Execute a single poll cycle across resolved_targets, processing up to max_issues.
 
@@ -1801,6 +1910,8 @@ def poll_worker_once(
             sandbox_cmd=sandbox_cmd,
             trust_pr_code=trust_pr_code,
             should_stop=should_stop,
+            pr_care_state=pr_care_state,
+            clock=clock,
         )
         repo_errors.extend(pr_care_errors)
         if pr_stop_requested:
@@ -2156,15 +2267,21 @@ def poll_worker_once(
             )
             blocked = _reflect_blocked(work_res)
             exit_code = int(work_res.get("exit_code", 0))
+            handoff_note_failed = bool(
+                not effective_work_watch
+                and work_res.get("pr_number") is not None
+                and work_res.get("issue_note_warning")
+            )
             ready_remove_warn: str | None = None
-            # Keep the ready label when publication was blocked so a later poll can retry.
-            if work_res.get("pr_number") is not None or (
-                work_res.get("verdict") == "SATISFIED" and not blocked
+            # Keep the ready label when publication was blocked or cloud PR-marker handoff failed so a later poll can retry.
+            if not handoff_note_failed and (
+                work_res.get("pr_number") is not None
+                or (work_res.get("verdict") == "SATISFIED" and not blocked)
             ):
                 ready_remove_warn = _remove_ready_label(
                     target, cand.number, ready_label=ready_label
                 )
-            launch_failed = blocked or exit_code not in (0, 4)
+            launch_failed = blocked or handoff_note_failed or exit_code not in (0, 4)
             outcome_now = clock()
             retry_at = _record_launch_outcome(
                 failure_state,
@@ -2487,6 +2604,8 @@ def run_worker(
         # also skips a repeatedly failing Issue instead of retrying it every launch.
         state_path = _failure_state_path(effective_lock_file)
         failure_state = _load_failure_state(state_path, now=time.time())
+        pr_care_path = _pr_care_state_path(effective_lock_file)
+        pr_care_state = _load_pr_care_state(pr_care_path, now=time.time())
 
         def _cycle(*, is_dry_run: bool) -> dict[str, Any]:
             result = poll_worker_once(
@@ -2520,10 +2639,13 @@ def run_worker(
                 max_prs_per_run=effective_max_prs_per_run,
                 own_pr_authors=frozenset(self_logins),
                 own_pr_authors_by_host=self_logins_by_host if cloud_mode else None,
+                pr_care_state=pr_care_state,
             )
             if not is_dry_run:
                 try:
                     _save_failure_state(state_path, failure_state)
+                    if cloud_mode:
+                        _save_pr_care_state(pr_care_path, pr_care_state)
                 except (OSError, ValueError) as error:
                     result = result | {
                         "repo_errors": [

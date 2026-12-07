@@ -37,10 +37,33 @@ from garden.pr_watch import (
 from garden.publish import reflect_run
 from garden.report import (
     clear_github_running,
+    fetch_github_issue_comments,
     mark_github_running,
+    parse_garden_markers,
     post_github_report,
 )
 from garden.spec import verify_trust_anchor
+
+
+def _issue_has_work_pr_created_marker(
+    issue_number: int,
+    *,
+    pr_number: int,
+    hub_id: str | None,
+    cwd: Path,
+    gh_repo: str | None = None,
+) -> bool:
+    comments = fetch_github_issue_comments(issue_number, cwd=cwd, gh_repo=gh_repo)
+    want_pr = str(pr_number)
+    for body in comments:
+        for marker in parse_garden_markers(body):
+            if (
+                marker.get("kind") == "work_pr_created"
+                and marker.get("pr") == want_pr
+                and (hub_id is None or marker.get("hub") == hub_id)
+            ):
+                return True
+    return False
 
 
 def _post_issue_note(
@@ -310,6 +333,26 @@ def work_issue(
             summary["resumed_existing_pr"] = True
             if should_touch_github_issue:
                 assert effective_issue_num is not None
+                run_hub_id = _extract_explicit_hub_id(run_res.run_data) or (
+                    hub_id.strip()
+                    if isinstance(hub_id, str) and HUB_ID_RE.match(hub_id.strip())
+                    else None
+                )
+                if not _issue_has_work_pr_created_marker(
+                    effective_issue_num,
+                    pr_number=pr_num,
+                    hub_id=run_hub_id,
+                    cwd=root,
+                    gh_repo=gh_repo,
+                ):
+                    hub_attr = f" hub={run_hub_id}" if run_hub_id else ""
+                    summary["issue_note_warning"] = _post_issue_note(
+                        effective_issue_num,
+                        f"<!-- garden:v1 kind=work_pr_created run_id={run_res.run_id} pr={pr_num}{hub_attr} -->\n"
+                        f"### [Garden] PR を作成しました\n\n- PR: {pr_url}\n- Run ID: `{run_res.run_id}`\n",
+                        cwd=root,
+                        gh_repo=gh_repo,
+                    )
                 clear_res = clear_github_running(effective_issue_num, cwd=root, gh_repo=gh_repo)
                 if not clear_res.get("label_warning"):
                     marked_running = False
@@ -368,7 +411,18 @@ def work_issue(
                     marked_running = False
 
         if not watch or summary["pr_number"] is None:
-            summary["exit_code"] = 0
+            # In cloud/--no-watch mode, PR handoff relies on the `work_pr_created` marker;
+            # keep exit_code non-zero when marker publication failed so the worker can retry.
+            summary["exit_code"] = (
+                1
+                if (
+                    not watch
+                    and should_touch_github_issue
+                    and summary["pr_number"] is not None
+                    and summary.get("issue_note_warning")
+                )
+                else 0
+            )
             return summary
 
         watch_extra: dict[str, Any] = (

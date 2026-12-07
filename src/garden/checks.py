@@ -11,7 +11,7 @@ import time
 from typing import Any
 
 from garden.definition import CheckConfig
-from garden.env_sanitize import FORBIDDEN_ENV_ALLOW_KEYS, build_allowed_env
+from garden.env_sanitize import FORBIDDEN_CHECK_ENV_ALLOW_KEYS, build_allowed_env
 
 
 FORMAL_RESULTS = ("proved", "counterexample_found", "inconclusive")
@@ -89,7 +89,7 @@ def run_check(
         {
             k: v
             for k, v in env_override.items()
-            if k.upper() not in FORBIDDEN_ENV_ALLOW_KEYS
+            if k.upper() not in FORBIDDEN_CHECK_ENV_ALLOW_KEYS
         }
         if env_override is not None
         else build_allowed_env(kind="check", env_allow=check.env_allow)
