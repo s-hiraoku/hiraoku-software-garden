@@ -30,7 +30,12 @@ from garden.harness_setup import (
     sync_harnesses,
     sync_pstack,
 )
-from garden.hub import VALID_REPO_MODES, add_hub_target, init_hub
+from garden.hub import (
+    VALID_REPO_MODES,
+    add_hub_target,
+    init_hub,
+    resolve_garden_layout,
+)
 from garden.issues import load_issue_context_file
 from garden.metrics import collect_garden_metrics
 from garden.planner import (
@@ -48,6 +53,7 @@ from garden.report import (
     format_report,
     mark_github_running,
     notify_tracking_issues,
+    post_github_commit_status,
     post_github_report,
 )
 from garden.spec import SpecError, verify_trust_anchor
@@ -307,9 +313,26 @@ def build_parser() -> argparse.ArgumentParser:
         help="post per-spec harvest or harvest-withdrawal notifications to spec tracking_issue(s)",
     )
     rep_cmd.add_argument(
+        "--post-commit-status",
+        action="store_true",
+        help="post a GitHub Commit Status for the run's target commit (uses explicit hub_id in context when present)",
+    )
+    rep_cmd.add_argument(
+        "--repo",
+        "-R",
+        dest="gh_repo",
+        default=None,
+        help="target GitHub repository (OWNER/REPO or HOST/OWNER/REPO) for GitHub report/status writes",
+    )
+    rep_cmd.add_argument(
+        "--target-url",
+        default=None,
+        help="override target_url when posting a GitHub Commit Status (defaults to run artifacts_url)",
+    )
+    rep_cmd.add_argument(
         "--dry-run",
         action="store_true",
-        help="preview --notify-tracking-issues without calling GitHub",
+        help="preview --notify-tracking-issues or --post-commit-status without calling GitHub",
     )
     rep_cmd.add_argument("--mark-running", type=int, default=None)
     rep_cmd.add_argument("--clear-running", type=int, default=None)
@@ -328,6 +351,12 @@ def build_parser() -> argparse.ArgumentParser:
     )
     pw_cmd.add_argument("pr_number", type=int)
     pw_cmd.add_argument("--target", type=Path, default=Path.cwd())
+    pw_cmd.add_argument(
+        "--garden-dir",
+        type=Path,
+        default=None,
+        help="external Control Plane garden directory (External mode; keeps target repository unpolluted)",
+    )
     pw_cmd.add_argument("--flow", default=None, help="flow used for delegation policy and local verification")
     pw_cmd.add_argument("--agent", default=None, help="agent name in .garden/garden.toml")
     pw_cmd.add_argument("--approval-branch", default="main")
@@ -494,6 +523,12 @@ def build_parser() -> argparse.ArgumentParser:
     fb_sub = fb_cmd.add_subparsers(dest="fb_action", required=True)
     fb_add = fb_sub.add_parser("add", help="record a human intervention")
     fb_add.add_argument("--target", type=Path, default=Path.cwd())
+    fb_add.add_argument(
+        "--garden-dir",
+        type=Path,
+        default=None,
+        help="external Control Plane garden directory (stores interventions under <garden-dir>/interventions/)",
+    )
     fb_add.add_argument("--run-id", required=True)
     fb_add.add_argument("--category", choices=VALID_CATEGORIES, required=True)
     fb_add.add_argument("--summary", required=True)
@@ -504,12 +539,24 @@ def build_parser() -> argparse.ArgumentParser:
 
     fb_sum = fb_sub.add_parser("summary", help="summarize recorded interventions")
     fb_sum.add_argument("--target", type=Path, default=Path.cwd())
+    fb_sum.add_argument(
+        "--garden-dir",
+        type=Path,
+        default=None,
+        help="external Control Plane garden directory (reads interventions from <garden-dir>/interventions/)",
+    )
 
     fb_cmt = fb_sub.add_parser(
         "from-comment",
         help="parse a '/garden feedback ...' comment and record the intervention",
     )
     fb_cmt.add_argument("--target", type=Path, default=Path.cwd())
+    fb_cmt.add_argument(
+        "--garden-dir",
+        type=Path,
+        default=None,
+        help="external Control Plane garden directory (stores interventions under <garden-dir>/interventions/)",
+    )
     fb_cmt_src = fb_cmt.add_mutually_exclusive_group(required=True)
     fb_cmt_src.add_argument("--body", default=None)
     fb_cmt_src.add_argument("--body-file", type=Path, default=None)
@@ -517,6 +564,12 @@ def build_parser() -> argparse.ArgumentParser:
 
     fb_upd = fb_sub.add_parser("update", help="update status or preventive details of an intervention")
     fb_upd.add_argument("--target", type=Path, default=Path.cwd())
+    fb_upd.add_argument(
+        "--garden-dir",
+        type=Path,
+        default=None,
+        help="external Control Plane garden directory (updates interventions under <garden-dir>/interventions/)",
+    )
     fb_upd.add_argument("--id", dest="intervention_id", required=True)
     fb_upd.add_argument("--status", choices=VALID_STATUSES, default=None)
     fb_upd.add_argument("--preventive-action", default=None)
@@ -528,6 +581,12 @@ def build_parser() -> argparse.ArgumentParser:
         "metrics", help="aggregate operational health metrics from runs and interventions"
     )
     met_cmd.add_argument("--target", type=Path, default=Path.cwd())
+    met_cmd.add_argument(
+        "--garden-dir",
+        type=Path,
+        default=None,
+        help="external Control Plane garden directory (reads runs & interventions from <garden-dir>/)",
+    )
     met_cmd.add_argument("--limit", type=int, default=None)
 
     gate_cmd = commands.add_parser(
@@ -553,6 +612,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="compare approved base spec against head/working tree and map impacted checks and flows",
     )
     sdiff_cmd.add_argument("--target", type=Path, default=Path.cwd())
+    sdiff_cmd.add_argument(
+        "--garden-dir",
+        type=Path,
+        default=None,
+        help="external Control Plane garden directory (diffs specs inside Control Plane repo)",
+    )
     sdiff_cmd.add_argument("--base", default="main")
     sdiff_cmd.add_argument("--head", default=None)
     sdiff_cmd.add_argument("--format", dest="fmt", choices=("json", "md"), default="json")
@@ -568,6 +633,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="deterministically validate a plan.json against the approved spec on approval-branch",
     )
     plan_val.add_argument("--target", type=Path, default=Path.cwd())
+    plan_val.add_argument("--garden-dir", type=Path, default=None)
     plan_val.add_argument("--plan-file", type=Path, required=True)
     plan_val.add_argument("--approval-branch", default="main")
     plan_val.add_argument("--spec-id", default=None)
@@ -577,6 +643,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="preview (default) or create garden:work Issues and post plan summary to tracking_issue",
     )
     plan_apply.add_argument("--target", type=Path, default=Path.cwd())
+    plan_apply.add_argument("--garden-dir", type=Path, default=None)
     plan_apply.add_argument("--plan-file", type=Path, required=True)
     plan_apply.add_argument("--approval-branch", default="main")
     plan_apply.add_argument("--flow", default=None, help="planning flow name whose effective delegation mode governs apply")
@@ -595,6 +662,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="compute selective replanning scope from spec-diff and existing garden:work Issues",
     )
     plan_replan.add_argument("--target", type=Path, default=Path.cwd())
+    plan_replan.add_argument("--garden-dir", type=Path, default=None)
     plan_replan.add_argument("--base", default="main")
     plan_replan.add_argument("--head", default=None)
     plan_replan.add_argument("--spec-id", default=None)
@@ -907,21 +975,34 @@ def main(argv: list[str] | None = None) -> int:
             if args.mark_running is not None and args.clear_running is not None:
                 raise ValueError("--mark-running and --clear-running cannot be combined")
             if args.mark_running is not None:
-                marked = mark_github_running(args.mark_running)
+                marked = mark_github_running(args.mark_running, gh_repo=args.gh_repo)
                 print(json.dumps(marked, ensure_ascii=False, indent=2))
                 return 0
             if args.clear_running is not None:
-                cleared = clear_github_running(args.clear_running)
+                cleared = clear_github_running(args.clear_running, gh_repo=args.gh_repo)
                 print(json.dumps(cleared, ensure_ascii=False, indent=2))
                 return 0
             if args.run_dir is None:
                 raise ValueError("run_dir is required unless --mark-running or --clear-running is set")
+            if args.post_commit_status:
+                posted_status = post_github_commit_status(
+                    args.run_dir,
+                    gh_repo=args.gh_repo,
+                    target_url=args.target_url,
+                    dry_run=args.dry_run,
+                )
+                print(json.dumps(posted_status, ensure_ascii=False, indent=2))
+                return 0
             if args.notify_tracking_issues:
-                notified = notify_tracking_issues(args.run_dir, dry_run=args.dry_run)
+                notified = notify_tracking_issues(
+                    args.run_dir, dry_run=args.dry_run, gh_repo=args.gh_repo
+                )
                 print(json.dumps(notified, ensure_ascii=False, indent=2))
                 return 0
             if args.post_github_issue is not None:
-                posted = post_github_report(args.run_dir, args.post_github_issue)
+                posted = post_github_report(
+                    args.run_dir, args.post_github_issue, gh_repo=args.gh_repo
+                )
                 print(json.dumps(posted, ensure_ascii=False, indent=2))
                 return 0
             print(format_report(args.run_dir, fmt=args.fmt))
@@ -959,6 +1040,7 @@ def main(argv: list[str] | None = None) -> int:
                     preventive_action=args.preventive_action,
                     preventive_check_ref=args.preventive_check_ref,
                     status=args.status,
+                    garden_dir=args.garden_dir,
                 )
                 print(
                     json.dumps(
@@ -975,7 +1057,9 @@ def main(argv: list[str] | None = None) -> int:
                     else args.body_file.read_text(encoding="utf-8")
                 )
                 parsed = parse_feedback_comment(body_text, default_run_id=args.run_id)
-                out_path, record = add_intervention(args.target, **parsed)
+                out_path, record = add_intervention(
+                    args.target, garden_dir=args.garden_dir, **parsed
+                )
                 print(
                     json.dumps(
                         {"path": str(out_path), "record": record},
@@ -992,6 +1076,7 @@ def main(argv: list[str] | None = None) -> int:
                     preventive_action=args.preventive_action,
                     preventive_check_ref=args.preventive_check_ref,
                     add_triage_steps=args.triage_step or None,
+                    garden_dir=args.garden_dir,
                 )
                 print(
                     json.dumps(
@@ -1001,7 +1086,7 @@ def main(argv: list[str] | None = None) -> int:
                     )
                 )
                 return 0
-            summary = summarize_interventions(args.target)
+            summary = summarize_interventions(args.target, garden_dir=args.garden_dir)
             print(json.dumps(summary, ensure_ascii=False, indent=2))
             return 0
         except (OSError, ValueError) as error:
@@ -1010,7 +1095,9 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.action == "metrics":
         try:
-            metrics = collect_garden_metrics(args.target, limit=args.limit)
+            metrics = collect_garden_metrics(
+                args.target, limit=args.limit, garden_dir=args.garden_dir
+            )
         except (OSError, ValueError) as error:
             print(f"error: {error}", file=sys.stderr)
             return 2
@@ -1062,7 +1149,10 @@ def main(argv: list[str] | None = None) -> int:
     if args.action == "spec-diff":
         try:
             diff_report = analyze_spec_diff(
-                args.target, base_ref=args.base, head_ref=args.head
+                args.target,
+                base_ref=args.base,
+                head_ref=args.head,
+                garden_dir=args.garden_dir,
             )
         except (OSError, ValueError, DefinitionError, GitError, SpecError) as error:
             print(f"error: {error}", file=sys.stderr)
@@ -1076,8 +1166,18 @@ def main(argv: list[str] | None = None) -> int:
     if args.action == "plan":
         if args.plan_action in ("validate", "apply"):
             try:
-                root = repo_root(args.target)
-                anchor = verify_trust_anchor(root, approval_branch=args.approval_branch)
+                if args.garden_dir is not None:
+                    layout = resolve_garden_layout(args.target, garden_dir=args.garden_dir)
+                    root = layout.config_repo_root
+                    anchor = verify_trust_anchor(
+                        layout.config_repo_root,
+                        layout.definition_rel_path,
+                        approval_branch=args.approval_branch,
+                        spec_base_rel_dir=layout.spec_base_rel_dir,
+                    )
+                else:
+                    root = repo_root(args.target)
+                    anchor = verify_trust_anchor(root, approval_branch=args.approval_branch)
                 if not anchor.specs_approved or not anchor.specs:
                     raise SpecError(
                         anchor.spec_failure_reason or "approved spec not available"
@@ -1210,7 +1310,10 @@ def main(argv: list[str] | None = None) -> int:
         if args.plan_action == "replan":
             try:
                 diff_report = analyze_spec_diff(
-                    args.target, base_ref=args.base, head_ref=args.head
+                    args.target,
+                    base_ref=args.base,
+                    head_ref=args.head,
+                    garden_dir=args.garden_dir,
                 )
                 raw_issues = json.loads(
                     args.work_issues_file.read_text(encoding="utf-8")
@@ -1350,6 +1453,7 @@ def main(argv: list[str] | None = None) -> int:
                 trusted_reviewers=trusted_reviewers,
                 sandbox_cmd=sandbox_cmd,
                 trust_pr_code=args.trust_pr_code,
+                garden_dir=args.garden_dir,
             )
         except (DefinitionError, GitError, ValueError, OSError) as error:
             print(f"error: {error}", file=sys.stderr)

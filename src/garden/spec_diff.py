@@ -13,6 +13,7 @@ from garden.git_utils import (
     repo_root,
     resolve_branch_commit,
 )
+from garden.hub import resolve_garden_layout, resolve_spec_rel_path
 from garden.spec import SpecDocument, parse_spec_markdown
 
 
@@ -42,25 +43,36 @@ def analyze_spec_diff(
     *,
     base_ref: str = "main",
     head_ref: str | None = None,
+    garden_dir: Path | None = None,
 ) -> dict[str, Any]:
     """Compare approved base spec(s) against head/working-tree spec(s) and map impacted checks/flows."""
-    root = repo_root(target)
+    if garden_dir is not None:
+        layout = resolve_garden_layout(target, garden_dir=garden_dir)
+        root = layout.config_repo_root
+        def_rel_path = layout.definition_rel_path
+        spec_base_rel_dir = layout.spec_base_rel_dir
+    else:
+        layout = None
+        root = repo_root(target)
+        def_rel_path = GARDEN_DEF_REL_PATH
+        spec_base_rel_dir = ""
+
     base_commit = _resolve_commit_ref(root, base_ref)
     head_commit_sha = _resolve_commit_ref(root, head_ref) if head_ref else None
 
     if head_commit_sha is not None:
-        def_bytes = read_file_at(root, head_commit_sha, GARDEN_DEF_REL_PATH)
+        def_bytes = read_file_at(root, head_commit_sha, def_rel_path)
         if def_bytes is None:
-            raise ValueError(f"{GARDEN_DEF_REL_PATH} not found at {head_ref}")
-        definition = load_definition_bytes(def_bytes, source=f"{head_ref}:{GARDEN_DEF_REL_PATH}")
+            raise ValueError(f"{def_rel_path} not found at {head_ref}")
+        definition = load_definition_bytes(def_bytes, source=f"{head_ref}:{def_rel_path}")
     else:
-        definition = load_definition(root / GARDEN_DEF_REL_PATH)
+        definition = load_definition(root / def_rel_path)
 
-    base_def_bytes = read_file_at(root, base_commit, GARDEN_DEF_REL_PATH)
+    base_def_bytes = read_file_at(root, base_commit, def_rel_path)
     base_spec_paths: tuple[str, ...] = ()
     if base_def_bytes is not None:
         base_definition = load_definition_bytes(
-            base_def_bytes, source=f"{base_ref}:{GARDEN_DEF_REL_PATH}"
+            base_def_bytes, source=f"{base_ref}:{def_rel_path}"
         )
         base_spec_paths = base_definition.spec.paths
 
@@ -76,9 +88,14 @@ def analyze_spec_diff(
     any_change = False
 
     for spath in ordered_spec_paths:
-        base_bytes = read_file_at(root, base_commit, spath)
+        repo_spec_path = (
+            resolve_spec_rel_path(spec_base_rel_dir, spath)
+            if spec_base_rel_dir
+            else spath
+        )
+        base_bytes = read_file_at(root, base_commit, repo_spec_path)
         base_doc = (
-            parse_spec_markdown(base_bytes.decode("utf-8"), f"{base_ref}:{spath}")
+            parse_spec_markdown(base_bytes.decode("utf-8"), f"{base_ref}:{repo_spec_path}")
             if base_bytes is not None
             else None
         )
@@ -89,17 +106,17 @@ def analyze_spec_diff(
                 continue
             head_doc: SpecDocument | None = None
         elif head_commit_sha is not None:
-            head_bytes = read_file_at(root, head_commit_sha, spath)
+            head_bytes = read_file_at(root, head_commit_sha, repo_spec_path)
             if head_bytes is None:
-                raise ValueError(f"spec '{spath}' not found at {head_ref}")
+                raise ValueError(f"spec '{repo_spec_path}' not found at {head_ref}")
             head_doc = parse_spec_markdown(
-                head_bytes.decode("utf-8"), f"{head_ref}:{spath}"
+                head_bytes.decode("utf-8"), f"{head_ref}:{repo_spec_path}"
             )
         else:
-            full_path = root / spath
+            full_path = root / repo_spec_path
             if not full_path.is_file():
-                raise ValueError(f"spec '{spath}' not found in working tree")
-            head_doc = parse_spec_markdown(full_path.read_text(encoding="utf-8"), spath)
+                raise ValueError(f"spec '{repo_spec_path}' not found in working tree")
+            head_doc = parse_spec_markdown(full_path.read_text(encoding="utf-8"), repo_spec_path)
 
         base_map = _criteria_map(base_doc)
         head_map = _criteria_map(head_doc)
@@ -226,7 +243,7 @@ def analyze_spec_diff(
                 }
             )
 
-    return {
+    report: dict[str, Any] = {
         "schema_version": 1,
         "target": str(root),
         "base_ref": base_ref,
@@ -249,6 +266,9 @@ def analyze_spec_diff(
             "requires_garden_update": bool(uncovered_added_criteria or orphaned_checks),
         },
     }
+    if layout is not None:
+        report["garden_dir"] = str(layout.garden_dir)
+    return report
 
 
 def sanitize_markdown_inline(value: Any) -> str:

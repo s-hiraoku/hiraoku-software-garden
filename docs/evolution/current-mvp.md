@@ -1,6 +1,6 @@
-# 現在の MVP 設計（MVP-8 コア実装時点）
+# 現在の MVP 設計（MVP-9 コア実装時点）
 
-この文書は、[概要設計書](../design/overview.md) と [詳細設計書](../design/detailed-design.md) に定義した**最終形**に対して、**現在（MVP-8 コア実装時点）でどこまで実装されており、何を意図的に割り切っているか**を記録する設計スナップショットである。
+この文書は、[概要設計書](../design/overview.md) と [詳細設計書](../design/detailed-design.md) に定義した**最終形**に対して、**現在（MVP-9 コア実装時点）でどこまで実装されており、何を意図的に割り切っているか**を記録する設計スナップショットである。
 
 今後の段階的な進化計画は [MVP 成長プラン](roadmap.md) を参照する。
 
@@ -8,7 +8,7 @@
 
 ## 1. 現在地サマリー
 
-- **現在の到達段階**: **MVP-8 コア機能実装済み（仕様ごとの結実・追跡 Issue 通知、`spec-diff` 自動影響解析、`plan.json` 仕事分割と `garden:work` 依存/一時停止ゲート。次は実リポジトリでの MVP-8 運用確認とテンプレート還元、その後に MVP-9 外部コントロールプレーン）**
+- **現在の到達段階**: **MVP-9 コア機能実装済み（外部コントロールプレーン `garden hub init|add`、対象リポジトリ無汚染の External モード全 CLI 統合、複数プレーン並走安全・`garden:claim`・クリーン隔離クローンキャッシュ・Commit Status 書き戻し。次は実コントロールプレーンリポジトリでの運用実証とテンプレート還元）**
 - **稼働実績**
   - **ナーサリー自身（自己ドッグフーディング）**: `.garden/garden.toml` と `docs/specs/nursery-cli.md` により、[Garden Self-Dogfood](../../.github/workflows/garden-dogfood.yml)（本体検証と `reusable-smoke`）が `main` push、手動実行、および `.garden/**`・`docs/specs/**`・対象ワークフロー・形式検証スキルを変更する PR で `SATISFIED` として稼働している。最新リリースは `v0.3.0`。
   - **1 号目の実対象リポジトリ（HAB）**: `s-hiraoku/hiraoku-agent-base` で MVP-4 完了判定 3 条件（[HAB 実証記録](evidence/mvp4-hab/README.md)）、MVP-7 の実 GitHub 自律ループ完走（Issue #314 → PR #316 `garden:pr-ready`）、さらに `v0.3.0` 極薄 TOML（`cli/v2`・185 行 → 70 行、PR #321）への移行と実 Actions（Run `47360570653`・PR #322 `auto` → 合成 `verify`）および隔離クローンでの実 `agy` 合成 `implement`（道具箱 22 スキル自動注入・`SATISFIED`）を実証済み。
@@ -66,8 +66,8 @@ MVP-7.5（`v0.3.0`）完了時点で意図的に割り切っている点と既�
    `garden run` と `garden check` は各対象リポジトリ単体の作業ツリーを評価単位としており、複数リポジトリをまたぐ結合シナリオは未対応である。
 5. **PR 検証と仕様ごとの結実（コア実装済み・リリース連携は運用実証中）**
    PR トリガー（`pull_request` / `pull_request_target` / `issue_comment`）および未マージ候補コミットでは `kind=verified` とし、承認ブランチ上の統合版検証（`target.commit == approval_commit`）のみ `spec_results` 単位で `tracking_issue` へ結実通知・取り下げを行う仕組み（`garden report --notify-tracking-issues` および `garden-reusable.yml` 自動実行）を実装済みである（[詳細設計書 §6.5](../design/detailed-design.md#65-結実の単位と判定する版)）。結実通知後の実リリース・デプロイ後検証のテンプレート組み込みは継続課題である。
-6. **仕事の分割と外部コントロールプレーン（仕事分割コア実装済み・外部コントロールプレーンは MVP-9）**
-   `garden:ready` / `garden:priority:high|middle|low` / `garden:paused` ラベルによる着手順制御、[Flow スキルと極薄 TOML 設計書](../design/flow-skill-and-thin-toml.md) の全 4 段階、`spec-diff` 自動影響解析、および [詳細設計書 §4.5](../design/detailed-design.md#45-仕事の分割と着手順) の仕事分割（`purpose="plan"` の `plan.json` 検証、`garden plan validate|apply|replan`、`garden:work` の依存・追跡 Issue `garden:paused` ゲート）を実装済みである。対象リポジトリを汚さずに複数リポジトリを横断監視する外部コントロールプレーン構成（[外部コントロールプレーン設計書](../design/external-control-plane.md)）は MVP-9 で着手する。
+6. **仕事の分割と外部コントロールプレーン（コア実装済み・実運用実証中）**
+   `garden:ready` / `garden:priority:high|middle|low` / `garden:paused` ラベルによる着手順制御、[Flow スキルと極薄 TOML 設計書](../design/flow-skill-and-thin-toml.md) の全 4 段階、`spec-diff` 自動影響解析、[詳細設計書 §4.5](../design/detailed-design.md#45-仕事の分割と着手順) の仕事分割（`purpose="plan"` の `plan.json` 検証、`garden plan validate|apply|replan`、`garden:work` の依存・追跡 Issue `garden:paused` ゲート）、および [外部コントロールプレーン設計書](../design/external-control-plane.md) のコア機能（`garden hub init|add`、`--garden-dir` External モード全 CLI 統合、`garden:claim` による複数プレーン並走安全、クリーン隔離クローンキャッシュ、`garden report --post-commit-status`）を実装済みである。残作業は実ユーザー管理の外部コントロールプレーンリポジトリでの継続運用実証である。
 7. **1 号目 HAB の対象固有のハーネス改善候補（対応予定: MVP-5）**
    HAB のデモスクリプトは失敗時に構造化 JSON を出力しないため、`UNSATISFIED` の要約から失敗段階まで直接読み取れない（詳細: [HAB 実証記録](evidence/mvp4-hab/README.md#今後の改善候補post-mvp)）。
 

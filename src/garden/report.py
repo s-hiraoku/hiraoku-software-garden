@@ -805,3 +805,166 @@ def notify_tracking_issues(
         "dry_run": dry_run,
         "notifications": notifications,
     }
+
+
+_COMMIT_SHA_RE = re.compile(r"^[0-9a-fA-F]{40}$")
+_OWNER_REPO_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*$")
+_HOSTNAME_RE = re.compile(
+    r"^[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)+$"
+)
+_GITHUB_HOST_REPO_RE = re.compile(
+    r"^(?:https?://|ssh://git@|git@)([^/:]+)[:/]([^/]+/[^/]+?)(?:\.git)?/?$"
+)
+
+
+def commit_status_context(flow_name: str, *, hub_id: str | None = None) -> str:
+    """Build a GitHub Commit Status context name (uses explicit hub_id only per §4.2)."""
+    clean_flow = (flow_name or "verify").strip() or "verify"
+    if isinstance(hub_id, str) and HUB_ID_RE.match(hub_id.strip()):
+        return f"garden/{hub_id.strip()}/{clean_flow}"
+    return f"garden/{clean_flow}"
+
+
+def commit_status_state_for_verdict(verdict: str) -> str:
+    """Map a Garden verdict to a GitHub Commit Status state (`success|failure|error`)."""
+    v = (verdict or "").strip().upper()
+    if v == "SATISFIED":
+        return "success"
+    if v == "UNSATISFIED":
+        return "failure"
+    return "error"
+
+
+def _parse_gh_repo_for_status(
+    gh_repo: str | None, *, cwd: Path | None = None
+) -> tuple[str | None, str]:
+    """Return `(hostname_or_none, 'owner/repo')` for Commit Status API calls."""
+    if gh_repo and gh_repo.strip():
+        raw = gh_repo.strip()
+        parts = raw.split("/")
+        if len(parts) == 2 and _OWNER_REPO_RE.match(raw):
+            return None, raw
+        if len(parts) == 3:
+            host, owner_repo = parts[0], f"{parts[1]}/{parts[2]}"
+            if _HOSTNAME_RE.match(host) and _OWNER_REPO_RE.match(owner_repo):
+                return host, owner_repo
+        raise ValueError(
+            f"invalid repository selector for commit status: {gh_repo!r} (expected OWNER/REPO or HOST/OWNER/REPO)"
+        )
+
+    proc = subprocess.run(
+        ["git", "remote", "get-url", "origin"],
+        cwd=cwd,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode == 0 and proc.stdout.strip():
+        m = _GITHUB_HOST_REPO_RE.match(proc.stdout.strip())
+        if m:
+            host = m.group(1)
+            owner_repo = m.group(2)
+            if _HOSTNAME_RE.match(host) and _OWNER_REPO_RE.match(owner_repo):
+                return (None if host.lower() == "github.com" else host), owner_repo
+    raise ValueError(
+        "could not resolve target repository for commit status; pass --repo OWNER/REPO"
+    )
+
+
+def post_github_commit_status(
+    run_dir: Path,
+    *,
+    gh_repo: str | None = None,
+    target_url: str | None = None,
+    cwd: Path | None = None,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """Post a GitHub Commit Status for a run's target commit (External & In-repo modes, §4.2)."""
+    data = load_run_data(run_dir)
+    target_info = data.get("target") or {}
+    commit_sha = str(target_info.get("commit") or "").strip()
+    if not _COMMIT_SHA_RE.match(commit_sha):
+        raise ValueError(
+            f"run.json target.commit must be a 40-char hex SHA for commit status, got {commit_sha!r}"
+        )
+
+    flow_name = str(data.get("flow") or "verify")
+    raw_hub_id = data.get("hub_id")
+    hub_id = (
+        raw_hub_id.strip()
+        if isinstance(raw_hub_id, str) and HUB_ID_RE.match(raw_hub_id.strip())
+        else None
+    )
+    verdict = str(data.get("verdict") or "INCONCLUSIVE")
+    state = commit_status_state_for_verdict(verdict)
+    context = commit_status_context(flow_name, hub_id=hub_id)
+
+    kind = resolve_report_kind(data)
+    desc_raw = f"Garden {verdict} ({kind}) — run {data.get('run_id', '')}".strip()
+    description = desc_raw[:140]
+
+    effective_url = target_url if target_url is not None else data.get("artifacts_url")
+    if isinstance(effective_url, str):
+        effective_url = effective_url.strip() or None
+    else:
+        effective_url = None
+
+    effective_cwd = cwd
+    if effective_cwd is None:
+        raw_tpath = target_info.get("path")
+        if isinstance(raw_tpath, str) and raw_tpath.strip() and Path(raw_tpath).is_dir():
+            effective_cwd = Path(raw_tpath)
+
+    hostname, owner_repo = _parse_gh_repo_for_status(gh_repo, cwd=effective_cwd)
+    endpoint = f"repos/{owner_repo}/statuses/{commit_sha}"
+    payload: dict[str, Any] = {
+        "run_id": data.get("run_id"),
+        "repository": f"{hostname}/{owner_repo}" if hostname else owner_repo,
+        "commit": commit_sha,
+        "state": state,
+        "context": context,
+        "description": description,
+        "target_url": effective_url,
+        "hub_id": hub_id,
+        "dry_run": dry_run,
+        "posted": False,
+    }
+    if dry_run:
+        return payload
+
+    cmd = ["gh", "api", "--method", "POST"]
+    if hostname:
+        cmd.extend(["--hostname", hostname])
+    cmd.extend(
+        [
+            endpoint,
+            "-f",
+            f"state={state}",
+            "-f",
+            f"context={context}",
+            "-f",
+            f"description={description}",
+        ]
+    )
+    if effective_url:
+        cmd.extend(["-f", f"target_url={effective_url}"])
+
+    proc = subprocess.run(
+        cmd,
+        cwd=effective_cwd,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        raise RuntimeError(
+            f"gh api {endpoint} failed: {proc.stderr.strip() or proc.stdout.strip()}"
+        )
+    payload["posted"] = True
+    try:
+        resp = json.loads(proc.stdout)
+        if isinstance(resp, dict) and resp.get("url"):
+            payload["status_url"] = resp["url"]
+    except json.JSONDecodeError:
+        pass
+    return payload

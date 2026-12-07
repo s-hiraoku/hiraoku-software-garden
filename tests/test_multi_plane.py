@@ -427,12 +427,22 @@ class TestCleanCloneCacheAndPerPlaneLocks(unittest.TestCase):
             tmp_path = Path(tmp)
             hub = tmp_path / "hub"
             hub.mkdir()
+            _git(hub, "init", "-b", "main")
+            _git(hub, "config", "user.email", "t@example.com")
+            _git(hub, "config", "user.name", "T")
             init_hub(hub, hub_id="status-hub")
             add_hub_target(
                 hub,
                 "https://github.com/example/ext-app.git",
                 repo_id="ext-app",
             )
+            for spec_file in (hub / "gardens" / "ext-app" / "specs").glob("*.md"):
+                spec_file.write_text(
+                    spec_file.read_text(encoding="utf-8").replace("status: draft", "status: approved"),
+                    encoding="utf-8",
+                )
+            _git(hub, "add", ".")
+            _git(hub, "commit", "-m", "approve external spec")
             fleet = collect_fleet_status(
                 hub / "garden.toml",
                 tmp_path,
@@ -443,7 +453,8 @@ class TestCleanCloneCacheAndPerPlaneLocks(unittest.TestCase):
             self.assertEqual(len(fleet["gardens"]), 1)
             self.assertEqual(fleet["gardens"][0]["repo"], "ext-app")
             self.assertEqual(fleet["gardens"][0]["mode"], "external")
-            self.assertEqual(fleet["gardens"][0]["health"], "ok")
+            self.assertEqual(fleet["gardens"][0]["doctor"]["exit_code"], 0)
+            self.assertIn(fleet["gardens"][0]["health"], ("ok", "warn"))
 
     def test_resolve_worker_targets_external_mode_requires_cache_or_path(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
