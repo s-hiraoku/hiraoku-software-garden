@@ -19,6 +19,17 @@ _SCP_REMOTE_RE = re.compile(
     r"^(?:[^@\s/]+@)?(?P<host>[A-Za-z0-9._-]+):(?P<path>[^/\s].*)$"
 )
 _COMMIT_SHA_RE = re.compile(r"^[0-9a-fA-F]{7,64}$")
+_HUB_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,62}$")
+
+
+def _extract_explicit_hub_id(run_data: dict[str, Any]) -> str | None:
+    cp = run_data.get("control_plane")
+    if not isinstance(cp, dict):
+        return None
+    raw = cp.get("hub_id")
+    if isinstance(raw, str) and _HUB_ID_RE.match(raw):
+        return raw
+    return None
 
 
 def _remote_web_base_url(remote: str | None) -> str | None:
@@ -338,9 +349,11 @@ def render_summary_markdown(
         "不明" if cost_unknown else f"${float(usage.get('cost_usd') or 0.0):.2f}"
     )
 
+    explicit_hub_id = _extract_explicit_hub_id(run_data)
+    hub_attr = f" hub={explicit_hub_id}" if explicit_hub_id else ""
     marker = (
         f"<!-- garden:v1 kind={kind} run_id={run_id} "
-        f"idempotency_key={idem} verdict={verdict} commit={commit_short} -->"
+        f"idempotency_key={idem} verdict={verdict} commit={commit_short}{hub_attr} -->"
     )
 
     headings = {

@@ -561,7 +561,9 @@ def run_flow(
                 fetch_github_issue_comments(issue_or_pr, cwd=root)
             )
         if comments_to_check:
-            marker = find_satisfied_marker(comments_to_check, idempotency_key)
+            marker = find_satisfied_marker(
+                comments_to_check, idempotency_key, hub_id=layout.hub_id
+            )
             if marker is not None:
                 return EngineRunResult(
                     exit_code=0,

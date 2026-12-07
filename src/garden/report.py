@@ -30,6 +30,8 @@ MANAGED_LABEL_SPECS: dict[str, tuple[str, str]] = {
     "garden:work": ("5319e7", "Software Garden split work item tied to approved spec criteria"),
 }
 MARKER_RE = re.compile(r"<!--\s*garden:v1\s+([^>]+?)\s*-->")
+CLAIM_MARKER_RE = re.compile(r"<!--\s*garden:claim\s+v1\s+([^>]+?)\s*-->")
+HUB_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,62}$")
 KV_RE = re.compile(r"([a-zA-Z0-9_]+)=([^\s]+)")
 
 
@@ -43,15 +45,90 @@ def parse_garden_markers(text: str) -> list[dict[str, str]]:
     return markers
 
 
+def parse_claim_markers(text: str) -> list[dict[str, str]]:
+    """Extract all `<!-- garden:claim v1 key=value ... -->` ownership markers from comment text."""
+    markers: list[dict[str, str]] = []
+    for match in CLAIM_MARKER_RE.finditer(text or ""):
+        pairs = dict(KV_RE.findall(match.group(1)))
+        if pairs:
+            markers.append(pairs)
+    return markers
+
+
+def render_claim_marker(
+    *,
+    hub_id: str,
+    issue_number: int,
+    status: str = "active",
+) -> str:
+    """Render a Control Plane ownership claim marker for §4.3 multi-plane safety."""
+    if not isinstance(hub_id, str) or not HUB_ID_RE.match(hub_id):
+        raise ValueError(f"invalid hub_id for claim marker: {hub_id!r}")
+    if isinstance(issue_number, bool) or not isinstance(issue_number, int) or issue_number <= 0:
+        raise ValueError(f"invalid issue_number for claim marker: {issue_number!r}")
+    if status not in ("active", "released"):
+        raise ValueError(f"invalid claim status: {status!r}")
+    return f"<!-- garden:claim v1 hub={hub_id} issue={issue_number} status={status} -->"
+
+
+def find_foreign_active_claim(
+    comments: list[str], *, own_hub_id: str | None
+) -> str | None:
+    """Return another Control Plane's `hub_id` if the latest claim marker belongs to a foreign plane."""
+    for body in reversed(comments):
+        for marker in reversed(parse_claim_markers(body)):
+            claim_hub = marker.get("hub", "").strip()
+            if not claim_hub or not HUB_ID_RE.match(claim_hub):
+                continue
+            if marker.get("status", "active") == "released":
+                return None
+            if claim_hub != own_hub_id:
+                return claim_hub
+            return None
+    return None
+
+
+def post_github_claim_marker(
+    issue_number: int,
+    *,
+    hub_id: str,
+    cwd: Path | None = None,
+    gh_repo: str | None = None,
+) -> str:
+    """Post a lightweight ownership claim comment so concurrent planes automatically yield (§4.3)."""
+    marker = render_claim_marker(hub_id=hub_id, issue_number=issue_number, status="active")
+    body = (
+        f"{marker}\n"
+        f"[Garden] コントロールプレーン `{hub_id}` が Issue #{issue_number} の作業に着手します。\n"
+    )
+    proc = subprocess.run(
+        _with_repo(["gh", "issue", "comment", str(issue_number), "--body", body], gh_repo),
+        cwd=cwd,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        raise RuntimeError(
+            f"gh issue comment (claim) failed for #{issue_number}: "
+            f"{proc.stderr.strip() or proc.stdout.strip()}"
+        )
+    return proc.stdout.strip()
+
+
 def find_satisfied_marker(
-    comments: list[str], idempotency_key: str
+    comments: list[str],
+    idempotency_key: str,
+    *,
+    hub_id: str | None = None,
 ) -> dict[str, str] | None:
-    """Return the most recent SATISFIED marker matching idempotency_key, if any."""
+    """Return the most recent SATISFIED marker matching idempotency_key and hub_id, if any."""
     for body in reversed(comments):
         for marker in reversed(parse_garden_markers(body)):
             if (
                 marker.get("idempotency_key") == idempotency_key
                 and marker.get("verdict") == "SATISFIED"
+                and marker.get("hub") == hub_id
             ):
                 return marker
     return None

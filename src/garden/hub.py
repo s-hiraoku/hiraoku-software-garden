@@ -7,12 +7,13 @@ import hashlib
 import json
 from pathlib import Path, PurePosixPath
 import re
+import subprocess
 import tomllib
 from typing import Any
 
 from garden.catalog import _REPO_ID_RE, _slugify_repo_id, read_catalog
 from garden.definition import GARDEN_DEF_REL_PATH, DefinitionError
-from garden.git_utils import GitError, repo_root
+from garden.git_utils import GitError, git_output, git_run, repo_root
 from garden.resources import nursery_root as _resolve_nursery_root
 from garden.templates import (
     _validate_nursery_ref,
@@ -478,3 +479,98 @@ def resolve_spec_rel_path(spec_base_rel_dir: str, spec_path: str) -> str:
     if base.is_absolute() or ".." in base.parts:
         raise DefinitionError(f"invalid spec_base_rel_dir: {spec_base_rel_dir!r}")
     return (base / raw).as_posix()
+
+
+def default_plane_lock_file(catalog_path: Path) -> Path:
+    """Return the per-Control-Plane worker lock path under ~/.cache/hiraoku-software-garden/<ns>/."""
+    cfg = read_hub_config(catalog_path)
+    return (
+        Path.home()
+        / ".cache"
+        / "hiraoku-software-garden"
+        / cfg.local_namespace
+        / "worker.lock"
+    )
+
+
+def sync_clean_clone(
+    remote_url: str,
+    cache_dir: Path,
+    repo_id: str,
+    *,
+    branch: str | None = None,
+) -> Path:
+    """Maintain a clean, isolated target repository clone inside `cache_dir / repo_id` (MVP-9 §3.2/§4.1).
+
+    Clones on first use and performs `fetch --prune` + detached `reset --hard` + `clean -fdx`
+    on subsequent calls so dirty developer checkouts never interfere with Control Plane monitoring.
+    """
+    if not isinstance(repo_id, str) or not _REPO_ID_RE.match(repo_id):
+        raise ValueError(f"invalid repo_id for clean clone cache: {repo_id!r}")
+    remote = remote_url.strip()
+    if not remote or remote.startswith("-"):
+        raise ValueError(f"invalid remote URL for clean clone: {remote_url!r}")
+    if branch is not None and (not branch.strip() or branch.strip().startswith("-")):
+        raise ValueError(f"invalid branch for clean clone: {branch!r}")
+
+    cache_root = cache_dir.expanduser().resolve()
+    clone_path = cache_root / repo_id
+    if (clone_path / ".git").exists():
+        existing_remote = git_output(clone_path, "remote", "get-url", "--", "origin")
+        if existing_remote.strip() != remote:
+            raise GitError(
+                f"clean clone cache mismatch at {clone_path}: "
+                f"origin is {existing_remote!r}, expected {remote!r}"
+            )
+        fetch_proc = git_run(clone_path, "fetch", "--prune", "--no-tags", "origin")
+        if fetch_proc.returncode != 0:
+            raise GitError(
+                f"git fetch failed for {clone_path}: "
+                f"{fetch_proc.stderr.strip() or fetch_proc.stdout.strip()}"
+            )
+    else:
+        cache_root.mkdir(parents=True, exist_ok=True)
+        clone_proc = subprocess.run(
+            ["git", "clone", "--no-tags", "--", remote, str(clone_path)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if clone_proc.returncode != 0:
+            raise GitError(
+                f"git clone failed for {remote}: "
+                f"{clone_proc.stderr.strip() or clone_proc.stdout.strip()}"
+            )
+
+    candidates: list[str] = []
+    if branch and branch.strip():
+        candidates.append(f"refs/remotes/origin/{branch.strip()}")
+    else:
+        sym = git_run(clone_path, "symbolic-ref", "--quiet", "refs/remotes/origin/HEAD")
+        if sym.returncode == 0 and sym.stdout.strip():
+            candidates.append(sym.stdout.strip())
+        candidates.extend(
+            ["refs/remotes/origin/main", "refs/remotes/origin/master", "HEAD"]
+        )
+
+    target_ref: str | None = None
+    for cand in candidates:
+        chk = git_run(clone_path, "rev-parse", "--verify", "--quiet", f"{cand}^{{commit}}")
+        if chk.returncode == 0 and chk.stdout.strip():
+            target_ref = chk.stdout.strip()
+            break
+    if target_ref is None:
+        raise GitError(f"could not resolve default commit in clean clone {clone_path}")
+
+    for git_args in (
+        ("checkout", "--force", "--detach", target_ref),
+        ("reset", "--hard", target_ref),
+        ("clean", "-fdx"),
+    ):
+        proc = git_run(clone_path, *git_args)
+        if proc.returncode != 0:
+            raise GitError(
+                f"git {' '.join(git_args)} failed in clean clone {clone_path}: "
+                f"{proc.stderr.strip() or proc.stdout.strip()}"
+            )
+    return clone_path
