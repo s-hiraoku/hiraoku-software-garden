@@ -12,6 +12,7 @@ from typing import Any
 from garden.resources import nursery_root as _resolve_nursery_root
 from garden.definition import GARDEN_DEF_REL_PATH, DefinitionError, load_definition
 from garden.git_utils import GitError, list_remotes, repo_root
+from garden.hub import resolve_garden_layout
 from garden.harness import (
     FlowSkillError,
     definition_real_adapters,
@@ -100,6 +101,7 @@ def run_doctor(
     strict_harness: bool = False,
     probe_mcp: bool = False,
     trust_project_mcp: bool = False,
+    garden_dir: Path | None = None,
 ) -> tuple[int, list[DiagnosticItem]]:
     """Run all diagnostic checks. Returns (exit_code, items)."""
     items: list[DiagnosticItem] = []
@@ -129,8 +131,29 @@ def run_doctor(
         items.append(DiagnosticItem(id="git_repo", status="error", detail=str(error)))
         return 2, items
 
-    # 2. Garden definition (.garden/garden.toml) schema & strictness check
-    def_path = root / GARDEN_DEF_REL_PATH
+    # 2. Garden definition (In-repo .garden/garden.toml or External --garden-dir)
+    try:
+        layout = resolve_garden_layout(root, garden_dir=garden_dir)
+    except DefinitionError as error:
+        items.append(
+            DiagnosticItem(id="garden_definition", status="error", detail=str(error))
+        )
+        return 2, items
+
+    if layout.mode == "external":
+        hub_label = f"hub_id={layout.hub_id}" if layout.hub_id else "hub_id=(unset)"
+        items.append(
+            DiagnosticItem(
+                id="control_plane",
+                status="ok",
+                detail=(
+                    f"external mode ({hub_label}, config_repo={layout.config_repo_root}, "
+                    f"garden_dir={layout.garden_dir})"
+                ),
+            )
+        )
+
+    def_path = layout.garden_dir / "garden.toml"
     try:
         definition = load_definition(def_path)
         flow_names = ",".join(definition.flows.keys())
@@ -141,7 +164,7 @@ def run_doctor(
                 id="garden_definition",
                 status="ok",
                 detail=(
-                    f"{GARDEN_DEF_REL_PATH} valid "
+                    f"{layout.definition_rel_path} valid "
                     f"(template={definition.template.name}@v{definition.template.version}, "
                     f"flows={flow_names}{synth_note}{trig_note})"
                 ),
@@ -156,7 +179,15 @@ def run_doctor(
     # 3. Specs & approval branch trust anchor
     anchor = None
     try:
-        anchor = verify_trust_anchor(root, approval_branch=approval_branch)
+        if layout.mode == "external":
+            anchor = verify_trust_anchor(
+                layout.config_repo_root,
+                layout.definition_rel_path,
+                approval_branch=approval_branch,
+                spec_base_rel_dir=layout.spec_base_rel_dir,
+            )
+        else:
+            anchor = verify_trust_anchor(root, approval_branch=approval_branch)
         if anchor.specs_approved and not anchor.evaluation_criteria_changed:
             items.append(
                 DiagnosticItem(
@@ -190,7 +221,11 @@ def run_doctor(
     missing_bins: list[str] = []
     for check in definition.checks.values():
         exe = check.command[0]
-        if shutil.which(exe) is None and not (root / exe).exists():
+        if (
+            shutil.which(exe) is None
+            and not (root / exe).exists()
+            and not (layout.garden_dir / exe).exists()
+        ):
             missing_bins.append(f"{check.name}({exe})")
     if missing_bins:
         items.append(
@@ -395,7 +430,7 @@ def run_doctor(
         )
         try:
             fs_res = resolve_flow_skill(
-                root,
+                layout.config_repo_root,
                 anchor.active_definition,
                 anchor,
                 nursery_root=n_root,
@@ -422,38 +457,69 @@ def run_doctor(
                 )
             )
 
-    # 6. .garden/.gitignore check
-    gi_path = root / ".garden" / ".gitignore"
-    if gi_path.is_file():
-        gi_lines = {line.strip() for line in gi_path.read_text(encoding="utf-8").splitlines()}
-        required_ignores = {"runs/", "worktrees/"}
-        missing_ignores = sorted(required_ignores - gi_lines)
-        if not missing_ignores:
-            items.append(
-                DiagnosticItem(
-                    id="garden_gitignore",
-                    status="ok",
-                    detail=".garden/.gitignore excludes runs/ and worktrees/",
+    # 6. .gitignore check (In-repo: target/.garden/.gitignore; External: control_plane/.gitignore)
+    if layout.mode == "external":
+        gi_path = layout.config_repo_root / ".gitignore"
+        if gi_path.is_file():
+            gi_lines = {line.strip() for line in gi_path.read_text(encoding="utf-8").splitlines()}
+            has_runs = bool(gi_lines & {".garden/runs/", "runs/", "gardens/*/runs/"})
+            has_wt = bool(gi_lines & {".garden/worktrees/", "worktrees/"})
+            if has_runs and has_wt:
+                items.append(
+                    DiagnosticItem(
+                        id="garden_gitignore",
+                        status="ok",
+                        detail="control plane .gitignore excludes runs and worktrees",
+                    )
                 )
-            )
+            else:
+                items.append(
+                    DiagnosticItem(
+                        id="garden_gitignore",
+                        status="warn",
+                        detail="control plane .gitignore should exclude runs and worktrees",
+                    )
+                )
         else:
             items.append(
                 DiagnosticItem(
                     id="garden_gitignore",
                     status="warn",
-                    detail=f".garden/.gitignore missing: {', '.join(missing_ignores)}",
+                    detail="control plane .gitignore not found",
                 )
             )
     else:
-        items.append(
-            DiagnosticItem(
-                id="garden_gitignore",
-                status="warn",
-                detail=".garden/.gitignore not found",
+        gi_path = root / ".garden" / ".gitignore"
+        if gi_path.is_file():
+            gi_lines = {line.strip() for line in gi_path.read_text(encoding="utf-8").splitlines()}
+            required_ignores = {"runs/", "worktrees/"}
+            missing_ignores = sorted(required_ignores - gi_lines)
+            if not missing_ignores:
+                items.append(
+                    DiagnosticItem(
+                        id="garden_gitignore",
+                        status="ok",
+                        detail=".garden/.gitignore excludes runs/ and worktrees/",
+                    )
+                )
+            else:
+                items.append(
+                    DiagnosticItem(
+                        id="garden_gitignore",
+                        status="warn",
+                        detail=f".garden/.gitignore missing: {', '.join(missing_ignores)}",
+                    )
+                )
+        else:
+            items.append(
+                DiagnosticItem(
+                    id="garden_gitignore",
+                    status="warn",
+                    detail=".garden/.gitignore not found",
+                )
             )
-        )
 
-    # 7. Approval branch protection check (always uses trusted --approval-branch)
+    # 7. Approval branch protection check (always uses trusted --approval-branch on config_repo_root)
     if definition.spec.approval_branch != approval_branch:
         items.append(
             DiagnosticItem(
@@ -465,9 +531,12 @@ def run_doctor(
                 ),
             )
         )
+    anchor_remotes = (
+        list_remotes(layout.config_repo_root) if layout.mode == "external" else remotes
+    )
     items.append(
         _check_branch_protection(
-            remotes, approval_branch, skip_network=skip_network
+            anchor_remotes, approval_branch, skip_network=skip_network
         )
     )
 

@@ -76,6 +76,7 @@ def run_check(
     step_dir: Path,
     env_override: dict[str, str] | None = None,
     command_prefix: tuple[str, ...] = (),
+    garden_dir: Path | None = None,
 ) -> CheckExecutionResult:
     step_dir.mkdir(parents=True, exist_ok=True)
     evidence_dir = step_dir / "evidence"
@@ -87,6 +88,8 @@ def run_check(
     env["GARDEN_RUN_ID"] = run_id
     env["GARDEN_STEP_ID"] = step_id
     env["GARDEN_EVIDENCE_DIR"] = str(evidence_dir.resolve())
+    if garden_dir is not None:
+        env["GARDEN_DIR"] = str(garden_dir.resolve())
     report_file: Path | None = None
     if check.report_path:
         report_file = evidence_dir / check.report_path

@@ -1,0 +1,480 @@
+"""External Control Plane (hub) scaffolding, layout resolution, and hub_id management (MVP-9)."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+import hashlib
+import json
+from pathlib import Path, PurePosixPath
+import re
+import tomllib
+from typing import Any
+
+from garden.catalog import _REPO_ID_RE, _slugify_repo_id, read_catalog
+from garden.definition import GARDEN_DEF_REL_PATH, DefinitionError
+from garden.git_utils import GitError, repo_root
+from garden.resources import nursery_root as _resolve_nursery_root
+from garden.templates import (
+    _validate_nursery_ref,
+    available_template_versions,
+    load_template_meta,
+)
+
+
+HUB_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,62}$")
+VALID_REPO_MODES = ("external", "in_repo")
+
+
+@dataclass(frozen=True)
+class HubConfig:
+    hub_id: str | None
+    local_namespace: str
+    catalog_path: Path
+
+
+@dataclass(frozen=True)
+class GardenLayout:
+    mode: str  # "in_repo" | "external"
+    target_root: Path
+    config_repo_root: Path
+    garden_dir: Path
+    definition_rel_path: str
+    spec_base_rel_dir: str
+    runs_root: Path
+    worktrees_root: Path
+    interventions_root: Path
+    hub_id: str | None = None
+
+
+def _derive_local_namespace(catalog_path: Path) -> str:
+    canonical = str(catalog_path.resolve())
+    digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:12]
+    return f"local-{digest}"
+
+
+def read_hub_config(catalog_path: Path) -> HubConfig:
+    """Read optional `[hub]` metadata from a Control Plane `garden.toml`.
+
+    `hub_id` is ONLY populated when explicitly declared in `garden.toml` and is safe
+    for GitHub-side identifiers. `local_namespace` falls back to a local path hash
+    for local locks/caches/state directories only and must NEVER be written to GitHub.
+    """
+    resolved = catalog_path.resolve()
+    explicit_id: str | None = None
+    if resolved.is_file():
+        with resolved.open("rb") as fh:
+            data = tomllib.load(fh)
+        hub_tbl = data.get("hub")
+        if hub_tbl is not None:
+            if not isinstance(hub_tbl, dict):
+                raise ValueError(f"{resolved}: [hub] must be a table")
+            raw_id = hub_tbl.get("id")
+            if raw_id is not None:
+                if not isinstance(raw_id, str) or not HUB_ID_RE.match(raw_id.strip()):
+                    raise ValueError(
+                        f"{resolved}: [hub].id ({raw_id!r}) must match {HUB_ID_RE.pattern}"
+                    )
+                explicit_id = raw_id.strip()
+        elif "hub_id" in data:
+            raw_id = data.get("hub_id")
+            if not isinstance(raw_id, str) or not HUB_ID_RE.match(raw_id.strip()):
+                raise ValueError(
+                    f"{resolved}: hub_id ({raw_id!r}) must match {HUB_ID_RE.pattern}"
+                )
+            explicit_id = raw_id.strip()
+
+    local_ns = explicit_id if explicit_id is not None else _derive_local_namespace(resolved)
+    return HubConfig(
+        hub_id=explicit_id,
+        local_namespace=local_ns,
+        catalog_path=resolved,
+    )
+
+
+def _find_hub_id_for_config_repo(config_repo_root: Path) -> str | None:
+    catalog_file = config_repo_root / "garden.toml"
+    if not catalog_file.is_file():
+        return None
+    try:
+        return read_hub_config(catalog_file).hub_id
+    except (OSError, ValueError, tomllib.TOMLDecodeError):
+        return None
+
+
+def resolve_garden_layout(
+    target_root: Path,
+    *,
+    garden_dir: Path | None = None,
+) -> GardenLayout:
+    """Resolve In-repo vs External Control Plane paths for a target repository.
+
+    - In-repo mode (`garden_dir is None`): preserves 100% existing `.garden/` layout inside `target_root`.
+    - External mode (`garden_dir is not None`): reads `garden.toml` and specs from the Control Plane
+      Git repository containing `garden_dir`, storing runs and worktrees inside the Control Plane
+      so `target_root` remains completely unpolluted.
+    """
+    resolved_target = target_root.resolve()
+    if garden_dir is None:
+        gdir = resolved_target / ".garden"
+        return GardenLayout(
+            mode="in_repo",
+            target_root=resolved_target,
+            config_repo_root=resolved_target,
+            garden_dir=gdir,
+            definition_rel_path=GARDEN_DEF_REL_PATH,
+            spec_base_rel_dir="",
+            runs_root=gdir / "runs",
+            worktrees_root=gdir / "worktrees",
+            interventions_root=gdir / "interventions",
+            hub_id=None,
+        )
+
+    resolved_gdir = garden_dir.resolve()
+    if not resolved_gdir.is_dir():
+        raise DefinitionError(f"external garden_dir does not exist: {resolved_gdir}")
+    def_file = resolved_gdir / "garden.toml"
+    if not def_file.is_file():
+        raise DefinitionError(f"external garden definition not found: {def_file}")
+
+    try:
+        config_root = repo_root(resolved_gdir).resolve()
+    except GitError as error:
+        raise DefinitionError(
+            f"external garden_dir must reside inside a Git Control Plane repository: {error}"
+        ) from error
+
+    try:
+        rel_gdir = resolved_gdir.relative_to(config_root).as_posix()
+    except ValueError as error:
+        raise DefinitionError(
+            f"external garden_dir {resolved_gdir} is outside Control Plane repo {config_root}"
+        ) from error
+
+    if rel_gdir in ("", "."):
+        def_rel = "garden.toml"
+        spec_base = ""
+    else:
+        def_rel = f"{rel_gdir}/garden.toml"
+        spec_base = rel_gdir
+
+    return GardenLayout(
+        mode="external",
+        target_root=resolved_target,
+        config_repo_root=config_root,
+        garden_dir=resolved_gdir,
+        definition_rel_path=def_rel,
+        spec_base_rel_dir=spec_base,
+        runs_root=resolved_gdir / "runs",
+        worktrees_root=config_root / ".garden" / "worktrees",
+        interventions_root=resolved_gdir / "interventions",
+        hub_id=_find_hub_id_for_config_repo(config_root),
+    )
+
+
+def _derive_repo_id_from_remote(remote_url: str) -> str:
+    cleaned = remote_url.strip().rstrip("/")
+    if cleaned.endswith(".git"):
+        cleaned = cleaned[:-4]
+    tail = cleaned.rsplit("/", 1)[-1].rsplit(":", 1)[-1]
+    return _slugify_repo_id(tail)
+
+
+def _render_hub_watch_workflow(nursery_ref: str) -> str:
+    return (
+        "name: Garden Control Plane Watch\n\n"
+        "on:\n"
+        "  schedule:\n"
+        "    - cron: '0 * * * *'\n"
+        "  workflow_dispatch:\n"
+        "    inputs:\n"
+        "      repo:\n"
+        "        description: 'Optional repository ID to inspect'\n"
+        "        required: false\n"
+        "        default: ''\n\n"
+        "permissions:\n"
+        "  contents: read\n\n"
+        "jobs:\n"
+        "  status:\n"
+        "    runs-on: ubuntu-latest\n"
+        "    steps:\n"
+        "      - name: Checkout control plane\n"
+        "        uses: actions/checkout@v4\n"
+        "        with:\n"
+        "          fetch-depth: 0\n\n"
+        "      - name: Checkout Nursery CLI\n"
+        "        uses: actions/checkout@v4\n"
+        "        with:\n"
+        "          repository: s-hiraoku/hiraoku-software-garden\n"
+        f"          ref: {nursery_ref}\n"
+        "          path: .garden/nursery-cli\n\n"
+        "      - name: Set up Python\n"
+        "        uses: actions/setup-python@v5\n"
+        "        with:\n"
+        "          python-version: '3.12'\n\n"
+        "      - name: Inspect Control Plane catalog\n"
+        "        run: |\n"
+        "          python3 .garden/nursery-cli/garden.py --catalog garden.toml list\n"
+    )
+
+
+def init_hub(
+    target: Path,
+    *,
+    hub_id: str | None = None,
+    nursery_ref: str = "main",
+    force: bool = False,
+) -> dict[str, Any]:
+    """Initialize a user-created Control Plane repository (MVP-9 §3.2)."""
+    root = target.resolve()
+    if not root.is_dir():
+        raise ValueError(f"target directory does not exist: {root}")
+
+    if hub_id is not None:
+        resolved_hub_id = hub_id.strip().lower()
+    else:
+        resolved_hub_id = re.sub(r"[^a-z0-9_-]+", "-", root.name.lower()).strip("-_") or "garden-hub"
+    if not HUB_ID_RE.match(resolved_hub_id):
+        raise ValueError(
+            f"invalid hub_id {resolved_hub_id!r}: must match {HUB_ID_RE.pattern}"
+        )
+
+    safe_ref = nursery_ref.strip()
+    _validate_nursery_ref(safe_ref)
+
+    files_to_create: dict[Path, str] = {
+        root / "garden.toml": (
+            f"# Software Garden Control Plane catalog\n"
+            f"[hub]\n"
+            f"id = {json.dumps(resolved_hub_id)}\n"
+            f"nursery_ref = {json.dumps(safe_ref)}\n\n"
+            f"[repositories]\n"
+        ),
+        root / "gardens" / ".gitkeep": "",
+        root / ".gitignore": (
+            ".garden/runs/\n"
+            ".garden/worktrees/\n"
+            ".garden/clones/\n"
+            ".garden/nursery-cli/\n"
+            "gardens/*/runs/\n"
+        ),
+        root / ".github" / "workflows" / "hub-watch.yml": _render_hub_watch_workflow(
+            safe_ref
+        ),
+    }
+
+    existing = [p for p in files_to_create if p.exists()]
+    if existing and not force:
+        rels = ", ".join(p.relative_to(root).as_posix() for p in existing)
+        raise ValueError(
+            f"control plane files already exist ({rels}); pass --force to overwrite"
+        )
+
+    written: list[str] = []
+    for path, content in files_to_create.items():
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content, encoding="utf-8")
+        written.append(path.relative_to(root).as_posix())
+
+    return {
+        "hub_root": str(root),
+        "hub_id": resolved_hub_id,
+        "nursery_ref": safe_ref,
+        "created_files": written,
+    }
+
+
+def _render_external_garden_toml(
+    *,
+    template_type: str,
+    template_version: int,
+    pstack_ref: str,
+    repo_id: str,
+    spec_rel_path: str,
+    default_check_cmd: list[str],
+) -> str:
+    cmd_json = ", ".join(json.dumps(c) for c in default_check_cmd)
+    return (
+        "schema_version = 1\n\n"
+        "[template]\n"
+        f"name = {json.dumps(template_type)}\n"
+        f"version = {template_version}\n\n"
+        "[common_harness]\n"
+        'name = "pstack"\n'
+        f"ref = {json.dumps(pstack_ref)}\n\n"
+        "[target_harness]\n"
+        f"name = {json.dumps(f'{repo_id}-external-harness')}\n"
+        "version = 1\n\n"
+        "[spec]\n"
+        f"paths = [{json.dumps(spec_rel_path)}]\n"
+        'approval_branch = "main"\n\n'
+        "[delegation]\n"
+        'mode = "observe_only"\n'
+        "allowed_paths = []\n"
+        'forbidden_paths = [".garden/**", ".github/workflows/**"]\n'
+        "max_retries = 0\n"
+        "max_duration_sec = 600\n"
+        "max_cost_usd = 0.0\n\n"
+        "[checks.smoke]\n"
+        'kind = "check"\n'
+        f"command = [{cmd_json}]\n"
+        'covers = ["AC-001"]\n'
+        'status = "active"\n'
+    )
+
+
+def _render_external_spec_md(repo_id: str) -> str:
+    return (
+        "---\n"
+        f"spec_id: {repo_id}-initial\n"
+        "version: 1\n"
+        "status: draft\n"
+        f"title: Initial external specification for {repo_id}\n"
+        "---\n\n"
+        f"# {repo_id} 外部検証仕様（初期ドラフト）\n\n"
+        "## Acceptance Criteria\n\n"
+        "- **AC-001**: 対象リポジトリの外向き契約（スモークチェック）が正常に通過すること。\n"
+    )
+
+
+def add_hub_target(
+    hub_root: Path,
+    remote_url: str,
+    *,
+    repo_id: str | None = None,
+    template_type: str = "cli",
+    template_version: int | None = None,
+    mode: str = "external",
+    path: str | None = None,
+    description: str | None = None,
+    check_command: list[str] | None = None,
+    force: bool = False,
+    nursery_root: Path | None = None,
+) -> dict[str, Any]:
+    """Register a target repository into a Control Plane (External or In-repo mode)."""
+    root = hub_root.resolve()
+    catalog_path = root / "garden.toml"
+    if not catalog_path.is_file():
+        raise ValueError(
+            f"control plane catalog not found: {catalog_path} (run 'garden hub init' first)"
+        )
+    if mode not in VALID_REPO_MODES:
+        raise ValueError(f"mode must be one of {', '.join(VALID_REPO_MODES)}, got {mode!r}")
+
+    resolved_remote = remote_url.strip()
+    if not resolved_remote:
+        raise ValueError("remote URL must be non-empty")
+
+    resolved_id = repo_id.strip() if repo_id else _derive_repo_id_from_remote(resolved_remote)
+    if not _REPO_ID_RE.match(resolved_id):
+        raise ValueError(
+            f"invalid repo id {resolved_id!r}: must match {_REPO_ID_RE.pattern}"
+        )
+
+    existing = read_catalog(catalog_path)
+    if resolved_id in existing and not force:
+        raise ValueError(
+            f"repository '{resolved_id}' is already registered in {catalog_path} (use --force to overwrite)"
+        )
+
+    n_root = nursery_root or _resolve_nursery_root()
+    if template_version is not None:
+        resolved_ver = template_version
+    else:
+        versions = available_template_versions(template_type, n_root)
+        if not versions:
+            raise ValueError(f"unknown template type: {template_type!r}")
+        resolved_ver = versions[-1]
+    _, tpl_meta = load_template_meta(template_type, resolved_ver, n_root)
+    pstack_ref = str((tpl_meta.get("common_harness") or {}).get("ref") or ("0" * 40))
+
+    resolved_desc = (description or f"External target repository {resolved_id}").strip()
+    created_files: list[str] = []
+    garden_dir_rel: str | None = None
+
+    if mode == "external":
+        garden_dir_rel = f"gardens/{resolved_id}"
+        gdir = root / garden_dir_rel
+        spec_rel = f"specs/{resolved_id}.md"
+        smoke_cmd = list(check_command) if check_command else ["python3", "-c", "print('replace-with-external-smoke-check')"]
+        scaffold_files = {
+            gdir / "garden.toml": _render_external_garden_toml(
+                template_type=template_type,
+                template_version=resolved_ver,
+                pstack_ref=pstack_ref,
+                repo_id=resolved_id,
+                spec_rel_path=spec_rel,
+                default_check_cmd=smoke_cmd,
+            ),
+            gdir / spec_rel: _render_external_spec_md(resolved_id),
+            gdir / "harness" / ".gitkeep": "",
+            gdir / "interventions" / ".gitkeep": "",
+        }
+        conflicts = [p for p in scaffold_files if p.exists()]
+        if conflicts and not force:
+            rels = ", ".join(p.relative_to(root).as_posix() for p in conflicts)
+            raise ValueError(
+                f"external garden files already exist ({rels}); pass --force to overwrite"
+            )
+        for fpath, content in scaffold_files.items():
+            fpath.parent.mkdir(parents=True, exist_ok=True)
+            fpath.write_text(content, encoding="utf-8")
+            created_files.append(fpath.relative_to(root).as_posix())
+    else:
+        if not path or not path.strip():
+            raise ValueError("--path is required when --mode in_repo")
+        if not check_command:
+            check_command = ["garden", "doctor", "--target", ".", "--skip-network"]
+
+    entry_lines = [
+        f"[repositories.{resolved_id}]",
+        f"mode = {json.dumps(mode)}",
+        f"remote = {json.dumps(resolved_remote)}",
+        f"description = {json.dumps(resolved_desc, ensure_ascii=False)}",
+    ]
+    if garden_dir_rel is not None:
+        entry_lines.append(f"garden_dir = {json.dumps(garden_dir_rel)}")
+    if path and path.strip():
+        entry_lines.append(f"path = {json.dumps(path.strip())}")
+    if check_command:
+        cmd_toml = ", ".join(json.dumps(a, ensure_ascii=False) for a in check_command)
+        entry_lines.append(f"check = [{cmd_toml}]")
+    block = "\n".join(entry_lines) + "\n"
+
+    original = catalog_path.read_text(encoding="utf-8")
+    if resolved_id in existing:
+        pattern = re.compile(
+            rf"(?ms)^\[repositories\.{re.escape(resolved_id)}\]\r?\n.*?(?=^\[|\Z)"
+        )
+        updated = pattern.sub(block + "\n", original, count=1)
+    else:
+        sep = "\n" if original.endswith("\n") else "\n\n"
+        if original.rstrip() and not original.endswith("\n\n"):
+            sep = "\n\n" if original.endswith("\n") else "\n\n"
+        updated = original + sep + block
+
+    # Validate before writing back
+    tomllib.loads(updated)
+    catalog_path.write_text(updated, encoding="utf-8")
+
+    return {
+        "hub_root": str(root),
+        "repo_id": resolved_id,
+        "mode": mode,
+        "remote": resolved_remote,
+        "garden_dir": garden_dir_rel,
+        "template": {"name": template_type, "version": resolved_ver},
+        "created_files": created_files,
+    }
+
+
+def resolve_spec_rel_path(spec_base_rel_dir: str, spec_path: str) -> str:
+    """Resolve a spec path inside `config_repo_root`, rejecting `..` escape outside repo root."""
+    raw = PurePosixPath(spec_path)
+    if raw.is_absolute() or ".." in raw.parts:
+        raise DefinitionError(f"spec path must be a relative path without '..': {spec_path!r}")
+    if not spec_base_rel_dir:
+        return raw.as_posix()
+    base = PurePosixPath(spec_base_rel_dir)
+    if base.is_absolute() or ".." in base.parts:
+        raise DefinitionError(f"invalid spec_base_rel_dir: {spec_base_rel_dir!r}")
+    return (base / raw).as_posix()

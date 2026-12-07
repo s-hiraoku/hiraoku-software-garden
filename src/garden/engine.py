@@ -44,6 +44,7 @@ from garden.harness import (
     flow_real_adapters,
     resolve_flow_skill,
 )
+from garden.hub import resolve_garden_layout
 from garden.issues import fetch_github_issue
 from garden.planner import PlanValidationError, validate_work_plan
 from garden.report import fetch_github_issue_comments, find_satisfied_marker
@@ -80,6 +81,7 @@ def compute_idempotency_key(
     approved_definition_blob_sha: str | None,
     spec_blob_shas: list[str],
     issue_key: str | None = None,
+    hub_id: str | None = None,
 ) -> str:
     parts = [
         canonical_remote,
@@ -92,6 +94,8 @@ def compute_idempotency_key(
     ]
     if issue_key:
         parts.append(issue_key)
+    if hub_id:
+        parts.append(f"hub:{hub_id}")
     payload = "\n".join(parts)
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
 
@@ -273,8 +277,10 @@ def _setup_worktree(
     run_id: str,
     target_commit: str,
     delegation_mode: str,
+    *,
+    worktrees_root: Path | None = None,
 ) -> tuple[Path, str | None]:
-    wt_root = root / ".garden" / "worktrees"
+    wt_root = worktrees_root if worktrees_root is not None else (root / ".garden" / "worktrees")
     wt_root.mkdir(parents=True, exist_ok=True)
     wt_path = wt_root / run_id
     branch_name: str | None = None
@@ -426,6 +432,7 @@ def run_flow(
     check_github_markers: bool = False,
     issue_context: dict[str, Any] | None = None,
     fetch_issue: bool = False,
+    garden_dir: Path | None = None,
 ) -> EngineRunResult:
     started_dt = datetime.now(timezone.utc)
     started_mono = time.monotonic()
@@ -464,8 +471,17 @@ def run_flow(
         elif issue_or_pr is not None and file_num is None:
             resolved_issue["number"] = issue_or_pr
 
-    # Preflight: load definition & verify approval trust anchor
-    anchor = verify_trust_anchor(root, approval_branch=approval_branch)
+    # Preflight: resolve In-repo vs External Control Plane layout & verify Trust Anchor
+    layout = resolve_garden_layout(root, garden_dir=garden_dir)
+    if layout.mode == "external":
+        anchor = verify_trust_anchor(
+            layout.config_repo_root,
+            layout.definition_rel_path,
+            approval_branch=approval_branch,
+            spec_base_rel_dir=layout.spec_base_rel_dir,
+        )
+    else:
+        anchor = verify_trust_anchor(root, approval_branch=approval_branch)
     definition = anchor.active_definition
     if flow_name == "auto":
         resolved = resolve_flow_for_trigger(
@@ -523,9 +539,10 @@ def run_flow(
         approved_definition_blob_sha=anchor.approved_definition_blob_sha,
         spec_blob_shas=[rec.blob_sha for rec in anchor.specs],
         issue_key=issue_key,
+        hub_id=layout.hub_id,
     )
 
-    runs_root = root / ".garden" / "runs"
+    runs_root = layout.runs_root
     if not force:
         existing = _find_existing_satisfied_run(runs_root, idempotency_key)
         if existing is not None:
@@ -607,7 +624,8 @@ def run_flow(
     spec_diff_payload: dict[str, Any] | None = None
     spec_diff_error: str | None = None
     if (
-        anchor.evaluation_criteria_changed
+        layout.mode == "in_repo"
+        and anchor.evaluation_criteria_changed
         and anchor.approval_commit
         and (root / ".git").exists()
     ):
@@ -693,6 +711,15 @@ def run_flow(
             run_data["spec_diff_error"] = spec_diff_error
         if validated_plan is not None:
             run_data["plan"] = validated_plan
+        if layout.mode == "external":
+            run_data["control_plane"] = {
+                "mode": "external",
+                "hub_id": layout.hub_id,
+                "config_repo": str(layout.config_repo_root),
+                "garden_dir": str(layout.garden_dir),
+                "approval_branch": anchor.approval_branch,
+                "approval_commit": anchor.approval_commit,
+            }
         write_run_artifacts(
             run_dir, run_data, requested_report_kind=requested_report_kind
         )
@@ -738,7 +765,11 @@ def run_flow(
     if use_worktree:
         try:
             worktree_path, worktree_branch = _setup_worktree(
-                root, run_id, target_commit, eff_delegation.mode
+                root,
+                run_id,
+                target_commit,
+                eff_delegation.mode,
+                worktrees_root=layout.worktrees_root,
             )
             created_worktree = True
         except GitError as error:
@@ -757,7 +788,9 @@ def run_flow(
             )
     else:
         baseline_untracked = snapshot_untracked_files(worktree_path)
-        guard_ignore_prefixes = (f".garden/runs/{run_id}/",)
+        guard_ignore_prefixes = (
+            (f".garden/runs/{run_id}/",) if layout.mode == "in_repo" else ()
+        )
 
     step_records: list[str] = []
     step_counter = 0
@@ -786,12 +819,16 @@ def run_flow(
         check_cfg: CheckConfig, step_label: str
     ) -> CheckExecutionResult:
         sdir, rel_step = _next_step_dir(step_label)
+        check_extra = (
+            {"garden_dir": layout.garden_dir} if layout.mode == "external" else {}
+        )
         res = run_check(
             check_cfg,
             worktree=worktree_path,
             run_id=run_id,
             step_id=step_label,
             step_dir=sdir,
+            **check_extra,
         )
         write_step_json(
             sdir,
@@ -837,9 +874,12 @@ def run_flow(
         if agent_step.purpose == "plan":
             enriched_context["plan_output_path"] = str((sdir / "plan.json").resolve())
 
+        flow_skill_repo_root = (
+            layout.config_repo_root if layout.mode == "external" else worktree_path
+        )
         try:
             flow_skill_res = resolve_flow_skill(
-                worktree_path,
+                flow_skill_repo_root,
                 definition,
                 anchor,
                 step_dir=sdir,
@@ -1061,10 +1101,13 @@ def run_flow(
                 ad = definition.agents[st.agent].adapter
                 if ad not in agent_adapters_in_flow:
                     agent_adapters_in_flow.append(ad)
+        preflight_flow_skill_root = (
+            layout.config_repo_root if layout.mode == "external" else worktree_path
+        )
         for ad in agent_adapters_in_flow:
             try:
                 resolve_flow_skill(
-                    worktree_path,
+                    preflight_flow_skill_root,
                     definition,
                     anchor,
                     step_dir=None,
