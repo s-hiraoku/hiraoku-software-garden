@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 import hashlib
 import json
+import math
 from pathlib import Path, PurePosixPath
 import re
 import subprocess
@@ -24,7 +25,37 @@ from garden.templates import (
 
 
 HUB_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,62}$")
+RUNNER_ID_RE = HUB_ID_RE
 VALID_REPO_MODES = ("external", "in_repo")
+VALID_WORKER_STATE_BACKENDS = ("git_branch", "directory", "command")
+DEFAULT_WORKER_CLAIM_TTL_SEC = 7200
+DEFAULT_CLAIM_TTL_MARGIN_SEC = 900
+
+_WORKER_ALLOWED_KEYS = frozenset(
+    {
+        "hub_id",
+        "runner_id",
+        "max_runtime_sec",
+        "claim_ttl_sec",
+        "max_issues_per_run",
+        "max_prs_per_run",
+        "daily_cost_usd",
+        "daily_max_runs",
+        "trusted_reviewers",
+        "trusted_bots",
+        "state",
+    }
+)
+_WORKER_STATE_ALLOWED_KEYS = frozenset(
+    {
+        "backend",
+        "repository",
+        "branch",
+        "path",
+        "read_command",
+        "write_command",
+    }
+)
 
 
 @dataclass(frozen=True)
@@ -32,6 +63,40 @@ class HubConfig:
     hub_id: str | None
     local_namespace: str
     catalog_path: Path
+
+
+@dataclass(frozen=True)
+class WorkerStateConfig:
+    backend: str
+    repository: str | None = None
+    branch: str | None = None
+    path: str | None = None
+    read_command: tuple[str, ...] = ()
+    write_command: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class WorkerConfig:
+    hub_id: str | None = None
+    runner_id: str | None = None
+    max_runtime_sec: int | None = None
+    claim_ttl_sec: int | None = None
+    max_issues_per_run: int | None = None
+    max_prs_per_run: int | None = None
+    daily_cost_usd: float | None = None
+    daily_max_runs: int | None = None
+    trusted_reviewers: tuple[str, ...] = ()
+    trusted_bots: tuple[str, ...] = ()
+    state: WorkerStateConfig | None = None
+    declared: bool = False
+
+    @property
+    def effective_claim_ttl_sec(self) -> int:
+        if self.claim_ttl_sec is not None:
+            return self.claim_ttl_sec
+        if self.max_runtime_sec is not None:
+            return self.max_runtime_sec + DEFAULT_CLAIM_TTL_MARGIN_SEC
+        return DEFAULT_WORKER_CLAIM_TTL_SEC
 
 
 @dataclass(frozen=True)
@@ -90,6 +155,214 @@ def read_hub_config(catalog_path: Path) -> HubConfig:
         hub_id=explicit_id,
         local_namespace=local_ns,
         catalog_path=resolved,
+    )
+
+
+def _require_positive_int(raw: Any, *, field: str, source: Path) -> int:
+    if isinstance(raw, bool) or not isinstance(raw, int) or raw < 1:
+        raise ValueError(f"{source}: {field} must be a positive integer, got {raw!r}")
+    return raw
+
+
+def _require_string_list(raw: Any, *, field: str, source: Path, normalize_lower: bool = False) -> tuple[str, ...]:
+    if not isinstance(raw, list):
+        raise ValueError(f"{source}: {field} must be a list of non-empty strings")
+    items: list[str] = []
+    for elem in raw:
+        if not isinstance(elem, str) or not elem.strip():
+            raise ValueError(f"{source}: {field} entries must be non-empty strings, got {elem!r}")
+        cleaned = elem.strip().lower() if normalize_lower else elem.strip()
+        if cleaned not in items:
+            items.append(cleaned)
+    return tuple(items)
+
+
+def _parse_worker_state_config(raw_state: Any, *, source: Path) -> WorkerStateConfig:
+    if not isinstance(raw_state, dict):
+        raise ValueError(f"{source}: [worker.state] must be a table")
+    unknown = sorted(set(raw_state.keys()) - _WORKER_STATE_ALLOWED_KEYS)
+    if unknown:
+        raise ValueError(f"{source}: unknown [worker.state] key(s): {', '.join(unknown)}")
+    backend = raw_state.get("backend")
+    if not isinstance(backend, str) or backend.strip() not in VALID_WORKER_STATE_BACKENDS:
+        raise ValueError(
+            f"{source}: [worker.state].backend must be one of "
+            f"{', '.join(VALID_WORKER_STATE_BACKENDS)}, got {backend!r}"
+        )
+    backend_name = backend.strip()
+
+    repository: str | None = None
+    branch: str | None = None
+    path_str: str | None = None
+    read_cmd: tuple[str, ...] = ()
+    write_cmd: tuple[str, ...] = ()
+
+    if backend_name == "git_branch":
+        raw_repo = raw_state.get("repository")
+        raw_branch = raw_state.get("branch")
+        if not isinstance(raw_repo, str) or not raw_repo.strip() or raw_repo.strip().startswith("-"):
+            raise ValueError(f"{source}: [worker.state].repository is required for backend='git_branch'")
+        if (
+            not isinstance(raw_branch, str)
+            or not raw_branch.strip()
+            or raw_branch.strip().startswith("-")
+            or any(ch.isspace() for ch in raw_branch.strip())
+        ):
+            raise ValueError(f"{source}: [worker.state].branch must be a valid branch name for backend='git_branch'")
+        repository = raw_repo.strip()
+        branch = raw_branch.strip()
+    elif backend_name == "directory":
+        raw_path = raw_state.get("path")
+        if not isinstance(raw_path, str) or not raw_path.strip():
+            raise ValueError(f"{source}: [worker.state].path is required for backend='directory'")
+        path_str = raw_path.strip()
+    elif backend_name == "command":
+        read_cmd = _require_string_list(
+            raw_state.get("read_command"),
+            field="[worker.state].read_command",
+            source=source,
+        )
+        write_cmd = _require_string_list(
+            raw_state.get("write_command"),
+            field="[worker.state].write_command",
+            source=source,
+        )
+        if not read_cmd:
+            raise ValueError(f"{source}: [worker.state].read_command must be non-empty for backend='command'")
+        if not write_cmd:
+            raise ValueError(f"{source}: [worker.state].write_command must be non-empty for backend='command'")
+
+    return WorkerStateConfig(
+        backend=backend_name,
+        repository=repository,
+        branch=branch,
+        path=path_str,
+        read_command=read_cmd,
+        write_command=write_cmd,
+    )
+
+
+def read_worker_config(catalog_path: Path) -> WorkerConfig:
+    """Read optional `[worker]` and `[worker.state]` configuration from a catalog `garden.toml`."""
+    resolved = catalog_path.resolve()
+    if not resolved.is_file():
+        return WorkerConfig()
+    with resolved.open("rb") as fh:
+        data = tomllib.load(fh)
+    worker_tbl = data.get("worker")
+    if worker_tbl is None:
+        return WorkerConfig()
+    if not isinstance(worker_tbl, dict):
+        raise ValueError(f"{resolved}: [worker] must be a table")
+    unknown = sorted(set(worker_tbl.keys()) - _WORKER_ALLOWED_KEYS)
+    if unknown:
+        raise ValueError(f"{resolved}: unknown [worker] key(s): {', '.join(unknown)}")
+
+    hub_id: str | None = None
+    if worker_tbl.get("hub_id") is not None:
+        raw_hub = worker_tbl["hub_id"]
+        if not isinstance(raw_hub, str) or not HUB_ID_RE.match(raw_hub.strip()):
+            raise ValueError(
+                f"{resolved}: [worker].hub_id ({raw_hub!r}) must match {HUB_ID_RE.pattern}"
+            )
+        hub_id = raw_hub.strip()
+
+    runner_id: str | None = None
+    if worker_tbl.get("runner_id") is not None:
+        raw_runner = worker_tbl["runner_id"]
+        if not isinstance(raw_runner, str) or not RUNNER_ID_RE.match(raw_runner.strip()):
+            raise ValueError(
+                f"{resolved}: [worker].runner_id ({raw_runner!r}) must match {RUNNER_ID_RE.pattern}"
+            )
+        runner_id = raw_runner.strip()
+
+    max_runtime_sec = (
+        _require_positive_int(worker_tbl["max_runtime_sec"], field="[worker].max_runtime_sec", source=resolved)
+        if worker_tbl.get("max_runtime_sec") is not None
+        else None
+    )
+    claim_ttl_sec = (
+        _require_positive_int(worker_tbl["claim_ttl_sec"], field="[worker].claim_ttl_sec", source=resolved)
+        if worker_tbl.get("claim_ttl_sec") is not None
+        else None
+    )
+    if (
+        max_runtime_sec is not None
+        and claim_ttl_sec is not None
+        and claim_ttl_sec < max_runtime_sec
+    ):
+        raise ValueError(
+            f"{resolved}: [worker].claim_ttl_sec ({claim_ttl_sec}) must be >= [worker].max_runtime_sec ({max_runtime_sec})"
+        )
+
+    max_issues_per_run = (
+        _require_positive_int(worker_tbl["max_issues_per_run"], field="[worker].max_issues_per_run", source=resolved)
+        if worker_tbl.get("max_issues_per_run") is not None
+        else None
+    )
+    max_prs_per_run = (
+        _require_positive_int(worker_tbl["max_prs_per_run"], field="[worker].max_prs_per_run", source=resolved)
+        if worker_tbl.get("max_prs_per_run") is not None
+        else None
+    )
+    daily_max_runs = (
+        _require_positive_int(worker_tbl["daily_max_runs"], field="[worker].daily_max_runs", source=resolved)
+        if worker_tbl.get("daily_max_runs") is not None
+        else None
+    )
+
+    daily_cost_usd: float | None = None
+    if worker_tbl.get("daily_cost_usd") is not None:
+        raw_cost = worker_tbl["daily_cost_usd"]
+        if (
+            isinstance(raw_cost, bool)
+            or not isinstance(raw_cost, (int, float))
+            or not math.isfinite(float(raw_cost))
+            or float(raw_cost) <= 0
+        ):
+            raise ValueError(
+                f"{resolved}: [worker].daily_cost_usd must be a positive finite number, got {raw_cost!r}"
+            )
+        daily_cost_usd = float(raw_cost)
+
+    trusted_reviewers = (
+        _require_string_list(
+            worker_tbl["trusted_reviewers"],
+            field="[worker].trusted_reviewers",
+            source=resolved,
+            normalize_lower=True,
+        )
+        if worker_tbl.get("trusted_reviewers") is not None
+        else ()
+    )
+    trusted_bots = (
+        _require_string_list(
+            worker_tbl["trusted_bots"],
+            field="[worker].trusted_bots",
+            source=resolved,
+            normalize_lower=True,
+        )
+        if worker_tbl.get("trusted_bots") is not None
+        else ()
+    )
+
+    state_cfg: WorkerStateConfig | None = None
+    if worker_tbl.get("state") is not None:
+        state_cfg = _parse_worker_state_config(worker_tbl["state"], source=resolved)
+
+    return WorkerConfig(
+        hub_id=hub_id,
+        runner_id=runner_id,
+        max_runtime_sec=max_runtime_sec,
+        claim_ttl_sec=claim_ttl_sec,
+        max_issues_per_run=max_issues_per_run,
+        max_prs_per_run=max_prs_per_run,
+        daily_cost_usd=daily_cost_usd,
+        daily_max_runs=daily_max_runs,
+        trusted_reviewers=trusted_reviewers,
+        trusted_bots=trusted_bots,
+        state=state_cfg,
+        declared=True,
     )
 
 

@@ -473,7 +473,12 @@ def build_parser() -> argparse.ArgumentParser:
     worker_cmd.add_argument("--approval-branch", default="main")
     worker_cmd.add_argument("--interval", type=int, default=60)
     worker_cmd.add_argument("--once", action="store_true")
-    worker_cmd.add_argument("--max-issues", type=int, default=1)
+    worker_cmd.add_argument("--max-issues", type=int, default=None)
+    worker_cmd.add_argument(
+        "--runner-id",
+        default=None,
+        help="runner identifier for cloud/multi-runner claim isolation (overrides GARDEN_RUNNER_ID and [worker].runner_id)",
+    )
     worker_cmd.add_argument("--no-watch", action="store_true")
     worker_cmd.add_argument("--watch-poll-sec", type=int, default=30)
     worker_cmd.add_argument("--watch-max-rounds", type=int, default=3)
@@ -1694,7 +1699,7 @@ def main(argv: list[str] | None = None) -> int:
         try:
             worker_res = run_worker(
                 targets=args.targets or None,
-                catalog_path=args.catalog,
+                catalog_path=explicit_catalog if args.targets else args.catalog,
                 workspace=args.workspace,
                 repo_ids=args.repo_ids or None,
                 ready_label=args.ready_label,
@@ -1718,6 +1723,7 @@ def main(argv: list[str] | None = None) -> int:
                 trusted_reviewers=trusted_reviewers,
                 sandbox_cmd=sandbox_cmd,
                 trust_pr_code=args.trust_pr_code,
+                runner_id=args.runner_id,
             )
         except (DefinitionError, GitError, ValueError, OSError) as error:
             print(f"error: {error}", file=sys.stderr)

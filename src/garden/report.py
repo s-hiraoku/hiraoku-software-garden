@@ -34,8 +34,10 @@ MANAGED_LABEL_SPECS: dict[str, tuple[str, str]] = {
 MARKER_RE = re.compile(r"<!--\s*garden:v1\s+([^>]+?)\s*-->")
 CLAIM_MARKER_RE = re.compile(r"<!--\s*garden:claim\s+v1\s+([^>]+?)\s*-->")
 HUB_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,62}$")
+RUNNER_ID_RE = HUB_ID_RE
 KV_RE = re.compile(r"([a-zA-Z0-9_]+)=([^\s]+)")
 DEFAULT_CLAIM_TTL_SEC = 7200
+VALID_CLAIM_OUTCOMES = ("succeeded", "failed")
 TRUSTED_CLAIM_ASSOCIATIONS: frozenset[str] = frozenset(
     {"OWNER", "MEMBER", "COLLABORATOR"}
 )
@@ -67,10 +69,17 @@ def render_claim_marker(
     issue_number: int,
     status: str = "active",
     ts: int | None = None,
+    runner_id: str | None = None,
+    expires: int | None = None,
+    outcome: str | None = None,
+    failures: int | None = None,
+    retry_after: int | None = None,
 ) -> str:
-    """Render a Control Plane ownership claim marker with timestamp for §4.3 multi-plane safety."""
+    """Render a Control Plane ownership claim marker with optional runner, expiry, and failure backoff."""
     if not isinstance(hub_id, str) or not HUB_ID_RE.match(hub_id):
         raise ValueError(f"invalid hub_id for claim marker: {hub_id!r}")
+    if runner_id is not None and (not isinstance(runner_id, str) or not RUNNER_ID_RE.match(runner_id)):
+        raise ValueError(f"invalid runner_id for claim marker: {runner_id!r}")
     if isinstance(issue_number, bool) or not isinstance(issue_number, int) or issue_number <= 0:
         raise ValueError(f"invalid issue_number for claim marker: {issue_number!r}")
     if status not in ("active", "released"):
@@ -78,7 +87,56 @@ def render_claim_marker(
     stamp = int(time.time()) if ts is None else int(ts)
     if stamp < 0:
         raise ValueError(f"invalid claim timestamp: {ts!r}")
-    return f"<!-- garden:claim v1 hub={hub_id} issue={issue_number} status={status} ts={stamp} -->"
+    if expires is not None:
+        if status != "active":
+            raise ValueError("expires is only valid for active claim markers")
+        if isinstance(expires, bool) or not isinstance(expires, int) or expires < stamp:
+            raise ValueError(f"invalid claim expires timestamp: {expires!r}")
+    if outcome is not None:
+        if status != "released":
+            raise ValueError("outcome is only valid for released claim markers")
+        if outcome not in VALID_CLAIM_OUTCOMES:
+            raise ValueError(f"invalid claim outcome: {outcome!r}")
+    if failures is not None:
+        if status != "released" or outcome != "failed":
+            raise ValueError("failures is only valid for released claim markers with outcome='failed'")
+        if isinstance(failures, bool) or not isinstance(failures, int) or failures < 1:
+            raise ValueError(f"invalid claim failures count: {failures!r}")
+    if retry_after is not None:
+        if status != "released" or outcome != "failed":
+            raise ValueError("retry_after is only valid for released claim markers with outcome='failed'")
+        if isinstance(retry_after, bool) or not isinstance(retry_after, int) or retry_after < 0:
+            raise ValueError(f"invalid claim retry_after timestamp: {retry_after!r}")
+
+    parts = [f"hub={hub_id}"]
+    if runner_id is not None:
+        parts.append(f"runner={runner_id}")
+    parts.append(f"issue={issue_number}")
+    parts.append(f"status={status}")
+    if status == "released":
+        if outcome is not None:
+            parts.append(f"outcome={outcome}")
+        if failures is not None:
+            parts.append(f"failures={failures}")
+        if retry_after is not None:
+            parts.append(f"retry_after={retry_after}")
+        parts.append(f"ts={stamp}")
+    else:
+        parts.append(f"ts={stamp}")
+        if expires is not None:
+            parts.append(f"expires={expires}")
+    return f"<!-- garden:claim v1 {' '.join(parts)} -->"
+
+
+def _comment_author_is_bot(author_obj: Any, login: str) -> bool:
+    if isinstance(author_obj, dict):
+        if author_obj.get("is_bot") is True:
+            return True
+        for key in ("type", "__typename"):
+            val = author_obj.get(key)
+            if isinstance(val, str) and val.strip().lower() == "bot":
+                return True
+    return login.endswith("[bot]")
 
 
 def filter_trusted_claim_comments(
@@ -92,7 +150,11 @@ def filter_trusted_claim_comments(
     Prevents unprivileged commenters from forging `garden:claim` markers to block launches.
     Plain string entries (from synthetic unit tests) are passed through unchanged.
     """
-    trusted_logins = {u.strip().lower() for u in trusted_bots | trusted_reviewers if u.strip()}
+    normalized_reviewers = {u.strip().lower() for u in trusted_reviewers if u.strip()}
+    normalized_bots = {b.strip().lower() for b in trusted_bots if b.strip()}
+    bot_slugs = {
+        b[:-5] for b in normalized_bots if b.endswith("[bot]") and len(b) > 5
+    }
     bodies: list[str] = []
     for entry in raw_comments:
         if isinstance(entry, str):
@@ -107,7 +169,22 @@ def filter_trusted_claim_comments(
             login = str(author_obj.get("login") or "").strip().lower()
         elif isinstance(author_obj, str):
             login = author_obj.strip().lower()
-        if assoc in TRUSTED_CLAIM_ASSOCIATIONS or (login and login in trusted_logins):
+        is_trusted_author = bool(
+            login
+            and (
+                login in normalized_reviewers
+                or login in normalized_bots
+                or (
+                    _comment_author_is_bot(author_obj, login)
+                    and (
+                        f"{login}[bot]" in normalized_bots
+                        or login in bot_slugs
+                        or (login.endswith("[bot]") and login[:-5] in normalized_bots)
+                    )
+                )
+            )
+        )
+        if assoc in TRUSTED_CLAIM_ASSOCIATIONS or is_trusted_author:
             bodies.append(str(entry.get("body") or ""))
     return bodies
 
@@ -115,6 +192,12 @@ def filter_trusted_claim_comments(
 def _claim_is_expired(
     marker: dict[str, str], *, now: float, ttl_sec: int
 ) -> bool:
+    if "expires" in marker:
+        raw_exp = marker.get("expires", "").strip()
+        if not raw_exp or not raw_exp.isdigit():
+            # Fail-safe: malformed `expires` must never block other runners indefinitely.
+            return True
+        return now >= int(raw_exp)
     raw_ts = marker.get("ts", "").strip()
     if not raw_ts or not raw_ts.isdigit():
         # Fail-safe: a claim marker without a valid unix epoch `ts` cannot be
@@ -123,30 +206,66 @@ def _claim_is_expired(
     return (now - int(raw_ts)) > ttl_sec
 
 
+def _claim_owner_key(marker: dict[str, str]) -> tuple[str, str | None] | None:
+    claim_hub = marker.get("hub", "").strip()
+    if not claim_hub or not HUB_ID_RE.match(claim_hub):
+        return None
+    if "runner" in marker:
+        claim_runner = marker.get("runner", "").strip()
+        if not claim_runner or not RUNNER_ID_RE.match(claim_runner):
+            return None
+        return claim_hub, claim_runner
+    return claim_hub, None
+
+
+def _format_claim_owner(hub_id: str, runner_id: str | None) -> str:
+    return f"{hub_id}/{runner_id}" if runner_id else hub_id
+
+
+def _is_own_claim(
+    claim_hub: str,
+    claim_runner: str | None,
+    *,
+    own_hub_id: str | None,
+    own_runner_id: str | None,
+) -> bool:
+    return (
+        own_hub_id is not None
+        and claim_hub == own_hub_id
+        and claim_runner == own_runner_id
+    )
+
+
 def find_foreign_active_claim(
     comments: list[str],
     *,
     own_hub_id: str | None,
+    own_runner_id: str | None = None,
     now: float | None = None,
     ttl_sec: int = DEFAULT_CLAIM_TTL_SEC,
 ) -> str | None:
-    """Return another Control Plane's `hub_id` if any foreign plane holds a non-expired active claim."""
+    """Return another Control Plane / runner owner if any foreign claim is active and non-expired."""
     check_now = time.time() if now is None else now
-    active_by_hub: dict[str, dict[str, str]] = {}
+    active_by_owner: dict[tuple[str, str | None], dict[str, str]] = {}
     for body in comments:
         for marker in parse_claim_markers(body):
-            claim_hub = marker.get("hub", "").strip()
-            if not claim_hub or not HUB_ID_RE.match(claim_hub):
+            owner_key = _claim_owner_key(marker)
+            if owner_key is None:
                 continue
             status = marker.get("status", "active").strip()
             if status == "released":
-                active_by_hub.pop(claim_hub, None)
+                active_by_owner.pop(owner_key, None)
             elif status == "active":
                 if not _claim_is_expired(marker, now=check_now, ttl_sec=ttl_sec):
-                    active_by_hub[claim_hub] = marker
-    for claim_hub in active_by_hub:
-        if claim_hub != own_hub_id:
-            return claim_hub
+                    active_by_owner[owner_key] = marker
+    for claim_hub, claim_runner in active_by_owner:
+        if not _is_own_claim(
+            claim_hub,
+            claim_runner,
+            own_hub_id=own_hub_id,
+            own_runner_id=own_runner_id,
+        ):
+            return _format_claim_owner(claim_hub, claim_runner)
     return None
 
 
@@ -155,40 +274,99 @@ def find_earlier_foreign_active_claim(
     *,
     own_hub_id: str,
     own_ts: int,
+    own_runner_id: str | None = None,
     now: float | None = None,
     ttl_sec: int = DEFAULT_CLAIM_TTL_SEC,
 ) -> str | None:
-    """Detect if another plane posted an active claim BEFORE our claim at `own_ts` (race arbitration)."""
+    """Detect if another plane or runner posted an active claim BEFORE our claim at `own_ts`."""
     check_now = time.time() if now is None else now
-    active_by_hub: dict[str, dict[str, str]] = {}
+    active_by_owner: dict[tuple[str, str | None], dict[str, str]] = {}
     for body in comments:
         for marker in parse_claim_markers(body):
-            claim_hub = marker.get("hub", "").strip()
-            if not claim_hub or not HUB_ID_RE.match(claim_hub):
+            owner_key = _claim_owner_key(marker)
+            if owner_key is None:
                 continue
+            claim_hub, claim_runner = owner_key
             status = marker.get("status", "active").strip()
             raw_ts = marker.get("ts", "").strip()
             m_ts = int(raw_ts) if raw_ts.isdigit() else None
             if (
-                claim_hub == own_hub_id
+                _is_own_claim(
+                    claim_hub,
+                    claim_runner,
+                    own_hub_id=own_hub_id,
+                    own_runner_id=own_runner_id,
+                )
                 and status == "active"
                 and (m_ts is None or m_ts >= own_ts)
             ):
-                for other_hub in active_by_hub:
-                    if other_hub != own_hub_id:
-                        return other_hub
+                for other_hub, other_runner in active_by_owner:
+                    if not _is_own_claim(
+                        other_hub,
+                        other_runner,
+                        own_hub_id=own_hub_id,
+                        own_runner_id=own_runner_id,
+                    ):
+                        return _format_claim_owner(other_hub, other_runner)
                 return None
             if status == "released":
-                active_by_hub.pop(claim_hub, None)
+                active_by_owner.pop(owner_key, None)
             elif status == "active":
                 if not _claim_is_expired(marker, now=check_now, ttl_sec=ttl_sec):
-                    active_by_hub[claim_hub] = marker
+                    active_by_owner[owner_key] = marker
     # Eventual-consistency fallback: if our own claim is not yet visible in the
     # comment feed, any visible non-expired foreign active claim precedes us.
-    for other_hub in active_by_hub:
-        if other_hub != own_hub_id:
-            return other_hub
+    for other_hub, other_runner in active_by_owner:
+        if not _is_own_claim(
+            other_hub,
+            other_runner,
+            own_hub_id=own_hub_id,
+            own_runner_id=own_runner_id,
+        ):
+            return _format_claim_owner(other_hub, other_runner)
     return None
+
+
+def find_latest_claim_failure_backoff(
+    comments: list[str],
+    *,
+    hub_id: str,
+) -> dict[str, int] | None:
+    """Extract the latest failure backoff state for `hub_id` from trusted `garden:claim` releases.
+
+    Returns `{"failures": int, "retry_after": int, "ts": int}` if the most recent
+    outcome-bearing release for `hub_id` failed, or `None` if no failure is active
+    (including when reset by a subsequent `outcome=succeeded` release).
+    """
+    if not isinstance(hub_id, str) or not HUB_ID_RE.match(hub_id):
+        return None
+    latest: dict[str, int] | None = None
+    for body in comments:
+        for marker in parse_claim_markers(body):
+            owner_key = _claim_owner_key(marker)
+            if owner_key is None or owner_key[0] != hub_id:
+                continue
+            if marker.get("status", "").strip() != "released":
+                continue
+            outcome = marker.get("outcome", "").strip()
+            if outcome == "succeeded":
+                latest = None
+            elif outcome == "failed":
+                raw_failures = marker.get("failures", "").strip()
+                raw_retry = marker.get("retry_after", "").strip()
+                raw_ts = marker.get("ts", "").strip()
+                if (
+                    raw_failures.isdigit()
+                    and int(raw_failures) >= 1
+                    and raw_retry.isdigit()
+                    and raw_ts.isdigit()
+                ):
+                    latest = {
+                        "failures": int(raw_failures),
+                        "retry_after": int(raw_retry),
+                        "ts": int(raw_ts),
+                    }
+    return latest
 
 
 def post_github_claim_marker(
@@ -197,18 +375,36 @@ def post_github_claim_marker(
     hub_id: str,
     status: str = "active",
     ts: int | None = None,
+    runner_id: str | None = None,
+    expires: int | None = None,
+    outcome: str | None = None,
+    failures: int | None = None,
+    retry_after: int | None = None,
     cwd: Path | None = None,
     gh_repo: str | None = None,
 ) -> tuple[str, int]:
     """Post a Control Plane claim (`active` or `released`) comment and return `(comment_url, ts)`."""
     stamp = int(time.time()) if ts is None else int(ts)
     marker = render_claim_marker(
-        hub_id=hub_id, issue_number=issue_number, status=status, ts=stamp
+        hub_id=hub_id,
+        issue_number=issue_number,
+        status=status,
+        ts=stamp,
+        runner_id=runner_id,
+        expires=expires,
+        outcome=outcome,
+        failures=failures,
+        retry_after=retry_after,
+    )
+    owner_desc = (
+        f"コントロールプレーン `{hub_id}`（実行者 `{runner_id}`）"
+        if runner_id
+        else f"コントロールプレーン `{hub_id}`"
     )
     if status == "released":
-        line = f"[Garden] コントロールプレーン `{hub_id}` が Issue #{issue_number} の着手ロックを解放しました。"
+        line = f"[Garden] {owner_desc} が Issue #{issue_number} の着手ロックを解放しました。"
     else:
-        line = f"[Garden] コントロールプレーン `{hub_id}` が Issue #{issue_number} の作業に着手します。"
+        line = f"[Garden] {owner_desc} が Issue #{issue_number} の作業に着手します。"
     body = f"{marker}\n{line}\n"
     proc = subprocess.run(
         _with_repo(["gh", "issue", "comment", str(issue_number), "--body", body], gh_repo),
