@@ -107,6 +107,19 @@ def detect_workflow_run_url() -> str | None:
     return None
 
 
+def _spec_web_base_url(run_data: dict[str, Any]) -> str | None:
+    """Resolve the GitHub/GHE web base URL for spec blob links.
+
+    In External mode, specs live in the Control Plane repository — never build spec links
+    against `target.remote` (which would 404 on the target repository).
+    """
+    cp = run_data.get("control_plane")
+    if isinstance(cp, dict) and cp.get("mode") == "external":
+        return _remote_web_base_url(cp.get("remote"))
+    target = run_data.get("target") or {}
+    return _remote_web_base_url(target.get("remote"))
+
+
 def is_integrated_base_run(
     run_data: dict[str, Any], *, require_approval_commit_match: bool = False
 ) -> bool:
@@ -132,6 +145,24 @@ def is_integrated_base_run(
         for s in raw_specs
         if isinstance(s, dict)
     ]
+
+    cp = run_data.get("control_plane")
+    if isinstance(cp, dict) and cp.get("mode") == "external":
+        # External mode verifies TWO separate repositories:
+        # 1) Target repo: target_commit must match the target's integrated base_commit.
+        # 2) Control Plane repo: every spec's approval_commit must match control_plane.approval_commit.
+        target_base_commit = str(target.get("base_commit") or "").strip()
+        cp_approval_commit = str(cp.get("approval_commit") or "").strip()
+        if not target_commit or not target_base_commit or target_commit != target_base_commit:
+            return False
+        if not cp_approval_commit:
+            return False
+        if require_approval_commit_match and not approval_commits:
+            return False
+        if any(not ac or ac != cp_approval_commit for ac in approval_commits):
+            return False
+        return True
+
     if require_approval_commit_match:
         if not target_commit or not approval_commits:
             return False
@@ -255,7 +286,7 @@ def render_spec_harvest_markdown(
     else:
         heading = f"### [Garden] 結実を取り下げました — 人の確認が必要です（`{spec_id}` v{spec_version} / `{spec_verdict}`）"
 
-    web_base = _remote_web_base_url(target.get("remote"))
+    web_base = _spec_web_base_url(run_data)
     specs = (run_data.get("versions") or {}).get("specs") or []
     spec_meta = next(
         (s for s in specs if isinstance(s, dict) and s.get("spec_id") == spec_id),
@@ -364,7 +395,7 @@ def render_summary_markdown(
     }
     heading = headings.get(kind, headings["escalation"])
 
-    web_base = _remote_web_base_url(target.get("remote"))
+    web_base = _spec_web_base_url(run_data)
     specs = (run_data.get("versions") or {}).get("specs") or []
     criterion_urls: dict[str, str] = {}
     spec_parts: list[str] = []

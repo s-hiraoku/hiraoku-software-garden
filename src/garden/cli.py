@@ -36,6 +36,7 @@ from garden.hub import (
     init_hub,
     resolve_garden_layout,
 )
+from garden.hub_watch import watch_hub
 from garden.issues import load_issue_context_file
 from garden.metrics import collect_garden_metrics
 from garden.planner import (
@@ -702,6 +703,37 @@ def build_parser() -> argparse.ArgumentParser:
     hub_add.add_argument("--description", default=None)
     hub_add.add_argument("--check", dest="check_command", nargs=argparse.REMAINDER, default=None)
     hub_add.add_argument("--force", action="store_true")
+
+    hub_watch = hub_sub.add_parser(
+        "watch",
+        help="sync clean clones and run verification across Control Plane targets (with optional Commit Status write-back)",
+    )
+    hub_watch.add_argument(
+        "--hub",
+        type=Path,
+        default=None,
+        help="Control Plane root directory (uses <hub>/garden.toml; defaults to top-level --catalog)",
+    )
+    hub_watch.add_argument(
+        "--repo",
+        dest="repo_ids",
+        action="append",
+        default=[],
+        help="limit watch to specific repository ID(s) (repeatable)",
+    )
+    hub_watch.add_argument("--flow", default="verify", help="flow name to execute (default: verify)")
+    hub_watch.add_argument("--approval-branch", default="main")
+    hub_watch.add_argument("--base", default=None, help="optional target branch to sync in clean clones")
+    hub_watch.add_argument("--clean-clone-cache", type=Path, default=None)
+    hub_watch.add_argument("--lock-file", type=Path, default=None)
+    hub_watch.add_argument(
+        "--post-commit-status",
+        action="store_true",
+        help="post GitHub Commit Status (garden/<hub_id>/<flow>) after each run",
+    )
+    hub_watch.add_argument("--dry-run", action="store_true")
+    hub_watch.add_argument("--force", action="store_true")
+    hub_watch.add_argument("--json", action="store_true", dest="as_json")
 
     return parser
 
@@ -1436,6 +1468,39 @@ def main(argv: list[str] | None = None) -> int:
                     check_command=check_cmd or None,
                     force=args.force,
                 )
+            elif args.hub_action == "watch":
+                watch_catalog = (
+                    (args.hub / "garden.toml") if args.hub is not None else args.catalog
+                )
+                watch_res = watch_hub(
+                    watch_catalog,
+                    workspace=args.workspace,
+                    repo_ids=args.repo_ids or None,
+                    flow_name=args.flow,
+                    approval_branch=args.approval_branch,
+                    base_branch=args.base,
+                    clean_clone_cache=args.clean_clone_cache,
+                    lock_file=args.lock_file,
+                    post_commit_status=args.post_commit_status,
+                    dry_run=args.dry_run,
+                    force=args.force,
+                )
+                if args.as_json:
+                    print(json.dumps(watch_res, ensure_ascii=False, indent=2))
+                else:
+                    for item in watch_res.get("results", []):
+                        label = item.get("verdict") or item.get("status") or "-"
+                        cs = item.get("commit_status")
+                        cs_err = item.get("commit_status_error")
+                        suffix = ""
+                        if isinstance(cs, dict) and cs.get("context"):
+                            suffix = f" status={cs['state']}({cs['context']})"
+                        elif cs_err:
+                            suffix = f" status_error={cs_err}"
+                        print(f"[{label:12}] {item['repo']} ({item.get('mode', '-')}) flow={item.get('flow', '-')}{suffix}")
+                    if watch_res.get("status") in ("locked", "no_targets"):
+                        print(f"hub watch: {watch_res['status']}")
+                return int(watch_res.get("exit_code", 0))
             else:
                 parser.error(f"unknown hub action: {args.hub_action}")
                 return 2
