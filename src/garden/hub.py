@@ -542,22 +542,35 @@ def sync_clean_clone(
                 f"{clone_proc.stderr.strip() or clone_proc.stdout.strip()}"
             )
 
-    candidates: list[str] = []
+    candidates: list[tuple[str, str | None]] = []
     if branch and branch.strip():
-        candidates.append(f"refs/remotes/origin/{branch.strip()}")
+        bname = branch.strip()
+        candidates.append((f"refs/remotes/origin/{bname}", bname))
     else:
         sym = git_run(clone_path, "symbolic-ref", "--quiet", "refs/remotes/origin/HEAD")
         if sym.returncode == 0 and sym.stdout.strip():
-            candidates.append(sym.stdout.strip())
+            sym_ref = sym.stdout.strip()
+            sym_branch = (
+                sym_ref[len("refs/remotes/origin/"):]
+                if sym_ref.startswith("refs/remotes/origin/")
+                else None
+            )
+            candidates.append((sym_ref, sym_branch))
         candidates.extend(
-            ["refs/remotes/origin/main", "refs/remotes/origin/master", "HEAD"]
+            [
+                ("refs/remotes/origin/main", "main"),
+                ("refs/remotes/origin/master", "master"),
+                ("HEAD", None),
+            ]
         )
 
     target_ref: str | None = None
-    for cand in candidates:
+    resolved_local_branch: str | None = None
+    for cand, local_branch in candidates:
         chk = git_run(clone_path, "rev-parse", "--verify", "--quiet", f"{cand}^{{commit}}")
         if chk.returncode == 0 and chk.stdout.strip():
             target_ref = chk.stdout.strip()
+            resolved_local_branch = local_branch
             break
     if target_ref is None:
         raise GitError(f"could not resolve default commit in clean clone {clone_path}")
@@ -572,5 +585,19 @@ def sync_clean_clone(
             raise GitError(
                 f"git {' '.join(git_args)} failed in clean clone {clone_path}: "
                 f"{proc.stderr.strip() or proc.stdout.strip()}"
+            )
+    # Keep the dedicated clone's local base branch ref synchronized with origin so
+    # downstream ancestry checks (e.g. reflect_run against local `main`) see the refreshed commit.
+    if resolved_local_branch is not None:
+        upd = git_run(
+            clone_path,
+            "update-ref",
+            f"refs/heads/{resolved_local_branch}",
+            target_ref,
+        )
+        if upd.returncode != 0:
+            raise GitError(
+                f"git update-ref refs/heads/{resolved_local_branch} failed in clean clone {clone_path}: "
+                f"{upd.stderr.strip() or upd.stdout.strip()}"
             )
     return clone_path

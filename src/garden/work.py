@@ -24,6 +24,7 @@ from typing import Any
 from garden.definition import DefinitionError, ensure_flow_available
 from garden.engine import VERDICT_EXIT_CODES, run_flow
 from garden.git_utils import repo_root
+from garden.hub import resolve_garden_layout
 from garden.issues import fetch_github_issue, load_issue_context_file
 from garden.pr_watch import (
     DEFAULT_TRUSTED_REVIEW_BOTS,
@@ -128,9 +129,22 @@ def _find_existing_open_pr(
 
 
 def _resolve_work_flow_name(
-    root: Path, flow_name: str | None, *, approval_branch: str
+    root: Path,
+    flow_name: str | None,
+    *,
+    approval_branch: str,
+    garden_dir: Path | None = None,
 ) -> str:
-    anchor = verify_trust_anchor(root, approval_branch=approval_branch)
+    if garden_dir is not None:
+        layout = resolve_garden_layout(root, garden_dir=garden_dir)
+        anchor = verify_trust_anchor(
+            layout.config_repo_root,
+            layout.definition_rel_path,
+            approval_branch=approval_branch,
+            spec_base_rel_dir=layout.spec_base_rel_dir,
+        )
+    else:
+        anchor = verify_trust_anchor(root, approval_branch=approval_branch)
     definition = anchor.active_definition
     if flow_name:
         ensure_flow_available(definition, flow_name)
@@ -171,6 +185,7 @@ def work_issue(
     trusted_reviewers: frozenset[str] = frozenset(),
     sandbox_cmd: tuple[str, ...] = (),
     trust_pr_code: bool = False,
+    garden_dir: Path | None = None,
 ) -> dict[str, Any]:
     """Execute the end-to-end Issue -> Verified PR -> PR Watch workflow for a single Issue."""
     if issue_number is None and issue_file is None:
@@ -209,7 +224,7 @@ def work_issue(
         effective_issue_num = issue_number
 
     resolved_flow = _resolve_work_flow_name(
-        root, flow_name, approval_branch=approval_branch
+        root, flow_name, approval_branch=approval_branch, garden_dir=garden_dir
     )
     issue_repo_id = issue_ctx.get("repository")
     repo_verified_for_issue_updates = (
@@ -244,6 +259,7 @@ def work_issue(
             force=force,
             issue_context=issue_ctx,
             fetch_issue=False,
+            garden_dir=garden_dir,
         )
 
         actual_flow = str(run_res.run_data.get("flow") or resolved_flow)

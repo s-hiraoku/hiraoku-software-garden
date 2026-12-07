@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 import re
 import subprocess
+import time
 from typing import Any
 
 from garden.artifacts import (
@@ -33,6 +34,10 @@ MARKER_RE = re.compile(r"<!--\s*garden:v1\s+([^>]+?)\s*-->")
 CLAIM_MARKER_RE = re.compile(r"<!--\s*garden:claim\s+v1\s+([^>]+?)\s*-->")
 HUB_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,62}$")
 KV_RE = re.compile(r"([a-zA-Z0-9_]+)=([^\s]+)")
+DEFAULT_CLAIM_TTL_SEC = 7200
+TRUSTED_CLAIM_ASSOCIATIONS: frozenset[str] = frozenset(
+    {"OWNER", "MEMBER", "COLLABORATOR"}
+)
 
 
 def parse_garden_markers(text: str) -> list[dict[str, str]]:
@@ -60,31 +65,126 @@ def render_claim_marker(
     hub_id: str,
     issue_number: int,
     status: str = "active",
+    ts: int | None = None,
 ) -> str:
-    """Render a Control Plane ownership claim marker for §4.3 multi-plane safety."""
+    """Render a Control Plane ownership claim marker with timestamp for §4.3 multi-plane safety."""
     if not isinstance(hub_id, str) or not HUB_ID_RE.match(hub_id):
         raise ValueError(f"invalid hub_id for claim marker: {hub_id!r}")
     if isinstance(issue_number, bool) or not isinstance(issue_number, int) or issue_number <= 0:
         raise ValueError(f"invalid issue_number for claim marker: {issue_number!r}")
     if status not in ("active", "released"):
         raise ValueError(f"invalid claim status: {status!r}")
-    return f"<!-- garden:claim v1 hub={hub_id} issue={issue_number} status={status} -->"
+    stamp = int(time.time()) if ts is None else int(ts)
+    if stamp < 0:
+        raise ValueError(f"invalid claim timestamp: {ts!r}")
+    return f"<!-- garden:claim v1 hub={hub_id} issue={issue_number} status={status} ts={stamp} -->"
+
+
+def filter_trusted_claim_comments(
+    raw_comments: list[Any],
+    *,
+    trusted_bots: frozenset[str] = frozenset(),
+    trusted_reviewers: frozenset[str] = frozenset(),
+) -> list[str]:
+    """Keep only comment bodies posted by authorized collaborators, trusted reviewers, or trusted bots.
+
+    Prevents unprivileged commenters from forging `garden:claim` markers to block launches.
+    Plain string entries (from synthetic unit tests) are passed through unchanged.
+    """
+    trusted_logins = {u.strip().lower() for u in trusted_bots | trusted_reviewers if u.strip()}
+    bodies: list[str] = []
+    for entry in raw_comments:
+        if isinstance(entry, str):
+            bodies.append(entry)
+            continue
+        if not isinstance(entry, dict):
+            continue
+        assoc = str(entry.get("authorAssociation") or entry.get("author_association") or "").strip().upper()
+        author_obj = entry.get("author")
+        login = ""
+        if isinstance(author_obj, dict):
+            login = str(author_obj.get("login") or "").strip().lower()
+        elif isinstance(author_obj, str):
+            login = author_obj.strip().lower()
+        if assoc in TRUSTED_CLAIM_ASSOCIATIONS or (login and login in trusted_logins):
+            bodies.append(str(entry.get("body") or ""))
+    return bodies
+
+
+def _claim_is_expired(
+    marker: dict[str, str], *, now: float, ttl_sec: int
+) -> bool:
+    raw_ts = marker.get("ts", "").strip()
+    if not raw_ts or not raw_ts.isdigit():
+        return False
+    return (now - int(raw_ts)) > ttl_sec
 
 
 def find_foreign_active_claim(
-    comments: list[str], *, own_hub_id: str | None
+    comments: list[str],
+    *,
+    own_hub_id: str | None,
+    now: float | None = None,
+    ttl_sec: int = DEFAULT_CLAIM_TTL_SEC,
 ) -> str | None:
-    """Return another Control Plane's `hub_id` if the latest claim marker belongs to a foreign plane."""
-    for body in reversed(comments):
-        for marker in reversed(parse_claim_markers(body)):
+    """Return another Control Plane's `hub_id` if any foreign plane holds a non-expired active claim."""
+    check_now = time.time() if now is None else now
+    active_by_hub: dict[str, dict[str, str]] = {}
+    for body in comments:
+        for marker in parse_claim_markers(body):
             claim_hub = marker.get("hub", "").strip()
             if not claim_hub or not HUB_ID_RE.match(claim_hub):
                 continue
-            if marker.get("status", "active") == "released":
+            status = marker.get("status", "active").strip()
+            if status == "released":
+                active_by_hub.pop(claim_hub, None)
+            elif status == "active":
+                if not _claim_is_expired(marker, now=check_now, ttl_sec=ttl_sec):
+                    active_by_hub[claim_hub] = marker
+    for claim_hub in active_by_hub:
+        if claim_hub != own_hub_id:
+            return claim_hub
+    return None
+
+
+def find_earlier_foreign_active_claim(
+    comments: list[str],
+    *,
+    own_hub_id: str,
+    own_ts: int,
+    now: float | None = None,
+    ttl_sec: int = DEFAULT_CLAIM_TTL_SEC,
+) -> str | None:
+    """Detect if another plane posted an active claim BEFORE our claim at `own_ts` (race arbitration)."""
+    check_now = time.time() if now is None else now
+    active_by_hub: dict[str, dict[str, str]] = {}
+    for body in comments:
+        for marker in parse_claim_markers(body):
+            claim_hub = marker.get("hub", "").strip()
+            if not claim_hub or not HUB_ID_RE.match(claim_hub):
+                continue
+            status = marker.get("status", "active").strip()
+            raw_ts = marker.get("ts", "").strip()
+            m_ts = int(raw_ts) if raw_ts.isdigit() else None
+            if (
+                claim_hub == own_hub_id
+                and status == "active"
+                and (m_ts is None or m_ts >= own_ts)
+            ):
+                for other_hub in active_by_hub:
+                    if other_hub != own_hub_id:
+                        return other_hub
                 return None
-            if claim_hub != own_hub_id:
-                return claim_hub
-            return None
+            if status == "released":
+                active_by_hub.pop(claim_hub, None)
+            elif status == "active":
+                if not _claim_is_expired(marker, now=check_now, ttl_sec=ttl_sec):
+                    active_by_hub[claim_hub] = marker
+    # Eventual-consistency fallback: if our own claim is not yet visible in the
+    # comment feed, any visible non-expired foreign active claim precedes us.
+    for other_hub in active_by_hub:
+        if other_hub != own_hub_id:
+            return other_hub
     return None
 
 
@@ -92,15 +192,21 @@ def post_github_claim_marker(
     issue_number: int,
     *,
     hub_id: str,
+    status: str = "active",
+    ts: int | None = None,
     cwd: Path | None = None,
     gh_repo: str | None = None,
-) -> str:
-    """Post a lightweight ownership claim comment so concurrent planes automatically yield (§4.3)."""
-    marker = render_claim_marker(hub_id=hub_id, issue_number=issue_number, status="active")
-    body = (
-        f"{marker}\n"
-        f"[Garden] コントロールプレーン `{hub_id}` が Issue #{issue_number} の作業に着手します。\n"
+) -> tuple[str, int]:
+    """Post a Control Plane claim (`active` or `released`) comment and return `(comment_url, ts)`."""
+    stamp = int(time.time()) if ts is None else int(ts)
+    marker = render_claim_marker(
+        hub_id=hub_id, issue_number=issue_number, status=status, ts=stamp
     )
+    if status == "released":
+        line = f"[Garden] コントロールプレーン `{hub_id}` が Issue #{issue_number} の着手ロックを解放しました。"
+    else:
+        line = f"[Garden] コントロールプレーン `{hub_id}` が Issue #{issue_number} の作業に着手します。"
+    body = f"{marker}\n{line}\n"
     proc = subprocess.run(
         _with_repo(["gh", "issue", "comment", str(issue_number), "--body", body], gh_repo),
         cwd=cwd,
@@ -110,10 +216,10 @@ def post_github_claim_marker(
     )
     if proc.returncode != 0:
         raise RuntimeError(
-            f"gh issue comment (claim) failed for #{issue_number}: "
+            f"gh issue comment (claim:{status}) failed for #{issue_number}: "
             f"{proc.stderr.strip() or proc.stdout.strip()}"
         )
-    return proc.stdout.strip()
+    return proc.stdout.strip(), stamp
 
 
 def find_satisfied_marker(

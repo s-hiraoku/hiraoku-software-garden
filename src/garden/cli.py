@@ -366,6 +366,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="run Issue -> verified PR -> PR watch until mergeable in one command (never auto-merges)",
     )
     work_cmd.add_argument("--target", type=Path, default=Path.cwd())
+    work_cmd.add_argument(
+        "--garden-dir",
+        type=Path,
+        default=None,
+        help="external Control Plane garden directory (External mode)",
+    )
     work_cmd.add_argument("--issue", type=int, default=None)
     work_cmd.add_argument("--issue-file", type=Path, default=None)
     work_cmd.add_argument("--flow", default=None)
@@ -445,7 +451,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--lock-file",
         type=Path,
         default=None,
-        help="explicit lock file path (defaults to per-Control-Plane ~/.cache/hiraoku-software-garden/<hub-ns>/worker.lock)",
+        help=(
+            "explicit lock file path (catalog mode defaults to per-Control-Plane "
+            "~/.cache/hiraoku-software-garden/<hub-ns>/worker.lock; explicit --target "
+            "mode defaults to the shared ~/.cache/hiraoku-software-garden/worker.lock)"
+        ),
     )
     worker_cmd.add_argument(
         "--clean-clone-cache",
@@ -1386,6 +1396,7 @@ def main(argv: list[str] | None = None) -> int:
                 trusted_reviewers=trusted_reviewers,
                 sandbox_cmd=sandbox_cmd,
                 trust_pr_code=args.trust_pr_code,
+                garden_dir=args.garden_dir,
             )
         except (DefinitionError, GitError, ValueError, OSError) as error:
             print(f"error: {error}", file=sys.stderr)
