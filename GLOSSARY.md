@@ -57,11 +57,11 @@ flowchart LR
 | **コントロールプレーン** | 利用者・チームが作成し、複数対象リポジトリのカタログ・外部ガーデン定義・承認済み仕様・介入レコードを管理する専用 Git リポジトリ（複数並走可） | `garden hub init` / `add`（[外部コントロールプレーン設計書](docs/design/external-control-plane.md)） |
 | **External モード / In-repo モード** | ガーデン定義と仕様の配置方式。External モードはコントロールプレーン側へ外部配置して対象リポジトリを無汚染に保ち、In-repo モードは対象リポジトリ内（`.garden/`）へ配置する | `--garden-dir` およびカタログの `mode = "external" \| "in_repo"` |
 | **受付ラベル** | ワーカーやワークフローが着手を判断するための GitHub ラベル（既定 `garden:ready`）。複数コントロールプレーン並走時はラベルを分けて棲み分ける | `garden worker --ready-label` |
-| **外部エージェント** | ソフトウェアガーデンの外側で、コードベースの外の出来事（メール、HAB の受信箱、チャット、SNS、チケットなど）を拾い、仕事の**提案**を送ってくる自律型 AI エージェント。製品と巡回の中身は利用者が選び、ソフトウェアガーデンは連携の受け口だけを持つ | 外部事例の outer loop にあたる（例: Grok Bot、Claude の予定タスク）。[外部エージェント連携設計書](docs/design/external-agent.md) |
-| **提案** | 外部エージェントが外部の出来事から作る、仕事にすべきことの申し出。`defect` / `expectation` / `investigate` / `ops` に分類する。人が採用するまで仕事にならない | `proposal.json`（`garden proposal submit` で検証）と、コントロールプレーンの **提案 Issue**（ラベル `garden:proposal`） |
-| **受付係** | 外部エージェントとの連携の受け口。文脈を返し、提案を検証して提案 Issue を作り、人の採否を受けて仕事 Issue や仕様変更 PR に変え、状態を送り手に通知する。GitHub への書き込み権限は受付係だけが持つ | `garden worker --hab-intake`（HAB）または `garden proposal` CLI。メッセージは `garden.context` / `garden.proposal` / `garden.proposal.receipt` / `garden.proposal.status` |
-| **受付設定** | 提案を送ってよい外部エージェント（送り手）と、送り手ごとに提案してよい対象リポジトリ・件数上限。外部エージェントが何を巡回するかは含まない | コントロールプレーンの `garden.toml` の `[intake]`（承認ブランチ上の原本） |
-| **提案の採用** | 運用担当者が提案を仕事にすると決めること。行き先は修正（`fix`）・仕様変更案（`spec`）・調査（`investigate`） | 提案 Issue への `/garden proposal adopt <fix\|spec\|investigate>`（却下は `/garden proposal reject <理由>`） |
+| **外部エージェント** | ソフトウェアガーデンの外側で、コードベースの外の出来事（メール、チャット、SNS、チケット、他のエージェントなど）を拾い、仕事の**提案**を渡してくる自律型 AI エージェント。製品、巡回の中身、渡す手段は利用者と外部エージェントの側で決める | 外部事例の outer loop にあたる（例: Grok Bot）。[外部エージェント連携設計書](docs/design/external-agent.md) |
+| **提案** | 外部エージェントが外部の出来事から作る、仕事にすべきことの申し出。`defect` / `expectation` / `investigate` / `ops` に分類する。人が採用するまで仕事にならない | 受付箱に置く提案ファイル（Markdown、フロントマター `schema: garden-proposal/1`）。受け付けたものは提案ストアに `P-<日付>-<連番>` で記録する |
+| **受付箱** | 外部エージェントが提案ファイルを置くコントロールプレーンのディレクトリ。送り手ごとの `inbox/<送り手>/` に置き、`status/` の状態ファイルと `context/` の文脈ファイルを読む。置く手段は外部エージェントが選ぶ | 既定 `.garden/intake/`（Git 管理外）。`garden proposal scan` が検査する |
+| **受付設定** | 受け付ける送り手と、送り手ごとに提案してよい対象リポジトリ・件数上限、受付箱と提案ストアの場所、引き渡し先 | コントロールプレーンの `garden.toml` の `[intake]`（承認ブランチ上の原本） |
+| **提案の採用** | 運用担当者が、引き渡される文面（`summary_sha`）を確かめたうえで提案を仕事にすると決めること。行き先は修正（`fix`）・仕様変更案（`spec`）・調査（`investigate`） | `garden proposal adopt <提案 ID> <fix\|spec\|investigate> --summary-sha <sha>`（却下は `garden proposal reject`） |
 | **`hub_id`** | コントロールプレーンを一意に識別する明示 ID（`[hub].id`）。GitHub 側マーカーやローカル状態の分離に使う | `garden.toml` の `[hub].id`（英小文字・数字・`-`・`_`） |
 | **ガーデン定義** | 対象リポジトリ固有のテンプレート版・仕様パス・チェック・トリガー・フロー・委譲範囲の設定 | 対象リポジトリの `.garden/garden.toml`（カタログとは別物） |
 | **運用担当者** | ガーデンに任せる仕事・トリガー・フロー・委譲範囲を設定し保守する人 | 製品の利用者とは別。仕様承認や出荷判断はそれぞれの責任者が行う |
