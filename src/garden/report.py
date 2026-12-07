@@ -27,6 +27,7 @@ MANAGED_LABEL_SPECS: dict[str, tuple[str, str]] = {
     "garden:pr-ready": ("0e8a16", "Software Garden PR is green and ready for human merge"),
     "garden:needs-human": ("d93f0b", "Software Garden requires human review or decision"),
     "garden:running": ("1d76db", "Software Garden verification is in progress"),
+    "garden:work": ("5319e7", "Software Garden split work item tied to approved spec criteria"),
 }
 MARKER_RE = re.compile(r"<!--\s*garden:v1\s+([^>]+?)\s*-->")
 KV_RE = re.compile(r"([a-zA-Z0-9_]+)=([^\s]+)")

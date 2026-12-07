@@ -8,7 +8,7 @@ from pathlib import Path
 import sys
 
 from garden.catalog import check_repository, read_catalog, register_repository
-from garden.definition import DefinitionError
+from garden.definition import MODE_RANK, DefinitionError
 from garden.doctor import run_doctor
 from garden.engine import run_flow
 from garden.feedback import (
@@ -20,7 +20,7 @@ from garden.feedback import (
     update_intervention,
 )
 from garden.fleet import collect_fleet_status
-from garden.git_utils import GitError
+from garden.git_utils import GitError, repo_root
 from garden.harness_setup import (
     GUIDE_ADAPTERS,
     PSTACK_SYNC_ADAPTERS,
@@ -32,6 +32,13 @@ from garden.harness_setup import (
 )
 from garden.issues import load_issue_context_file
 from garden.metrics import collect_garden_metrics
+from garden.planner import (
+    PlanApplyError,
+    PlanValidationError,
+    compute_replan_scope,
+    materialize_work_plan,
+    validate_work_plan,
+)
 from garden.pr_watch import DEFAULT_TRUSTED_REVIEW_BOTS, watch_pr
 from garden.publish import reflect_run
 from garden.release_gate import run_template_release_gate
@@ -42,7 +49,7 @@ from garden.report import (
     notify_tracking_issues,
     post_github_report,
 )
-from garden.spec import SpecError
+from garden.spec import SpecError, verify_trust_anchor
 from garden.spec_diff import analyze_spec_diff, render_spec_diff_markdown
 from garden.templates import apply_upgrade, init_garden, plan_upgrade
 from garden.work import work_issue
@@ -516,6 +523,54 @@ def build_parser() -> argparse.ArgumentParser:
     sdiff_cmd.add_argument("--head", default=None)
     sdiff_cmd.add_argument("--format", dest="fmt", choices=("json", "md"), default="json")
 
+    plan_cmd = commands.add_parser(
+        "plan",
+        help="validate, apply, or selectively replan work items for an approved spec (§4.5)",
+    )
+    plan_sub = plan_cmd.add_subparsers(dest="plan_action", required=True)
+
+    plan_val = plan_sub.add_parser(
+        "validate",
+        help="deterministically validate a plan.json against the approved spec on approval-branch",
+    )
+    plan_val.add_argument("--target", type=Path, default=Path.cwd())
+    plan_val.add_argument("--plan-file", type=Path, required=True)
+    plan_val.add_argument("--approval-branch", default="main")
+    plan_val.add_argument("--spec-id", default=None)
+
+    plan_apply = plan_sub.add_parser(
+        "apply",
+        help="preview (default) or create garden:work Issues and post plan summary to tracking_issue",
+    )
+    plan_apply.add_argument("--target", type=Path, default=Path.cwd())
+    plan_apply.add_argument("--plan-file", type=Path, required=True)
+    plan_apply.add_argument("--approval-branch", default="main")
+    plan_apply.add_argument("--flow", default=None, help="planning flow name whose effective delegation mode governs apply")
+    plan_apply.add_argument("--spec-id", default=None)
+    plan_apply.add_argument("--tracking-issue", type=int, default=None)
+    plan_apply.add_argument("--previous-plan-file", type=Path, default=None)
+    plan_apply.add_argument("--gh-repo", default=None)
+    plan_apply.add_argument(
+        "--execute",
+        action="store_true",
+        help="actually create garden:work Issues and post tracking comment (respects delegation mode)",
+    )
+
+    plan_replan = plan_sub.add_parser(
+        "replan",
+        help="compute selective replanning scope from spec-diff and existing garden:work Issues",
+    )
+    plan_replan.add_argument("--target", type=Path, default=Path.cwd())
+    plan_replan.add_argument("--base", default="main")
+    plan_replan.add_argument("--head", default=None)
+    plan_replan.add_argument("--spec-id", default=None)
+    plan_replan.add_argument(
+        "--work-issues-file",
+        type=Path,
+        required=True,
+        help="JSON file containing existing garden:work Issues (list of {number,title,body})",
+    )
+
     return parser
 
 
@@ -951,6 +1006,225 @@ def main(argv: list[str] | None = None) -> int:
         else:
             print(json.dumps(diff_report, ensure_ascii=False, indent=2))
         return 1 if diff_report["impact"]["requires_garden_update"] else 0
+
+    if args.action == "plan":
+        if args.plan_action in ("validate", "apply"):
+            try:
+                root = repo_root(args.target)
+                anchor = verify_trust_anchor(root, approval_branch=args.approval_branch)
+                if not anchor.specs_approved or not anchor.specs:
+                    raise SpecError(
+                        anchor.spec_failure_reason or "approved spec not available"
+                    )
+                raw_plan = json.loads(args.plan_file.read_text(encoding="utf-8"))
+                specs_by_id = {rec.spec_id: rec for rec in anchor.specs}
+                wanted_id = args.spec_id or (
+                    raw_plan.get("spec_id") if isinstance(raw_plan, dict) else None
+                )
+                if len(anchor.specs) == 1 and wanted_id is None:
+                    target_spec = anchor.specs[0]
+                elif isinstance(wanted_id, str) and wanted_id in specs_by_id:
+                    target_spec = specs_by_id[wanted_id]
+                elif len(anchor.specs) == 1 and args.spec_id is None:
+                    target_spec = anchor.specs[0]
+                else:
+                    raise PlanValidationError(
+                        f"spec_id ({wanted_id!r}) does not match any approved spec"
+                    )
+                validated = validate_work_plan(raw_plan, target_spec)
+            except PlanValidationError as error:
+                print(
+                    json.dumps(
+                        {"valid": False, "error": str(error)},
+                        ensure_ascii=False,
+                        indent=2,
+                    )
+                )
+                return 4
+            except (
+                OSError,
+                json.JSONDecodeError,
+                ValueError,
+                DefinitionError,
+                GitError,
+                SpecError,
+            ) as error:
+                print(f"error: {error}", file=sys.stderr)
+                return 2
+
+            if args.plan_action == "validate":
+                print(
+                    json.dumps(
+                        {"valid": True, "plan": validated.to_dict()},
+                        ensure_ascii=False,
+                        indent=2,
+                    )
+                )
+                return 0
+
+            previous_order: list[str] | None = None
+            if args.previous_plan_file is not None:
+                try:
+                    raw_prev = json.loads(
+                        args.previous_plan_file.read_text(encoding="utf-8")
+                    )
+                    if (
+                        not isinstance(raw_prev, dict)
+                        or not isinstance(raw_prev.get("order"), list)
+                        or not all(
+                            isinstance(k, str) and k.strip()
+                            for k in raw_prev["order"]
+                        )
+                    ):
+                        raise PlanValidationError(
+                            "previous plan must be a JSON object with a non-empty string list 'order'"
+                        )
+                    previous_order = list(raw_prev["order"])
+                except (OSError, json.JSONDecodeError, PlanValidationError) as error:
+                    print(f"error: previous plan invalid: {error}", file=sys.stderr)
+                    return 2
+
+            tracking_issue = (
+                args.tracking_issue
+                if args.tracking_issue is not None
+                else target_spec.document.tracking_issue
+            )
+            active_def = anchor.active_definition
+            if args.flow is not None:
+                flow_cfg = active_def.flows.get(args.flow)
+                if flow_cfg is None:
+                    print(f"error: unknown flow '{args.flow}'", file=sys.stderr)
+                    return 2
+                effective_mode = flow_cfg.delegation.mode
+            else:
+                plan_flows = [
+                    fl
+                    for fl in active_def.flows.values()
+                    if any(st.type == "agent" and st.purpose == "plan" for st in fl.steps)
+                ]
+                if plan_flows:
+                    effective_mode = min(
+                        (fl.delegation.mode for fl in plan_flows),
+                        key=lambda m: MODE_RANK.get(m, 0),
+                    )
+                else:
+                    effective_mode = active_def.delegation.mode
+            try:
+                apply_result = materialize_work_plan(
+                    validated,
+                    tracking_issue=tracking_issue,
+                    delegation_mode=effective_mode,
+                    dry_run=not args.execute,
+                    previous_order=previous_order,
+                    cwd=root,
+                    gh_repo=args.gh_repo,
+                )
+            except PlanApplyError as error:
+                print(
+                    json.dumps(
+                        {
+                            "executed": False,
+                            "error": str(error),
+                            "created_issues": error.created_issues,
+                            "reused_issues": error.reused_issues,
+                            "updated_issues": error.updated_issues,
+                        },
+                        ensure_ascii=False,
+                        indent=2,
+                    ),
+                    file=sys.stderr,
+                )
+                return 1
+            except RuntimeError as error:
+                print(f"error: {error}", file=sys.stderr)
+                return 1
+            print(json.dumps(apply_result, ensure_ascii=False, indent=2))
+            return 0
+
+        if args.plan_action == "replan":
+            try:
+                diff_report = analyze_spec_diff(
+                    args.target, base_ref=args.base, head_ref=args.head
+                )
+                raw_issues = json.loads(
+                    args.work_issues_file.read_text(encoding="utf-8")
+                )
+                if not isinstance(raw_issues, list):
+                    raise ValueError("work-issues-file must contain a JSON list")
+
+                spec_entries = [
+                    e
+                    for e in diff_report.get("specs", [])
+                    if isinstance(e, dict)
+                    and (args.spec_id is None or e.get("spec_id") == args.spec_id)
+                ]
+                def _extract_diff_criteria(
+                    entry: dict[str, object],
+                ) -> tuple[set[str], set[str]]:
+                    changed: set[str] = set()
+                    added: set[str] = set()
+                    for item in entry.get("added") or []:  # type: ignore[union-attr]
+                        if isinstance(item, dict) and isinstance(item.get("id"), str):
+                            added.add(item["id"])
+                    for key in ("removed", "modified"):
+                        for item in entry.get(key) or []:  # type: ignore[union-attr]
+                            if isinstance(item, dict) and isinstance(item.get("id"), str):
+                                changed.add(item["id"])
+                    return changed, added
+
+                if args.spec_id is not None:
+                    changed_cids: set[str] = set()
+                    added_cids: set[str] = set()
+                    for entry in spec_entries:
+                        c_set, a_set = _extract_diff_criteria(entry)
+                        changed_cids.update(c_set)
+                        added_cids.update(a_set)
+                    scope = compute_replan_scope(
+                        raw_issues,
+                        changed_criteria=changed_cids,
+                        added_criteria=added_cids,
+                        spec_id=args.spec_id,
+                    )
+                else:
+                    preserved_all: list[dict[str, object]] = []
+                    replan_all: list[dict[str, object]] = []
+                    uncovered_all: list[str] = []
+                    per_spec: dict[str, dict[str, object]] = {}
+                    for entry in spec_entries:
+                        sid = entry.get("spec_id")
+                        if not isinstance(sid, str) or not sid:
+                            continue
+                        changed_cids, added_cids = _extract_diff_criteria(entry)
+                        s_scope = compute_replan_scope(
+                            raw_issues,
+                            changed_criteria=changed_cids,
+                            added_criteria=added_cids,
+                            spec_id=sid,
+                        )
+                        per_spec[sid] = s_scope
+                        preserved_all.extend(s_scope["preserved_work_issues"])
+                        replan_all.extend(s_scope["replan_work_issues"])
+                        uncovered_all.extend(s_scope["uncovered_added_criteria"])
+                    scope = {
+                        "spec_id": None,
+                        "preserved_work_issues": preserved_all,
+                        "replan_work_issues": replan_all,
+                        "uncovered_added_criteria": sorted(set(uncovered_all)),
+                        "needs_replan": bool(replan_all or uncovered_all),
+                        "by_spec": per_spec,
+                    }
+            except (
+                OSError,
+                json.JSONDecodeError,
+                ValueError,
+                DefinitionError,
+                GitError,
+                SpecError,
+            ) as error:
+                print(f"error: {error}", file=sys.stderr)
+                return 2
+            print(json.dumps(scope, ensure_ascii=False, indent=2))
+            return 1 if scope["needs_replan"] else 0
 
     if args.action == "pr-watch":
         trusted_bots = DEFAULT_TRUSTED_REVIEW_BOTS | frozenset(

@@ -45,6 +45,7 @@ from garden.harness import (
     resolve_flow_skill,
 )
 from garden.issues import fetch_github_issue
+from garden.planner import PlanValidationError, validate_work_plan
 from garden.report import fetch_github_issue_comments, find_satisfied_marker
 from garden.spec import SpecError, TrustAnchorResult, verify_trust_anchor
 from garden.spec_diff import analyze_spec_diff
@@ -690,6 +691,8 @@ def run_flow(
             run_data["spec_diff"] = spec_diff_payload
         if spec_diff_error is not None:
             run_data["spec_diff_error"] = spec_diff_error
+        if validated_plan is not None:
+            run_data["plan"] = validated_plan
         write_run_artifacts(
             run_dir, run_data, requested_report_kind=requested_report_kind
         )
@@ -701,6 +704,7 @@ def run_flow(
             run_data=run_data,
         )
 
+    validated_plan: dict[str, Any] | None = None
     usage_totals: dict[str, Any] = {
         "input_tokens": 0,
         "output_tokens": 0,
@@ -813,7 +817,7 @@ def run_flow(
     def _exec_agent(
         agent_step: StepConfig, context: dict[str, Any]
     ) -> tuple[AgentResponse, bool]:
-        nonlocal needs_human, inconclusive_occurred, escalation
+        nonlocal needs_human, inconclusive_occurred, escalation, validated_plan
         assert agent_step.agent is not None
         agent_cfg = definition.agents[agent_step.agent]
         sdir, rel_step = _next_step_dir(agent_step.id)
@@ -830,6 +834,8 @@ def run_flow(
         enriched_context = dict(context)
         if resolved_issue is not None and "issue" not in enriched_context:
             enriched_context["issue"] = resolved_issue
+        if agent_step.purpose == "plan":
+            enriched_context["plan_output_path"] = str((sdir / "plan.json").resolve())
 
         try:
             flow_skill_res = resolve_flow_skill(
@@ -964,6 +970,40 @@ def run_flow(
             }
             return response, False
 
+        if agent_step.purpose == "plan":
+            plan_path = sdir / "plan.json"
+            try:
+                raw_plan = json.loads(plan_path.read_text(encoding="utf-8"))
+                if not isinstance(raw_plan, dict):
+                    raise PlanValidationError("plan.json must be a JSON object")
+                if not anchor.specs:
+                    raise PlanValidationError(
+                        "no approved specs available to validate plan.json"
+                    )
+                if len(anchor.specs) == 1:
+                    target_spec = anchor.specs[0]
+                else:
+                    specs_by_id = {rec.spec_id: rec for rec in anchor.specs}
+                    raw_spec_id = raw_plan.get("spec_id")
+                    target_spec = (
+                        specs_by_id.get(raw_spec_id)
+                        if isinstance(raw_spec_id, str)
+                        else None
+                    )
+                    if target_spec is None:
+                        raise PlanValidationError(
+                            f"plan.spec_id ({raw_spec_id!r}) does not match any approved spec"
+                        )
+                validated_plan = validate_work_plan(raw_plan, target_spec).to_dict()
+            except (OSError, json.JSONDecodeError, PlanValidationError) as error:
+                needs_human = True
+                escalation = {
+                    "kind": "escalation",
+                    "reason": "invalid_plan",
+                    "detail": str(error),
+                }
+                return response, False
+
         if guard_res.changed_files:
             agent_changed_paths.update(guard_res.changed_files)
         return response, True
@@ -1006,14 +1046,17 @@ def run_flow(
             )
 
         # Preflight Flow Skill Trust Anchor check for all runnable agent steps
-        # (including `purpose = "investigate"` agent steps in `observe_only` mode).
+        # (including `purpose = "investigate"` and `purpose = "plan"` in `observe_only` mode).
         agent_adapters_in_flow: list[str] = []
         for st in flow.steps:
             if (
                 st.type == "agent"
                 and st.agent
                 and st.agent in definition.agents
-                and (eff_delegation.mode != "observe_only" or st.purpose == "investigate")
+                and (
+                    eff_delegation.mode != "observe_only"
+                    or st.purpose in ("investigate", "plan")
+                )
             ):
                 ad = definition.agents[st.agent].adapter
                 if ad not in agent_adapters_in_flow:
@@ -1187,7 +1230,10 @@ def run_flow(
                     break
 
             elif step.type == "agent":
-                if eff_delegation.mode == "observe_only" and step.purpose != "investigate":
+                if (
+                    eff_delegation.mode == "observe_only"
+                    and step.purpose not in ("investigate", "plan")
+                ):
                     needs_human = True
                     escalation = {
                         "kind": "escalation",
