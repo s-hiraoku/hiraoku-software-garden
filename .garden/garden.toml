@@ -26,12 +26,25 @@ paths = ["docs/specs/nursery-cli.md"]
 approval_branch = "main"
 
 [delegation]
-mode = "observe_only"
-allowed_paths = []
-forbidden_paths = [".garden/**", "docs/specs/**", ".github/workflows/**"]
-max_retries = 0
-max_duration_sec = 300
-max_cost_usd = 0.0
+mode = "propose_pr"
+allowed_paths = [
+  "src/**",
+  "tests/**",
+  "test_garden.py",
+  "docs/guides/**",
+  "docs/evolution/**",
+  "README.md",
+]
+forbidden_paths = [
+  ".garden/**",
+  "docs/specs/**",
+  ".github/workflows/**",
+  ".agents/skills/formal-verify-garden-engine/**",
+  "src/garden/__init__.py",
+]
+max_retries = 2
+max_duration_sec = 1800
+max_cost_usd = 3.0
 require_checks = ["catalog_compat", "unit_integration", "formal_invariants"]
 
 [checks.catalog_compat]
@@ -71,6 +84,13 @@ actions = ["opened", "synchronize"]
 description = "ナーサリー自身の承認済み仕様に対して互換テスト・結合テスト・形式検証を実行する"
 scope = "all_specs"
 
+[flows.verify_all.delegation]
+mode = "observe_only"
+allowed_paths = []
+max_retries = 0
+max_duration_sec = 300
+max_cost_usd = 0.0
+
 [[flows.verify_all.steps]]
 id = "run_catalog_compat"
 type = "check"
@@ -98,6 +118,73 @@ type = "gate"
 require_checks = ["catalog_compat", "unit_integration", "formal_invariants"]
 
 [[flows.verify_all.steps]]
+id = "emit_report"
+type = "report"
+kind = "auto"
+
+# Issue（garden:ready）起点の自律修正（garden work / garden worker）。
+# 委譲は propose_pr まで（PR 作成のみ・マージは人）。形式検証モデルとフィンガープリントは
+# forbidden_paths で保護しているため、engine.py など監視対象ソースを変えると formal_invariants が
+# 失敗し、UNSATISFIED（kind=escalation、PR は作らない）で止まる。
+# エージェントはフローのステップで固定している（garden work の --agent は初回実装・修正には効かない）。
+[agents.antigravity]
+adapter = "antigravity"
+command = ["agy", "--sandbox", "--dangerously-skip-permissions", "--new-project", "--output-format", "text", "-p", "{prompt}"]
+timeout_sec = 600
+max_cost_usd = 1.5
+
+[workflow]
+default_agent = "antigravity"
+flow_skill = "garden-flow"
+
+[flows.implement]
+description = "Issue の内容に沿ってナーサリーを修正し、互換テスト・結合テスト・形式検証で確かめてから PR を提案する"
+scope = "all_specs"
+
+[[flows.implement.steps]]
+id = "implement"
+type = "agent"
+agent = "antigravity"
+purpose = "implement"
+
+[[flows.implement.steps]]
+id = "run_catalog_compat"
+type = "check"
+check = "catalog_compat"
+on_fail = "fix_and_retry"
+fix_step = "fix_failure"
+on_inconclusive = "escalate"
+max_retries = 2
+
+[[flows.implement.steps]]
+id = "run_unit_integration"
+type = "check"
+check = "unit_integration"
+on_fail = "fix_and_retry"
+fix_step = "fix_failure"
+on_inconclusive = "escalate"
+max_retries = 2
+
+[[flows.implement.steps]]
+id = "run_formal_invariants"
+type = "check"
+check = "formal_invariants"
+on_fail = "escalate"
+on_inconclusive = "escalate"
+
+[[flows.implement.steps]]
+id = "fix_failure"
+type = "agent"
+agent = "antigravity"
+purpose = "fix"
+run_on_demand = true
+
+[[flows.implement.steps]]
+id = "final_gate"
+type = "gate"
+require_checks = ["catalog_compat", "unit_integration", "formal_invariants"]
+
+[[flows.implement.steps]]
 id = "emit_report"
 type = "report"
 kind = "auto"
