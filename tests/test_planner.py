@@ -109,11 +109,19 @@ def _init_plan_repo(
     _git(root, "config", "user.name", "Test")
 
     (root / ".garden" / "specs").mkdir(parents=True)
-    (root / ".agents" / "skills" / "garden-flow").mkdir(parents=True)
-    (root / ".agents" / "skills" / "garden-flow" / "SKILL.md").write_text(
-        "---\nname: garden-flow\ndescription: test flow\n---\nPlan work items.\n",
-        encoding="utf-8",
-    )
+    for skill_name in (
+        "garden-flow",
+        "poteto-mode",
+        "correct",
+        "create-verification-skill",
+        "maintain-verification-skill",
+    ):
+        sdir = root / ".agents" / "skills" / skill_name
+        sdir.mkdir(parents=True)
+        (sdir / "SKILL.md").write_text(
+            f"---\nname: {skill_name}\ndescription: test skill\n---\nTest skill {skill_name}.\n",
+            encoding="utf-8",
+        )
     (root / ".garden" / "specs" / "main.md").write_text(
         "---\n"
         "spec_id: main-spec\n"
