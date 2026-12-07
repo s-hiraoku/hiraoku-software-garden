@@ -1,0 +1,239 @@
+"""Tests for `garden hub watch` and production `hub-watch.yml` workflow generation (MVP-9)."""
+
+from __future__ import annotations
+
+import contextlib
+import io
+import json
+from pathlib import Path
+import subprocess
+import tempfile
+import unittest
+from unittest import mock
+
+from garden.cli import main as cli_main
+from garden.hub import add_hub_target, init_hub
+from garden.hub_watch import watch_hub
+from garden.worker import _acquire_worker_lock
+
+
+def _git(cwd: Path, *args: str) -> str:
+    proc = subprocess.run(
+        ["git", *args],
+        cwd=str(cwd),
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    return proc.stdout.strip()
+
+
+def _create_bare_target(tmp_path: Path, name: str, *, marker_file: str) -> Path:
+    bare = tmp_path / f"{name}.git"
+    seed = tmp_path / f"{name}-seed"
+    subprocess.run(["git", "init", "--bare", "-b", "main", str(bare)], check=True, capture_output=True)
+    subprocess.run(["git", "clone", str(bare), str(seed)], check=True, capture_output=True)
+    _git(seed, "config", "user.email", "t@example.com")
+    _git(seed, "config", "user.name", "T")
+    (seed / marker_file).write_text("ok\n", encoding="utf-8")
+    _git(seed, "add", ".")
+    _git(seed, "commit", "-m", "initial")
+    _git(seed, "push", "-u", "origin", "main")
+    return bare
+
+
+def _configure_external_garden(hub: Path, repo_id: str, *, check_file: str) -> None:
+    gdir = hub / "gardens" / repo_id
+    specs_dir = gdir / "specs"
+    specs_dir.mkdir(parents=True, exist_ok=True)
+    (specs_dir / "main.md").write_text(
+        "---\n"
+        f"spec_id: {repo_id}\n"
+        f"title: {repo_id} spec\n"
+        "version: 1\n"
+        "status: approved\n"
+        "approval_branch: main\n"
+        "---\n\n"
+        "# Spec\n\n"
+        "## Acceptance Criteria\n"
+        f"- **AC-001**: {check_file} exists in target repository\n",
+        encoding="utf-8",
+    )
+    (gdir / "garden.toml").write_text(
+        "schema_version = 1\n\n"
+        "[template]\n"
+        'name = "cli"\n'
+        "version = 2\n\n"
+        "[common_harness]\n"
+        'name = "pstack"\n'
+        'ref = "f09950273196c873301500390bc6626a59705779"\n\n'
+        "[target_harness]\n"
+        f'name = "{repo_id}"\n'
+        "version = 1\n\n"
+        "[spec]\n"
+        'paths = ["specs/main.md"]\n\n'
+        "[delegation]\n"
+        'mode = "observe_only"\n'
+        "max_retries = 0\n"
+        "max_duration_sec = 60\n"
+        "max_cost_usd = 0.0\n\n"
+        "[checks.exists_check]\n"
+        f'command = ["python3", "-c", "import pathlib, sys; sys.exit(0 if pathlib.Path({check_file!r}).is_file() else 1)"]\n'
+        'covers = ["AC-001"]\n'
+        'status = "active"\n',
+        encoding="utf-8",
+    )
+
+
+class TestHubWatchOrchestrator(unittest.TestCase):
+    def test_hub_init_renders_safe_production_hub_watch_workflow(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            hub = Path(tmp) / "my-hub"
+            hub.mkdir()
+            init_hub(hub, hub_id="ops-hub", nursery_ref="v0.4.0")
+            wf = (hub / ".github" / "workflows" / "hub-watch.yml").read_text(encoding="utf-8")
+            self.assertNotIn("\t", wf)
+            self.assertIn("concurrency:", wf)
+            self.assertIn("ref: v0.4.0", wf)
+            self.assertIn("status --no-self --skip-network --json", wf)
+            self.assertIn("hub watch", wf)
+            # Ensure workflow_dispatch inputs are passed via env, never interpolated directly in run:
+            run_body = wf.split("run: |", 2)[-1]
+            self.assertNotIn("${{ inputs.", run_body)
+            self.assertIn("WATCH_REPO: ${{ inputs.repo }}", wf)
+            self.assertIn("POST_COMMIT_STATUS: ${{ inputs.post_commit_status }}", wf)
+
+    def test_hub_watch_dry_run_isolation_status_writeback_dedupe_and_locking(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            bare_ok = _create_bare_target(tmp_path, "app-ok", marker_file="GOOD.txt")
+            bare_bad = _create_bare_target(tmp_path, "app-bad", marker_file="OTHER.txt")
+
+            hub = tmp_path / "control-plane"
+            hub.mkdir()
+            _git(hub, "init", "-b", "main")
+            _git(hub, "config", "user.email", "t@example.com")
+            _git(hub, "config", "user.name", "T")
+            init_hub(hub, hub_id="fleet-hub")
+            add_hub_target(hub, str(bare_ok), repo_id="app-ok", mode="external", force=True)
+            add_hub_target(hub, str(bare_bad), repo_id="app-bad", mode="external", force=True)
+            _configure_external_garden(hub, "app-ok", check_file="GOOD.txt")
+            _configure_external_garden(hub, "app-bad", check_file="REQUIRED.txt")
+            _git(hub, "add", ".")
+            _git(hub, "commit", "-m", "configure fleet hub")
+
+            cache_dir = tmp_path / "clones"
+            lock_file = tmp_path / "hub-watch.lock"
+
+            # 1) Dry-run plans both targets without creating clones
+            buf_dry = io.StringIO()
+            with contextlib.redirect_stdout(buf_dry):
+                rc_dry = cli_main(
+                    [
+                        "--catalog",
+                        str(hub / "garden.toml"),
+                        "hub",
+                        "watch",
+                        "--clean-clone-cache",
+                        str(cache_dir),
+                        "--lock-file",
+                        str(lock_file),
+                        "--dry-run",
+                        "--json",
+                    ]
+                )
+            self.assertEqual(rc_dry, 0)
+            dry_res = json.loads(buf_dry.getvalue())
+            self.assertEqual(dry_res["status"], "dry_run")
+            self.assertEqual([r["repo"] for r in dry_res["results"]], ["app-ok", "app-bad"])
+            self.assertFalse(cache_dir.exists())
+
+            # 2) Full run executes both targets; failure in app-bad does not block app-ok
+            buf_run = io.StringIO()
+            with contextlib.redirect_stdout(buf_run):
+                rc_run = cli_main(
+                    [
+                        "--catalog",
+                        str(hub / "garden.toml"),
+                        "hub",
+                        "watch",
+                        "--clean-clone-cache",
+                        str(cache_dir),
+                        "--lock-file",
+                        str(lock_file),
+                        "--json",
+                    ]
+                )
+            self.assertEqual(rc_run, 1)
+            run_out = json.loads(buf_run.getvalue())
+            by_repo = {r["repo"]: r for r in run_out["results"]}
+            self.assertEqual(by_repo["app-ok"]["verdict"], "SATISFIED")
+            self.assertEqual(by_repo["app-bad"]["verdict"], "UNSATISFIED")
+            # Zero pollution in clean clones
+            self.assertFalse((cache_dir / "app-ok" / ".garden").exists())
+            self.assertFalse((cache_dir / "app-bad" / ".garden").exists())
+
+            # 3) Repeated watch on app-ok skips duplicate commit status write unless --force
+            with mock.patch("garden.hub_watch.post_github_commit_status") as mock_post:
+                dup_res = watch_hub(
+                    hub / "garden.toml",
+                    repo_ids=["app-ok"],
+                    clean_clone_cache=cache_dir,
+                    lock_file=lock_file,
+                    post_commit_status=True,
+                )
+            self.assertEqual(dup_res["exit_code"], 0)
+            self.assertTrue(dup_res["results"][0]["skipped_duplicate"])
+            mock_post.assert_not_called()
+
+            # With --force and --post-commit-status, posts Commit Status for app-ok
+            with mock.patch(
+                "garden.hub_watch.post_github_commit_status",
+                return_value={"state": "success", "context": "garden/fleet-hub/verify", "posted": True},
+            ) as mock_post_force:
+                forced_res = watch_hub(
+                    hub / "garden.toml",
+                    repo_ids=["app-ok"],
+                    clean_clone_cache=cache_dir,
+                    lock_file=lock_file,
+                    post_commit_status=True,
+                    force=True,
+                )
+            self.assertEqual(forced_res["exit_code"], 0)
+            mock_post_force.assert_called_once()
+            self.assertEqual(
+                forced_res["results"][0]["commit_status"]["context"],
+                "garden/fleet-hub/verify",
+            )
+
+            # 4) Locked watch exits 0 without touching sync_clean_clone
+            with _acquire_worker_lock(lock_file) as held:
+                self.assertTrue(held)
+                with mock.patch("garden.hub_watch.sync_clean_clone") as mock_sync:
+                    locked_res = watch_hub(
+                        hub / "garden.toml",
+                        clean_clone_cache=cache_dir,
+                        lock_file=lock_file,
+                    )
+                self.assertEqual(locked_res["status"], "locked")
+                self.assertEqual(locked_res["exit_code"], 0)
+                mock_sync.assert_not_called()
+
+            # 5) Unknown --repo returns exit code 2
+            err_buf = io.StringIO()
+            with contextlib.redirect_stderr(err_buf):
+                rc_unk = cli_main(
+                    [
+                        "hub",
+                        "watch",
+                        "--hub",
+                        str(hub),
+                        "--repo",
+                        "does-not-exist",
+                    ]
+                )
+            self.assertEqual(rc_unk, 2)
+
+
+if __name__ == "__main__":
+    unittest.main()
