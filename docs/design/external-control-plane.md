@@ -2,8 +2,8 @@
 
 この文書は、[ソフトウェアガーデンの思想](../philosophy.md) と [概要設計書 §4](overview.md#4-ナーサリー対象リポジトリ実行環境の責務)（専用作業リポジトリ構成の許容）を土台に、対象リポジトリへ `.garden/` やワークフローを置かずに複数リポジトリを横断監視・育成する **外部コントロールプレーン（ユーザー作成リポジトリ）構成** の設計を簡潔に定義します。用語は [用語集（ユビキタス言語）](../../GLOSSARY.md) に従います。
 
-> **文書の状態（構想・未実装 / MVP-9 相当）**
-> 本設計は **未実装** です。基本機能（[MVP-8](../evolution/roadmap.md#mvp-8-工程⑦の改善循環形式検証の深化仕事分割収穫連携) の仕事分割・`spec-diff` 自動再検証・仕様単位の結実→収穫連携）を先に実装・検証したうえで着手します。現行の実装範囲は [現在の MVP 設計](../evolution/current-mvp.md) を参照してください。なお、本設計で導入する新規用語（コントロールプレーン、External モード／In-repo モード、受付ラベル、`hub_id`）は、MVP-9 実装着手時に [用語集](../../GLOSSARY.md) へ正式追加します。
+> **文書の状態（MVP-9 コア実装済み）**
+> 本設計のコア機能（コントロールプレーン初期化 `garden hub init|add`、External モード Trust Anchor、`--garden-dir` の全主要コマンド統合、複数プレーン並走安全規則、`garden report --post-commit-status` 書き戻し）は実装済みです。現行の実装範囲は [現在の MVP 設計](../evolution/current-mvp.md) を参照してください。本設計で導入した用語（コントロールプレーン、External モード／In-repo モード、受付ラベル、`hub_id`）は [用語集](../../GLOSSARY.md) に登録済みです。
 
 ---
 
@@ -79,8 +79,10 @@ garden hub init --target . --nursery-ref v0.x.y
 # 2. 対象リポジトリを External（無汚染）モードで登録
 garden hub add https://github.com/s-hiraoku/hiraoku-agent-base.git --type cli
 
-# 3. 外部定義を使って対象リポジトリのクリーンな隔離クローン上で診断・実行・監視
-garden doctor --target <target-repo-or-id> --garden-dir gardens/hiraoku-agent-base
+# 3. 外部定義を使って対象リポジトリのクリーンな隔離クローン上で診断・実行・監視・書き戻し
+garden doctor --target <target-checkout-path> --garden-dir gardens/hiraoku-agent-base
+garden run verify --target <target-checkout-path> --garden-dir gardens/hiraoku-agent-base
+garden report gardens/hiraoku-agent-base/runs/<run-id> --post-commit-status --repo s-hiraoku/hiraoku-agent-base
 garden worker --catalog garden.toml --clean-clone-cache ~/.cache/hiraoku-software-garden/<hub-id>/clones
 ```
 
@@ -114,13 +116,13 @@ garden worker --catalog garden.toml --clean-clone-cache ~/.cache/hiraoku-softwar
 
 ---
 
-## 6. 実装順序と MVP-8 での配慮
+## 6. 実装状況（MVP-9 完了済みコア）
 
-本設計は **MVP-8（仕事分割・`spec-diff` 自動再検証・仕様単位の結実→収穫連携）の実装・検証完了後（MVP-9）** に着手します。
+本設計は MVP-8 の基本機能完了後、以下の 3 段階でコア実装を完了しました（既存の In-repo モードは 100% 後方互換を維持）。
 
-それまでの MVP-8 実装では、将来の外部コントロールプレーン化を妨げないよう次の 2 点だけ意識します。
-- ガーデン定義・仕様・介入レコードの読み込み先は対象リポジトリ直下の `.garden/` に暗黙固定せず、引数（設定ディレクトリ）として差し替えられる構造を保つ。
-- ワーカーのロック・状態ファイル・クローン作業先も引数で分離できる形を維持する。
+1. **Step 1（コントロールプレーン基盤と無汚染実行）**: `garden hub init|add`、External Trust Anchor（`--garden-dir` による `doctor` / `run` のゼロ汚染実行）、カタログの `mode = "external"` 対応、[用語集](../../GLOSSARY.md) 更新。
+2. **Step 2（複数コントロールプレーン並走安全）**: `hub=<hub_id>` マーカー、`garden:claim` マーカー（TTL・信頼投稿者フィルタ・レース調停・`finally` 解放）、クリーンな隔離クローンキャッシュ（`sync_clean_clone`）、プレーン別排他ロック・失敗状態分離。
+3. **Step 3（全 CLI の External モード完全統合）**: `garden status` の External 完全診断・メトリクス統合、`garden feedback` / `metrics` / `spec-diff` / `plan` / `pr-watch` / `work` の `--garden-dir` 対応、`garden report --post-commit-status` による Commit Status 書き戻し。
 
 ---
 

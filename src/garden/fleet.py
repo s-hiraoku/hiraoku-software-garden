@@ -10,6 +10,7 @@ from garden.catalog import read_catalog
 from garden.definition import GARDEN_DEF_REL_PATH, DefinitionError, load_definition
 from garden.doctor import run_doctor
 from garden.git_utils import GitError, head_commit, is_dirty, repo_root
+from garden.hub import resolve_garden_layout
 from garden.metrics import collect_garden_metrics
 from garden.templates import available_template_versions, default_nursery_root
 
@@ -127,6 +128,159 @@ def inspect_garden_status(
     }
 
 
+def inspect_external_garden_status(
+    repo_id: str,
+    garden_dir: Path,
+    *,
+    target_path: Path | None = None,
+    remote: str | None = None,
+    approval_branch: str = "main",
+    skip_network: bool = True,
+    nursery_root: Path | None = None,
+) -> dict[str, Any]:
+    """Inspect health, doctor diagnostics, template version, and metrics for an External Control Plane entry."""
+    n_root = nursery_root or default_nursery_root()
+    resolved_gdir = garden_dir.resolve()
+    base: dict[str, Any] = {
+        "repo": repo_id,
+        "mode": "external",
+        "garden_dir": str(resolved_gdir),
+        "remote": remote,
+        "garden_configured": False,
+        "health": "unavailable",
+    }
+    if target_path is not None:
+        base["path"] = str(target_path.resolve())
+
+    def_path = resolved_gdir / "garden.toml"
+    if not def_path.is_file():
+        return base | {"detail": f"external garden definition not found: {def_path}"}
+
+    try:
+        definition = load_definition(def_path)
+    except (DefinitionError, OSError) as exc:
+        return base | {
+            "garden_configured": True,
+            "health": "error",
+            "detail": f"invalid external garden definition: {exc}",
+        }
+
+    try:
+        doctor_target = target_path.resolve() if target_path is not None else resolved_gdir
+        layout = resolve_garden_layout(doctor_target, garden_dir=resolved_gdir)
+    except DefinitionError as exc:
+        return base | {
+            "garden_configured": True,
+            "health": "error",
+            "detail": str(exc),
+        }
+
+    # Pick the Git repository to pass to run_doctor: local target checkout when usable,
+    # otherwise the Control Plane repository itself (pure remote External entry).
+    effective_target_root = layout.config_repo_root
+    if target_path is not None:
+        try:
+            effective_target_root = repo_root(target_path.resolve())
+        except GitError as exc:
+            return base | {
+                "garden_configured": True,
+                "hub_id": layout.hub_id,
+                "health": "unavailable",
+                "detail": f"configured external target path is not a usable git repository: {exc}",
+            }
+
+    try:
+        cp_commit: str | None = head_commit(layout.config_repo_root)
+    except GitError:
+        cp_commit = None
+    try:
+        cp_dirty = is_dirty(layout.config_repo_root)
+    except GitError:
+        cp_dirty = False
+
+    if target_path is not None:
+        try:
+            commit: str | None = head_commit(effective_target_root)
+        except GitError:
+            commit = None
+        try:
+            dirty: bool | None = is_dirty(effective_target_root)
+        except GitError:
+            dirty = False
+    else:
+        commit = None
+        dirty = None
+
+    available_vers = available_template_versions(definition.template.name, n_root)
+    latest_ver = available_vers[-1] if available_vers else definition.template.version
+    upgrade_available = latest_ver > definition.template.version
+
+    doc_code, doc_items = run_doctor(
+        effective_target_root,
+        nursery_root=n_root,
+        skip_network=skip_network,
+        approval_branch=approval_branch,
+        garden_dir=resolved_gdir,
+        has_target_checkout=target_path is not None,
+    )
+    doc_errors = [i.id for i in doc_items if i.status == "error"]
+    doc_warnings = [i.id for i in doc_items if i.status == "warn"]
+
+    metrics = collect_garden_metrics(effective_target_root, garden_dir=resolved_gdir)
+    latest_run = metrics["recent_runs"][0] if metrics["recent_runs"] else None
+    latest_verdict = latest_run.get("verdict") if latest_run else None
+    open_interventions = int(metrics["interventions"]["open_count"])
+
+    if doc_code != 0 or latest_verdict in ("UNSATISFIED", "NEEDS_HUMAN", "ABORTED"):
+        health = "error"
+    elif (
+        doc_warnings
+        or upgrade_available
+        or open_interventions > 0
+        or latest_verdict == "INCONCLUSIVE"
+    ):
+        health = "warn"
+    else:
+        health = "ok"
+
+    result: dict[str, Any] = {
+        "repo": repo_id,
+        "mode": "external",
+        "garden_dir": str(resolved_gdir),
+        "remote": remote,
+        "hub_id": layout.hub_id,
+        "commit": commit,
+        "dirty": dirty,
+        "control_plane_commit": cp_commit,
+        "control_plane_dirty": cp_dirty,
+        "garden_configured": True,
+        "health": health,
+        "template": {
+            "name": definition.template.name,
+            "version": definition.template.version,
+            "latest_version": latest_ver,
+            "upgrade_available": upgrade_available,
+        },
+        "delegation_mode": definition.delegation.mode,
+        "doctor": {
+            "exit_code": doc_code,
+            "errors": doc_errors,
+            "warnings": doc_warnings,
+        },
+        "latest_run": latest_run,
+        "metrics_summary": {
+            "total_runs": metrics["total_runs_recorded"],
+            "satisfied_rate": metrics["rates"]["satisfied"],
+            "recurring_failure_criteria": metrics["recurring_failure_criteria"],
+            "open_interventions": open_interventions,
+            "verified_interventions": int(metrics["interventions"]["verified_count"]),
+        },
+    }
+    if target_path is not None:
+        result["path"] = str(effective_target_root)
+    return result
+
+
 def collect_fleet_status(
     catalog_path: Path,
     workspace: Path,
@@ -153,54 +307,24 @@ def collect_fleet_status(
         )
 
     for repo_id, entry in repositories.items():
-        if entry.get("mode") == "external" and not entry.get("path"):
+        if entry.get("mode") == "external":
             gdir = (catalog_path.resolve().parent / entry["garden_dir"]).resolve()
-            def_path = gdir / "garden.toml"
-            if not def_path.is_file():
-                gardens.append(
-                    {
-                        "repo": repo_id,
-                        "mode": "external",
-                        "garden_dir": str(gdir),
-                        "garden_configured": False,
-                        "health": "unavailable",
-                        "detail": f"external garden definition not found: {def_path}",
-                    }
+            tpath = (
+                (workspace / entry["path"]).resolve()
+                if entry.get("path")
+                else None
+            )
+            gardens.append(
+                inspect_external_garden_status(
+                    repo_id,
+                    gdir,
+                    target_path=tpath,
+                    remote=entry.get("remote"),
+                    approval_branch=approval_branch,
+                    skip_network=skip_network,
+                    nursery_root=nursery_root,
                 )
-                continue
-            try:
-                definition = load_definition(def_path)
-                n_root = nursery_root or default_nursery_root()
-                available_vers = available_template_versions(definition.template.name, n_root)
-                latest_ver = available_vers[-1] if available_vers else definition.template.version
-                gardens.append(
-                    {
-                        "repo": repo_id,
-                        "mode": "external",
-                        "garden_dir": str(gdir),
-                        "remote": entry.get("remote"),
-                        "garden_configured": True,
-                        "health": "ok",
-                        "template": {
-                            "name": definition.template.name,
-                            "version": definition.template.version,
-                            "latest_version": latest_ver,
-                            "upgrade_available": latest_ver > definition.template.version,
-                        },
-                        "latest_run": None,
-                    }
-                )
-            except (DefinitionError, OSError) as exc:
-                gardens.append(
-                    {
-                        "repo": repo_id,
-                        "mode": "external",
-                        "garden_dir": str(gdir),
-                        "garden_configured": True,
-                        "health": "error",
-                        "detail": f"invalid external garden definition: {exc}",
-                    }
-                )
+            )
             continue
         repo_path = (workspace / entry["path"]).resolve()
         gardens.append(
