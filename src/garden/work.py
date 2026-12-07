@@ -21,6 +21,7 @@ import subprocess
 import tempfile
 from typing import Any
 
+from garden.artifacts import _extract_explicit_hub_id
 from garden.definition import DefinitionError, ensure_flow_available
 from garden.engine import VERDICT_EXIT_CODES, run_flow
 from garden.git_utils import repo_root
@@ -347,12 +348,8 @@ def work_issue(
             if should_touch_github_issue:
                 assert effective_issue_num is not None
                 # Include canonical Garden operational marker so future Issue fetches exclude it!
-                run_hub_id = run_res.run_data.get("hub_id")
-                hub_attr = (
-                    f" hub={run_hub_id}"
-                    if isinstance(run_hub_id, str) and run_hub_id.strip()
-                    else ""
-                )
+                run_hub_id = _extract_explicit_hub_id(run_res.run_data)
+                hub_attr = f" hub={run_hub_id}" if run_hub_id else ""
                 note_warn = _post_issue_note(
                     effective_issue_num,
                     f"<!-- garden:v1 kind=work_pr_created run_id={run_res.run_id} pr={pr_num or 0}{hub_attr} -->\n"

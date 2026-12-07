@@ -149,6 +149,53 @@ class TestExternalFeedbackMetricsAndStatus(unittest.TestCase):
             self.assertFalse((target / ".garden").exists())
             self.assertTrue((gdir / "runs" / run_res.run_id / "run.json").is_file())
 
+            # 1b) Real run_flow output -> Commit Status reads control_plane.hub_id accurately!
+            status_preview = post_github_commit_status(
+                run_res.run_dir,
+                gh_repo="example/target-app",
+                dry_run=True,
+            )
+            self.assertEqual(status_preview["hub_id"], "hub-ops")
+            self.assertEqual(status_preview["context"], "garden/hub-ops/verify")
+            self.assertEqual(status_preview["state"], "success")
+
+            # Also verify work_issue emits `hub=hub-ops` in `work_pr_created` marker from real run_flow output
+            from garden.work import work_issue
+
+            with mock.patch(
+                "garden.work.fetch_github_issue",
+                return_value={"number": 12, "title": "Test", "body": "", "repository": None},
+            ), mock.patch(
+                "garden.work.mark_github_running",
+                return_value={"label_warning": None},
+            ), mock.patch(
+                "garden.work.clear_github_running",
+                return_value={"label_warning": None},
+            ), mock.patch(
+                "garden.work.reflect_run",
+                return_value={
+                    "allowed_action": "propose_pr",
+                    "executed": True,
+                    "pr_url": "https://github.com/example/target-app/pull/88",
+                },
+            ), mock.patch(
+                "garden.work._post_issue_note",
+                return_value=None,
+            ) as mock_note:
+                wres = work_issue(
+                    target,
+                    issue_number=12,
+                    flow_name="verify",
+                    watch=False,
+                    dry_run=False,
+                    force=True,
+                    garden_dir=gdir,
+                )
+            self.assertEqual(wres["pr_number"], 88)
+            note_body = mock_note.call_args.args[1]
+            self.assertIn("kind=work_pr_created", note_body)
+            self.assertIn("hub=hub-ops", note_body)
+
             # 2) Record, update, and summarize intervention via CLI --garden-dir
             buf = io.StringIO()
             with contextlib.redirect_stdout(buf):
@@ -221,7 +268,7 @@ class TestExternalFeedbackMetricsAndStatus(unittest.TestCase):
                 )
             self.assertEqual(rc_met, 0)
             met = json.loads(buf_met.getvalue())
-            self.assertEqual(met["total_runs_recorded"], 1)
+            self.assertEqual(met["total_runs_recorded"], 2)
             self.assertEqual(met["rates"]["satisfied"], 1.0)
             self.assertEqual(met["interventions"]["total"], 2)
             self.assertEqual(met["interventions"]["open_count"], 1)
@@ -240,9 +287,14 @@ class TestExternalFeedbackMetricsAndStatus(unittest.TestCase):
             self.assertEqual(entry["repo"], "target-app")
             self.assertEqual(entry["mode"], "external")
             self.assertEqual(entry["hub_id"], "hub-ops")
+            # No local target checkout path configured -> target commit/dirty are None,
+            # while Control Plane commit/dirty are reported under dedicated keys.
+            self.assertIsNone(entry["commit"])
+            self.assertIsNone(entry["dirty"])
+            self.assertTrue(entry["control_plane_commit"])
             self.assertEqual(entry["doctor"]["exit_code"], 0)
             self.assertEqual(entry["latest_run"]["verdict"], "SATISFIED")
-            self.assertEqual(entry["metrics_summary"]["total_runs"], 1)
+            self.assertEqual(entry["metrics_summary"]["total_runs"], 2)
             self.assertEqual(entry["metrics_summary"]["open_interventions"], 1)
             # Open intervention elevates health to "warn"
             self.assertEqual(entry["health"], "warn")
@@ -502,7 +554,10 @@ class TestExternalPrWatchAndCommitStatus(unittest.TestCase):
                         "run_id": "run-1",
                         "flow": "verify",
                         "verdict": "SATISFIED",
-                        "hub_id": "hub-prod",
+                        "control_plane": {
+                            "mode": "external",
+                            "hub_id": "hub-prod",
+                        },
                         "artifacts_url": "https://github.com/example/app/actions/runs/99",
                         "target": {
                             "commit": sha,
@@ -554,6 +609,26 @@ class TestExternalPrWatchAndCommitStatus(unittest.TestCase):
             self.assertIn("ghe.example.com", called_cmd)
             self.assertIn(f"repos/example/app/statuses/{sha}", called_cmd)
             self.assertIn("context=garden/hub-prod/verify", called_cmd)
+
+            # NEEDS_HUMAN maps to error state with explicit human-decision description
+            nh_dir = Path(tmp) / "run-nh"
+            nh_dir.mkdir()
+            (nh_dir / "run.json").write_text(
+                json.dumps(
+                    {
+                        "schema_version": 1,
+                        "run_id": "run-nh",
+                        "flow": "verify",
+                        "verdict": "NEEDS_HUMAN",
+                        "control_plane": {"mode": "external", "hub_id": "hub-prod"},
+                        "target": {"commit": sha, "approval_commit": sha},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            nh_preview = post_github_commit_status(nh_dir, gh_repo="example/app", dry_run=True)
+            self.assertEqual(nh_preview["state"], "error")
+            self.assertIn("human decision required", nh_preview["description"])
 
             # Invalid repo selectors (path traversal / flag-like hostname) fail closed
             with self.assertRaises(ValueError):

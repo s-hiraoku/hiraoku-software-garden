@@ -10,6 +10,7 @@ import time
 from typing import Any
 
 from garden.artifacts import (
+    _extract_explicit_hub_id,
     render_spec_harvest_markdown,
     render_summary_markdown,
     resolve_report_kind,
@@ -889,18 +890,20 @@ def post_github_commit_status(
         )
 
     flow_name = str(data.get("flow") or "verify")
-    raw_hub_id = data.get("hub_id")
-    hub_id = (
-        raw_hub_id.strip()
-        if isinstance(raw_hub_id, str) and HUB_ID_RE.match(raw_hub_id.strip())
-        else None
-    )
+    hub_id = _extract_explicit_hub_id(data)
     verdict = str(data.get("verdict") or "INCONCLUSIVE")
     state = commit_status_state_for_verdict(verdict)
     context = commit_status_context(flow_name, hub_id=hub_id)
 
     kind = resolve_report_kind(data)
-    desc_raw = f"Garden {verdict} ({kind}) — run {data.get('run_id', '')}".strip()
+    verdict_detail = {
+        "SATISFIED": kind,
+        "UNSATISFIED": "check failed",
+        "NEEDS_HUMAN": "human decision required",
+        "INCONCLUSIVE": "environment or evidence incomplete",
+        "ABORTED": "aborted",
+    }.get(verdict.strip().upper(), kind)
+    desc_raw = f"Garden {verdict} ({verdict_detail}) — run {data.get('run_id', '')}".strip()
     description = desc_raw[:140]
 
     effective_url = target_url if target_url is not None else data.get("artifacts_url")

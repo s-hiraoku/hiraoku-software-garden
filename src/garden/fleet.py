@@ -190,13 +190,26 @@ def inspect_external_garden_status(
             }
 
     try:
-        commit: str | None = head_commit(effective_target_root)
+        cp_commit: str | None = head_commit(layout.config_repo_root)
     except GitError:
-        commit = None
+        cp_commit = None
     try:
-        dirty = is_dirty(effective_target_root)
+        cp_dirty = is_dirty(layout.config_repo_root)
     except GitError:
-        dirty = False
+        cp_dirty = False
+
+    if target_path is not None:
+        try:
+            commit: str | None = head_commit(effective_target_root)
+        except GitError:
+            commit = None
+        try:
+            dirty: bool | None = is_dirty(effective_target_root)
+        except GitError:
+            dirty = False
+    else:
+        commit = None
+        dirty = None
 
     available_vers = available_template_versions(definition.template.name, n_root)
     latest_ver = available_vers[-1] if available_vers else definition.template.version
@@ -237,6 +250,8 @@ def inspect_external_garden_status(
         "hub_id": layout.hub_id,
         "commit": commit,
         "dirty": dirty,
+        "control_plane_commit": cp_commit,
+        "control_plane_dirty": cp_dirty,
         "garden_configured": True,
         "health": health,
         "template": {
