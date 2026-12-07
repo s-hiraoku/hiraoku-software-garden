@@ -126,10 +126,19 @@ def _format_skill_bullet(entry: dict[str, Any]) -> str | None:
 
 def build_agent_prompt(request: AgentRequest) -> str:
     """Build a deterministic structured prompt from an AgentRequest."""
-    spec_lines = [
-        f"- {s['spec_id']} v{s['version']} ({s['path']}, blob={str(s.get('blob_sha', ''))[:12]})"
-        for s in request.specs
-    ] or ["- (none)"]
+    spec_lines: list[str] = []
+    external_spec_snapshots: list[tuple[str, str, str]] = []
+    for s in request.specs:
+        base_line = f"- {s['spec_id']} v{s['version']} ({s['path']}, blob={str(s.get('blob_sha', ''))[:12]})"
+        resolved_path = str(s.get("resolved_path") or "").strip()
+        if resolved_path:
+            base_line += f" — approved snapshot: {_inline_code_preserve_spaces(resolved_path)}"
+        spec_lines.append(base_line)
+        content = s.get("content")
+        if isinstance(content, str) and content.strip():
+            external_spec_snapshots.append((str(s["spec_id"]), str(s["path"]), content.strip()))
+    if not spec_lines:
+        spec_lines = ["- (none)"]
 
     deleg = request.delegation
     allowed = ", ".join(deleg.get("allowed_paths") or []) or "(none)"
@@ -173,12 +182,29 @@ def build_agent_prompt(request: AgentRequest) -> str:
         "## Approved Specifications",
         *spec_lines,
         "",
-        "## Delegation Boundaries (Strictly Enforced by Post-Run Guard)",
-        f"- Mode: `{deleg.get('mode')}`",
-        f"- Allowed paths: `{allowed}`",
-        f"- Forbidden paths (NEVER touch or rename): `{forbidden}`",
-        f"- Max step cost (USD): `{deleg.get('max_cost_usd')}`",
     ]
+    if external_spec_snapshots:
+        sections.append("## Approved Specification Snapshots (External Trust Anchor)")
+        for sid, spath, body in external_spec_snapshots:
+            bounded = body if len(body) <= 8000 else body[:8000] + "\n...(truncated; read full snapshot file above)..."
+            sections.extend(
+                [
+                    f"### {sid} ({spath})",
+                    "```markdown",
+                    bounded,
+                    "```",
+                    "",
+                ]
+            )
+    sections.extend(
+        [
+            "## Delegation Boundaries (Strictly Enforced by Post-Run Guard)",
+            f"- Mode: `{deleg.get('mode')}`",
+            f"- Allowed paths: `{allowed}`",
+            f"- Forbidden paths (NEVER touch or rename): `{forbidden}`",
+            f"- Max step cost (USD): `{deleg.get('max_cost_usd')}`",
+        ]
+    )
 
     if isinstance(request.flow_skill, dict) and request.flow_skill.get("path"):
         fs_name = _sanitize_inline_prose(

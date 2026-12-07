@@ -23,7 +23,11 @@ VALID_STATUSES = ("open", "implemented", "verified")
 _INTERVENTION_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 
 
-def interventions_dir(target_root: Path) -> Path:
+def interventions_dir(
+    target_root: Path, *, garden_dir: Path | None = None
+) -> Path:
+    if garden_dir is not None:
+        return garden_dir.resolve() / "interventions"
     return target_root / ".garden" / "interventions"
 
 
@@ -37,6 +41,7 @@ def add_intervention(
     preventive_action: str = "",
     preventive_check_ref: str = "",
     status: str = "open",
+    garden_dir: Path | None = None,
 ) -> tuple[Path, dict[str, Any]]:
     if category not in VALID_CATEGORIES:
         raise ValueError(
@@ -71,7 +76,7 @@ def add_intervention(
         "recorded_at": now.strftime("%Y-%m-%dT%H:%M:%SZ"),
     }
 
-    out_dir = interventions_dir(target_root)
+    out_dir = interventions_dir(target_root, garden_dir=garden_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     out_path = out_dir / f"{intervention_id}.json"
     out_path.write_text(
@@ -81,8 +86,10 @@ def add_intervention(
     return out_path, record
 
 
-def summarize_interventions(target_root: Path) -> dict[str, Any]:
-    out_dir = interventions_dir(target_root)
+def summarize_interventions(
+    target_root: Path, *, garden_dir: Path | None = None
+) -> dict[str, Any]:
+    out_dir = interventions_dir(target_root, garden_dir=garden_dir)
     records: list[dict[str, Any]] = []
     if out_dir.is_dir():
         for path in sorted(out_dir.glob("*.json")):
@@ -111,6 +118,7 @@ def update_intervention(
     preventive_action: str | None = None,
     preventive_check_ref: str | None = None,
     add_triage_steps: list[str] | None = None,
+    garden_dir: Path | None = None,
 ) -> tuple[Path, dict[str, Any]]:
     """Update status or preventive metadata of an existing intervention record."""
     if not _INTERVENTION_ID_RE.match(intervention_id):
@@ -118,7 +126,7 @@ def update_intervention(
     if status is not None and status not in VALID_STATUSES:
         raise ValueError(f"status must be one of {', '.join(VALID_STATUSES)}")
 
-    path = interventions_dir(target_root) / f"{intervention_id}.json"
+    path = interventions_dir(target_root, garden_dir=garden_dir) / f"{intervention_id}.json"
     if not path.is_file():
         raise ValueError(f"intervention not found: {intervention_id}")
 

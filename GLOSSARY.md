@@ -58,7 +58,7 @@ flowchart LR
 | **External モード / In-repo モード** | ガーデン定義と仕様の配置方式。External モードはコントロールプレーン側へ外部配置して対象リポジトリを無汚染に保ち、In-repo モードは対象リポジトリ内（`.garden/`）へ配置する | `--garden-dir` およびカタログの `mode = "external" \| "in_repo"` |
 | **受付ラベル** | ワーカーやワークフローが着手を判断するための GitHub ラベル（既定 `garden:ready`）。複数コントロールプレーン並走時はラベルを分けて棲み分ける | `garden worker --ready-label` |
 | **`hub_id`** | コントロールプレーンを一意に識別する明示 ID（`[hub].id`）。GitHub 側マーカーやローカル状態の分離に使う | `garden.toml` の `[hub].id`（英小文字・数字・`-`・`_`） |
-| **ガーデン定義** | 対象リポジトリ固有のテンプレート版・仕様パス・チェック・トリガー・フロー・委譲範囲の設定 | In-repo モードは対象リポジトリの `.garden/garden.toml`、External モードはハブの `gardens/<repo-id>/garden.toml` |
+| **ガーデン定義** | 対象リポジトリ固有のテンプレート版・仕様パス・チェック・トリガー・フロー・委譲範囲の設定 | In-repo モードは対象リポジトリの `.garden/garden.toml`、External モードはハブの `gardens/<repo-id>/garden.toml`（標準配置） |
 | **運用担当者** | ガーデンに任せる仕事・トリガー・フロー・委譲範囲を設定し保守する人 | 製品の利用者とは別。仕様承認や出荷判断はそれぞれの責任者が行う |
 
 ---

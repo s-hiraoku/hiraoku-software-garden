@@ -10,8 +10,14 @@ from typing import Any
 from garden.feedback import summarize_interventions
 
 
-def _load_runs(target_root: Path) -> list[dict[str, Any]]:
-    runs_dir = target_root / ".garden" / "runs"
+def _load_runs(
+    target_root: Path, *, garden_dir: Path | None = None
+) -> list[dict[str, Any]]:
+    runs_dir = (
+        garden_dir.resolve() / "runs"
+        if garden_dir is not None
+        else target_root / ".garden" / "runs"
+    )
     if not runs_dir.is_dir():
         return []
     runs: list[dict[str, Any]] = []
@@ -28,13 +34,16 @@ def _load_runs(target_root: Path) -> list[dict[str, Any]]:
 
 
 def collect_garden_metrics(
-    target_root: Path, *, limit: int | None = None
+    target_root: Path,
+    *,
+    limit: int | None = None,
+    garden_dir: Path | None = None,
 ) -> dict[str, Any]:
     """Aggregate run verdicts, retries, recurring failures, and intervention closure metrics."""
     if limit is not None and limit <= 0:
         raise ValueError("limit must be a positive integer")
 
-    all_runs = _load_runs(target_root)
+    all_runs = _load_runs(target_root, garden_dir=garden_dir)
     window_runs = all_runs[-limit:] if limit is not None else all_runs
 
     verdict_counts: Counter[str] = Counter()
@@ -73,7 +82,7 @@ def collect_garden_metrics(
     def _rate(count: int) -> float:
         return round(count / n, 4) if n else 0.0
 
-    interventions_raw = summarize_interventions(target_root)
+    interventions_raw = summarize_interventions(target_root, garden_dir=garden_dir)
     int_total = int(interventions_raw["total"])
     by_status = interventions_raw["by_status"]
     verified_count = int(by_status.get("verified", 0))
@@ -93,7 +102,7 @@ def collect_garden_metrics(
         for r in reversed(window_runs[-20:])
     ]
 
-    return {
+    result: dict[str, Any] = {
         "schema_version": 1,
         "target": str(target_root.resolve()),
         "window_size": n,
@@ -126,3 +135,6 @@ def collect_garden_metrics(
         },
         "recent_runs": recent_runs,
     }
+    if garden_dir is not None:
+        result["garden_dir"] = str(garden_dir.resolve())
+    return result

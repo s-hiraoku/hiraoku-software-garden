@@ -2,10 +2,10 @@
 
 この文書は、[ソフトウェアガーデンの思想](../philosophy.md) と [概要設計書 §4](overview.md#4-ナーサリー対象リポジトリ実行環境の責務)（専用作業リポジトリ構成の許容）を土台に、対象リポジトリへ `.garden/` やワークフローを置かずに複数リポジトリを横断監視・育成する **外部コントロールプレーン（ユーザー作成リポジトリ）構成** の設計を簡潔に定義します。用語は [用語集（ユビキタス言語）](../../GLOSSARY.md) に従います。
 
-> **文書の状態（MVP-9 基盤実装済み・運用設計中）**
-> ハブの初期化・対象登録、External モードでの承認済み定義の読み込み、複数ハブの状態分離と着手マーカーが実装済みです。生成する `hub-watch.yml` はカタログを定期・手動で表示する雛形です。PR の横断監視・検証と Commit Status の書き戻しは次の実装段階です。[現在の MVP 設計](../evolution/current-mvp.md)
+> **文書の状態（MVP-9 コア実装済み）**
+> 本設計のコア機能（コントロールプレーン初期化 `garden hub init|add`、External モード Trust Anchor、`--garden-dir` の全主要コマンド統合、複数プレーン並走安全規則、`garden report --post-commit-status` 書き戻し）は実装済みです。現行の実装範囲は [現在の MVP 設計](../evolution/current-mvp.md) を参照してください。本設計で導入した用語（コントロールプレーン、External モード／In-repo モード、受付ラベル、`hub_id`）は [用語集](../../GLOSSARY.md) に登録済みです。
 
-人の要求から検証された変更を生む流れ、起動とイベントの扱い、開発で得た知見の還元は [MVP-9 ハブの運用設計案](hub-factory-operation.md) を参照してください。
+生成する `hub-watch.yml` はカタログを定期・手動で表示する雛形です。PR の巡回・検証・報告をどう組み合わせるか、開発で得た知見をどう還元するかは [MVP-9 ハブの運用設計案](hub-factory-operation.md) を参照してください。
 
 ---
 
@@ -74,7 +74,7 @@ flowchart LR
 
 ### 3.2 ハブの初期化と External モードの実行
 
-ハブのルートで実行します。`NURSERY_REF` はハブ機能を含むナーサリーの固定 SHA または既存タグ、`TARGET_PATH` は対象リポジトリのクローンです。検証に使う仕様・チェックを整え、ハブの承認ブランチに取り込んでから実行します。
+ハブのルートで実行します。`NURSERY_REF` はハブ機能を含むナーサリーの固定 SHA または既存タグ、`TARGET_PATH` は対象リポジトリのクローンです。`RUN_ID` は `garden run` の実行結果に含まれる ID です。
 
 ```sh
 # 1. ユーザーが作成した空リポジトリをコントロールプレーンとして初期化
@@ -83,9 +83,14 @@ garden hub init --target . --nursery-ref "$NURSERY_REF"
 # 2. 対象リポジトリを External（無汚染）モードで登録
 garden hub add https://github.com/s-hiraoku/hiraoku-agent-base.git --type cli
 
-# 3. ハブの承認ブランチに仕様とチェックを取り込んだ後に診断・実行・着手候補の確認
+# 3. ハブの承認ブランチに仕様とチェックを取り込んだ後に診断・実行
 garden doctor --target "$TARGET_PATH" --garden-dir gardens/hiraoku-agent-base
 garden run verify --target "$TARGET_PATH" --garden-dir gardens/hiraoku-agent-base
+
+# 4. 対象への書き込みを委譲している場合に実行結果を返す
+garden report "gardens/hiraoku-agent-base/runs/$RUN_ID" --post-commit-status --repo s-hiraoku/hiraoku-agent-base
+
+# 5. ワーカーの着手候補を確認
 garden --catalog garden.toml worker --clean-clone-cache .garden/clones --once --dry-run
 ```
 
@@ -119,11 +124,13 @@ garden --catalog garden.toml worker --clean-clone-cache .garden/clones --once --
 
 ---
 
-## 6. 実装の段階
+## 6. 実装状況（MVP-9 完了済みコア）
 
-MVP-8 のコア機能を土台に、まずハブの初期化と External モードの Trust Anchor を実装し、次にワーカーのクローン・ロック・着手状態をコントロールプレーンごとに管理できるようにしました。ガーデン定義・仕様・介入レコードの配置は `--garden-dir` によって選びます。[ハブ雛形と External モード（PR #54）](https://github.com/s-hiraoku/hiraoku-software-garden/pull/54) · [複数ハブの並走（PR #55）](https://github.com/s-hiraoku/hiraoku-software-garden/pull/55)
+本設計は MVP-8 の基本機能完了後、以下の 3 段階でコア実装を完了しました（既存の In-repo モードは 100% 後方互換を維持）。
 
-次の段階では、ハブの巡回から PR の状態照合・検証につなぎ、評価したコミットへ Commit Status と要約を返す経路を検証します。[最初に確かめる運用](hub-factory-operation.md#最初に確かめる運用)
+1. **Step 1（コントロールプレーン基盤と無汚染実行）**: `garden hub init|add`、External Trust Anchor（`--garden-dir` による `doctor` / `run` のゼロ汚染実行）、カタログの `mode = "external"` 対応、[用語集](../../GLOSSARY.md) 更新。
+2. **Step 2（複数コントロールプレーン並走安全）**: `hub=<hub_id>` マーカー、`garden:claim` マーカー（TTL・信頼投稿者フィルタ・レース調停・`finally` 解放）、クリーンな隔離クローンキャッシュ（`sync_clean_clone`）、プレーン別排他ロック・失敗状態分離。
+3. **Step 3（全 CLI の External モード完全統合）**: `garden status` の External 完全診断・メトリクス統合、`garden feedback` / `metrics` / `spec-diff` / `plan` / `pr-watch` / `work` の `--garden-dir` 対応、`garden report --post-commit-status` による Commit Status 書き戻し。
 
 ---
 
