@@ -55,6 +55,18 @@ pstack の `/correct` などを使って、エージェントが繰り返した�
 
 Tan は、コードベースの設計、静的解析、動作の検証を整えてから、エージェントを起動する仕組みへ自動化を広げる順序を勧めています。検証基盤が整った Grok Bot チームの事例では、リリースをきっかけに Cursor プロジェクトを起動し、ビルドのファジングで見つかった不具合ごとに修正 PR を作成して自動マージします。 [講演の日本語訳](../sources/all-code-is-slop/transcript-ja.md)
 
+## outer loop と inner loop
+
+Tan は講演で、検証基盤が整ったら Grok Bot で「outer loop」を作れると述べています。 [講演の原文](../sources/all-code-is-slop/transcript-full.md) Matt Pocock とのライブ配信（2026-10-02）では、使い分けを次のように説明しています。発言の一覧、出典、照合の状況は [poteto の outer loop と inner loop — 発言の記録](../sources/poteto-outer-inner-loop/README.md) にまとめています。
+
+> Cursor projects are my inner loop and Grok bot is my outer loop.（配信 42:13、自動生成字幕から）
+
+- **Outer loop（Grok Bot）**: ルーティンとコネクターで Slack、X、メール、Linear などを監視し、関連するバグ報告や要望を拾って Cursor のプロジェクトに渡す。
+- **Inner loop（Cursor Projects）**: エージェントが意図のスナップショットに向かってコードを書く場。プロジェクトの coordinator agent は自分の実行環境を持ち、自分では作業せずにサブエージェントやクラウドエージェントへ委譲してまとめる（"executive chef, chief of staff"）。
+- 以前は Tan 自身がエージェントと外部の情報の間を取り持っていた。二つのループをつなぐことで "removes me from the equation"（自分を流れから外せる）と述べている。
+
+ソフトウェアガーデンでは、この outer loop にあたるものを **外部エージェント** と呼び、ソフトウェアガーデンの外側にあるものとして扱います。ソフトウェアガーデンは外部エージェントから提案を受け取る受け口を持ち、着手の判断は人に残します（[外部エージェント連携設計書](../../design/external-agent.md)）。
+
 ## 使用ツール
 
 - **pstack** は Tan が公開した開発スキル集です。`/correct` は再発防止の実装を支援し、`/poteto-mode` は簡潔なやり取り、シンプルなコード、動作を確かめる進め方を示します。 [pstack の `/poteto-mode`](https://github.com/cursor/plugins/blob/main/pstack/skills/poteto-mode/SKILL.md)

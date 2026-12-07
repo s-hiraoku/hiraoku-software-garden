@@ -27,6 +27,8 @@
 
 英語の文字起こし、日本語訳と要約、照合メモを収録しています。[All Code Is Slop (Except Mine) の講演資料](sources/all-code-is-slop/README.md)
 
+Lauren Tan が Grok Bot を outer loop、Cursor Projects を inner loop として使い分ける運用について、発言・出典・照合の状況をまとめています。[poteto の outer loop と inner loop — 発言の記録](sources/poteto-outer-inner-loop/README.md)
+
 ## 横断メモと共有資料
 
 - 複数の事例で重視される品質ゲート、トリガー、測定を比較したメモです。[ソフトウェアファクトリーの基礎とソフトウェアガーデンの優先順位](software-factory-foundations.md)
