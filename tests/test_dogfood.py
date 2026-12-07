@@ -18,9 +18,35 @@ class NurseryDogfoodTests(unittest.TestCase):
     def test_nursery_own_garden_definition_and_spec_are_valid_and_aligned(self):
         definition = load_definition(REPO_ROOT / GARDEN_DEF_REL_PATH)
         self.assertEqual(definition.template.name, "cli")
-        self.assertEqual(definition.delegation.mode, "observe_only")
+        # Issue-driven self-repair is allowed up to propose_pr (PR only, humans merge).
+        self.assertEqual(definition.delegation.mode, "propose_pr")
+        for protected in (
+            ".garden/**",
+            "docs/specs/**",
+            ".github/workflows/**",
+            ".agents/skills/formal-verify-garden-engine/**",
+        ):
+            self.assertIn(protected, definition.delegation.forbidden_paths)
+
+        # PR dogfooding stays check-only and observe_only.
         self.assertIn("verify_all", definition.flows)
-        self.assertEqual(definition.flows["verify_all"].scope, "all_specs")
+        verify_all = definition.flows["verify_all"]
+        self.assertEqual(verify_all.scope, "all_specs")
+        self.assertEqual(verify_all.delegation.mode, "observe_only")
+        self.assertEqual(verify_all.delegation.allowed_paths, ())
+        self.assertFalse(any(step.type == "agent" for step in verify_all.steps))
+
+        # `garden work` / `garden worker` pick the `implement` flow.
+        self.assertIn("implement", definition.flows)
+        implement = definition.flows["implement"]
+        self.assertEqual(implement.delegation.mode, "propose_pr")
+        self.assertEqual(implement.steps[0].type, "agent")
+        self.assertEqual(implement.steps[0].purpose, "implement")
+        gate = next(step for step in implement.steps if step.type == "gate")
+        self.assertEqual(
+            set(gate.require_checks),
+            {"catalog_compat", "unit_integration", "formal_invariants"},
+        )
 
         specs = [
             parse_spec_markdown(
