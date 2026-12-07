@@ -35,6 +35,7 @@ from garden.git_utils import (
     is_dirty,
     list_remotes,
     repo_root,
+    resolve_branch_commit,
 )
 from garden.guard import snapshot_untracked_files, verify_post_agent_guard
 from garden.harness import (
@@ -414,6 +415,23 @@ def resolve_flow_for_trigger(
     return None
 
 
+def _resolve_target_base_commit(root: Path, approval_branch: str) -> str | None:
+    """Resolve the target repository's integrated base branch commit SHA for External harvest gating."""
+    try:
+        _, sha = resolve_branch_commit(root, approval_branch)
+        return sha
+    except GitError:
+        pass
+    sym = git_run(root, "symbolic-ref", "--quiet", "refs/remotes/origin/HEAD")
+    if sym.returncode == 0 and sym.stdout.strip():
+        chk = git_run(
+            root, "rev-parse", "--verify", "--quiet", f"{sym.stdout.strip()}^{{commit}}"
+        )
+        if chk.returncode == 0 and chk.stdout.strip():
+            return chk.stdout.strip()
+    return None
+
+
 def run_flow(
     target: Path,
     flow_name: str,
@@ -473,12 +491,19 @@ def run_flow(
 
     # Preflight: resolve In-repo vs External Control Plane layout & verify Trust Anchor
     layout = resolve_garden_layout(root, garden_dir=garden_dir)
+    target_base_commit: str | None = None
+    cp_remote: str | None = None
     if layout.mode == "external":
         anchor = verify_trust_anchor(
             layout.config_repo_root,
             layout.definition_rel_path,
             approval_branch=approval_branch,
             spec_base_rel_dir=layout.spec_base_rel_dir,
+        )
+        target_base_commit = _resolve_target_base_commit(root, approval_branch)
+        cp_remotes = list_remotes(layout.config_repo_root)
+        cp_remote = cp_remotes.get("origin") or (
+            next(iter(cp_remotes.values())) if cp_remotes else None
         )
     else:
         anchor = verify_trust_anchor(root, approval_branch=approval_branch)
@@ -714,9 +739,11 @@ def run_flow(
         if validated_plan is not None:
             run_data["plan"] = validated_plan
         if layout.mode == "external":
+            run_data["target"]["base_commit"] = target_base_commit
             run_data["control_plane"] = {
                 "mode": "external",
                 "hub_id": layout.hub_id,
+                "remote": cp_remote,
                 "config_repo": str(layout.config_repo_root),
                 "garden_dir": str(layout.garden_dir),
                 "approval_branch": anchor.approval_branch,

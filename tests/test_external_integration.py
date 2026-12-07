@@ -11,6 +11,10 @@ import tempfile
 import unittest
 from unittest import mock
 
+from garden.artifacts import (
+    render_spec_harvest_markdown,
+    resolve_spec_harvest_decisions,
+)
 from garden.cli import main as cli_main
 from garden.engine import run_flow
 from garden.feedback import add_intervention, summarize_interventions, update_intervention
@@ -821,6 +825,159 @@ class TestExternalPrWatchAndCommitStatus(unittest.TestCase):
                 post_github_commit_status(run_dir, gh_repo="../evil", dry_run=True)
             with self.assertRaises(ValueError):
                 post_github_commit_status(run_dir, gh_repo="-evil.com/example/app", dry_run=True)
+
+
+class TestExternalHarvestAndSpecLinks(unittest.TestCase):
+    def test_external_harvest_on_integrated_base_and_blocked_on_feature_branch(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            hub = tmp_path / "control-plane"
+            target = tmp_path / "target-app"
+            _init_git_repo(hub)
+            target_main_sha = _init_git_repo(target)
+
+            init_hub(hub, hub_id="hub-harvest")
+            add_hub_target(
+                hub,
+                "https://github.com/example/target-app.git",
+                repo_id="target-app",
+                template_type="cli",
+                mode="external",
+                force=True,
+            )
+            gdir = hub / "gardens" / "target-app"
+            _write_external_spec_and_def(
+                hub,
+                gdir,
+                spec_text=(
+                    "---\n"
+                    "spec_id: ext-app\n"
+                    "title: External App\n"
+                    "version: 1\n"
+                    "status: approved\n"
+                    "approval_branch: main\n"
+                    "tracking_issue: 7\n"
+                    "---\n\n"
+                    "# External App Spec\n\n"
+                    "## Acceptance Criteria\n"
+                    "- **AC-001**: README exists in target repository\n"
+                ),
+            )
+            cp_main_sha = _git(hub, "rev-parse", "HEAD")
+
+            # 1) Target on integrated `main` -> External harvest is allowed!
+            res_main = run_flow(target, "verify", approval_branch="main", garden_dir=gdir)
+            self.assertEqual(res_main.verdict, "SATISFIED")
+            self.assertEqual(res_main.run_data["target"]["base_commit"], target_main_sha)
+            self.assertEqual(res_main.run_data["control_plane"]["approval_commit"], cp_main_sha)
+            summary_main = (res_main.run_dir / "summary.md").read_text(encoding="utf-8")
+            self.assertIn("kind=harvest", summary_main)
+            decisions_main = resolve_spec_harvest_decisions(res_main.run_data)
+            self.assertEqual(decisions_main["ext-app"]["action"], "harvest")
+
+            # 2) Target on unmerged feature branch -> harvest MUST be blocked (kind=verified)
+            _git(target, "checkout", "-b", "feat/unmerged")
+            (target / "README.md").write_text("hello from feature\n", encoding="utf-8")
+            _git(target, "add", "README.md")
+            _git(target, "commit", "-m", "feature commit")
+            target_feat_sha = _git(target, "rev-parse", "HEAD")
+            self.assertNotEqual(target_feat_sha, target_main_sha)
+
+            res_feat = run_flow(target, "verify", approval_branch="main", garden_dir=gdir)
+            self.assertEqual(res_feat.verdict, "SATISFIED")
+            self.assertEqual(res_feat.run_data["target"]["commit"], target_feat_sha)
+            self.assertEqual(res_feat.run_data["target"]["base_commit"], target_main_sha)
+            summary_feat = (res_feat.run_dir / "summary.md").read_text(encoding="utf-8")
+            self.assertIn("kind=verified", summary_feat)
+            self.assertNotIn("kind=harvest", summary_feat)
+            decisions_feat = resolve_spec_harvest_decisions(res_feat.run_data)
+            self.assertEqual(decisions_feat["ext-app"]["action"], "none")
+
+            # 3) Target whose default branch is `master` (via origin/HEAD) while Control Plane uses `main`
+            bare_master = tmp_path / "target-master.git"
+            _git(tmp_path, "init", "--bare", "-b", "master", str(bare_master))
+            seed_master = tmp_path / "seed-master"
+            seed_master.mkdir()
+            _git(seed_master, "init", "-b", "master")
+            _git(seed_master, "config", "user.email", "test@example.com")
+            _git(seed_master, "config", "user.name", "Test User")
+            (seed_master / "README.md").write_text("master target\n", encoding="utf-8")
+            _git(seed_master, "add", ".")
+            _git(seed_master, "commit", "-m", "initial master")
+            _git(seed_master, "remote", "add", "origin", str(bare_master))
+            _git(seed_master, "push", "-u", "origin", "master")
+
+            cloned_master = tmp_path / "cloned-master"
+            _git(tmp_path, "clone", str(bare_master), str(cloned_master))
+            master_sha = _git(cloned_master, "rev-parse", "HEAD")
+
+            res_master = run_flow(
+                cloned_master, "verify", approval_branch="main", garden_dir=gdir, force=True
+            )
+            self.assertEqual(res_master.verdict, "SATISFIED")
+            self.assertEqual(res_master.run_data["target"]["base_commit"], master_sha)
+            summary_master = (res_master.run_dir / "summary.md").read_text(encoding="utf-8")
+            self.assertIn("kind=harvest", summary_master)
+
+    def test_external_spec_links_use_control_plane_remote_and_never_target_remote(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            hub = tmp_path / "control-plane"
+            target = tmp_path / "target-app"
+            _init_git_repo(hub)
+            _init_git_repo(target)
+            _git(target, "remote", "add", "origin", "https://github.com/example/target-app.git")
+
+            init_hub(hub, hub_id="hub-links")
+            add_hub_target(
+                hub,
+                "https://github.com/example/target-app.git",
+                repo_id="target-app",
+                template_type="cli",
+                mode="external",
+                force=True,
+            )
+            gdir = hub / "gardens" / "target-app"
+            _write_external_spec_and_def(hub, gdir)
+            cp_sha = _git(hub, "rev-parse", "HEAD")
+
+            # Case A: Control Plane has NO remote -> plain text spec name, NEVER 404 target.remote link
+            res_no_remote = run_flow(target, "verify", approval_branch="main", garden_dir=gdir)
+            self.assertIsNone(res_no_remote.run_data["control_plane"]["remote"])
+            summary_no_remote = (res_no_remote.run_dir / "summary.md").read_text(encoding="utf-8")
+            self.assertNotIn("https://github.com/example/target-app/blob/", summary_no_remote)
+            self.assertIn("`ext-app`", summary_no_remote)
+            harvest_md_no_remote = render_spec_harvest_markdown(
+                res_no_remote.run_data, "ext-app", action="harvest"
+            )
+            self.assertNotIn("https://github.com/example/target-app/blob/", harvest_md_no_remote)
+
+            # Case B: Control Plane has GitHub origin remote -> links point to Control Plane repo!
+            _git(hub, "remote", "add", "origin", "https://github.com/example/my-control-plane.git")
+            res_with_remote = run_flow(
+                target, "verify", approval_branch="main", garden_dir=gdir, force=True
+            )
+            self.assertEqual(
+                res_with_remote.run_data["control_plane"]["remote"],
+                "https://github.com/example/my-control-plane.git",
+            )
+            expected_blob = (
+                f"https://github.com/example/my-control-plane/blob/{cp_sha}/"
+                "gardens/target-app/specs/main.md"
+            )
+            summary_with_remote = (res_with_remote.run_dir / "summary.md").read_text(
+                encoding="utf-8"
+            )
+            self.assertIn(f"[`ext-app`]({expected_blob})", summary_with_remote)
+            self.assertIn(f"[`AC-001`]({expected_blob}#L", summary_with_remote)
+            self.assertNotIn("https://github.com/example/target-app/blob/", summary_with_remote)
+
+            harvest_md = render_spec_harvest_markdown(
+                res_with_remote.run_data, "ext-app", action="harvest"
+            )
+            self.assertIn(f"[`ext-app`]({expected_blob})", harvest_md)
+            self.assertIn(f"[`AC-001`]({expected_blob}#L", harvest_md)
+            self.assertNotIn("https://github.com/example/target-app/blob/", harvest_md)
 
 
 if __name__ == "__main__":
