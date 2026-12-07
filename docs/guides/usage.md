@@ -199,6 +199,8 @@ garden --catalog garden.toml hub watch --flow verify --json
 garden --catalog garden.toml hub watch --flow verify --post-commit-status --json
 ```
 
+`garden hub init` が生成する `.github/workflows/hub-watch.yml` は、実行記録（`gardens/*/runs/`）を Actions Artifact として 30 日間保存します。定期実行（`schedule`）での Commit Status 書き戻しは既定で無効ですが、コントロールプレーン側リポジトリ変数 `GARDEN_POST_COMMIT_STATUS=true` と書き込み用トークン `secrets.GARDEN_TARGET_TOKEN` を設定すると定期実行でも書き戻されます。
+
 個別コマンドも `--garden-dir gardens/<repo-id>` を付けることで、対象リポジトリを汚さずに実行できます（`doctor` / `run` / `spec-diff` / `plan` / `feedback` / `metrics` / `work` / `pr-watch`）。
 
 ---

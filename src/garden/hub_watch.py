@@ -184,7 +184,7 @@ def watch_hub(
                         except (ValueError, RuntimeError, OSError) as status_err:
                             item["commit_status_error"] = str(status_err)
                     results.append(item)
-                except (DefinitionError, GitError, ValueError, OSError, RuntimeError) as exc:
+                except Exception as exc:  # noqa: BLE001 — isolate per-target failures
                     results.append(
                         {
                             "repo": repo_id,
@@ -193,7 +193,7 @@ def watch_hub(
                             "remote": remote or None,
                             "flow": clean_flow,
                             "verdict": "ERROR",
-                            "error": str(exc),
+                            "error": f"{type(exc).__name__}: {exc}",
                             "exit_code": 1,
                         }
                     )
@@ -205,6 +205,16 @@ def watch_hub(
                 skipped.append({"repo": repo_id, "mode": mode, "reason": "in_repo_missing_path"})
                 continue
             repo_path = (eff_workspace / str(raw_path)).resolve()
+            if not repo_path.is_dir():
+                skipped.append(
+                    {
+                        "repo": repo_id,
+                        "mode": "in_repo",
+                        "path": str(repo_path),
+                        "reason": "in_repo_checkout_not_found",
+                    }
+                )
+                continue
             if dry_run:
                 results.append(
                     {
@@ -253,7 +263,7 @@ def watch_hub(
                     except (ValueError, RuntimeError, OSError) as status_err:
                         item["commit_status_error"] = str(status_err)
                 results.append(item)
-            except (DefinitionError, GitError, ValueError, OSError, RuntimeError) as exc:
+            except Exception as exc:  # noqa: BLE001 — isolate per-target failures
                 results.append(
                     {
                         "repo": repo_id,
@@ -261,7 +271,7 @@ def watch_hub(
                         "path": str(repo_path),
                         "flow": clean_flow,
                         "verdict": "ERROR",
-                        "error": str(exc),
+                        "error": f"{type(exc).__name__}: {exc}",
                         "exit_code": 1,
                     }
                 )

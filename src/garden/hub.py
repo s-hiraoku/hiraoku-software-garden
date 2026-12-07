@@ -231,7 +231,7 @@ def _render_hub_watch_workflow(nursery_ref: str) -> str:
         "        env:\n"
         "          WATCH_REPO: ${{ inputs.repo }}\n"
         "          WATCH_FLOW: ${{ inputs.flow || 'verify' }}\n"
-        "          POST_COMMIT_STATUS: ${{ inputs.post_commit_status }}\n"
+        "          POST_COMMIT_STATUS: ${{ inputs.post_commit_status || vars.GARDEN_POST_COMMIT_STATUS || 'false' }}\n"
         "          GH_TOKEN: ${{ secrets.GARDEN_TARGET_TOKEN || github.token }}\n"
         "        run: |\n"
         "          if [ -n \"$GH_TOKEN\" ]; then\n"
@@ -244,7 +244,15 @@ def _render_hub_watch_workflow(nursery_ref: str) -> str:
         "          if [ \"$POST_COMMIT_STATUS\" = \"true\" ]; then\n"
         "            ARGS+=(--post-commit-status)\n"
         "          fi\n"
-        "          python3 .garden/nursery-cli/garden.py \"${ARGS[@]}\"\n"
+        "          python3 .garden/nursery-cli/garden.py \"${ARGS[@]}\"\n\n"
+        "      - name: Upload External run artifacts\n"
+        "        if: always()\n"
+        "        uses: actions/upload-artifact@v4\n"
+        "        with:\n"
+        "          name: garden-hub-watch-runs\n"
+        "          path: gardens/*/runs/\n"
+        "          if-no-files-found: ignore\n"
+        "          retention-days: 30\n"
     )
 
 

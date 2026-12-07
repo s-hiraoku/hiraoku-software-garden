@@ -101,7 +101,12 @@ class TestHubWatchOrchestrator(unittest.TestCase):
             run_body = wf.split("run: |", 2)[-1]
             self.assertNotIn("${{ inputs.", run_body)
             self.assertIn("WATCH_REPO: ${{ inputs.repo }}", wf)
-            self.assertIn("POST_COMMIT_STATUS: ${{ inputs.post_commit_status }}", wf)
+            self.assertIn(
+                "POST_COMMIT_STATUS: ${{ inputs.post_commit_status || vars.GARDEN_POST_COMMIT_STATUS || 'false' }}",
+                wf,
+            )
+            self.assertIn("actions/upload-artifact@v4", wf)
+            self.assertIn("path: gardens/*/runs/", wf)
 
     def test_hub_watch_dry_run_isolation_status_writeback_dedupe_and_locking(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -233,6 +238,48 @@ class TestHubWatchOrchestrator(unittest.TestCase):
                     ]
                 )
             self.assertEqual(rc_unk, 2)
+
+            # 6) Unexpected exception (e.g. KeyError) in one target is isolated so the other still finishes
+            orig_run_flow = __import__("garden.hub_watch", fromlist=["run_flow"]).run_flow
+
+            def _boom_on_first(*args, **kwargs):
+                if kwargs.get("trigger_id") == "hub-watch-app-bad":
+                    raise KeyError("simulated unexpected failure")
+                return orig_run_flow(*args, **kwargs)
+
+            with mock.patch("garden.hub_watch.run_flow", side_effect=_boom_on_first):
+                iso_res = watch_hub(
+                    hub / "garden.toml",
+                    clean_clone_cache=cache_dir,
+                    lock_file=lock_file,
+                    force=True,
+                )
+            iso_by_repo = {r["repo"]: r for r in iso_res["results"]}
+            self.assertEqual(iso_by_repo["app-ok"]["verdict"], "SATISFIED")
+            self.assertEqual(iso_by_repo["app-bad"]["verdict"], "ERROR")
+            self.assertIn("KeyError", iso_by_repo["app-bad"]["error"])
+            self.assertEqual(iso_res["exit_code"], 1)
+
+            # 7) In-repo entry whose checkout does not exist on runner is cleanly skipped (not error)
+            with (hub / "garden.toml").open("a", encoding="utf-8") as fh:
+                fh.write(
+                    '\n[repositories.local-only]\n'
+                    'mode = "in_repo"\n'
+                    'path = "nonexistent-local-checkout"\n'
+                    'remote = "https://github.com/example/local-only.git"\n'
+                    'description = "Local only"\n'
+                    'check = ["true"]\n'
+                )
+            skip_res = watch_hub(
+                hub / "garden.toml",
+                repo_ids=["app-ok", "local-only"],
+                clean_clone_cache=cache_dir,
+                lock_file=lock_file,
+            )
+            self.assertEqual(skip_res["exit_code"], 0)
+            self.assertEqual(len(skip_res["skipped"]), 1)
+            self.assertEqual(skip_res["skipped"][0]["repo"], "local-only")
+            self.assertEqual(skip_res["skipped"][0]["reason"], "in_repo_checkout_not_found")
 
 
 if __name__ == "__main__":
