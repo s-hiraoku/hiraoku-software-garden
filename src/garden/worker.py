@@ -62,6 +62,7 @@ from garden.pr_watch import (
     _resolve_origin_repo,
     _run_gh,
     validate_watch_options,
+    watch_pr,
 )
 from garden.report import (
     DEFAULT_CLAIM_TTL_SEC,
@@ -69,6 +70,7 @@ from garden.report import (
     find_earlier_foreign_active_claim,
     find_foreign_active_claim,
     find_latest_claim_failure_backoff,
+    parse_garden_markers,
     post_github_claim_marker,
 )
 from garden.spec import verify_trust_anchor
@@ -99,6 +101,14 @@ DEFAULT_LOCK_FILE = Path.home() / ".cache" / "hiraoku-software-garden" / "worker
 # Base retry delay for an Issue whose launch failed; doubles per consecutive failure.
 DEFAULT_FAILURE_RETRY_SEC = 900
 MAX_FAILURE_RETRY_SEC = 6 * 3600
+DEFAULT_MAX_PRS_PER_RUN = 5
+_PR_CARE_BLOCKING_LABELS: frozenset[str] = frozenset(
+    {
+        "garden:pr-ready",
+        "garden:needs-human",
+        "garden:running",
+    }
+)
 
 _CLOSING_KEYWORD_RE = re.compile(
     r"(?i)\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?):?\s+"
@@ -116,6 +126,29 @@ query($owner: String!, $repo: String!, $endCursor: String) {
       nodes {
         number
         body
+        closingIssuesReferences(first: 100) {
+          nodes { number repository { nameWithOwner } }
+        }
+      }
+    }
+  }
+}
+"""
+
+_OPEN_PRS_FOR_CARE_QUERY = """
+query($owner: String!, $repo: String!, $endCursor: String) {
+  repository(owner: $owner, name: $repo) {
+    pullRequests(states: OPEN, first: 100, after: $endCursor) {
+      pageInfo { hasNextPage endCursor }
+      nodes {
+        number
+        url
+        createdAt
+        body
+        author { login __typename }
+        labels(first: 50) {
+          nodes { name }
+        }
         closingIssuesReferences(first: 100) {
           nodes { number repository { nameWithOwner } }
         }
@@ -1312,6 +1345,352 @@ def _inspect_work_issue_gates(
     return paused_tracking, unresolved_deps, errors
 
 
+def _pr_author_matches_self(author_raw: Any, own_logins: frozenset[str]) -> bool:
+    """Return True if PR author matches one of the worker's own authenticated logins with Bot/User parity."""
+    normalized_own = {u.strip().lower() for u in own_logins if u.strip()}
+    if not normalized_own:
+        return False
+    login = ""
+    if isinstance(author_raw, dict):
+        login = str(author_raw.get("login") or "").strip().lower()
+    elif isinstance(author_raw, str):
+        login = author_raw.strip().lower()
+    if not login:
+        return False
+    own_bot_apps = {u for u in normalized_own if u.endswith("[bot]") and len(u) > 5}
+    own_bot_slugs = {u[:-5] for u in own_bot_apps}
+    own_users = normalized_own - own_bot_apps
+    if _is_bot_author(author_raw):
+        return (
+            login in own_bot_apps
+            or f"{login}[bot]" in own_bot_apps
+            or login in own_bot_slugs
+        )
+    return login in own_users
+
+
+def _fetch_open_prs_for_care(
+    target: WorkerTarget,
+) -> tuple[list[dict[str, Any]], bool, str | None]:
+    """Fetch open PR metadata (author, labels, linked issues) for cloud PR-care passes (§6.6)."""
+    ident = _split_repo_identity(target)
+    if ident is None:
+        return [], False, f"unparseable repo identity: {target.repo_identity}"
+    host, owner, repo = ident
+    try:
+        proc = _run_gh(
+            [
+                "api",
+                "graphql",
+                "--hostname",
+                host,
+                "--paginate",
+                "--slurp",
+                "-f",
+                f"query={_OPEN_PRS_FOR_CARE_QUERY}",
+                "-f",
+                f"owner={owner}",
+                "-f",
+                f"repo={repo}",
+            ],
+            cwd=target.root,
+            timeout=60,
+        )
+    except RuntimeError as error:
+        return [], False, str(error)
+    if proc.returncode != 0:
+        return (
+            [],
+            False,
+            proc.stderr.strip() or proc.stdout.strip() or "gh api graphql (open PR care) failed",
+        )
+    try:
+        pages = json.loads(proc.stdout)
+    except json.JSONDecodeError as error:
+        return [], False, f"invalid open PR care JSON: {error}"
+    if isinstance(pages, dict):
+        pages = [pages]
+    if not isinstance(pages, list):
+        return [], False, "open PR care query returned non-list JSON"
+
+    prs: list[dict[str, Any]] = []
+    for page in pages:
+        if not isinstance(page, dict):
+            return [], False, "open PR care query returned a non-object page"
+        if page.get("errors"):
+            return [], False, f"open PR care query errors: {page['errors']}"
+        repository = (page.get("data") or {}).get("repository")
+        if not isinstance(repository, dict):
+            return [], False, "open PR care query returned no repository"
+        nodes = (repository.get("pullRequests") or {}).get("nodes")
+        if not isinstance(nodes, list):
+            return [], False, "open PR care query returned no pullRequests.nodes"
+        for pr in nodes:
+            if not isinstance(pr, dict):
+                continue
+            num = pr.get("number")
+            if isinstance(num, bool) or not isinstance(num, int) or num <= 0:
+                continue
+            raw_lbls = pr.get("labels")
+            lbl_nodes = raw_lbls.get("nodes") if isinstance(raw_lbls, dict) else raw_lbls
+            prs.append(
+                {
+                    "number": num,
+                    "url": str(pr.get("url") or "").strip(),
+                    "created_at": str(pr.get("createdAt") or pr.get("created_at") or "").strip(),
+                    "author": pr.get("author"),
+                    "labels": _extract_label_names(lbl_nodes),
+                    "linked_issues": sorted(
+                        _linked_issue_numbers_from_pr(pr, host=host, owner=owner, repo=repo)
+                    ),
+                }
+            )
+    return prs, True, None
+
+
+def _issue_has_trusted_work_pr_marker(
+    target: WorkerTarget,
+    issue_number: int,
+    *,
+    pr_number: int,
+    hub_id: str,
+    trusted_bots: frozenset[str],
+    trusted_reviewers: frozenset[str],
+    comments_cache: dict[tuple[str, int], list[str] | None],
+) -> bool:
+    """Verify a trusted `work_pr_created` marker on `issue_number` links `pr_number` to `hub_id`."""
+    cache_key = (target.repo_identity, issue_number)
+    if cache_key not in comments_cache:
+        comments_cache[cache_key] = _fetch_issue_claim_comments(
+            target,
+            issue_number,
+            trusted_bots=trusted_bots,
+            trusted_reviewers=trusted_reviewers,
+        )
+    bodies = comments_cache[cache_key]
+    if not bodies:
+        return False
+    want_pr = str(pr_number)
+    for body in bodies:
+        for marker in parse_garden_markers(body):
+            if (
+                marker.get("kind") == "work_pr_created"
+                and marker.get("hub") == hub_id
+                and marker.get("pr") == want_pr
+            ):
+                return True
+    return False
+
+
+def _care_for_open_prs(
+    resolved_targets: list[WorkerTarget],
+    *,
+    paused_label: str,
+    flow_name: str | None,
+    agent_name: str | None,
+    approval_branch: str,
+    watch_poll_sec: int,
+    watch_max_rounds: int,
+    watch_max_wait_sec: int,
+    dry_run: bool,
+    max_prs_per_run: int,
+    trusted_bots: frozenset[str],
+    claim_trusted_bots: frozenset[str],
+    trusted_reviewers: frozenset[str],
+    own_pr_authors: frozenset[str],
+    own_pr_authors_by_host: dict[str, frozenset[str]] | None = None,
+    sandbox_cmd: tuple[str, ...],
+    trust_pr_code: bool,
+    should_stop: Callable[[], bool] | None,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]], list[dict[str, str]], bool]:
+    """Run one `watch_pr(..., once=True)` pass over this plane's open PRs before Issue pickup (§6.6).
+
+    Returns `(processed, selected, skipped, errors, stop_requested)`.
+    """
+    processed: list[dict[str, Any]] = []
+    skipped: list[dict[str, Any]] = []
+    errors: list[dict[str, str]] = []
+    stop_requested = False
+
+    if not own_pr_authors and not own_pr_authors_by_host:
+        skipped.append({"repo": "*", "pr_number": None, "reason": "pr_care_unknown_self_login"})
+        return processed, [], skipped, errors, stop_requested
+
+    blocking = _PR_CARE_BLOCKING_LABELS | {paused_label}
+    comments_cache: dict[tuple[str, int], list[str] | None] = {}
+    eligible: list[dict[str, Any]] = []
+
+    for target in resolved_targets:
+        if not target.hub_id:
+            continue
+        ident = _split_repo_identity(target)
+        host = ident[0] if ident is not None else "github.com"
+        target_own_authors = (
+            own_pr_authors_by_host.get(host, frozenset())
+            if own_pr_authors_by_host is not None
+            else own_pr_authors
+        )
+        if not target_own_authors:
+            skipped.append(
+                {
+                    "repo": target.repo_id,
+                    "pr_number": None,
+                    "reason": "pr_care_unknown_self_login",
+                }
+            )
+            continue
+        open_prs, ok, err = _fetch_open_prs_for_care(target)
+        if not ok:
+            errors.append({"repo": target.repo_id, "error": f"pr_care_scan_failed: {err}"})
+            continue
+        for pr in open_prs:
+            pr_num = pr["number"]
+            label_set = set(pr["labels"])
+            blocked_by = sorted(label_set & blocking)
+            if blocked_by:
+                skipped.append(
+                    {
+                        "repo": target.repo_id,
+                        "pr_number": pr_num,
+                        "reason": f"pr_blocked_by_labels:{','.join(blocked_by)}",
+                    }
+                )
+                continue
+            if not _pr_author_matches_self(pr.get("author"), target_own_authors):
+                skipped.append(
+                    {
+                        "repo": target.repo_id,
+                        "pr_number": pr_num,
+                        "reason": "pr_author_not_own_machine_identity",
+                    }
+                )
+                continue
+            linked_issues = pr.get("linked_issues") or []
+            if not linked_issues:
+                skipped.append(
+                    {
+                        "repo": target.repo_id,
+                        "pr_number": pr_num,
+                        "reason": "pr_no_linked_issue",
+                    }
+                )
+                continue
+            matched_hub = any(
+                _issue_has_trusted_work_pr_marker(
+                    target,
+                    issue_num,
+                    pr_number=pr_num,
+                    hub_id=target.hub_id,
+                    trusted_bots=claim_trusted_bots,
+                    trusted_reviewers=trusted_reviewers,
+                    comments_cache=comments_cache,
+                )
+                for issue_num in linked_issues
+            )
+            if not matched_hub:
+                skipped.append(
+                    {
+                        "repo": target.repo_id,
+                        "pr_number": pr_num,
+                        "reason": "pr_missing_trusted_work_pr_marker",
+                    }
+                )
+                continue
+            eligible.append({"target": target, "pr": pr})
+
+    eligible.sort(
+        key=lambda item: (
+            item["pr"]["created_at"],
+            item["pr"]["number"],
+            item["target"].repo_id,
+        )
+    )
+
+    selected_items = eligible[:max_prs_per_run]
+    for overflow in eligible[max_prs_per_run:]:
+        skipped.append(
+            {
+                "repo": overflow["target"].repo_id,
+                "pr_number": overflow["pr"]["number"],
+                "reason": "max_prs_per_run_reached",
+            }
+        )
+
+    selected_summary = [
+        {
+            "repo": item["target"].repo_id,
+            "pr_number": item["pr"]["number"],
+            "pr_url": item["pr"]["url"],
+            "created_at": item["pr"]["created_at"],
+        }
+        for item in selected_items
+    ]
+    if dry_run:
+        return processed, selected_summary, skipped, errors, stop_requested
+
+    for item in selected_items:
+        target = item["target"]
+        pr = item["pr"]
+        pr_num = pr["number"]
+        if should_stop is not None and should_stop():
+            stop_requested = True
+            skipped.append(
+                {"repo": target.repo_id, "pr_number": pr_num, "reason": "stop_requested"}
+            )
+            continue
+        watch_extra: dict[str, Any] = {}
+        if target.garden_dir is not None:
+            watch_extra["garden_dir"] = target.garden_dir
+        if target.hub_id is not None:
+            watch_extra["hub_id"] = target.hub_id
+        if claim_trusted_bots:
+            watch_extra["claim_trusted_bots"] = claim_trusted_bots
+        try:
+            wres = watch_pr(
+                target.root,
+                pr_num,
+                flow_name=flow_name,
+                agent_name=agent_name,
+                approval_branch=approval_branch,
+                poll_interval_sec=watch_poll_sec,
+                max_rounds=watch_max_rounds,
+                max_wait_sec=watch_max_wait_sec,
+                dry_run=False,
+                once=True,
+                trusted_bots=trusted_bots,
+                trusted_reviewers=trusted_reviewers,
+                sandbox_cmd=sandbox_cmd,
+                trust_pr_code=trust_pr_code,
+                **watch_extra,
+            )
+            processed.append(
+                {
+                    "repo": target.repo_id,
+                    "pr_number": pr_num,
+                    "pr_url": wres.get("pr_url") or pr["url"],
+                    "status": wres.get("status"),
+                    "reasons": list(wres.get("reasons") or []),
+                    "rounds_used": int(wres.get("rounds_used", 0)),
+                    "cost_usd": wres.get("cost_usd"),
+                    "cost_unknown": bool(wres.get("cost_unknown", False)),
+                    "exit_code": int(wres.get("exit_code", 0)),
+                }
+            )
+        except (DefinitionError, GitError, ValueError, RuntimeError, OSError) as error:
+            processed.append(
+                {
+                    "repo": target.repo_id,
+                    "pr_number": pr_num,
+                    "pr_url": pr["url"],
+                    "status": "error",
+                    "error": str(error),
+                    "exit_code": 1,
+                }
+            )
+
+    return processed, selected_summary, skipped, errors, stop_requested
+
+
 def poll_worker_once(
     resolved_targets: list[WorkerTarget],
     *,
@@ -1341,8 +1720,16 @@ def poll_worker_once(
     claim_ttl_sec: int | None = None,
     claim_trusted_bots: frozenset[str] | None = None,
     disallowed_ready_labelers: frozenset[str] = frozenset(),
+    care_open_prs: bool | None = None,
+    max_prs_per_run: int = DEFAULT_MAX_PRS_PER_RUN,
+    own_pr_authors: frozenset[str] = frozenset(),
+    own_pr_authors_by_host: dict[str, frozenset[str]] | None = None,
 ) -> dict[str, Any]:
     """Execute a single poll cycle across resolved_targets, processing up to max_issues.
+
+    In cloud mode (`runner_id` set), runs a bounded "PR care" pass (`watch_pr --once`
+    up to `max_prs_per_run`) BEFORE Issue pickup and invokes `work_issue(..., watch=False)`
+    so timed-out or short-lived runners never orphan open PRs (§6.6).
 
     `failure_state` (persisted across cycles and `--once` launches by `run_worker`) defers Issues whose
     launch failed, with exponential backoff, so a repeatedly failing Issue does not
@@ -1362,11 +1749,17 @@ def poll_worker_once(
                 f"cloud worker execution (runner_id={runner_id!r}) requires an explicit hub_id "
                 f"for every target (missing on: {', '.join(missing_hub)})"
             )
+    if isinstance(max_prs_per_run, bool) or not isinstance(max_prs_per_run, int) or max_prs_per_run < 1:
+        raise ValueError(f"max_prs_per_run must be >= 1, got {max_prs_per_run!r}")
     effective_claim_ttl = claim_ttl_sec if claim_ttl_sec is not None else DEFAULT_CLAIM_TTL_SEC
     emit_claim_expires = runner_id is not None or claim_ttl_sec is not None
     effective_claim_bots = (
         claim_trusted_bots if claim_trusted_bots is not None else trusted_bots
     )
+    effective_care_open_prs = (
+        care_open_prs if care_open_prs is not None else (runner_id is not None)
+    )
+    effective_work_watch = False if runner_id is not None else watch
 
     processed: list[dict[str, Any]] = []
     discovered: list[dict[str, Any]] = []
@@ -1378,6 +1771,40 @@ def poll_worker_once(
     if failure_state is None:
         failure_state = {}
     stop_requested = False
+
+    pr_care_processed: list[dict[str, Any]] = []
+    pr_care_selected: list[dict[str, Any]] = []
+    pr_care_skipped: list[dict[str, Any]] = []
+    if effective_care_open_prs:
+        (
+            pr_care_processed,
+            pr_care_selected,
+            pr_care_skipped,
+            pr_care_errors,
+            pr_stop_requested,
+        ) = _care_for_open_prs(
+            resolved_targets,
+            paused_label=paused_label,
+            flow_name=flow_name,
+            agent_name=agent_name,
+            approval_branch=approval_branch,
+            watch_poll_sec=watch_poll_sec,
+            watch_max_rounds=watch_max_rounds,
+            watch_max_wait_sec=watch_max_wait_sec,
+            dry_run=dry_run,
+            max_prs_per_run=max_prs_per_run,
+            trusted_bots=trusted_bots,
+            claim_trusted_bots=effective_claim_bots,
+            trusted_reviewers=trusted_reviewers,
+            own_pr_authors=own_pr_authors,
+            own_pr_authors_by_host=own_pr_authors_by_host,
+            sandbox_cmd=sandbox_cmd,
+            trust_pr_code=trust_pr_code,
+            should_stop=should_stop,
+        )
+        repo_errors.extend(pr_care_errors)
+        if pr_stop_requested:
+            stop_requested = True
 
     all_candidates: list[dict[str, Any]] = []
     for target in resolved_targets:
@@ -1574,6 +2001,12 @@ def poll_worker_once(
         }
         if runner_id is not None:
             dry_payload["runner_id"] = runner_id
+        if effective_care_open_prs:
+            dry_payload["pr_care"] = {
+                "selected": pr_care_selected,
+                "skipped": pr_care_skipped,
+                "processed": [],
+            }
         return dry_payload
 
     launched = 0
@@ -1697,9 +2130,11 @@ def poll_worker_once(
                         pass
 
             launched += 1
-            work_extra: dict[str, Any] = (
-                {"garden_dir": target.garden_dir} if target.garden_dir is not None else {}
-            )
+            work_extra: dict[str, Any] = {}
+            if target.garden_dir is not None:
+                work_extra["garden_dir"] = target.garden_dir
+            if target.hub_id is not None:
+                work_extra["hub_id"] = target.hub_id
             work_res = work_issue(
                 target.root,
                 issue_number=cand.number,
@@ -1707,7 +2142,7 @@ def poll_worker_once(
                 agent_name=agent_name,
                 base_branch=base_branch,
                 approval_branch=approval_branch,
-                watch=watch,
+                watch=effective_work_watch,
                 watch_poll_sec=watch_poll_sec,
                 watch_max_rounds=watch_max_rounds,
                 watch_max_wait_sec=watch_max_wait_sec,
@@ -1808,11 +2243,13 @@ def poll_worker_once(
                 except Exception:
                     pass
 
-    has_error = bool(repo_errors) or any(
-        int(p.get("exit_code", 0)) not in (0, 4) for p in processed
+    has_error = (
+        bool(repo_errors)
+        or any(int(p.get("exit_code", 0)) not in (0, 4) for p in processed)
+        or any(int(p.get("exit_code", 0)) not in (0, 4) for p in pr_care_processed)
     )
     res_payload: dict[str, Any] = {
-        "status": "processed" if processed else "idle",
+        "status": "processed" if (processed or pr_care_processed) else "idle",
         "dry_run": False,
         "targets_checked": [t.repo_id for t in resolved_targets],
         "skipped_targets": skipped_targets,
@@ -1825,6 +2262,11 @@ def poll_worker_once(
     }
     if runner_id is not None:
         res_payload["runner_id"] = runner_id
+    if effective_care_open_prs:
+        res_payload["pr_care"] = {
+            "processed": pr_care_processed,
+            "skipped": pr_care_skipped,
+        }
     return res_payload
 
 
@@ -1930,13 +2372,18 @@ def run_worker(
             else 1
         )
     )
+    effective_max_prs_per_run = (
+        worker_cfg.max_prs_per_run
+        if worker_cfg.max_prs_per_run is not None
+        else DEFAULT_MAX_PRS_PER_RUN
+    )
     validate_worker_options(
         ready_label=ready_label,
         priority_label=priority_label,
         paused_label=paused_label,
         interval_sec=interval_sec,
         max_issues=effective_max_issues,
-        watch=watch,
+        watch=watch or cloud_mode,
         watch_poll_sec=watch_poll_sec,
         watch_max_rounds=watch_max_rounds,
         watch_max_wait_sec=watch_max_wait_sec,
@@ -2012,9 +2459,12 @@ def run_worker(
             }
 
         # Auto-trust the worker's own authenticated machine identity for reading
-        # `garden:claim` markers ONLY (§6.4 #6), while disallowing that identity
-        # from ever authorizing `garden:ready` (§8 #1).
+        # `garden:claim` / `work_pr_created` markers ONLY (§6.4 #6), while disallowing
+        # that identity from ever authorizing `garden:ready` (§8 #1).
+        # Note: third-party PR review bots (`DEFAULT_TRUSTED_REVIEW_BOTS`) are NEVER
+        # added to `claim_trusted_bots`; only `[worker].trusted_bots` and own identity are.
         self_logins: set[str] = set()
+        self_logins_by_host: dict[str, frozenset[str]] = {}
         if cloud_mode:
             probed_hosts: set[str] = set()
             for tgt in resolved_targets:
@@ -2026,7 +2476,10 @@ def run_worker(
                 login = _fetch_authenticated_gh_login(tgt.root, hostname=host)
                 if login:
                     self_logins.add(login)
-        claim_trusted_bots = effective_trusted_bots | frozenset(self_logins)
+                    self_logins_by_host[host] = frozenset({login})
+                else:
+                    self_logins_by_host[host] = frozenset()
+        claim_trusted_bots = frozenset(worker_cfg.trusted_bots) | frozenset(self_logins)
         disallowed_ready_labelers = frozenset(self_logins) if cloud_mode else frozenset()
 
         stop = _StopRequest()
@@ -2063,6 +2516,10 @@ def run_worker(
                 claim_ttl_sec=effective_claim_ttl_sec,
                 claim_trusted_bots=claim_trusted_bots,
                 disallowed_ready_labelers=disallowed_ready_labelers,
+                care_open_prs=cloud_mode,
+                max_prs_per_run=effective_max_prs_per_run,
+                own_pr_authors=frozenset(self_logins),
+                own_pr_authors_by_host=self_logins_by_host if cloud_mode else None,
             )
             if not is_dry_run:
                 try:

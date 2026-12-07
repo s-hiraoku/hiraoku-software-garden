@@ -716,12 +716,18 @@ class PrWatchAndWorkIntegrationTests(unittest.TestCase):
             self.assertEqual(watch_calls, [105])
             mock_reflect.assert_not_called()
 
-            # 4) Scrubbed env strips host tokens/secrets & Linux bwrap keeps /tmp read-only (no --tmpfs /tmp overmount)
+            # 4) Allowlist scrubbed env strips host tokens/secrets & unlisted vars; Linux bwrap keeps /tmp read-only
             with patch.dict(os.environ, {"GH_TOKEN": "t", "CUSTOM_API_KEY": "k", "SAFE_VAR": "ok"}):
                 chk_env = _build_scrubbed_env(kind="check")
                 self.assertNotIn("GH_TOKEN", chk_env)
                 self.assertNotIn("CUSTOM_API_KEY", chk_env)
-                self.assertEqual(chk_env.get("SAFE_VAR"), "ok")
+                self.assertNotIn("SAFE_VAR", chk_env)
+                self.assertIn("PATH", chk_env)
+                chk_env_allowed = _build_scrubbed_env(
+                    kind="check", env_allow=("SAFE_VAR", "GH_TOKEN")
+                )
+                self.assertEqual(chk_env_allowed.get("SAFE_VAR"), "ok")
+                self.assertNotIn("GH_TOKEN", chk_env_allowed)
 
             from garden.pr_watch import _resolve_pr_sandbox_prefix
 

@@ -25,7 +25,7 @@ from garden.artifacts import _extract_explicit_hub_id
 from garden.definition import DefinitionError, ensure_flow_available
 from garden.engine import VERDICT_EXIT_CODES, run_flow
 from garden.git_utils import repo_root
-from garden.hub import resolve_garden_layout
+from garden.hub import HUB_ID_RE, resolve_garden_layout
 from garden.issues import fetch_github_issue, load_issue_context_file
 from garden.pr_watch import (
     DEFAULT_TRUSTED_REVIEW_BOTS,
@@ -187,6 +187,7 @@ def work_issue(
     sandbox_cmd: tuple[str, ...] = (),
     trust_pr_code: bool = False,
     garden_dir: Path | None = None,
+    hub_id: str | None = None,
 ) -> dict[str, Any]:
     """Execute the end-to-end Issue -> Verified PR -> PR Watch workflow for a single Issue."""
     if issue_number is None and issue_file is None:
@@ -348,7 +349,11 @@ def work_issue(
             if should_touch_github_issue:
                 assert effective_issue_num is not None
                 # Include canonical Garden operational marker so future Issue fetches exclude it!
-                run_hub_id = _extract_explicit_hub_id(run_res.run_data)
+                run_hub_id = _extract_explicit_hub_id(run_res.run_data) or (
+                    hub_id.strip()
+                    if isinstance(hub_id, str) and HUB_ID_RE.match(hub_id.strip())
+                    else None
+                )
                 hub_attr = f" hub={run_hub_id}" if run_hub_id else ""
                 note_warn = _post_issue_note(
                     effective_issue_num,

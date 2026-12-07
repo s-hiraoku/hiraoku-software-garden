@@ -1735,10 +1735,24 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps(worker_res, ensure_ascii=False, indent=2))
         else:
             processed = worker_res.get("processed") or []
+            pr_care = worker_res.get("pr_care") or {}
+            pr_care_processed = pr_care.get("processed") or []
+            pr_care_selected = pr_care.get("selected") or []
+            pr_suffix = f" pr_care={len(pr_care_processed)}" if pr_care else ""
             print(
                 f"status={worker_res['status']} targets={len(worker_res.get('targets_checked') or [])} "
-                f"processed={len(processed)}"
+                f"processed={len(processed)}{pr_suffix}"
             )
+            for item in pr_care_processed:
+                print(
+                    f"  - pr-care [{item.get('repo')}] #{item.get('pr_number')} "
+                    f"status={item.get('status')} pr={item.get('pr_url') or '-'}"
+                )
+            for item in pr_care_selected:
+                print(
+                    f"  - pr-care selected [{item.get('repo')}] #{item.get('pr_number')} "
+                    f"pr={item.get('pr_url') or '-'}"
+                )
             for item in processed:
                 print(
                     f"  - [{item.get('repo')}] #{item.get('issue_number')} "

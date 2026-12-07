@@ -766,6 +766,7 @@ check = ["python3", "-c", "pass"]
 
             with (
                 patch("garden.worker._fetch_authenticated_gh_login", return_value="my-app[bot]"),
+                patch("garden.worker._fetch_open_prs_for_care", return_value=([], True, None)),
                 patch("garden.worker._fetch_open_linked_issue_numbers", return_value=(set(), True, None)),
                 patch("garden.worker._fetch_ready_issues", return_value=([_issue(1)], True, None)),
                 patch("garden.worker._verify_ready_label_authorized", return_value=(True, "authorized:owner(admin)", False)),

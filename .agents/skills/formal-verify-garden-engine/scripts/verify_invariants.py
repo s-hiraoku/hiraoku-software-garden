@@ -46,7 +46,7 @@ _FINGERPRINT_END = "# END SOURCE_FINGERPRINTS"
 SOURCE_FINGERPRINTS: dict[str, str] = {
     "src/garden/engine.py": "7a7896c9cc993073b8f981f27782bfc8a22ce0e26929773f41db600c53440b87",
     "src/garden/artifacts.py": "f2fca6a48276cbfe5cd65f130b7bbdeaa25d137176d5bcda1b7d854be6fa9b76",
-    "src/garden/definition.py": "017ef139511c3b7ad2240a663b6f546a5a29c29a1758323186f75454beed78f9",
+    "src/garden/definition.py": "ca50b95266774e477eef28f6f52e5acc8f1d13edd1fb3e5f21586564219c05ee",
     "src/garden/guard.py": "c57f5e1d28d497ba88054bf6702bf5d38ac6a1c74deb08815083b6dbcf83654b",
     "src/garden/publish.py": "fb8b7c70dbd7b6417e09d789fd4bda33718edee084f1a3efaaf4871f32998368",
 }

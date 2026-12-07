@@ -27,6 +27,7 @@ import subprocess
 import tempfile
 import time
 from typing import Any
+from urllib.parse import quote as _url_quote, unquote as _url_unquote
 
 from garden.adapters import (
     AgentRequest,
@@ -48,6 +49,10 @@ from garden.engine import (
     _apply_effective_delegation,
     _referenced_active_checks,
 )
+from garden.env_sanitize import (
+    DEFAULT_ADAPTER_ALLOWED_ENV_KEYS as _ADAPTER_ALLOWED_ENV_KEYS,
+    build_allowed_env,
+)
 from garden.git_utils import git_run, head_commit, list_remotes, read_file_at, repo_root
 from garden.guard import snapshot_untracked_files, verify_post_agent_guard
 from garden.harness import (
@@ -56,10 +61,11 @@ from garden.harness import (
     evaluate_harness_requirements,
     resolve_flow_skill,
 )
-from garden.hub import resolve_garden_layout
+from garden.hub import HUB_ID_RE, resolve_garden_layout
 from garden.issues import _is_bot_author, parse_repo_identity
 from garden.report import (
     MANAGED_LABEL_SPECS,
+    filter_trusted_claim_comments,
     parse_garden_markers,
 )
 from garden.spec import verify_trust_anchor
@@ -105,48 +111,6 @@ _ACTIONS_RUN_ID_RE = re.compile(r"/actions/runs/(\d+)")
 _CONFLICT_MARKER_RE = re.compile(r"^(?:<{7}\s|={7}$|>{7}\s)", re.MULTILINE)
 _GH_TIMEOUT_SEC = 30
 _MAX_LOG_EXCERPT_CHARS = 3500
-_SENSITIVE_ENV_SUBSTRINGS = (
-    "TOKEN",
-    "SECRET",
-    "PASSWORD",
-    "PASSWD",
-    "API_KEY",
-    "APIKEY",
-    "PRIVATE_KEY",
-    "CREDENTIAL",
-    "AUTH",
-)
-_SENSITIVE_ENV_EXACT = frozenset(
-    {
-        "GH_TOKEN",
-        "GITHUB_TOKEN",
-        "GITHUB_PAT",
-        "GIT_ASKPASS",
-        "SSH_ASKPASS",
-        "SSH_AUTH_SOCK",
-        "SSH_AGENT_PID",
-        "GOOGLE_APPLICATION_CREDENTIALS",
-        "NPM_TOKEN",
-        "NODE_AUTH_TOKEN",
-        "PYPI_API_TOKEN",
-        "TWINE_PASSWORD",
-    }
-)
-_SENSITIVE_ENV_PREFIXES = ("AWS_", "AZURE_", "DOCKER_", "GH_", "GITHUB_")
-_ADAPTER_ALLOWED_ENV_KEYS: dict[str, tuple[str, ...]] = {
-    "claude": ("ANTHROPIC_API_KEY", "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX"),
-    "gemini": (
-        "GEMINI_API_KEY",
-        "GOOGLE_API_KEY",
-        "GOOGLE_GENAI_USE_VERTEXAI",
-        "GOOGLE_CLOUD_PROJECT",
-        "GOOGLE_CLOUD_LOCATION",
-    ),
-    "codex": ("OPENAI_API_KEY", "OPENAI_BASE_URL"),
-    "antigravity": (),
-    "custom": (),
-    "mock": (),
-}
 _ADAPTER_HOME_WRITE_SUBDIRS: dict[str, tuple[str, ...]] = {
     "claude": (".claude", ".claude.json"),
     "gemini": (".gemini",),
@@ -1232,26 +1196,19 @@ def _list_diff_paths_z(worktree: Path, *diff_args: str) -> list[str]:
 
 
 def _build_scrubbed_env(
-    *, kind: str, adapter: str | None = None
+    *,
+    kind: str,
+    adapter: str | None = None,
+    env_allow: tuple[str, ...] = (),
+    env_allow_declared: bool = False,
 ) -> dict[str, str]:
-    """Strip host credentials and tokens before running untrusted PR-branch code."""
-    allowed_adapter_keys = set(
-        _ADAPTER_ALLOWED_ENV_KEYS.get(adapter or "", ()) if kind == "agent" else ()
+    """Build a strict allowlist-sanitized environment before running untrusted PR-branch code."""
+    return build_allowed_env(
+        kind=kind,
+        adapter=adapter,
+        env_allow=env_allow,
+        env_allow_declared=env_allow_declared,
     )
-    scrubbed: dict[str, str] = {}
-    for key, val in os.environ.items():
-        upper = key.upper()
-        if key in allowed_adapter_keys:
-            scrubbed[key] = val
-            continue
-        if upper in _SENSITIVE_ENV_EXACT:
-            continue
-        if any(upper.startswith(pref) for pref in _SENSITIVE_ENV_PREFIXES):
-            continue
-        if any(sub in upper for sub in _SENSITIVE_ENV_SUBSTRINGS):
-            continue
-        scrubbed[key] = val
-    return scrubbed
 
 
 def _seatbelt_escape(path: Path) -> str:
@@ -1761,7 +1718,10 @@ def _run_pr_fix_round(
                 },
             )
             scrubbed_agent_env = _build_scrubbed_env(
-                kind="agent", adapter=agent_cfg.adapter
+                kind="agent",
+                adapter=agent_cfg.adapter,
+                env_allow=agent_cfg.env_allow,
+                env_allow_declared=agent_cfg.env_allow_declared,
             )
             if agent_cfg.adapter == "mock":
                 agent_response, _ = run_mock_adapter(
@@ -1963,9 +1923,11 @@ def _run_pr_fix_round(
                     "cost_usd": step_cost_usd,
                 }
 
-        scrubbed_check_env = _build_scrubbed_env(kind="check")
         checks_to_run = _checks_to_verify_before_push(definition, flow_cfg, eff_delegation)
         for chk in checks_to_run:
+            scrubbed_check_env = _build_scrubbed_env(
+                kind="check", env_allow=chk.env_allow
+            )
             chk_dir = round_dir / "checks" / chk.name
             chk_dir.mkdir(parents=True, exist_ok=True)
             check_sandbox = _resolve_pr_sandbox_prefix(
@@ -2070,6 +2032,66 @@ def _run_pr_fix_round(
                 shutil.rmtree(path_to_clean, ignore_errors=True)
 
 
+def _hydrate_pr_watch_round_state(
+    pr_number: int,
+    *,
+    cwd: Path,
+    gh_repo: str | None,
+    hub_id: str | None,
+    claim_trusted_bots: frozenset[str],
+    trusted_reviewers: frozenset[str],
+) -> tuple[int, set[str]]:
+    """Restore `(rounds_used, addressed_finding_versions)` from trusted `pr_watch_round` PR comments."""
+    try:
+        proc = _run_gh(
+            ["issue", "view", str(pr_number), "--json", "comments"],
+            cwd=cwd,
+            gh_repo=gh_repo,
+            timeout=20,
+        )
+    except RuntimeError:
+        return 0, set()
+    if proc.returncode != 0:
+        return 0, set()
+    try:
+        data = json.loads(proc.stdout)
+    except json.JSONDecodeError:
+        return 0, set()
+    raw_comments = data.get("comments") if isinstance(data, dict) else None
+    if not isinstance(raw_comments, list):
+        return 0, set()
+
+    trusted_bodies = filter_trusted_claim_comments(
+        raw_comments,
+        trusted_bots=claim_trusted_bots,
+        trusted_reviewers=trusted_reviewers,
+    )
+    want_pr = str(pr_number)
+    rounds_used = 0
+    addressed: set[str] = set()
+    for body in trusted_bodies:
+        for marker in parse_garden_markers(body):
+            if marker.get("kind") != "pr_watch_round":
+                continue
+            if marker.get("pr") != want_pr:
+                continue
+            marker_hub = marker.get("hub")
+            if hub_id is not None and marker_hub != hub_id:
+                continue
+            if hub_id is None and marker_hub is not None:
+                continue
+            raw_round = marker.get("round", "").strip()
+            if raw_round.isdigit():
+                rounds_used = max(rounds_used, int(raw_round))
+            raw_addr = marker.get("addressed", "").strip()
+            if raw_addr:
+                for token in raw_addr.split(","):
+                    decoded = _url_unquote(token.strip())
+                    if decoded:
+                        addressed.add(decoded)
+    return rounds_used, addressed
+
+
 def watch_pr(
     target_path: Path,
     pr_number: int,
@@ -2087,6 +2109,8 @@ def watch_pr(
     sandbox_cmd: tuple[str, ...] = (),
     trust_pr_code: bool = False,
     garden_dir: Path | None = None,
+    claim_trusted_bots: frozenset[str] = frozenset(),
+    hub_id: str | None = None,
 ) -> dict[str, Any]:
     """Watch an open PR until merge_ready (`garden:pr-ready`, never auto-merges) or bounded stop."""
     if isinstance(pr_number, bool) or not isinstance(pr_number, int) or pr_number <= 0:
@@ -2099,7 +2123,10 @@ def watch_pr(
 
     root = repo_root(target_path)
     layout = resolve_garden_layout(root, garden_dir=garden_dir)
-    hub_marker_attr = f" hub={layout.hub_id}" if layout.hub_id else ""
+    effective_hub_id = layout.hub_id or (
+        hub_id.strip() if isinstance(hub_id, str) and HUB_ID_RE.match(hub_id.strip()) else None
+    )
+    hub_marker_attr = f" hub={effective_hub_id}" if effective_hub_id else ""
     origin_repo_id, gh_repo = _resolve_origin_repo(root)
     started_mono = time.monotonic()
     deadline_mono = started_mono + max_wait_sec
@@ -2111,6 +2138,16 @@ def watch_pr(
     addressed_finding_versions: set[str] = set()
     previous_local_failure: dict[str, Any] | None = None
     perm_cache: dict[str, str | None] = {}
+
+    if once and not dry_run:
+        rounds_used, addressed_finding_versions = _hydrate_pr_watch_round_state(
+            pr_number,
+            cwd=root,
+            gh_repo=gh_repo,
+            hub_id=effective_hub_id,
+            claim_trusted_bots=claim_trusted_bots,
+            trusted_reviewers=trusted_reviewers,
+        )
 
     def _sleep_capped() -> None:
         remaining = deadline_mono - time.monotonic()
@@ -2399,6 +2436,17 @@ def watch_pr(
             for vkey in round_res.get("delivered_finding_versions") or []:
                 addressed_finding_versions.add(str(vkey))
             if once:
+                encoded_addr = ",".join(
+                    _url_quote(v, safe=":") for v in sorted(addressed_finding_versions)
+                )
+                addr_attr = f" addressed={encoded_addr}" if encoded_addr else ""
+                _post_pr_comment(
+                    pr_number,
+                    f"<!-- garden:v1 kind=pr_watch_round pr={pr_number} round={rounds_used}{addr_attr}{hub_marker_attr} -->\n"
+                    f"[Garden] PR #{pr_number} の自動修正ラウンド {rounds_used}/{max_rounds} を反映しました。\n",
+                    cwd=root,
+                    gh_repo=gh_repo,
+                )
                 return {
                     "pr_number": pr_number,
                     "pr_url": snapshot.url,
@@ -2406,6 +2454,8 @@ def watch_pr(
                     "reasons": classification["reasons"],
                     "rounds_used": rounds_used,
                     "rounds": round_history,
+                    "cost_usd": None if cost_unknown else cumulative_cost_known,
+                    "cost_unknown": cost_unknown,
                     "exit_code": 0,
                 }
             if time.monotonic() >= deadline_mono:
@@ -2416,6 +2466,8 @@ def watch_pr(
                     "reasons": ["max_wait_sec_after_push"],
                     "rounds_used": rounds_used,
                     "rounds": round_history,
+                    "cost_usd": None if cost_unknown else cumulative_cost_known,
+                    "cost_unknown": cost_unknown,
                     "exit_code": 0,
                 }
             _sleep_capped()
@@ -2430,6 +2482,8 @@ def watch_pr(
                     "reasons": [str(round_res.get("reason") or "waiting")],
                     "rounds_used": rounds_used,
                     "rounds": round_history,
+                    "cost_usd": None if cost_unknown else cumulative_cost_known,
+                    "cost_unknown": cost_unknown,
                     "exit_code": 0,
                 }
             _sleep_capped()
@@ -2447,6 +2501,8 @@ def watch_pr(
                 "detail": round_res.get("detail"),
                 "rounds_used": rounds_used,
                 "rounds": round_history,
+                "cost_usd": None if cost_unknown else cumulative_cost_known,
+                "cost_unknown": cost_unknown,
                 "labels": label_res,
                 "exit_code": VERDICT_EXIT_CODES["INCONCLUSIVE"],
             }
@@ -2478,6 +2534,8 @@ def watch_pr(
                     "detail": round_res.get("detail"),
                     "rounds_used": rounds_used,
                     "rounds": round_history,
+                    "cost_usd": None if cost_unknown else cumulative_cost_known,
+                    "cost_unknown": cost_unknown,
                     "labels": label_res,
                     "exit_code": VERDICT_EXIT_CODES["NEEDS_HUMAN"],
                 }
@@ -2513,6 +2571,8 @@ def watch_pr(
             "detail": round_res.get("detail"),
             "rounds_used": rounds_used,
             "rounds": round_history,
+            "cost_usd": None if cost_unknown else cumulative_cost_known,
+            "cost_unknown": cost_unknown,
             "labels": label_res,
             "exit_code": VERDICT_EXIT_CODES["NEEDS_HUMAN"],
         }

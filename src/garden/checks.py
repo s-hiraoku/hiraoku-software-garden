@@ -11,6 +11,7 @@ import time
 from typing import Any
 
 from garden.definition import CheckConfig
+from garden.env_sanitize import FORBIDDEN_ENV_ALLOW_KEYS, build_allowed_env
 
 
 FORMAL_RESULTS = ("proved", "counterexample_found", "inconclusive")
@@ -84,7 +85,15 @@ def run_check(
     stdout_file = step_dir / "stdout.log"
     stderr_file = step_dir / "stderr.log"
 
-    env = dict(env_override) if env_override is not None else os.environ.copy()
+    env = (
+        {
+            k: v
+            for k, v in env_override.items()
+            if k.upper() not in FORBIDDEN_ENV_ALLOW_KEYS
+        }
+        if env_override is not None
+        else build_allowed_env(kind="check", env_allow=check.env_allow)
+    )
     env["GARDEN_RUN_ID"] = run_id
     env["GARDEN_STEP_ID"] = step_id
     env["GARDEN_EVIDENCE_DIR"] = str(evidence_dir.resolve())
