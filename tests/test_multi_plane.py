@@ -110,6 +110,11 @@ class TestHubMarkersAndClaimGuard(unittest.TestCase):
         self.assertIsNone(
             find_foreign_active_claim([c_a], own_hub_id="hub-b", now=2000, ttl_sec=600)
         )
+        # Missing or malformed `ts` is treated as expired (fail-safe against stuck claims)
+        ts_less = "<!-- garden:claim v1 hub=hub-a issue=10 status=active -->"
+        self.assertIsNone(
+            find_foreign_active_claim([ts_less], own_hub_id="hub-b", now=1100, ttl_sec=600)
+        )
         # Hub A sees its own claim -> proceeds
         self.assertIsNone(
             find_foreign_active_claim([c_a], own_hub_id="hub-a", now=1100, ttl_sec=600)

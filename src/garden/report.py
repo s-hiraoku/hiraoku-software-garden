@@ -116,7 +116,9 @@ def _claim_is_expired(
 ) -> bool:
     raw_ts = marker.get("ts", "").strip()
     if not raw_ts or not raw_ts.isdigit():
-        return False
+        # Fail-safe: a claim marker without a valid unix epoch `ts` cannot be
+        # bounded by TTL and must never block other Control Planes indefinitely.
+        return True
     return (now - int(raw_ts)) > ttl_sec
 
 
