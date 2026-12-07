@@ -31,17 +31,16 @@ allowed_paths = [
   "src/**",
   "tests/**",
   "test_garden.py",
-  "docs/design/**",
   "docs/guides/**",
   "docs/evolution/**",
   "README.md",
-  "GLOSSARY.md",
 ]
 forbidden_paths = [
   ".garden/**",
   "docs/specs/**",
   ".github/workflows/**",
   ".agents/skills/formal-verify-garden-engine/**",
+  "src/garden/__init__.py",
 ]
 max_retries = 2
 max_duration_sec = 1800
@@ -125,22 +124,12 @@ kind = "auto"
 
 # Issue（garden:ready）起点の自律修正（garden work / garden worker）。
 # 委譲は propose_pr まで（PR 作成のみ・マージは人）。形式検証モデルとフィンガープリントは
-# forbidden_paths で保護しているため、engine.py など監視対象ソースの変更は NEEDS_HUMAN で止まる。
+# forbidden_paths で保護しているため、engine.py など監視対象ソースを変えると formal_invariants が
+# 失敗し、UNSATISFIED（kind=escalation、PR は作らない）で止まる。
+# エージェントはフローのステップで固定している（garden work の --agent は初回実装・修正には効かない）。
 [agents.antigravity]
 adapter = "antigravity"
 command = ["agy", "--sandbox", "--dangerously-skip-permissions", "--new-project", "--output-format", "text", "-p", "{prompt}"]
-timeout_sec = 600
-max_cost_usd = 1.5
-
-[agents.codex]
-adapter = "codex"
-command = ["codex", "exec", "--ignore-user-config", "--sandbox", "workspace-write", "--ephemeral", "--color", "never", "-"]
-timeout_sec = 600
-max_cost_usd = 1.5
-
-[agents.claude]
-adapter = "claude"
-command = ["claude", "-p", "--output-format", "json", "--permission-mode", "acceptEdits", "--max-turns", "30"]
 timeout_sec = 600
 max_cost_usd = 1.5
 

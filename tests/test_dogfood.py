@@ -25,8 +25,12 @@ class NurseryDogfoodTests(unittest.TestCase):
             "docs/specs/**",
             ".github/workflows/**",
             ".agents/skills/formal-verify-garden-engine/**",
+            "src/garden/__init__.py",
         ):
             self.assertIn(protected, definition.delegation.forbidden_paths)
+
+        for source_of_truth in ("GLOSSARY.md", "docs/design/**", "docs/specs/**"):
+            self.assertNotIn(source_of_truth, definition.delegation.allowed_paths)
 
         # PR dogfooding stays check-only and observe_only.
         self.assertIn("verify_all", definition.flows)
