@@ -747,6 +747,7 @@ class WorkerReviewFixTests(unittest.TestCase):
         with (
             patch("garden.worker._fetch_open_linked_issue_numbers", return_value=(set(), True, None)),
             patch("garden.worker._fetch_ready_issues", return_value=(issues, True, None)),
+            patch("garden.worker._fetch_ready_label_timestamp", return_value=None),
             patch("garden.worker._verify_ready_label_authorized", return_value=(True, "ok", False)),
             patch("garden.worker._verify_issue_still_eligible", return_value=(True, "eligible", False)),
             patch("garden.worker.work_issue", side_effect=fake_work),
@@ -792,6 +793,7 @@ class WorkerReviewFixTests(unittest.TestCase):
             with (
                 patch("garden.worker._fetch_open_linked_issue_numbers", return_value=(set(), True, None)),
                 patch("garden.worker._fetch_ready_issues", return_value=(issues, True, None)),
+                patch("garden.worker._fetch_ready_label_timestamp", return_value=None),
                 patch("garden.worker._verify_ready_label_authorized", return_value=(True, "ok", False)),
                 patch("garden.worker._verify_issue_still_eligible", return_value=(True, "eligible", False)),
                 patch("garden.worker.work_issue", side_effect=fake_work),

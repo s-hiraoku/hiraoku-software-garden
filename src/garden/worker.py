@@ -44,8 +44,12 @@ from garden.catalog import read_catalog
 from garden.definition import DefinitionError, ensure_flow_available
 from garden.git_utils import GitError, repo_root
 from garden.hub import (
+    HUB_ID_RE,
+    RUNNER_ID_RE,
+    WorkerConfig,
     default_plane_lock_file,
     read_hub_config,
+    read_worker_config,
     resolve_garden_layout,
     sync_clean_clone,
 )
@@ -60,9 +64,11 @@ from garden.pr_watch import (
     validate_watch_options,
 )
 from garden.report import (
+    DEFAULT_CLAIM_TTL_SEC,
     filter_trusted_claim_comments,
     find_earlier_foreign_active_claim,
     find_foreign_active_claim,
+    find_latest_claim_failure_backoff,
     post_github_claim_marker,
 )
 from garden.spec import verify_trust_anchor
@@ -263,6 +269,90 @@ def _acquire_worker_lock(lock_path: Path) -> Iterator[bool]:
         os.close(fd)
 
 
+def _resolve_effective_hub_id(
+    hub_id: str | None, worker_cfg: WorkerConfig
+) -> str | None:
+    if hub_id is not None and worker_cfg.hub_id is not None and hub_id != worker_cfg.hub_id:
+        raise ValueError(
+            f"conflicting hub_id between [hub].id ({hub_id!r}) and [worker].hub_id ({worker_cfg.hub_id!r})"
+        )
+    resolved = hub_id if hub_id is not None else worker_cfg.hub_id
+    if resolved is not None and not HUB_ID_RE.match(resolved):
+        raise ValueError(f"invalid hub_id {resolved!r}: must match {HUB_ID_RE.pattern}")
+    return resolved
+
+
+def _resolve_runner_id(
+    cli_runner_id: str | None, worker_cfg: WorkerConfig
+) -> str | None:
+    candidate: str | None = None
+    if cli_runner_id is not None:
+        candidate = cli_runner_id.strip()
+        if not candidate:
+            raise ValueError("--runner-id must be a non-empty string")
+    else:
+        env_val = os.environ.get("GARDEN_RUNNER_ID")
+        if env_val is not None and env_val.strip():
+            candidate = env_val.strip()
+        elif worker_cfg.runner_id is not None:
+            candidate = worker_cfg.runner_id
+    if candidate is not None and not RUNNER_ID_RE.match(candidate):
+        raise ValueError(
+            f"invalid runner_id {candidate!r}: must match {RUNNER_ID_RE.pattern}"
+        )
+    return candidate
+
+
+def _fetch_authenticated_gh_login(
+    cwd: Path, *, hostname: str = "github.com"
+) -> str | None:
+    """Query the currently authenticated `gh` identity login (supports both GitHub Apps and user accounts)."""
+    for api_args in (
+        [
+            "api",
+            "graphql",
+            "--hostname",
+            hostname,
+            "-f",
+            "query=query { viewer { login } }",
+            "--jq",
+            ".data.viewer.login",
+        ],
+        [
+            "api",
+            "user",
+            "--hostname",
+            hostname,
+            "--jq",
+            ".login",
+        ],
+    ):
+        try:
+            proc = _run_gh(api_args, cwd=cwd, timeout=15)
+        except RuntimeError:
+            continue
+        if proc.returncode == 0:
+            login = proc.stdout.strip().splitlines()[0].strip().lower() if proc.stdout.strip() else ""
+            if login and login != "null":
+                return login
+    return None
+
+
+def _parse_iso_timestamp(value: Any) -> float | None:
+    if not isinstance(value, str) or not value.strip():
+        return None
+    raw = value.strip()
+    if raw.endswith("Z"):
+        raw = raw[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(raw)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.timestamp()
+
+
 def resolve_worker_targets(
     *,
     targets: list[Path] | None = None,
@@ -271,6 +361,7 @@ def resolve_worker_targets(
     repo_ids: list[str] | None = None,
     clean_clone_cache: Path | None = None,
     base_branch: str | None = None,
+    default_hub_id: str | None = None,
 ) -> tuple[list[WorkerTarget], list[dict[str, str]]]:
     """Resolve target Git repositories and their verified GitHub repo identities.
 
@@ -305,6 +396,7 @@ def resolve_worker_targets(
                     root=root,
                     repo_identity=repo_id_str,
                     gh_repo=gh_repo,
+                    hub_id=default_hub_id,
                 )
             )
         return valid, skipped
@@ -314,6 +406,12 @@ def resolve_worker_targets(
 
     catalog = read_catalog(catalog_path)
     hub_cfg = read_hub_config(catalog_path)
+    worker_cfg = read_worker_config(catalog_path)
+    effective_hub_id = (
+        default_hub_id
+        if default_hub_id is not None
+        else _resolve_effective_hub_id(hub_cfg.hub_id, worker_cfg)
+    )
     selected_ids = list(repo_ids) if repo_ids else sorted(catalog.keys())
     unknown = [rid for rid in selected_ids if rid not in catalog]
     if unknown:
@@ -401,7 +499,7 @@ def resolve_worker_targets(
                 repo_identity=origin_id,
                 gh_repo=gh_repo,
                 garden_dir=ext_garden_dir,
-                hub_id=hub_cfg.hub_id,
+                hub_id=effective_hub_id,
             )
         )
 
@@ -680,6 +778,39 @@ def _fetch_ready_issues(
     return issues, True, None
 
 
+def _fetch_issue_claim_comments(
+    target: WorkerTarget,
+    issue_number: int,
+    *,
+    trusted_bots: frozenset[str] = DEFAULT_TRUSTED_REVIEW_BOTS,
+    trusted_reviewers: frozenset[str] = frozenset(),
+) -> list[str] | None:
+    """Fetch trusted comment bodies from an Issue for claim/backoff inspection; None on lookup failure."""
+    try:
+        proc = _run_gh(
+            ["issue", "view", str(issue_number), "--json", "comments"],
+            cwd=target.root,
+            gh_repo=target.gh_repo,
+            timeout=20,
+        )
+    except RuntimeError:
+        return None
+    if proc.returncode != 0:
+        return None
+    try:
+        data = json.loads(proc.stdout)
+    except json.JSONDecodeError:
+        return None
+    raw_comments = data.get("comments") if isinstance(data, dict) else None
+    if not isinstance(raw_comments, list):
+        return None
+    return filter_trusted_claim_comments(
+        raw_comments,
+        trusted_bots=trusted_bots,
+        trusted_reviewers=trusted_reviewers,
+    )
+
+
 def _verify_issue_still_eligible(
     target: WorkerTarget,
     issue_number: int,
@@ -688,6 +819,9 @@ def _verify_issue_still_eligible(
     paused_label: str,
     trusted_bots: frozenset[str] = DEFAULT_TRUSTED_REVIEW_BOTS,
     trusted_reviewers: frozenset[str] = frozenset(),
+    runner_id: str | None = None,
+    claim_ttl_sec: int = DEFAULT_CLAIM_TTL_SEC,
+    now: float | None = None,
 ) -> tuple[bool, str, bool]:
     """Re-fetch live Issue state, labels, and claim comments immediately before launching `work_issue`.
 
@@ -733,7 +867,11 @@ def _verify_issue_still_eligible(
             trusted_reviewers=trusted_reviewers,
         )
         foreign_hub = find_foreign_active_claim(
-            trusted_bodies, own_hub_id=target.hub_id
+            trusted_bodies,
+            own_hub_id=target.hub_id,
+            own_runner_id=runner_id,
+            now=now,
+            ttl_sec=claim_ttl_sec,
         )
         if foreign_hub is not None:
             return False, f"claimed_by_other_hub:{foreign_hub}", False
@@ -741,24 +879,19 @@ def _verify_issue_still_eligible(
     return True, "eligible", False
 
 
-def _verify_ready_label_authorized(
+def _fetch_ready_label_event(
     target: WorkerTarget,
     issue_number: int,
     *,
     ready_label: str,
-    trusted_reviewers: frozenset[str],
-    permission_cache: dict[str, str | None],
-) -> tuple[bool, str, bool]:
-    """Verify the most recent actor who attached `ready_label` may authorize work.
+) -> tuple[dict[str, Any] | None, float | None, str | None]:
+    """Fetch the latest `labeled` event for `ready_label`.
 
-    A non-bot labeler is authorized when listed in `trusted_reviewers` or holding
-    write/maintain/admin permission on the target repository. Bots are never
-    authorized. Returns `(authorized, reason, is_lookup_error)`; lookup failures
-    are distinguished from policy denials so callers can report them as errors.
+    Returns `(actor_dict, created_at_epoch, lookup_error_reason)`.
     """
     ident = _split_repo_identity(target)
     if ident is None:
-        return False, "unparseable_repo_identity", True
+        return None, None, "unparseable_repo_identity"
     host, owner, repo = ident
     api_args = [
         "api",
@@ -775,14 +908,14 @@ def _verify_ready_label_authorized(
             timeout=20,
         )
     except RuntimeError as error:
-        return False, f"label_events_fetch_failed: {error}", True
+        return None, None, f"label_events_fetch_failed: {error}"
     if proc.returncode != 0:
         detail = proc.stderr.strip() or proc.stdout.strip()
-        return False, f"label_events_fetch_failed{': ' + detail if detail else ''}", True
+        return None, None, f"label_events_fetch_failed{': ' + detail if detail else ''}"
     try:
         pages = json.loads(proc.stdout)
     except json.JSONDecodeError:
-        return False, "label_events_invalid_json", True
+        return None, None, "label_events_invalid_json"
 
     events: list[dict[str, Any]] = []
     if isinstance(pages, list):
@@ -792,7 +925,6 @@ def _verify_ready_label_authorized(
             elif isinstance(page, dict):
                 events.append(page)
 
-    latest_actor: dict[str, Any] | None = None
     for ev in reversed(events):
         if ev.get("event") != "labeled":
             continue
@@ -800,8 +932,52 @@ def _verify_ready_label_authorized(
         if isinstance(lbl, dict) and str(lbl.get("name") or "").strip() == ready_label:
             actor = ev.get("actor")
             if isinstance(actor, dict):
-                latest_actor = actor
-                break
+                labeled_at = _parse_iso_timestamp(ev.get("created_at") or ev.get("createdAt"))
+                return actor, labeled_at, None
+    return None, None, None
+
+
+def _fetch_ready_label_timestamp(
+    target: WorkerTarget,
+    issue_number: int,
+    *,
+    ready_label: str,
+) -> float | None:
+    """Return the unix epoch timestamp of the most recent `ready_label` event, or None."""
+    _, labeled_at, lookup_err = _fetch_ready_label_event(
+        target, issue_number, ready_label=ready_label
+    )
+    if lookup_err is not None:
+        return None
+    return labeled_at
+
+
+def _verify_ready_label_authorized(
+    target: WorkerTarget,
+    issue_number: int,
+    *,
+    ready_label: str,
+    trusted_reviewers: frozenset[str],
+    permission_cache: dict[str, str | None],
+    disallowed_labelers: frozenset[str] = frozenset(),
+) -> tuple[bool, str, bool]:
+    """Verify the most recent actor who attached `ready_label` may authorize work.
+
+    A non-bot labeler is authorized when listed in `trusted_reviewers` or holding
+    write/maintain/admin permission on the target repository. Bots (and the cloud
+    worker's own machine identity) are never authorized. Returns
+    `(authorized, reason, is_lookup_error)`; lookup failures are distinguished
+    from policy denials so callers can report them as errors.
+    """
+    ident = _split_repo_identity(target)
+    if ident is None:
+        return False, "unparseable_repo_identity", True
+    host, owner, repo = ident
+    latest_actor, _, lookup_err = _fetch_ready_label_event(
+        target, issue_number, ready_label=ready_label
+    )
+    if lookup_err is not None:
+        return False, lookup_err, True
     if latest_actor is None:
         return False, "ready_label_event_not_found", False
     if _is_bot_author(latest_actor):
@@ -810,6 +986,13 @@ def _verify_ready_label_authorized(
     login = str(latest_actor.get("login") or "").strip().lower()
     if not login:
         return False, "ready_labeler_unknown", False
+    if disallowed_labelers:
+        normalized_disallowed = {u.strip().lower() for u in disallowed_labelers if u.strip()}
+        if (
+            login in normalized_disallowed
+            or f"{login}[bot]" in normalized_disallowed
+        ):
+            return False, "machine_identity_ready_labeler_disallowed", False
     if login in trusted_reviewers:
         return True, f"authorized:{login}(explicit)", False
 
@@ -832,6 +1015,10 @@ def _admit_issue_for_launch(
     trusted_bots: frozenset[str] = DEFAULT_TRUSTED_REVIEW_BOTS,
     trusted_reviewers: frozenset[str],
     require_authorized_labeler: bool,
+    runner_id: str | None = None,
+    claim_ttl_sec: int = DEFAULT_CLAIM_TTL_SEC,
+    disallowed_labelers: frozenset[str] = frozenset(),
+    now: float | None = None,
 ) -> tuple[bool, str, bool]:
     """Live admission check run immediately before each `work_issue` launch.
 
@@ -846,12 +1033,17 @@ def _admit_issue_for_launch(
         return False, "pre_exec_open_pr_exists", False
 
     if require_authorized_labeler:
+        auth_kwargs: dict[str, Any] = {
+            "ready_label": ready_label,
+            "trusted_reviewers": trusted_reviewers,
+            "permission_cache": {},
+        }
+        if disallowed_labelers:
+            auth_kwargs["disallowed_labelers"] = disallowed_labelers
         auth_ok, auth_reason, auth_is_error = _verify_ready_label_authorized(
             target,
             issue_number,
-            ready_label=ready_label,
-            trusted_reviewers=trusted_reviewers,
-            permission_cache={},
+            **auth_kwargs,
         )
         if not auth_ok:
             return False, f"pre_exec_{auth_reason}", auth_is_error
@@ -859,13 +1051,22 @@ def _admit_issue_for_launch(
     # Issue state and labels are checked LAST: the slower lookups above (open-PR
     # scan, permission) can take up to a minute, and a `garden:paused` label or a
     # close applied meanwhile must still stop this launch.
+    still_kwargs: dict[str, Any] = {
+        "ready_label": ready_label,
+        "paused_label": paused_label,
+        "trusted_bots": trusted_bots,
+        "trusted_reviewers": trusted_reviewers,
+    }
+    if runner_id is not None:
+        still_kwargs["runner_id"] = runner_id
+    if claim_ttl_sec != DEFAULT_CLAIM_TTL_SEC:
+        still_kwargs["claim_ttl_sec"] = claim_ttl_sec
+    if now is not None:
+        still_kwargs["now"] = now
     still_ok, reason, is_error = _verify_issue_still_eligible(
         target,
         issue_number,
-        ready_label=ready_label,
-        paused_label=paused_label,
-        trusted_bots=trusted_bots,
-        trusted_reviewers=trusted_reviewers,
+        **still_kwargs,
     )
     if not still_ok:
         return False, reason, is_error
@@ -926,7 +1127,14 @@ def _load_failure_state(path: Path, *, now: float) -> dict[str, dict[str, float]
             continue
         if retry_at < now - 2 * MAX_FAILURE_RETRY_SEC:
             continue
-        state[key] = {"failures": float(int(failures)), "retry_at": float(retry_at)}
+        parsed_entry: dict[str, float] = {
+            "failures": float(int(failures)),
+            "retry_at": float(retry_at),
+        }
+        raw_ts = entry.get("ts")
+        if not isinstance(raw_ts, bool) and isinstance(raw_ts, (int, float)):
+            parsed_entry["ts"] = float(raw_ts)
+        state[key] = parsed_entry
     return state
 
 
@@ -935,13 +1143,19 @@ def _save_failure_state(path: Path, state: dict[str, dict[str, float]]) -> None:
     if path.is_symlink():
         raise ValueError(f"refusing to use symlink worker state file: {path}")
     path.parent.mkdir(parents=True, exist_ok=True)
+    serialized: dict[str, dict[str, Any]] = {}
+    for key, entry in sorted(state.items()):
+        rec: dict[str, Any] = {
+            "failures": int(entry["failures"]),
+            "retry_at": entry["retry_at"],
+        }
+        if "ts" in entry:
+            rec["ts"] = entry["ts"]
+        serialized[key] = rec
     payload = json.dumps(
         {
             "schema_version": 1,
-            "failures": {
-                key: {"failures": int(entry["failures"]), "retry_at": entry["retry_at"]}
-                for key, entry in sorted(state.items())
-            },
+            "failures": serialized,
         },
         indent=2,
     )
@@ -965,15 +1179,19 @@ def _record_launch_outcome(
     failed: bool,
     now: float,
     retry_base_sec: int,
+    prior_failures: int = 0,
 ) -> float | None:
     """Update per-Issue failure backoff. Returns the retry deadline when deferred."""
     if not failed:
         failure_state.pop(key, None)
         return None
-    entry = failure_state.setdefault(key, {"failures": 0, "retry_at": 0.0})
-    entry["failures"] += 1
-    delay = min(retry_base_sec * (2 ** (int(entry["failures"]) - 1)), MAX_FAILURE_RETRY_SEC)
-    entry["retry_at"] = now + delay
+    entry = failure_state.setdefault(key, {"failures": 0.0, "retry_at": 0.0, "ts": float(now)})
+    base_failures = max(int(entry.get("failures", 0)), int(prior_failures))
+    next_failures = base_failures + 1
+    delay = min(retry_base_sec * (2 ** (next_failures - 1)), MAX_FAILURE_RETRY_SEC)
+    entry["failures"] = float(next_failures)
+    entry["retry_at"] = float(now + delay)
+    entry["ts"] = float(now)
     return entry["retry_at"]
 
 
@@ -1119,19 +1337,44 @@ def poll_worker_once(
     failure_retry_sec: int = DEFAULT_FAILURE_RETRY_SEC,
     should_stop: Callable[[], bool] | None = None,
     clock: Callable[[], float] = time.time,
+    runner_id: str | None = None,
+    claim_ttl_sec: int | None = None,
+    claim_trusted_bots: frozenset[str] | None = None,
+    disallowed_ready_labelers: frozenset[str] = frozenset(),
 ) -> dict[str, Any]:
     """Execute a single poll cycle across resolved_targets, processing up to max_issues.
 
     `failure_state` (persisted across cycles and `--once` launches by `run_worker`) defers Issues whose
     launch failed, with exponential backoff, so a repeatedly failing Issue does not
-    monopolize the launch slot. `should_stop` is checked before every launch.
+    monopolize the launch slot. When `target.hub_id` is configured, failure backoff is also
+    read from and written to `garden:claim` release markers so stateless/cloud runners honor
+    exponential backoff across fresh environments, while re-applying `garden:ready` after
+    the failure timestamp clears backoff immediately. `should_stop` is checked before every launch.
     """
+    if runner_id is not None:
+        if not isinstance(runner_id, str) or not RUNNER_ID_RE.match(runner_id):
+            raise ValueError(
+                f"invalid runner_id {runner_id!r}: must match {RUNNER_ID_RE.pattern}"
+            )
+        missing_hub = [t.repo_id for t in resolved_targets if not t.hub_id]
+        if missing_hub:
+            raise ValueError(
+                f"cloud worker execution (runner_id={runner_id!r}) requires an explicit hub_id "
+                f"for every target (missing on: {', '.join(missing_hub)})"
+            )
+    effective_claim_ttl = claim_ttl_sec if claim_ttl_sec is not None else DEFAULT_CLAIM_TTL_SEC
+    emit_claim_expires = runner_id is not None or claim_ttl_sec is not None
+    effective_claim_bots = (
+        claim_trusted_bots if claim_trusted_bots is not None else trusted_bots
+    )
+
     processed: list[dict[str, Any]] = []
     discovered: list[dict[str, Any]] = []
     skipped_issues: list[dict[str, Any]] = []
     skipped_targets: list[dict[str, str]] = []
     repo_errors: list[dict[str, str]] = []
     perm_caches: dict[str, dict[str, str | None]] = {}
+    claim_failures_by_key: dict[str, int] = {}
     if failure_state is None:
         failure_state = {}
     stop_requested = False
@@ -1198,27 +1441,101 @@ def poll_worker_once(
     for item in all_candidates:
         target = item["target"]
         cand = item["candidate"]
-        backoff = failure_state.get(_failure_key(target, cand.number))
-        if backoff is not None and backoff["retry_at"] > now:
+        key = _failure_key(target, cand.number)
+        local_backoff = failure_state.get(key)
+        claim_backoff: dict[str, int] | None = None
+        if target.hub_id is not None:
+            claim_comments = _fetch_issue_claim_comments(
+                target,
+                cand.number,
+                trusted_bots=effective_claim_bots,
+                trusted_reviewers=trusted_reviewers,
+            )
+            if claim_comments is not None:
+                foreign_active = find_foreign_active_claim(
+                    claim_comments,
+                    own_hub_id=target.hub_id,
+                    own_runner_id=runner_id,
+                    now=now,
+                    ttl_sec=effective_claim_ttl,
+                )
+                if foreign_active is not None:
+                    skipped_issues.append(
+                        {
+                            "repo": target.repo_id,
+                            "number": cand.number,
+                            "reason": f"claimed_by_other_hub:{foreign_active}",
+                        }
+                    )
+                    continue
+                claim_backoff = find_latest_claim_failure_backoff(
+                    claim_comments, hub_id=target.hub_id
+                )
+
+        # Check whether re-applying `garden:ready` after the failure timestamp clears backoff (§7.2).
+        relabeled_at_checked = False
+        relabeled_at: float | None = None
+
+        def _get_relabeled_at() -> float | None:
+            nonlocal relabeled_at_checked, relabeled_at
+            if not relabeled_at_checked:
+                relabeled_at = _fetch_ready_label_timestamp(
+                    target, cand.number, ready_label=ready_label
+                )
+                relabeled_at_checked = True
+            return relabeled_at
+
+        if local_backoff is not None and local_backoff["retry_at"] > now:
+            local_ts = local_backoff.get("ts")
+            if local_ts is not None:
+                lbl_ts = _get_relabeled_at()
+                if lbl_ts is not None and lbl_ts > local_ts:
+                    failure_state.pop(key, None)
+                    local_backoff = None
+
+        if claim_backoff is not None:
+            lbl_ts = _get_relabeled_at()
+            if lbl_ts is not None and lbl_ts > claim_backoff["ts"]:
+                claim_backoff = None
+                failure_state.pop(key, None)
+                local_backoff = None
+            else:
+                claim_failures_by_key[key] = claim_backoff["failures"]
+
+        active_retry_at: float | None = None
+        active_failures = 0
+        if local_backoff is not None and local_backoff["retry_at"] > now:
+            active_retry_at = local_backoff["retry_at"]
+            active_failures = int(local_backoff["failures"])
+        if claim_backoff is not None and claim_backoff["retry_after"] > now:
+            if active_retry_at is None or claim_backoff["retry_after"] > active_retry_at:
+                active_retry_at = float(claim_backoff["retry_after"])
+                active_failures = max(active_failures, int(claim_backoff["failures"]))
+        if active_retry_at is not None and active_retry_at > now:
             skipped_issues.append(
                 {
                     "repo": target.repo_id,
                     "number": cand.number,
                     "reason": (
-                        f"deferred_after_failures:{int(backoff['failures'])}"
-                        f"(retry_in={int(backoff['retry_at'] - now)}s)"
+                        f"deferred_after_failures:{active_failures}"
+                        f"(retry_in={int(active_retry_at - now)}s)"
                     ),
                 }
             )
             continue
         if require_authorized_labeler:
             perm_cache = perm_caches.setdefault(target.repo_identity, {})
+            auth_kwargs: dict[str, Any] = {
+                "ready_label": ready_label,
+                "trusted_reviewers": trusted_reviewers,
+                "permission_cache": perm_cache,
+            }
+            if disallowed_ready_labelers:
+                auth_kwargs["disallowed_labelers"] = disallowed_ready_labelers
             auth_ok, auth_reason, auth_is_error = _verify_ready_label_authorized(
                 target,
                 cand.number,
-                ready_label=ready_label,
-                trusted_reviewers=trusted_reviewers,
-                permission_cache=perm_cache,
+                **auth_kwargs,
             )
             if not auth_ok:
                 skipped_issues.append(
@@ -1240,7 +1557,7 @@ def poll_worker_once(
 
     if dry_run:
         selected = discovered[:max_issues]
-        return {
+        dry_payload: dict[str, Any] = {
             "status": "dry_run",
             "dry_run": True,
             "targets_checked": [t.repo_id for t in resolved_targets],
@@ -1255,6 +1572,9 @@ def poll_worker_once(
             "processed": [],
             "exit_code": 1 if repo_errors else 0,
         }
+        if runner_id is not None:
+            dry_payload["runner_id"] = runner_id
+        return dry_payload
 
     launched = 0
     for item in discovered:
@@ -1268,14 +1588,24 @@ def poll_worker_once(
                 {"repo": target.repo_id, "number": cand.number, "reason": "stop_requested"}
             )
             continue
+        admit_kwargs: dict[str, Any] = {
+            "ready_label": ready_label,
+            "paused_label": paused_label,
+            "trusted_bots": effective_claim_bots,
+            "trusted_reviewers": trusted_reviewers,
+            "require_authorized_labeler": require_authorized_labeler,
+        }
+        if runner_id is not None:
+            admit_kwargs["runner_id"] = runner_id
+        if effective_claim_ttl != DEFAULT_CLAIM_TTL_SEC:
+            admit_kwargs["claim_ttl_sec"] = effective_claim_ttl
+        if disallowed_ready_labelers:
+            admit_kwargs["disallowed_labelers"] = disallowed_ready_labelers
+        admit_kwargs["now"] = clock()
         admitted, pre_reason, pre_is_error = _admit_issue_for_launch(
             target,
             cand.number,
-            ready_label=ready_label,
-            paused_label=paused_label,
-            trusted_bots=trusted_bots,
-            trusted_reviewers=trusted_reviewers,
-            require_authorized_labeler=require_authorized_labeler,
+            **admit_kwargs,
         )
         if not admitted:
             skipped_issues.append(
@@ -1302,19 +1632,30 @@ def poll_worker_once(
             )
             continue
         key = _failure_key(target, cand.number)
+        prior_claim_failures = claim_failures_by_key.get(key, 0)
         claim_posted = False
+        claim_release_outcome: str | None = None
+        claim_release_failures: int | None = None
+        claim_release_retry_after: int | None = None
+        claim_release_ts: int | None = None
         try:
             if target.hub_id is not None:
-                _, claim_ts = post_github_claim_marker(
-                    cand.number,
-                    hub_id=target.hub_id,
-                    status="active",
-                    cwd=target.root,
-                    gh_repo=target.gh_repo,
-                )
+                claim_start_ts = int(clock())
+                claim_kwargs: dict[str, Any] = {
+                    "hub_id": target.hub_id,
+                    "status": "active",
+                    "ts": claim_start_ts,
+                    "cwd": target.root,
+                    "gh_repo": target.gh_repo,
+                }
+                if runner_id is not None:
+                    claim_kwargs["runner_id"] = runner_id
+                if emit_claim_expires:
+                    claim_kwargs["expires"] = claim_start_ts + effective_claim_ttl
+                _, claim_ts = post_github_claim_marker(cand.number, **claim_kwargs)
                 claim_posted = True
-                # Post-claim race arbitration (§4.3): re-read comments and yield if
-                # another Control Plane posted an active claim earlier than ours.
+                # Post-claim race arbitration (§4.3 / §6.4): re-read comments and yield if
+                # another Control Plane or runner posted an active claim earlier than ours.
                 recheck_proc = _run_gh(
                     ["issue", "view", str(cand.number), "--json", "comments"],
                     cwd=target.root,
@@ -1332,13 +1673,16 @@ def poll_worker_once(
                         if isinstance(raw_cmts, list):
                             trusted_bodies = filter_trusted_claim_comments(
                                 raw_cmts,
-                                trusted_bots=trusted_bots,
+                                trusted_bots=effective_claim_bots,
                                 trusted_reviewers=trusted_reviewers,
                             )
                             earlier_hub = find_earlier_foreign_active_claim(
                                 trusted_bodies,
                                 own_hub_id=target.hub_id,
+                                own_runner_id=runner_id,
                                 own_ts=claim_ts,
+                                now=clock(),
+                                ttl_sec=effective_claim_ttl,
                             )
                             if earlier_hub is not None:
                                 skipped_issues.append(
@@ -1385,13 +1729,23 @@ def poll_worker_once(
                 ready_remove_warn = _remove_ready_label(
                     target, cand.number, ready_label=ready_label
                 )
+            launch_failed = blocked or exit_code not in (0, 4)
+            outcome_now = clock()
             retry_at = _record_launch_outcome(
                 failure_state,
                 key,
-                failed=blocked or exit_code not in (0, 4),
-                now=clock(),
+                failed=launch_failed,
+                now=outcome_now,
                 retry_base_sec=failure_retry_sec,
+                prior_failures=prior_claim_failures,
             )
+            claim_release_ts = int(outcome_now)
+            if launch_failed and retry_at is not None:
+                claim_release_outcome = "failed"
+                claim_release_failures = int(failure_state[key]["failures"])
+                claim_release_retry_after = int(retry_at)
+            else:
+                claim_release_outcome = "succeeded"
             processed.append(
                 {
                     "repo": target.repo_id,
@@ -1408,9 +1762,19 @@ def poll_worker_once(
                 }
             )
         except (DefinitionError, GitError, ValueError, RuntimeError, OSError) as error:
+            outcome_now = clock()
             retry_at = _record_launch_outcome(
-                failure_state, key, failed=True, now=clock(), retry_base_sec=failure_retry_sec
+                failure_state,
+                key,
+                failed=True,
+                now=outcome_now,
+                retry_base_sec=failure_retry_sec,
+                prior_failures=prior_claim_failures,
             )
+            claim_release_ts = int(outcome_now)
+            claim_release_outcome = "failed"
+            claim_release_failures = int(failure_state[key]["failures"])
+            claim_release_retry_after = int(retry_at) if retry_at is not None else int(outcome_now + failure_retry_sec)
             processed.append(
                 {
                     "repo": target.repo_id,
@@ -1425,20 +1789,29 @@ def poll_worker_once(
         finally:
             if claim_posted and target.hub_id is not None:
                 try:
-                    post_github_claim_marker(
-                        cand.number,
-                        hub_id=target.hub_id,
-                        status="released",
-                        cwd=target.root,
-                        gh_repo=target.gh_repo,
-                    )
+                    release_kwargs: dict[str, Any] = {
+                        "hub_id": target.hub_id,
+                        "status": "released",
+                        "ts": claim_release_ts if claim_release_ts is not None else int(clock()),
+                        "cwd": target.root,
+                        "gh_repo": target.gh_repo,
+                    }
+                    if runner_id is not None:
+                        release_kwargs["runner_id"] = runner_id
+                    if claim_release_outcome is not None:
+                        release_kwargs["outcome"] = claim_release_outcome
+                    if claim_release_failures is not None:
+                        release_kwargs["failures"] = claim_release_failures
+                    if claim_release_retry_after is not None:
+                        release_kwargs["retry_after"] = claim_release_retry_after
+                    post_github_claim_marker(cand.number, **release_kwargs)
                 except Exception:
                     pass
 
     has_error = bool(repo_errors) or any(
         int(p.get("exit_code", 0)) not in (0, 4) for p in processed
     )
-    return {
+    res_payload: dict[str, Any] = {
         "status": "processed" if processed else "idle",
         "dry_run": False,
         "targets_checked": [t.repo_id for t in resolved_targets],
@@ -1450,6 +1823,9 @@ def poll_worker_once(
         "stop_requested": stop_requested,
         "exit_code": 1 if has_error else 0,
     }
+    if runner_id is not None:
+        res_payload["runner_id"] = runner_id
+    return res_payload
 
 
 class _StopRequest:
@@ -1511,7 +1887,7 @@ def run_worker(
     approval_branch: str = "main",
     interval_sec: int = 60,
     once: bool = False,
-    max_issues: int = 1,
+    max_issues: int | None = None,
     watch: bool = True,
     watch_poll_sec: int = 30,
     watch_max_rounds: int = 3,
@@ -1525,18 +1901,73 @@ def run_worker(
     trust_pr_code: bool = False,
     require_authorized_labeler: bool = True,
     failure_retry_sec: int = DEFAULT_FAILURE_RETRY_SEC,
+    runner_id: str | None = None,
 ) -> dict[str, Any]:
     """Run the Garden label-polling worker once or continuously until SIGINT/SIGTERM."""
+    worker_cfg = (
+        read_worker_config(catalog_path)
+        if catalog_path is not None
+        else WorkerConfig()
+    )
+    hub_cfg = (
+        read_hub_config(catalog_path)
+        if catalog_path is not None
+        else None
+    )
+    effective_hub_id = _resolve_effective_hub_id(
+        hub_cfg.hub_id if hub_cfg is not None else None,
+        worker_cfg,
+    )
+    effective_runner_id = _resolve_runner_id(runner_id, worker_cfg)
+    cloud_mode = effective_runner_id is not None
+
+    effective_max_issues = (
+        max_issues
+        if max_issues is not None
+        else (
+            worker_cfg.max_issues_per_run
+            if worker_cfg.max_issues_per_run is not None
+            else 1
+        )
+    )
     validate_worker_options(
         ready_label=ready_label,
         priority_label=priority_label,
         paused_label=paused_label,
         interval_sec=interval_sec,
-        max_issues=max_issues,
+        max_issues=effective_max_issues,
         watch=watch,
         watch_poll_sec=watch_poll_sec,
         watch_max_rounds=watch_max_rounds,
         watch_max_wait_sec=watch_max_wait_sec,
+    )
+    if cloud_mode and effective_hub_id is None:
+        raise ValueError(
+            f"cloud worker execution (runner_id={effective_runner_id!r}) requires an explicit "
+            "hub_id in [hub].id or [worker].hub_id"
+        )
+
+    # Trust resolution (§8 #3 & §6.4 #6): in cloud mode, approved `[worker]` config
+    # takes precedence so CLI arguments cannot widen trusted reviewers or bots.
+    if cloud_mode:
+        effective_trusted_reviewers = frozenset(worker_cfg.trusted_reviewers)
+        effective_trusted_bots = DEFAULT_TRUSTED_REVIEW_BOTS | frozenset(worker_cfg.trusted_bots)
+    else:
+        effective_trusted_reviewers = frozenset(worker_cfg.trusted_reviewers) | frozenset(
+            u.strip().lower() for u in trusted_reviewers if u.strip()
+        )
+        effective_trusted_bots = frozenset(
+            b.strip().lower() for b in trusted_bots if b.strip()
+        ) | frozenset(worker_cfg.trusted_bots)
+
+    effective_claim_ttl_sec = (
+        worker_cfg.effective_claim_ttl_sec
+        if (
+            cloud_mode
+            or worker_cfg.claim_ttl_sec is not None
+            or worker_cfg.max_runtime_sec is not None
+        )
+        else None
     )
 
     effective_lock_file = (
@@ -1569,6 +2000,7 @@ def run_worker(
             repo_ids=repo_ids,
             clean_clone_cache=clean_clone_cache,
             base_branch=base_branch,
+            default_hub_id=effective_hub_id,
         )
         if not resolved_targets:
             return {
@@ -1578,6 +2010,24 @@ def run_worker(
                 "cycles": 0,
                 "exit_code": 1,
             }
+
+        # Auto-trust the worker's own authenticated machine identity for reading
+        # `garden:claim` markers ONLY (§6.4 #6), while disallowing that identity
+        # from ever authorizing `garden:ready` (§8 #1).
+        self_logins: set[str] = set()
+        if cloud_mode:
+            probed_hosts: set[str] = set()
+            for tgt in resolved_targets:
+                ident = _split_repo_identity(tgt)
+                host = ident[0] if ident is not None else "github.com"
+                if host in probed_hosts:
+                    continue
+                probed_hosts.add(host)
+                login = _fetch_authenticated_gh_login(tgt.root, hostname=host)
+                if login:
+                    self_logins.add(login)
+        claim_trusted_bots = effective_trusted_bots | frozenset(self_logins)
+        disallowed_ready_labelers = frozenset(self_logins) if cloud_mode else frozenset()
 
         stop = _StopRequest()
         # Persisted next to the lock so the recommended launchd `--once` schedule
@@ -1595,20 +2045,24 @@ def run_worker(
                 agent_name=agent_name,
                 base_branch=base_branch,
                 approval_branch=approval_branch,
-                max_issues=max_issues,
+                max_issues=effective_max_issues,
                 watch=watch,
                 watch_poll_sec=watch_poll_sec,
                 watch_max_rounds=watch_max_rounds,
                 watch_max_wait_sec=watch_max_wait_sec,
                 dry_run=is_dry_run,
-                trusted_bots=trusted_bots,
-                trusted_reviewers=trusted_reviewers,
+                trusted_bots=effective_trusted_bots,
+                trusted_reviewers=effective_trusted_reviewers,
                 sandbox_cmd=sandbox_cmd,
                 trust_pr_code=trust_pr_code,
                 require_authorized_labeler=require_authorized_labeler,
                 failure_state=failure_state,
                 failure_retry_sec=failure_retry_sec,
                 should_stop=stop,
+                runner_id=effective_runner_id,
+                claim_ttl_sec=effective_claim_ttl_sec,
+                claim_trusted_bots=claim_trusted_bots,
+                disallowed_ready_labelers=disallowed_ready_labelers,
             )
             if not is_dry_run:
                 try:
