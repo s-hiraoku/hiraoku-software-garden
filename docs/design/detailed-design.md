@@ -975,7 +975,7 @@ search_paths = [
 | 改善・測定 | `garden feedback add\|from-comment\|update\|summary [--target PATH] [--garden-dir PATH]` | 人の介入レコードの記録（CLI / `/garden feedback` コメント解析）・状態更新・分類別集計（`--garden-dir` 指定時はコントロールプレーン側へ保存・参照） | `0` 成功 / `2` 入力不正 |
 | 改善・測定 | `garden metrics [--target PATH] [--garden-dir PATH] [--limit N]` | 実行記録と介入レコードから判定率・再試行・再発条件・介入解消率を集計（`--garden-dir` 指定時はコントロールプレーン側の記録を集計） | `0` 成功 / `2` 入力不正 |
 | 改善・測定 | `garden status [--approval-branch BRANCH] [--no-self] [--skip-network] [--json]` | ナーサリー自身および `garden.toml` 登録済みの全ガーデン（In-repo / External 両モード対応）の健全性・診断・テンプレート版・直近判定・メトリクスを横断表示 | `0` 障害なし / `1` error・unavailable あり / `2` カタログ不正 |
-| コントロールプレーン | `garden hub init\|add [OPTIONS]` | ユーザー作成の外部コントロールプレーンリポジトリを初期化（`init`）し、対象リポジトリを無汚染の External モード（または In-repo モード）で登録（`add`） | `0` 成功 / `2` 入力・競合エラー |
+| コントロールプレーン | `garden hub init\|add\|watch [OPTIONS]` | ユーザー作成の外部コントロールプレーンリポジトリを初期化（`init`）、対象リポジトリを無汚染の External モード（または In-repo モード）で登録（`add`）、および登録済み対象を一括でクリーン隔離クローン同期・検証・Commit Status 書き戻し（`watch`）する | `0` 成功・待機・ロック中 / `1` 検証失敗・エラーあり / `2` 入力・競合エラー |
 
 ※ `garden run` の終了コードを `1` (`UNSATISFIED`) / `3` (`INCONCLUSIVE`) / `4` (`NEEDS_HUMAN`) / `5` (`ABORTED`) で分けることで、GitHub Actions 側が「失敗」「判定不能」「人判断待ち」「明示中断」を機械的に分岐・ラベル付けできます。
 

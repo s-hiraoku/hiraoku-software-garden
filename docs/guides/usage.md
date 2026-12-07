@@ -180,6 +180,31 @@ python3 garden.py --workspace "$PWD/../projects" --catalog my-garden.toml check 
 
 ---
 
+## 5.5 外部コントロールプレーンで複数リポジトリを無汚染監視する（External モード）
+
+対象リポジトリに `.garden/` やワークフローを置かずに複数リポジトリを横断監視したい場合は、ユーザー自身の管理リポジトリ（コントロールプレーン）を作成して External モードで運用します（詳細は [外部コントロールプレーン設計書](../design/external-control-plane.md)）。
+
+```sh
+# 1. 空のコントロールプレーンリポジトリを初期化（[hub].id・gardens/・hub-watch.yml を生成）
+garden hub init --target . --hub-id personal-hub --nursery-ref main
+
+# 2. 対象リポジトリを External（無汚染）モードで登録
+garden hub add https://github.com/you/my-cli.git --type cli
+
+# 3. 仕様原本（gardens/my-cli/specs/*.md）を status: approved にして main へコミット後、一括監視
+garden --catalog garden.toml status --no-self --skip-network
+garden --catalog garden.toml hub watch --flow verify --json
+
+# 4. 対象リポジトリへ Commit Status（garden/<hub_id>/<flow>）を書き戻す場合
+garden --catalog garden.toml hub watch --flow verify --post-commit-status --json
+```
+
+`garden hub init` が生成する `.github/workflows/hub-watch.yml` は、実行記録（`gardens/*/runs/`）を Actions Artifact として 30 日間保存します。定期実行（`schedule`）での Commit Status 書き戻しは既定で無効ですが、コントロールプレーン側リポジトリ変数 `GARDEN_POST_COMMIT_STATUS=true` と書き込み用トークン `secrets.GARDEN_TARGET_TOKEN` を設定すると定期実行でも書き戻されます。
+
+個別コマンドも `--garden-dir gardens/<repo-id>` を付けることで、対象リポジトリを汚さずに実行できます（`doctor` / `run` / `spec-diff` / `plan` / `feedback` / `metrics` / `work` / `pr-watch`）。
+
+---
+
 ## 6. 保守・反映・測定コマンド
 
 | コマンド | 用途 |
@@ -188,13 +213,14 @@ python3 garden.py --workspace "$PWD/../projects" --catalog my-garden.toml check 
 | `garden harness guide [--target <path>] [--adapter all\|antigravity\|cursor\|claude\|codex\|gemini] [--strict-harness] [--probe-mcp] [--json]` | 不足している必須スキル・必須 MCP とテンプレート推奨パターン、環境別の導入手順を表示する |
 | `garden harness sync [--name <名前> \| --all] [--target <path>] [--adapter auto\|antigravity\|cursor\|claude\|codex\|gemini\|repo] [--dest <path>] [--apply] [--json]` | `harnesses/<名前>.toml` の固定 SHA 版共通の開発ハーネスを検証付きで同期する（既定はドライラン。`sync-pstack` は `pstack` 専用の後方互換エイリアス） |
 | `garden upgrade --target <path> [--to <版>] [--apply]` | テンプレートの新しい版との差分を示し、`--apply` で独自の設定を保ったまま更新する |
-| `garden spec-diff --target <path> [--base main] [--head REF] [--format json\|md]` | 承認済み仕様との条件単位差分と影響チェック・フローを解析する |
-| `garden plan validate\|apply\|replan --target <path> ...` | 承認済み仕様の仕事分割計画（`plan.json`）を決定論的に検証（`validate`）、`garden:work` Issue 生成・要約投稿（`apply`、既定ドライラン）、仕様改定時の部分再計画スコープ算出（`replan`）を行う |
-| `garden hub init\|add ...` | 外部コントロールプレーンリポジトリの初期化（`init`）と、対象リポジトリの External（無汚染）モード登録（`add`）を行う（`doctor` / `run` の `--garden-dir` と併用） |
+| `garden spec-diff --target <path> [--garden-dir <path>] [--base main] [--head REF] [--format json\|md]` | 承認済み仕様との条件単位差分と影響チェック・フローを解析する |
+| `garden plan validate\|apply\|replan --target <path> [--garden-dir <path>] ...` | 承認済み仕様の仕事分割計画（`plan.json`）を決定論的に検証（`validate`）、`garden:work` Issue 生成・要約投稿（`apply`、既定ドライラン）、仕様改定時の部分再計画スコープ算出（`replan`）を行う |
+| `garden hub init\|add\|watch ...` | 外部コントロールプレーンリポジトリの初期化（`init`）、対象リポジトリの External（無汚染）モード登録（`add`）、および登録済み対象の一括クリーン隔離同期・検証・Commit Status 書き戻し（`watch`）を行う |
 | `garden template-gate (--type TYPE \| --all) [--version N] [--output PATH]` | テンプレート公開ゲートを実行し `release-evidence.json` を生成する（`--type` または `--all` のどちらか必須） |
+| `garden report <run-dir> [--post-github-issue N \| --post-commit-status \| --notify-tracking-issues] [--repo OWNER/REPO]` | 要約生成、Issue/PR 報告、Commit Status 書き戻し（`garden/<hub_id>/<flow>`）、仕様ごとの `tracking_issue` 結実通知・取り下げを行う |
 | `garden reflect <run-dir> [--base main] [--execute]` | 工程⑥の反映ゲートを評価する（既定はドライラン） |
-| `garden feedback add\|from-comment\|update\|summary --target <path>` | 人の介入レコードの記録、状態更新、集計を行う |
-| `garden metrics --target <path> [--limit N]` | 実行記録と介入レコードから判定率、再発条件、介入解消率を集計する |
+| `garden feedback add\|from-comment\|update\|summary --target <path> [--garden-dir <path>]` | 人の介入レコードの記録、状態更新、集計を行う |
+| `garden metrics --target <path> [--garden-dir <path>] [--limit N]` | 実行記録と介入レコードから判定率、再発条件、介入解消率を集計する |
 
 全サブコマンドの仕様と終了コードは [詳細設計書 §8 CLI リファレンス](../design/detailed-design.md#8-cli-リファレンスgarden-サブコマンド一覧) を参照してください。
 

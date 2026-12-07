@@ -189,13 +189,25 @@ def _render_hub_watch_workflow(nursery_ref: str) -> str:
         "  workflow_dispatch:\n"
         "    inputs:\n"
         "      repo:\n"
-        "        description: 'Optional repository ID to inspect'\n"
+        "        description: 'Optional repository ID to watch (empty = all registered targets)'\n"
         "        required: false\n"
-        "        default: ''\n\n"
+        "        default: ''\n"
+        "      flow:\n"
+        "        description: 'Flow name to execute (default: verify)'\n"
+        "        required: false\n"
+        "        default: 'verify'\n"
+        "      post_commit_status:\n"
+        "        description: 'Post GitHub Commit Status back to target repositories'\n"
+        "        required: false\n"
+        "        type: boolean\n"
+        "        default: false\n\n"
         "permissions:\n"
         "  contents: read\n\n"
+        "concurrency:\n"
+        "  group: garden-hub-watch\n"
+        "  cancel-in-progress: false\n\n"
         "jobs:\n"
-        "  status:\n"
+        "  watch:\n"
         "    runs-on: ubuntu-latest\n"
         "    steps:\n"
         "      - name: Checkout control plane\n"
@@ -212,9 +224,35 @@ def _render_hub_watch_workflow(nursery_ref: str) -> str:
         "        uses: actions/setup-python@v5\n"
         "        with:\n"
         "          python-version: '3.12'\n\n"
-        "      - name: Inspect Control Plane catalog\n"
+        "      - name: Fleet status snapshot\n"
         "        run: |\n"
-        "          python3 .garden/nursery-cli/garden.py --catalog garden.toml list\n"
+        "          python3 .garden/nursery-cli/garden.py --catalog garden.toml status --no-self --skip-network --json || true\n\n"
+        "      - name: Run External verification across Control Plane targets\n"
+        "        env:\n"
+        "          WATCH_REPO: ${{ inputs.repo }}\n"
+        "          WATCH_FLOW: ${{ inputs.flow || 'verify' }}\n"
+        "          POST_COMMIT_STATUS: ${{ inputs.post_commit_status || vars.GARDEN_POST_COMMIT_STATUS || 'false' }}\n"
+        "          GH_TOKEN: ${{ secrets.GARDEN_TARGET_TOKEN || github.token }}\n"
+        "        run: |\n"
+        "          if [ -n \"$GH_TOKEN\" ]; then\n"
+        "            gh auth setup-git || true\n"
+        "          fi\n"
+        "          ARGS=(--catalog garden.toml hub watch \"--flow=$WATCH_FLOW\" --json)\n"
+        "          if [ -n \"$WATCH_REPO\" ]; then\n"
+        "            ARGS+=(\"--repo=$WATCH_REPO\")\n"
+        "          fi\n"
+        "          if [ \"$POST_COMMIT_STATUS\" = \"true\" ]; then\n"
+        "            ARGS+=(--post-commit-status)\n"
+        "          fi\n"
+        "          python3 .garden/nursery-cli/garden.py \"${ARGS[@]}\"\n\n"
+        "      - name: Upload External run artifacts\n"
+        "        if: always()\n"
+        "        uses: actions/upload-artifact@v4\n"
+        "        with:\n"
+        "          name: garden-hub-watch-runs\n"
+        "          path: gardens/*/runs/\n"
+        "          if-no-files-found: ignore\n"
+        "          retention-days: 30\n"
     )
 
 
@@ -490,6 +528,42 @@ def default_plane_lock_file(catalog_path: Path) -> Path:
         / "hiraoku-software-garden"
         / cfg.local_namespace
         / "worker.lock"
+    )
+
+
+def default_plane_hub_watch_lock_file(catalog_path: Path) -> Path:
+    """Return the per-Control-Plane hub watch lock path under ~/.cache/hiraoku-software-garden/<ns>/."""
+    cfg = read_hub_config(catalog_path)
+    return (
+        Path.home()
+        / ".cache"
+        / "hiraoku-software-garden"
+        / cfg.local_namespace
+        / "hub-watch.lock"
+    )
+
+
+def default_plane_clean_clone_cache(catalog_path: Path) -> Path:
+    """Return the per-Control-Plane clean clone cache dir under ~/.cache/hiraoku-software-garden/<ns>/clones."""
+    cfg = read_hub_config(catalog_path)
+    return (
+        Path.home()
+        / ".cache"
+        / "hiraoku-software-garden"
+        / cfg.local_namespace
+        / "clones"
+    )
+
+
+def default_plane_hub_watch_clone_cache(catalog_path: Path) -> Path:
+    """Return the dedicated per-plane clone cache dir for `garden hub watch` (separate from `worker`)."""
+    cfg = read_hub_config(catalog_path)
+    return (
+        Path.home()
+        / ".cache"
+        / "hiraoku-software-garden"
+        / cfg.local_namespace
+        / "watch-clones"
     )
 
 
