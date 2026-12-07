@@ -5,6 +5,8 @@
 > **文書の状態（MVP-9 コア実装済み）**
 > 本設計のコア機能（コントロールプレーン初期化 `garden hub init|add`、External モード Trust Anchor、`--garden-dir` の全主要コマンド統合、複数プレーン並走安全規則、`garden report --post-commit-status` 書き戻し）は実装済みです。現行の実装範囲は [現在の MVP 設計](../evolution/current-mvp.md) を参照してください。本設計で導入した用語（コントロールプレーン、External モード／In-repo モード、受付ラベル、`hub_id`）は [用語集](../../GLOSSARY.md) に登録済みです。
 
+`hub-watch.yml` は定期・手動で `garden hub watch` を起動します。登録した対象のブランチを検証し、設定に応じて Commit Status を返せます。PR の変化を観測する方法と検証で得た知見を還元する運用は、[MVP-9 ハブの運用設計案](hub-factory-operation.md) を参照してください。
+
 ---
 
 ## 1. 背景と動機
@@ -67,23 +69,29 @@ flowchart LR
 │       └── ...
 └── .github/
     └── workflows/
-        └── hub-watch.yml           # 複数リポジトリ横断の定期監視・status・PR 検証
+        └── hub-watch.yml           # カタログの診断と対象ブランチの定期・手動検証
 ```
 
-### 3.2 想定 CLI UX
+### 3.2 ハブの初期化と External モードの実行
+
+ハブのルートで実行します。`TARGET_PATH` は個別の診断・実行に使う対象リポジトリのクローンです。仕様とチェックを整え、ハブの承認ブランチに取り込んでから検証します。
 
 ```sh
 # 1. ユーザーが作成した空リポジトリをコントロールプレーンとして初期化
-garden hub init --target . --nursery-ref v0.x.y
+garden hub init --target . --nursery-ref v0.4.0
 
 # 2. 対象リポジトリを External（無汚染）モードで登録
 garden hub add https://github.com/s-hiraoku/hiraoku-agent-base.git --type cli
 
-# 3. 外部定義を使って対象リポジトリのクリーンな隔離クローン上で診断・実行・監視・書き戻し
-garden doctor --target <target-checkout-path> --garden-dir gardens/hiraoku-agent-base
-garden run verify --target <target-checkout-path> --garden-dir gardens/hiraoku-agent-base
-garden report gardens/hiraoku-agent-base/runs/<run-id> --post-commit-status --repo s-hiraoku/hiraoku-agent-base
-garden worker --catalog garden.toml --clean-clone-cache ~/.cache/hiraoku-software-garden/<hub-id>/clones
+# 3. 個別の対象を外部定義で診断・検証
+garden doctor --target "$TARGET_PATH" --garden-dir gardens/hiraoku-agent-base
+garden run verify --target "$TARGET_PATH" --garden-dir gardens/hiraoku-agent-base
+
+# 4. カタログ全体を検証し、権限がある場合に Commit Status を返す
+garden --catalog garden.toml hub watch --flow verify --post-commit-status --json
+
+# 5. ワーカーの着手候補を確認
+garden --catalog garden.toml worker --clean-clone-cache .garden/clones --once --dry-run
 ```
 
 - **Trust Anchor**: External モードでは、仕様書と `garden.toml` の原本を **コントロールプレーンの承認ブランチ（既定 `main`）** から読み込み、実行ワークツリーだけを **対象リポジトリのクリーンな隔離クローン** で作成します。
@@ -96,10 +104,10 @@ garden worker --catalog garden.toml --clean-clone-cache ~/.cache/hiraoku-softwar
 複数のコントロールプレーンが独立稼働する（あるいは一部で同じ対象リポジトリを参照する）前提で、次の 3 点を仕様として固定します。
 
 1. **ローカル状態のプレーン別分離**
-   - `garden worker` の排他ロック、失敗バックオフ状態、クリーンなクローンキャッシュは、コントロールプレーン識別子（`garden.toml` の `hub_id`、未指定時はローカル専用のカタログ正規化パスハッシュ）ごとのサブディレクトリへ分離し、複数ワーカーの並走を許容する。
+   - `garden worker` の排他ロック、失敗バックオフ状態、クリーンなクローンキャッシュは、コントロールプレーン識別子（`garden.toml` の `[hub].id`、未指定時はローカル専用のカタログ正規化パスハッシュ）ごとのサブディレクトリへ分離し、複数ワーカーの並走を許容する。
 2. **GitHub 側の識別子分離とマーカー後方互換**
    - `observe_only`（検証・監査）は何個のコントロールプレーンが同一対象リポジトリを監視しても安全に並走できる。
-   - GitHub 側に書き出す識別子（HTML マーカー・Commit Status コンテキスト名）は、実行環境に依存しない **`garden.toml` 明示の `hub_id` のみ** を使用する（ローカルパスハッシュはチェックアウト場所や CI ランナーごとに変わるため GitHub 側には絶対に使わない）。
+   - GitHub 側に書き出す識別子（HTML マーカー・Commit Status コンテキスト名）は、実行環境に依存しない **`garden.toml` の明示 ID（`[hub].id`）** を使用する（ローカルパスハッシュはチェックアウト場所や CI ランナーごとに変わるため GitHub 側には絶対に使わない）。
    - HTML マーカーは既存の `<!-- garden:v1 ... -->` 形式に任意属性 `hub=<hub_id>` を追加する方式とし、既存の `v1` キー＝値パーサーとの完全な後方互換を保つ（`hub` 未指定は In-repo モードとして扱う）。
 3. **書き込み系（`propose_pr` / `garden worker`）の「対象リポジトリ×受付ラベル」1 オーナー原則と機械的検知**
    - 同一対象リポジトリの同一受付ラベル（例: `garden:ready`）を複数の書き込み系プレーンが同時監視すると二重着手になり得る。書き込み系は原則 1 プレーン担当とし、複数プレーンを併用する場合は別ラベル（例: `garden-sec:ready`）で棲み分ける。
@@ -111,7 +119,7 @@ garden worker --catalog garden.toml --clean-clone-cache ~/.cache/hiraoku-softwar
 
 - **コードと検証の版対応**: 対象リポジトリの大規模リファクタと外部ハーネスの更新が 2 リポジトリにまたがるため、外部ハーネスは内部実装ではなく **外向き契約（CLI・HTTP API・画面操作）** を検証対象にする。実行記録（`run.json`）には「コントロールプレーンの承認コミット SHA」と「対象リポジトリのコミット SHA」の双方を記録して版対応を追跡する。
 - **無汚染と書き戻し権限の線引き**: 他者管理の OSS など対象リポジトリへの書き込み権限がない場合は、**読み取り専用の観察モード**（検証結果・履歴はコントロールプレーン側へ保存）となる。対象 PR への Commit Status 書き戻しやブランチ保護連携は、対象リポジトリへの書き込み権限（`statuses: write` 等）を持つトークンを用意できる対象に限られる。
-- **イベント即時性とポーリング遅延**: 対象リポジトリ側に `.github/workflows/garden.yml` を置かない External モードでは、PR イベントのリアルタイム起動ではなくコントロールプレーン側からの定期ポーリングになるため、PR 更新から検証結果反映までにポーリング間隔分の遅延が生じる。即時フィードバックとブランチ保護必須チェックを優先したいリポジトリは In-repo モードを選べる。
+- **イベント即時性とポーリング遅延**。定期巡回で対象の状態を確かめる場合、応答時間は巡回間隔と起動・検証に要する時間に依存する。即時起動が必要な対象には GitHub App の Webhook で照合を起動する案があり、対象リポジトリ内の PR チェックは In-repo モードも使える。[起動と観測する変化](hub-factory-operation.md#観測する変化と実行の起点)
 - **安全不変条件**: [formal-verify-garden-engine](../../.agents/skills/formal-verify-garden-engine/SKILL.md) が検証する既存の 8 つの安全不変条件（`INV-VERDICT-SOUNDNESS` 〜 `INV-REFLECT-GATE-SOUNDNESS`）は External モードでも一切緩和しない。
 
 ---
