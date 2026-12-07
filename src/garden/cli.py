@@ -7,6 +7,7 @@ import json
 from pathlib import Path
 import sys
 
+from garden import __version__
 from garden.catalog import check_repository, read_catalog, register_repository
 from garden.definition import MODE_RANK, DefinitionError
 from garden.doctor import run_doctor
@@ -80,7 +81,7 @@ def build_parser() -> argparse.ArgumentParser:
         prog="garden",
         description="Run Nursery catalog checks and deterministic Garden workflows.",
     )
-    parser.add_argument("--catalog", type=Path, default=home / "garden.toml")
+    parser.add_argument("--catalog", type=Path, default=None)
     parser.add_argument("--workspace", type=Path, default=home.parent)
     commands = parser.add_subparsers(dest="action", required=True)
 
@@ -684,9 +685,18 @@ def build_parser() -> argparse.ArgumentParser:
         "init",
         help="initialize a Control Plane repository (garden.toml, gardens/, .gitignore, hub-watch.yml)",
     )
-    hub_init.add_argument("--target", type=Path, default=Path.cwd())
+    hub_init.add_argument(
+        "--target",
+        type=Path,
+        default=None,
+        help="Control Plane root directory (defaults to top-level --catalog parent, or current directory; Control Plane catalogs are always named garden.toml)",
+    )
     hub_init.add_argument("--hub-id", default=None)
-    hub_init.add_argument("--nursery-ref", default="main")
+    hub_init.add_argument(
+        "--nursery-ref",
+        default=f"v{__version__}",
+        help="Nursery Git ref (tag, branch, or SHA) pinned in hub-watch.yml (defaults to v<__version__>)",
+    )
     hub_init.add_argument("--force", action="store_true")
 
     hub_add = hub_sub.add_parser(
@@ -694,7 +704,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="register a target repository into the Control Plane (External mode by default)",
     )
     hub_add.add_argument("remote", help="target repository Git remote URL")
-    hub_add.add_argument("--hub", type=Path, default=Path.cwd(), help="Control Plane root directory")
+    hub_add.add_argument(
+        "--hub",
+        type=Path,
+        default=None,
+        help="Control Plane root directory (defaults to top-level --catalog parent, or current directory; Control Plane catalogs are always named garden.toml)",
+    )
     hub_add.add_argument("--id", dest="repo_id", default=None)
     hub_add.add_argument("--type", dest="template_type", default="cli")
     hub_add.add_argument("--version", type=int, default=None)
@@ -738,9 +753,54 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _resolve_hub_target(
+    hub_arg: Path | None,
+    explicit_catalog: Path | None,
+    default_catalog: Path,
+    *,
+    action: str,
+    flag_name: str,
+    fallback_to_cwd: bool,
+    require_garden_toml_name: bool,
+) -> tuple[Path, Path]:
+    if hub_arg is not None and explicit_catalog is not None:
+        hub_root = hub_arg.resolve()
+        cat_parent = explicit_catalog.parent.resolve()
+        cat_path = cat_parent / explicit_catalog.name
+        if (
+            hub_root != cat_parent
+            or (hub_root / "garden.toml").resolve() != explicit_catalog.resolve()
+        ):
+            raise ValueError(
+                f"conflicting {flag_name} ({hub_arg}) and --catalog ({explicit_catalog}); "
+                "pass only one or point both to the same Control Plane"
+            )
+        return hub_root, cat_path
+    if hub_arg is not None:
+        hub_root = hub_arg.resolve()
+        return hub_root, hub_root / "garden.toml"
+    if explicit_catalog is not None:
+        if require_garden_toml_name and explicit_catalog.name != "garden.toml":
+            raise ValueError(
+                f"hub {action} requires --catalog to point to a garden.toml file "
+                f"(Control Plane catalogs are always named 'garden.toml' at the hub root), "
+                f"got {explicit_catalog}; pass {flag_name} <dir> or --catalog <hub>/garden.toml"
+            )
+        cat_parent = explicit_catalog.parent.resolve()
+        return cat_parent, cat_parent / explicit_catalog.name
+    if fallback_to_cwd:
+        cwd = Path.cwd().resolve()
+        return cwd, cwd / "garden.toml"
+    cat_parent = default_catalog.parent.resolve()
+    return cat_parent, cat_parent / default_catalog.name
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+    explicit_catalog: Path | None = args.catalog
+    if args.catalog is None:
+        args.catalog = _default_nursery_home() / "garden.toml"
 
     if args.action in ("list", "check"):
         try:
@@ -1446,18 +1506,36 @@ def main(argv: list[str] | None = None) -> int:
     if args.action == "hub":
         try:
             if args.hub_action == "init":
-                res = init_hub(
+                hub_root, _ = _resolve_hub_target(
                     args.target,
+                    explicit_catalog,
+                    args.catalog,
+                    action="init",
+                    flag_name="--target",
+                    fallback_to_cwd=True,
+                    require_garden_toml_name=True,
+                )
+                res = init_hub(
+                    hub_root,
                     hub_id=args.hub_id,
                     nursery_ref=args.nursery_ref,
                     force=args.force,
                 )
             elif args.hub_action == "add":
+                hub_root, _ = _resolve_hub_target(
+                    args.hub,
+                    explicit_catalog,
+                    args.catalog,
+                    action="add",
+                    flag_name="--hub",
+                    fallback_to_cwd=True,
+                    require_garden_toml_name=True,
+                )
                 check_cmd = args.check_command
                 if check_cmd and check_cmd[0] == "--":
                     check_cmd = check_cmd[1:]
                 res = add_hub_target(
-                    args.hub,
+                    hub_root,
                     args.remote,
                     repo_id=args.repo_id,
                     template_type=args.template_type,
@@ -1469,8 +1547,14 @@ def main(argv: list[str] | None = None) -> int:
                     force=args.force,
                 )
             elif args.hub_action == "watch":
-                watch_catalog = (
-                    (args.hub / "garden.toml") if args.hub is not None else args.catalog
+                _, watch_catalog = _resolve_hub_target(
+                    args.hub,
+                    explicit_catalog,
+                    args.catalog,
+                    action="watch",
+                    flag_name="--hub",
+                    fallback_to_cwd=False,
+                    require_garden_toml_name=False,
                 )
                 watch_res = watch_hub(
                     watch_catalog,

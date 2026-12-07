@@ -12,6 +12,7 @@ import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from unittest.mock import patch
 
+from garden import __version__
 import garden.cli as cli
 from garden.catalog import check_repository, read_catalog
 from garden.definition import DefinitionError
@@ -276,6 +277,241 @@ class TestExternalTrustAnchorAndZeroPollutionRun(unittest.TestCase):
             _git(hub_repo, "commit", "-m", "bad spec path")
             with self.assertRaises(DefinitionError):
                 run_flow(target_repo, "verify", garden_dir=gdir, force=True)
+
+
+class TestHubCatalogSelectorConsistency(unittest.TestCase):
+    def test_hub_add_honors_top_level_catalog_without_polluting_cwd(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            unrelated_cwd = tmp_path / "unrelated-nursery"
+            hub_dir = tmp_path / "control-plane"
+            unrelated_cwd.mkdir()
+            hub_dir.mkdir()
+            init_hub(hub_dir, hub_id="ops-hub")
+
+            prev_cwd = Path.cwd()
+            out = io.StringIO()
+            err = io.StringIO()
+            try:
+                os.chdir(unrelated_cwd)
+                with redirect_stdout(out), redirect_stderr(err):
+                    rc = cli.main(
+                        [
+                            "--catalog",
+                            str(hub_dir / "garden.toml"),
+                            "hub",
+                            "add",
+                            "https://github.com/example/my-cli.git",
+                            "--type",
+                            "cli",
+                        ]
+                    )
+            finally:
+                os.chdir(prev_cwd)
+
+            self.assertEqual(rc, 0, err.getvalue())
+            payload = json.loads(out.getvalue())
+            self.assertEqual(Path(payload["hub_root"]).resolve(), hub_dir.resolve())
+            self.assertTrue((hub_dir / "gardens" / "my-cli" / "garden.toml").is_file())
+            self.assertFalse((unrelated_cwd / "gardens").exists())
+            self.assertFalse((unrelated_cwd / "garden.toml").exists())
+
+    def test_hub_add_and_watch_reject_conflicting_catalog_and_hub_flags(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            hub_a = tmp_path / "hub-a"
+            hub_b = tmp_path / "hub-b"
+            hub_a.mkdir()
+            hub_b.mkdir()
+            init_hub(hub_a, hub_id="hub-a")
+            init_hub(hub_b, hub_id="hub-b")
+
+            for sub_argv in (
+                [
+                    "--catalog",
+                    str(hub_a / "garden.toml"),
+                    "hub",
+                    "add",
+                    "https://github.com/example/app.git",
+                    "--hub",
+                    str(hub_b),
+                ],
+                [
+                    "--catalog",
+                    str(hub_a / "garden.toml"),
+                    "hub",
+                    "watch",
+                    "--hub",
+                    str(hub_b),
+                    "--dry-run",
+                ],
+            ):
+                err = io.StringIO()
+                with redirect_stderr(err):
+                    rc = cli.main(sub_argv)
+                self.assertEqual(rc, 2)
+                self.assertIn("conflicting --hub", err.getvalue())
+
+            self.assertFalse((hub_a / "gardens" / "app").exists())
+            self.assertFalse((hub_b / "gardens" / "app").exists())
+
+            out = io.StringIO()
+            err = io.StringIO()
+            with redirect_stdout(out), redirect_stderr(err):
+                rc_same = cli.main(
+                    [
+                        "--catalog",
+                        str(hub_a / "garden.toml"),
+                        "hub",
+                        "add",
+                        "https://github.com/example/app.git",
+                        "--hub",
+                        str(hub_a),
+                    ]
+                )
+            self.assertEqual(rc_same, 0, err.getvalue())
+            self.assertTrue((hub_a / "gardens" / "app" / "garden.toml").is_file())
+
+    def test_hub_add_rejects_non_garden_toml_catalog_filename(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            hub_dir = Path(tmp) / "hub"
+            hub_dir.mkdir()
+            init_hub(hub_dir, hub_id="ops-hub")
+            err = io.StringIO()
+            with redirect_stderr(err):
+                rc = cli.main(
+                    [
+                        "--catalog",
+                        str(hub_dir / "custom.toml"),
+                        "hub",
+                        "add",
+                        "https://github.com/example/app.git",
+                    ]
+                )
+            self.assertEqual(rc, 2)
+            self.assertIn("garden.toml", err.getvalue())
+            self.assertIn("always named 'garden.toml'", err.getvalue())
+
+    def test_hub_init_honors_catalog_rejects_conflict_and_pins_default_version_ref(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            unrelated_cwd = tmp_path / "unrelated-cwd"
+            hub_dir = tmp_path / "new-hub"
+            other_dir = tmp_path / "other-hub"
+            unrelated_cwd.mkdir()
+            hub_dir.mkdir()
+            other_dir.mkdir()
+
+            prev_cwd = Path.cwd()
+            out = io.StringIO()
+            err = io.StringIO()
+            try:
+                os.chdir(unrelated_cwd)
+                with redirect_stdout(out), redirect_stderr(err):
+                    rc = cli.main(
+                        [
+                            "--catalog",
+                            str(hub_dir / "garden.toml"),
+                            "hub",
+                            "init",
+                            "--hub-id",
+                            "catalog-hub",
+                        ]
+                    )
+            finally:
+                os.chdir(prev_cwd)
+
+            self.assertEqual(rc, 0, err.getvalue())
+            payload = json.loads(out.getvalue())
+            self.assertEqual(Path(payload["hub_root"]).resolve(), hub_dir.resolve())
+            self.assertEqual(payload["nursery_ref"], f"v{__version__}")
+            self.assertTrue((hub_dir / "garden.toml").is_file())
+            wf_text = (hub_dir / ".github" / "workflows" / "hub-watch.yml").read_text(
+                encoding="utf-8"
+            )
+            self.assertIn(f"ref: v{__version__}", wf_text)
+            self.assertFalse((unrelated_cwd / "garden.toml").exists())
+
+            err_conflict = io.StringIO()
+            with redirect_stderr(err_conflict):
+                rc_conflict = cli.main(
+                    [
+                        "--catalog",
+                        str(hub_dir / "garden.toml"),
+                        "hub",
+                        "init",
+                        "--target",
+                        str(other_dir),
+                    ]
+                )
+            self.assertEqual(rc_conflict, 2)
+            self.assertIn("conflicting --target", err_conflict.getvalue())
+            self.assertFalse((other_dir / "garden.toml").exists())
+
+            err_name = io.StringIO()
+            with redirect_stderr(err_name):
+                rc_name = cli.main(
+                    [
+                        "--catalog",
+                        str(other_dir / "custom.toml"),
+                        "hub",
+                        "init",
+                    ]
+                )
+            self.assertEqual(rc_name, 2)
+            self.assertIn("always named 'garden.toml'", err_name.getvalue())
+
+    def test_symlinked_garden_toml_keeps_consistent_hub_root_and_accepts_name(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            hub_dir = tmp_path / "hub"
+            shared_dir = tmp_path / "shared"
+            hub_dir.mkdir()
+            shared_dir.mkdir()
+            init_hub(hub_dir, hub_id="symlink-hub")
+
+            real_catalog = shared_dir / "catalog.toml"
+            real_catalog.write_text((hub_dir / "garden.toml").read_text(encoding="utf-8"), encoding="utf-8")
+            (hub_dir / "garden.toml").unlink()
+            (hub_dir / "garden.toml").symlink_to(real_catalog)
+
+            out_add = io.StringIO()
+            err_add = io.StringIO()
+            with redirect_stdout(out_add), redirect_stderr(err_add):
+                rc_add = cli.main(
+                    [
+                        "--catalog",
+                        str(hub_dir / "garden.toml"),
+                        "hub",
+                        "add",
+                        "https://github.com/example/sym-app.git",
+                    ]
+                )
+            self.assertEqual(rc_add, 0, err_add.getvalue())
+            payload_add = json.loads(out_add.getvalue())
+            self.assertEqual(Path(payload_add["hub_root"]).resolve(), hub_dir.resolve())
+            self.assertTrue((hub_dir / "gardens" / "sym-app" / "garden.toml").is_file())
+            self.assertFalse((shared_dir / "gardens").exists())
+
+            out_watch = io.StringIO()
+            err_watch = io.StringIO()
+            with redirect_stdout(out_watch), redirect_stderr(err_watch):
+                rc_watch = cli.main(
+                    [
+                        "--catalog",
+                        str(hub_dir / "garden.toml"),
+                        "hub",
+                        "watch",
+                        "--dry-run",
+                        "--json",
+                    ]
+                )
+            self.assertEqual(rc_watch, 0, err_watch.getvalue())
+            payload_watch = json.loads(out_watch.getvalue())
+            self.assertEqual(
+                Path(payload_watch["results"][0]["garden_dir"]).resolve(),
+                (hub_dir / "gardens" / "sym-app").resolve(),
+            )
 
 
 if __name__ == "__main__":
