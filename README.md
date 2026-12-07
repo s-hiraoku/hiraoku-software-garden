@@ -29,7 +29,8 @@ hiraoku-software-garden/
 ├── garden.py             # ローカル互換エントリポイント（python3 garden.py）
 ├── garden.toml           # 対象リポジトリのカタログ
 ├── templates/            # 種類別テンプレート（cli / web-frontend / http-api / library）
-├── harnesses/            # 共通の開発ハーネス定義（pstack.toml）
+├── harnesses/            # 共通の開発ハーネス定義（pstack.toml / mattpocock-skills.toml）
+├── skills/               # 標準 Flow スキル（garden-flow）
 ├── .github/workflows/    # 再利用可能ワークフロー・自リポジトリ CI・自己ドッグフーディング
 ├── tests/                # 単体・結合・ワークフロー検証テスト
 ├── GLOSSARY.md           # 用語集（ユビキタス言語）
@@ -47,7 +48,7 @@ hiraoku-software-garden/
 | 最終形の設計 | [ソフトウェアガーデン概要設計書](docs/design/overview.md) | 最終目的、7 工程の流れ、委譲、結実と収穫、テンプレートと改善の全体設計 |
 | 最終形の設計 | [ソフトウェアガーデン詳細設計書](docs/design/detailed-design.md) | アーキテクチャ、`.garden/garden.toml` スキーマ、Trust Anchor、ステートマシン、エージェント契約、CLI 仕様 |
 | 使い方 | [ナーサリーとガーデンの使い方](docs/guides/usage.md) | 対象リポジトリへの導入、実行、GitHub Actions 連携、カタログ管理、ナーサリー開発手順 |
-| 現在の MVP と成長 | [MVP 成長プラン（ロードマップ）](docs/evolution/roadmap.md) | MVP-1〜MVP-4 の実績と、最終形へ育てる今後の成長段階（MVP-5〜MVP-8） |
+| 現在の MVP と成長 | [MVP 成長プラン（ロードマップ）](docs/evolution/roadmap.md) | MVP-1〜MVP-9 の実績と、最終形へ育てる今後の成長段階 |
 | 現在の MVP と成長 | [現在の MVP 設計](docs/evolution/current-mvp.md) | 最終形との差分、現在の実装範囲、割り切り、既知の制約 |
 | 現在の MVP と成長 | [HAB での MVP-4 実証記録](docs/evolution/evidence/mvp4-hab/README.md) | 1 号目の対象リポジトリ（HAB）でのローカル実行と GitHub Actions 実証結果 |
 
