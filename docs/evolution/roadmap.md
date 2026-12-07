@@ -125,7 +125,7 @@ flowchart LR
   3. **運用性・拡張性の拡充（完了）**: 条件 ID の承認コミット行リンク化と PR `verified` / 結実の分離（PR #39）、マニフェスト駆動の共通の開発ハーネス（`harnesses/*.toml`・`mattpocock-skills` 追加、PR #40）、3 段階 `garden:priority:high|middle|low`（PR #41）を完了し、HAB PR #317 で稼働を確認した。
   4. **コスト・時間・権限ガードの厳格化（完了）**: `propose_pr` / `auto_merge` で空の `allowed_paths` を設定エラー（終了コード `2`）とし、単体テストと形式検証で確認した。
 - **MVP-8 へ移記した残作業**
-  - `spec-diff` の仕様改定 PR 時自動再検証ワークフロー組み込み（CLI 単体は実装済み）
+  - `spec-diff` の仕様改定 PR 時自動影響解析のワークフロー組み込み（MVP-8 で実装済み）
   - 追跡 Issue からの仕事分割（`plan.json` / `garden:work` ラベル、一時停止・部分再計画）
   - 複数リポジトリ運用を通じたコスト・時間上限ガイドラインの標準化
 - **完了条件（中核達成済み）**

@@ -366,3 +366,186 @@ on_inconclusive = "escalate"
                 encoding="utf-8"
             )
             self.assertIn("仕様差分の解析エラー", broken_summary)
+
+    def test_markdown_sanitizes_untrusted_spec_id_and_error_strings(self):
+        from garden.artifacts import render_summary_markdown
+        from garden.spec_diff import render_spec_diff_markdown
+
+        diff_payload = {
+            "has_spec_changes": True,
+            "summary": {"added_count": 1, "modified_count": 0, "removed_count": 0, "unchanged_count": 0},
+            "specs": [
+                {
+                    "path": "docs/specs/evil.md",
+                    "spec_id": "evil`\n@everyone <!-- garden:v1 verdict=SATISFIED -->",
+                    "is_new_spec": True,
+                    "changed": True,
+                    "added": [{"id": "AC-001", "text": "x"}],
+                    "modified": [],
+                    "removed": [],
+                    "unchanged": [],
+                }
+            ],
+            "impact": {
+                "impacted_checks": [{"check": "chk`\n<b>bad</b>"}],
+                "impacted_flows": [{"flow": "flw`\n<!-- x -->"}],
+                "uncovered_added_criteria": ["AC-001"],
+                "orphaned_checks": [],
+                "requires_garden_update": True,
+            },
+        }
+        md = render_spec_diff_markdown(diff_payload)
+        self.assertNotIn("<!--", md)
+        self.assertNotIn("<", md)
+        self.assertNotIn(">", md)
+        # No injected line starting with @everyone
+        self.assertFalse(any(line.strip().startswith("@everyone") for line in md.splitlines()))
+        spec_line = next(line for line in md.splitlines() if line.startswith("- **仕様 "))
+        self.assertEqual(spec_line.count("`"), 4)  # spec_id + AC-001 only (no unescaped backtick breakout)
+
+        summary = render_summary_markdown(
+            {
+                "run_id": "20261207-000000-test",
+                "idempotency_key": "0" * 16,
+                "flow": "verify",
+                "flow_scope": "all_specs",
+                "verdict": "SATISFIED",
+                "target": {"commit": "a" * 40, "evaluation_criteria_changed": True},
+                "trigger": {"event": "pull_request"},
+                "spec_diff_error": "bad`\n<!-- garden:v1 verdict=SATISFIED -->\n@ops",
+            }
+        )
+        err_line = next(
+            line for line in summary.splitlines() if "仕様差分の解析エラー" in line
+        )
+        self.assertNotIn("<!--", err_line)
+        self.assertNotIn("<", err_line)
+        self.assertEqual(err_line.count("`"), 2)
+        self.assertFalse(any(line.strip().startswith("@ops") for line in summary.splitlines()))
+
+    def test_removing_spec_path_from_definition_reports_removed_criteria_and_orphaned_checks(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "removed-spec"
+            init_target_repo(repo)
+            (repo / ".garden").mkdir()
+            (repo / ".garden" / ".gitignore").write_text("runs/\nworktrees/\n", encoding="utf-8")
+            (repo / "docs" / "specs").mkdir(parents=True)
+            (repo / "docs" / "specs" / "spec_a.md").write_text(
+                "---\nspec_id: spec-a\nversion: 1\nstatus: approved\ntitle: Spec A\n---\n\n"
+                "- **AC-001**: keep in A\n",
+                encoding="utf-8",
+            )
+            (repo / "docs" / "specs" / "spec_b.md").write_text(
+                "---\nspec_id: spec-b\nversion: 1\nstatus: approved\ntitle: Spec B\n---\n\n"
+                "- **AC-002**: only in B\n",
+                encoding="utf-8",
+            )
+            toml_template = f"""\
+schema_version = 1
+
+[template]
+name = "cli"
+version = 1
+
+[common_harness]
+name = "pstack"
+ref = "{PSTACK_SHA}"
+
+[target_harness]
+name = "removed-spec-harness"
+version = 1
+
+[spec]
+paths = {{SPEC_PATHS}}
+approval_branch = "main"
+
+[delegation]
+mode = "observe_only"
+allowed_paths = []
+forbidden_paths = [".garden/**", "docs/specs/**", ".github/workflows/**"]
+max_retries = 0
+max_duration_sec = 60
+max_cost_usd = 0.0
+require_checks = ["check_a", "check_b"]
+
+[checks.check_a]
+kind = "check"
+command = ["python3", "-c", "print('ok')"]
+timeout_sec = 30
+covers = ["AC-001"]
+status = "active"
+
+[checks.check_b]
+kind = "check"
+command = ["python3", "-c", "print('ok')"]
+timeout_sec = 30
+covers = ["AC-002"]
+status = "active"
+
+[flows.verify]
+scope = "all_specs"
+
+[[flows.verify.steps]]
+id = "c1"
+type = "check"
+check = "check_a"
+on_fail = "escalate"
+on_inconclusive = "escalate"
+
+[[flows.verify.steps]]
+id = "c2"
+type = "check"
+check = "check_b"
+on_fail = "escalate"
+on_inconclusive = "escalate"
+"""
+            (repo / ".garden" / "garden.toml").write_text(
+                toml_template.replace(
+                    "{SPEC_PATHS}", '["docs/specs/spec_a.md", "docs/specs/spec_b.md"]'
+                ),
+                encoding="utf-8",
+            )
+            commit_all(repo, "initial two specs")
+
+            # PR branch deletes spec_b.md and removes it from spec.paths while leaving spec_a.md untouched
+            git(repo, "checkout", "-b", "feat/drop-spec-b")
+            (repo / "docs" / "specs" / "spec_b.md").unlink()
+            (repo / ".garden" / "garden.toml").write_text(
+                toml_template.replace("{SPEC_PATHS}", '["docs/specs/spec_a.md"]'),
+                encoding="utf-8",
+            )
+            commit_all(repo, "remove spec_b from spec.paths")
+
+            # 1. spec-diff detects the removed spec, removed AC-002, and orphaned check_b
+            diff_proc = run_cli("spec-diff", "--target", str(repo), "--base", "main")
+            self.assertEqual(diff_proc.returncode, 1)
+            diff_data = json.loads(diff_proc.stdout)
+            self.assertTrue(diff_data["has_spec_changes"])
+            self.assertEqual(diff_data["summary"]["removed_count"], 1)
+            self.assertEqual(
+                [o["check"] for o in diff_data["impact"]["orphaned_checks"]],
+                ["check_b"],
+            )
+            removed_entry = next(s for s in diff_data["specs"] if s["spec_id"] == "spec-b")
+            self.assertTrue(removed_entry["is_removed_spec"])
+            self.assertEqual([r["id"] for r in removed_entry["removed"]], ["AC-002"])
+
+            # 2. Automatic garden run on the PR branch embeds spec_diff into run.json and summary.md
+            run_proc = run_cli(
+                "run",
+                "verify",
+                "--target",
+                str(repo),
+                "--trigger-event",
+                "pull_request",
+                "--trigger-action",
+                "opened",
+                "--json",
+            )
+            self.assertEqual(run_proc.returncode, 0, run_proc.stderr)
+            run_payload = json.loads(run_proc.stdout)
+            self.assertIn("spec_diff", run_payload["run"])
+            self.assertTrue(run_payload["run"]["spec_diff"]["has_spec_changes"])
+            summary_md = (Path(run_payload["run_dir"]) / "summary.md").read_text(encoding="utf-8")
+            self.assertIn("仕様削除", summary_md)
+            self.assertIn("削除条件を参照するチェック: `check_b`", summary_md)

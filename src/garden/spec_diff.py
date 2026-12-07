@@ -56,6 +56,17 @@ def analyze_spec_diff(
     else:
         definition = load_definition(root / GARDEN_DEF_REL_PATH)
 
+    base_def_bytes = read_file_at(root, base_commit, GARDEN_DEF_REL_PATH)
+    base_spec_paths: tuple[str, ...] = ()
+    if base_def_bytes is not None:
+        base_definition = load_definition_bytes(
+            base_def_bytes, source=f"{base_ref}:{GARDEN_DEF_REL_PATH}"
+        )
+        base_spec_paths = base_definition.spec.paths
+
+    head_spec_path_set = set(definition.spec.paths)
+    ordered_spec_paths = list(dict.fromkeys((*definition.spec.paths, *base_spec_paths)))
+
     spec_diffs: list[dict[str, Any]] = []
     all_added: set[str] = set()
     all_removed: set[str] = set()
@@ -64,7 +75,7 @@ def analyze_spec_diff(
     all_head_ids: set[str] = set()
     any_change = False
 
-    for spath in definition.spec.paths:
+    for spath in ordered_spec_paths:
         base_bytes = read_file_at(root, base_commit, spath)
         base_doc = (
             parse_spec_markdown(base_bytes.decode("utf-8"), f"{base_ref}:{spath}")
@@ -72,7 +83,12 @@ def analyze_spec_diff(
             else None
         )
 
-        if head_commit_sha is not None:
+        is_removed_spec = spath not in head_spec_path_set
+        if is_removed_spec:
+            if base_doc is None:
+                continue
+            head_doc: SpecDocument | None = None
+        elif head_commit_sha is not None:
             head_bytes = read_file_at(root, head_commit_sha, spath)
             if head_bytes is None:
                 raise ValueError(f"spec '{spath}' not found at {head_ref}")
@@ -113,23 +129,33 @@ def analyze_spec_diff(
         all_unchanged.update(unchanged)
         all_head_ids.update(head_map.keys())
 
-        version_changed = (base_doc.version if base_doc else None) != head_doc.version
-        status_changed = (base_doc.status if base_doc else None) != head_doc.status
+        head_version = head_doc.version if head_doc else None
+        head_status = head_doc.status if head_doc else None
+        version_changed = (base_doc.version if base_doc else None) != head_version
+        status_changed = (base_doc.status if base_doc else None) != head_status
         spec_changed = bool(
-            base_doc is None or added or removed or modified or version_changed or status_changed
+            base_doc is None
+            or is_removed_spec
+            or added
+            or removed
+            or modified
+            or version_changed
+            or status_changed
         )
         if spec_changed:
             any_change = True
 
+        spec_id = head_doc.spec_id if head_doc is not None else (base_doc.spec_id if base_doc else spath)
         spec_diffs.append(
             {
                 "path": spath,
-                "spec_id": head_doc.spec_id,
+                "spec_id": spec_id,
                 "is_new_spec": base_doc is None,
+                "is_removed_spec": is_removed_spec,
                 "base_version": base_doc.version if base_doc else None,
-                "head_version": head_doc.version,
+                "head_version": head_version,
                 "base_status": base_doc.status if base_doc else None,
-                "head_status": head_doc.status,
+                "head_status": head_status,
                 "changed": spec_changed,
                 "added": added,
                 "removed": removed,
@@ -225,6 +251,18 @@ def analyze_spec_diff(
     }
 
 
+def sanitize_markdown_inline(value: Any) -> str:
+    """Neutralize backticks, angle brackets, and line breaks in untrusted Markdown inline text."""
+    text = str(value)
+    text = text.replace("\r", " ").replace("\n", " ")
+    text = text.replace("`", "'").replace("<", "").replace(">", "")
+    return " ".join(text.split())
+
+
+def _md_code(value: Any) -> str:
+    return f"`{sanitize_markdown_inline(value)}`"
+
+
 def render_spec_diff_markdown(diff_data: dict[str, Any]) -> str:
     """Render a concise human-readable Markdown impact summary for a spec revision."""
     summary = diff_data.get("summary") or {}
@@ -244,32 +282,38 @@ def render_spec_diff_markdown(diff_data: dict[str, Any]) -> str:
     for sp in specs:
         if not isinstance(sp, dict) or not sp.get("changed"):
             continue
-        sid = sp.get("spec_id") or sp.get("path") or "unknown"
+        sid = sanitize_markdown_inline(sp.get("spec_id") or sp.get("path") or "unknown")
         parts: list[str] = []
         if sp.get("is_new_spec"):
             parts.append("新規仕様")
+        elif sp.get("is_removed_spec"):
+            parts.append("仕様削除")
         elif sp.get("base_version") != sp.get("head_version"):
-            parts.append(f"v{sp.get('base_version')} -> v{sp.get('head_version')}")
-        if sp.get("base_status") != sp.get("head_status"):
-            parts.append(f"status: {sp.get('base_status')} -> {sp.get('head_status')}")
+            bver = sanitize_markdown_inline(sp.get("base_version"))
+            hver = sanitize_markdown_inline(sp.get("head_version"))
+            parts.append(f"v{bver} -> v{hver}")
+        if not sp.get("is_removed_spec") and sp.get("base_status") != sp.get("head_status"):
+            bst = sanitize_markdown_inline(sp.get("base_status"))
+            hst = sanitize_markdown_inline(sp.get("head_status"))
+            parts.append(f"status: {bst} -> {hst}")
         added_ids = [a["id"] for a in (sp.get("added") or []) if isinstance(a, dict) and a.get("id")]
         mod_ids = [m["id"] for m in (sp.get("modified") or []) if isinstance(m, dict) and m.get("id")]
         rem_ids = [r["id"] for r in (sp.get("removed") or []) if isinstance(r, dict) and r.get("id")]
         if added_ids:
-            parts.append("追加: " + ", ".join(f"`{cid}`" for cid in added_ids))
+            parts.append("追加: " + ", ".join(_md_code(cid) for cid in added_ids))
         if mod_ids:
-            parts.append("変更: " + ", ".join(f"`{cid}`" for cid in mod_ids))
+            parts.append("変更: " + ", ".join(_md_code(cid) for cid in mod_ids))
         if rem_ids:
-            parts.append("削除: " + ", ".join(f"`{cid}`" for cid in rem_ids))
+            parts.append("削除: " + ", ".join(_md_code(cid) for cid in rem_ids))
         lines.append(f"- **仕様 `{sid}`**: {' / '.join(parts) or 'メタデータ変更'}")
 
     imp_checks = [
-        f"`{c['check']}`"
+        _md_code(c["check"])
         for c in (impact.get("impacted_checks") or [])
         if isinstance(c, dict) and c.get("check")
     ]
     imp_flows = [
-        f"`{f['flow']}`"
+        _md_code(f["flow"])
         for f in (impact.get("impacted_flows") or [])
         if isinstance(f, dict) and f.get("flow")
     ]
@@ -278,14 +322,14 @@ def render_spec_diff_markdown(diff_data: dict[str, Any]) -> str:
 
     uncovered = [str(cid) for cid in (impact.get("uncovered_added_criteria") or [])]
     orphaned = [
-        f"`{o['check']}` ({', '.join(o.get('removed_criteria') or [])})"
+        f"{_md_code(o['check'])} ({', '.join(sanitize_markdown_inline(c) for c in (o.get('removed_criteria') or []))})"
         for o in (impact.get("orphaned_checks") or [])
         if isinstance(o, dict) and o.get("check")
     ]
     if impact.get("requires_garden_update"):
         reasons: list[str] = []
         if uncovered:
-            reasons.append("未カバーの追加条件: " + ", ".join(f"`{cid}`" for cid in uncovered))
+            reasons.append("未カバーの追加条件: " + ", ".join(_md_code(cid) for cid in uncovered))
         if orphaned:
             reasons.append("削除条件を参照するチェック: " + ", ".join(orphaned))
         lines.append(

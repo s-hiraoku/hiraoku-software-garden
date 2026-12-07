@@ -228,9 +228,11 @@ jobs:
 
       - name: Publish run summary to Job Summary
         if: always() && steps.garden_run.outputs.run_dir != '' && steps.garden_run.outputs.skipped_duplicate != 'true'
+        env:
+          RUN_DIR: ${{ steps.garden_run.outputs.run_dir }}
         run: |
-          if [ -f "${{ steps.garden_run.outputs.run_dir }}/summary.md" ]; then
-            cat "${{ steps.garden_run.outputs.run_dir }}/summary.md" >> "${GITHUB_STEP_SUMMARY}"
+          if [ -f "${RUN_DIR}/summary.md" ]; then
+            cat "${RUN_DIR}/summary.md" >> "${GITHUB_STEP_SUMMARY}"
           fi
 
       - name: Post report to GitHub Issue / PR
