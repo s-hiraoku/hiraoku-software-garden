@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import json
+import os
 from pathlib import Path
 import subprocess
 import tempfile
@@ -15,10 +16,12 @@ import garden.cli as cli
 import garden.worker as worker
 from garden.engine import run_flow
 from garden.planner import (
+    PlanApplyError,
     PlanValidationError,
     compute_replan_scope,
     materialize_work_plan,
     parse_work_marker,
+    render_work_issue_body,
     render_work_marker,
     validate_work_plan,
 )
@@ -395,28 +398,53 @@ class TestWorkMarkersAndReplanScope(unittest.TestCase):
 
 
 class TestMaterializeWorkPlan(unittest.TestCase):
-    def test_observe_only_never_executes_gh(self) -> None:
+    def test_observe_only_dry_run_never_executes_gh_and_execute_comments_tracking_only(self) -> None:
         rec = _make_spec_record()
         plan = validate_work_plan(_valid_raw_plan(rec), rec)
+
+        # dry_run=True -> zero GitHub calls
         with patch("garden.planner.subprocess.run") as run_mock:
             res = materialize_work_plan(
                 plan,
                 tracking_issue=42,
                 delegation_mode="observe_only",
-                dry_run=False,
+                dry_run=True,
             )
         run_mock.assert_not_called()
         self.assertFalse(res["executed"])
         self.assertEqual([i["key"] for i in res["planned_issues"]], ["w1", "w2"])
         self.assertIn("着手順の理由", res["summary_markdown"])
 
-    def test_propose_pr_execute_creates_issues_in_topological_order_and_comments_tracking(self) -> None:
+        # observe_only + dry_run=False + tracking_issue -> posts comment ONLY, never creates issues (§4.5 step 4)
+        gh_calls: list[list[str]] = []
+
+        def fake_comment(cmd, **kwargs):
+            gh_calls.append(list(cmd))
+            return subprocess.CompletedProcess(
+                cmd, 0, stdout="https://github.com/o/r/issues/42#issuecomment-9\n", stderr=""
+            )
+
+        with patch("garden.planner.subprocess.run", side_effect=fake_comment):
+            res_exec = materialize_work_plan(
+                plan,
+                tracking_issue=42,
+                delegation_mode="observe_only",
+                dry_run=False,
+            )
+        self.assertTrue(res_exec["executed"])
+        self.assertEqual(res_exec["created_issues"], {})
+        self.assertEqual(len(gh_calls), 1)
+        self.assertEqual(gh_calls[0][:4], ["gh", "issue", "comment", "42"])
+
+    def test_propose_pr_execute_is_idempotent_and_preserves_partial_state_on_failure(self) -> None:
         rec = _make_spec_record()
         plan = validate_work_plan(_valid_raw_plan(rec), rec)
         gh_calls: list[list[str]] = []
 
         def fake_run(cmd, **kwargs):
             gh_calls.append(list(cmd))
+            if cmd[:3] == ["gh", "issue", "list"]:
+                return subprocess.CompletedProcess(cmd, 0, stdout="[]\n", stderr="")
             if cmd[:3] == ["gh", "issue", "create"]:
                 idx = sum(1 for c in gh_calls if c[:3] == ["gh", "issue", "create"])
                 return subprocess.CompletedProcess(
@@ -443,13 +471,12 @@ class TestMaterializeWorkPlan(unittest.TestCase):
         ensure_lbl.assert_called_once()
         self.assertTrue(res["executed"])
         self.assertEqual(res["created_issues"], {"w1": 201, "w2": 202})
-        # Second issue body must embed depends_on=201 (the created number of w1)
+        self.assertEqual(res["reused_issues"], {})
         create_calls = [c for c in gh_calls if c[:3] == ["gh", "issue", "create"]]
         self.assertEqual(len(create_calls), 2)
         second_body = create_calls[1][create_calls[1].index("--body") + 1]
         self.assertIn("depends_on=201", second_body)
         self.assertIn("tracking_issue=42", second_body)
-        # Tracking issue comment includes both previous/new order and created issue numbers
         comment_calls = [c for c in gh_calls if c[:3] == ["gh", "issue", "comment"]]
         self.assertEqual(len(comment_calls), 1)
         comment_body = comment_calls[0][comment_calls[0].index("--body") + 1]
@@ -457,8 +484,94 @@ class TestMaterializeWorkPlan(unittest.TestCase):
         self.assertIn("#202", comment_body)
         self.assertIn("再計画前の順序", comment_body)
 
+        # Re-run with w1 already matching (#201) and w2 stale (#202): reuses w1, edits w2, creates 0 duplicates
+        w1_exact_body = render_work_issue_body(
+            plan, plan.items_by_key()["w1"], tracking_issue=42, dep_issue_numbers=()
+        )
+        w2_stale_body = render_work_marker(
+            spec_id=plan.spec_id,
+            spec_version=plan.spec_version,
+            criteria=("AC-002",),
+            depends_on=(),
+            tracking_issue=42,
+            key="w2",
+        ) + "\nstale body\n"
+        rerun_calls: list[list[str]] = []
+
+        def fake_rerun(cmd, **kwargs):
+            rerun_calls.append(list(cmd))
+            if cmd[:3] == ["gh", "issue", "list"]:
+                return subprocess.CompletedProcess(
+                    cmd,
+                    0,
+                    stdout=json.dumps(
+                        [
+                            {"number": 201, "url": "https://github.com/o/r/issues/201", "body": w1_exact_body},
+                            {"number": 202, "url": "https://github.com/o/r/issues/202", "body": w2_stale_body},
+                        ]
+                    ),
+                    stderr="",
+                )
+            if cmd[:3] == ["gh", "issue", "edit"]:
+                return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+            if cmd[:3] == ["gh", "issue", "comment"]:
+                return subprocess.CompletedProcess(
+                    cmd, 0, stdout="https://github.com/o/r/issues/42#issuecomment-2\n", stderr=""
+                )
+            return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="unexpected call")
+
+        with (
+            patch("garden.planner._ensure_managed_label"),
+            patch("garden.planner.subprocess.run", side_effect=fake_rerun),
+        ):
+            res2 = materialize_work_plan(
+                plan,
+                tracking_issue=42,
+                delegation_mode="propose_pr",
+                dry_run=False,
+            )
+        self.assertEqual(res2["created_issues"], {})
+        self.assertEqual(res2["reused_issues"], {"w1": 201, "w2": 202})
+        self.assertEqual(res2["updated_issues"], {"w2": 202})
+        self.assertEqual([c for c in rerun_calls if c[:3] == ["gh", "issue", "create"]], [])
+
+        # Partial failure on w2 preserves created_issues={"w1": 201} on PlanApplyError
+        fail_calls = 0
+
+        def fake_partial_fail(cmd, **kwargs):
+            nonlocal fail_calls
+            if cmd[:3] == ["gh", "issue", "list"]:
+                return subprocess.CompletedProcess(cmd, 0, stdout="[]\n", stderr="")
+            if cmd[:3] == ["gh", "issue", "create"]:
+                fail_calls += 1
+                if fail_calls == 1:
+                    return subprocess.CompletedProcess(
+                        cmd, 0, stdout="https://github.com/o/r/issues/201\n", stderr=""
+                    )
+                return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="rate limit")
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+        with (
+            patch("garden.planner._ensure_managed_label"),
+            patch("garden.planner.subprocess.run", side_effect=fake_partial_fail),
+            self.assertRaises(PlanApplyError) as err_ctx,
+        ):
+            materialize_work_plan(
+                plan,
+                tracking_issue=42,
+                delegation_mode="propose_pr",
+                dry_run=False,
+            )
+        self.assertEqual(err_ctx.exception.created_issues, {"w1": 201})
+        self.assertIn("201", str(err_ctx.exception))
+
 
 class TestEnginePlanStep(unittest.TestCase):
+    def _run_with_empty_home(self, root: Path, flow_name: str):
+        with tempfile.TemporaryDirectory() as empty_home:
+            with patch.dict(os.environ, {"HOME": empty_home}):
+                return run_flow(root, flow_name, force=True, use_worktree=False)
+
     def test_valid_plan_in_observe_only_succeeds_without_harvest(self) -> None:
         script = (
             "import json, os, pathlib\n"
@@ -485,7 +598,7 @@ class TestEnginePlanStep(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             _init_plan_repo(root, mode="observe_only", mock_script=script)
-            res = run_flow(root, "plan", force=True, use_worktree=False)
+            res = self._run_with_empty_home(root, "plan")
             self.assertEqual(res.verdict, "SATISFIED")
             self.assertEqual(res.exit_code, 0)
             self.assertIn("plan", res.run_data)
@@ -520,7 +633,7 @@ class TestEnginePlanStep(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             _init_plan_repo(root, mode="observe_only", mock_script=script)
-            res = run_flow(root, "plan", force=True, use_worktree=False)
+            res = self._run_with_empty_home(root, "plan")
             self.assertEqual(res.verdict, "NEEDS_HUMAN")
             self.assertEqual(res.exit_code, 4)
             self.assertEqual(res.run_data["escalation"]["reason"], "invalid_plan")
@@ -537,7 +650,7 @@ class TestEnginePlanStep(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             _init_plan_repo(root, mode="observe_only", mock_script=script)
-            res = run_flow(root, "plan", force=True, use_worktree=False)
+            res = self._run_with_empty_home(root, "plan")
             self.assertEqual(res.verdict, "NEEDS_HUMAN")
             self.assertEqual(res.run_data["escalation"]["reason"], "delegation_violation")
 
@@ -631,11 +744,28 @@ class TestWorkerWorkIssueGates(unittest.TestCase):
                     tracking_issue=41,
                 ),
             ),
+            self._make_issue(
+                22,
+                marker=render_work_marker(
+                    spec_id="s1",
+                    spec_version=1,
+                    criteria=("AC-003",),
+                    depends_on=(16,),
+                    tracking_issue=41,
+                ),
+            ),
         ]
 
         responses = {
-            "17": subprocess.CompletedProcess([], 0, stdout=json.dumps({"state": "CLOSED", "labels": []}), stderr=""),
-            "18": subprocess.CompletedProcess([], 0, stdout=json.dumps({"state": "CLOSED", "labels": [{"name": "garden:needs-human"}]}), stderr=""),
+            "16": subprocess.CompletedProcess(
+                [], 0, stdout=json.dumps({"state": "CLOSED", "stateReason": "NOT_PLANNED", "labels": []}), stderr=""
+            ),
+            "17": subprocess.CompletedProcess(
+                [], 0, stdout=json.dumps({"state": "CLOSED", "stateReason": "COMPLETED", "labels": []}), stderr=""
+            ),
+            "18": subprocess.CompletedProcess(
+                [], 0, stdout=json.dumps({"state": "CLOSED", "stateReason": "COMPLETED", "labels": [{"name": "garden:needs-human"}]}), stderr=""
+            ),
             "19": subprocess.CompletedProcess([], 1, stdout="", stderr="network error"),
             "40": subprocess.CompletedProcess([], 0, stdout=json.dumps({"state": "OPEN", "labels": [{"name": "garden:paused"}]}), stderr=""),
             "41": subprocess.CompletedProcess([], 0, stdout=json.dumps({"state": "OPEN", "labels": []}), stderr=""),
@@ -652,10 +782,11 @@ class TestWorkerWorkIssueGates(unittest.TestCase):
 
         # #40 has garden:paused; #41 is open and not paused
         self.assertEqual(paused_ti, {40})
-        # #17 is CLOSED without needs-human -> resolved!
-        # #18 is CLOSED but has garden:needs-human -> unresolved!
+        # #16 is CLOSED with NOT_PLANNED -> unresolved!
+        # #17 is CLOSED with COMPLETED and without needs-human -> resolved!
+        # #18 is CLOSED+COMPLETED but has garden:needs-human -> unresolved!
         # #19 failed lookup -> fail-closed unresolved!
-        self.assertEqual(unresolved_deps, {18, 19})
+        self.assertEqual(unresolved_deps, {16, 18, 19})
         self.assertEqual(len(errors), 1)
         self.assertIn("#19", errors[0])
 
@@ -816,6 +947,75 @@ class TestPlanCLI(unittest.TestCase):
                 sorted(i["number"] for i in replan["preserved_work_issues"]), [502, 503]
             )
             self.assertEqual(replan["uncovered_added_criteria"], ["AC-003"])
+
+    def test_cli_plan_apply_uses_plan_flow_effective_delegation_mode(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            blob_sha, _ = _init_plan_repo(root, mode="propose_pr")
+            # Restrict flows.plan.delegation to observe_only while global delegation stays propose_pr
+            toml_path = root / ".garden" / "garden.toml"
+            toml_text = toml_path.read_text(encoding="utf-8").replace(
+                '[flows.plan]\ndescription = "Plan work items"\nscope = "flow_checks"\n',
+                '[flows.plan]\ndescription = "Plan work items"\nscope = "flow_checks"\n\n'
+                '[flows.plan.delegation]\nmode = "observe_only"\nallowed_paths = []\n',
+            )
+            toml_path.write_text(toml_text, encoding="utf-8")
+            _git(root, "add", ".garden/garden.toml")
+            _git(root, "commit", "-m", "restrict plan flow delegation to observe_only")
+
+            plan_path = root / "plan.json"
+            plan_path.write_text(
+                json.dumps(
+                    {
+                        "schema_version": 1,
+                        "spec_id": "main-spec",
+                        "spec_version": 1,
+                        "spec_blob_sha": blob_sha,
+                        "work_items": [
+                            {"key": "w1", "title": "Core", "criteria": ["AC-001", "INV-001"], "depends_on": []},
+                            {"key": "w2", "title": "Surface", "criteria": ["AC-002"], "depends_on": ["w1"]},
+                        ],
+                        "order": ["w1", "w2"],
+                        "order_rationale": "Core before surface",
+                        "human_priority_applied": False,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            gh_calls: list[list[str]] = []
+            real_run = subprocess.run
+
+            def fake_gh(cmd, **kwargs):
+                if list(cmd)[:1] != ["gh"]:
+                    return real_run(cmd, **kwargs)
+                gh_calls.append(list(cmd))
+                return subprocess.CompletedProcess(
+                    cmd, 0, stdout="https://github.com/o/r/issues/100#issuecomment-5\n", stderr=""
+                )
+
+            out = io.StringIO()
+            with (
+                patch("garden.planner.subprocess.run", side_effect=fake_gh),
+                redirect_stdout(out),
+            ):
+                rc = cli.main(
+                    [
+                        "plan",
+                        "apply",
+                        "--target",
+                        str(root),
+                        "--plan-file",
+                        str(plan_path),
+                        "--execute",
+                    ]
+                )
+            self.assertEqual(rc, 0)
+            payload = json.loads(out.getvalue())
+            self.assertEqual(payload["mode"], "observe_only")
+            self.assertEqual(payload["created_issues"], {})
+            # Only tracking-issue comment was posted; zero garden:work issues created
+            self.assertEqual(len(gh_calls), 1)
+            self.assertEqual(gh_calls[0][:4], ["gh", "issue", "comment", "100"])
 
 
 if __name__ == "__main__":

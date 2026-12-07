@@ -964,12 +964,12 @@ def _inspect_work_issue_gates(
     paused_tracking: set[int] = set()
     unresolved_deps: set[int] = set()
     errors: list[str] = []
-    cache: dict[int, tuple[str, set[str]] | None] = {}
+    cache: dict[int, tuple[str, str, set[str]] | None] = {}
 
     for num in sorted(tracking_nums | dep_nums):
         try:
             proc = _run_gh(
-                ["issue", "view", str(num), "--json", "state,labels"],
+                ["issue", "view", str(num), "--json", "state,stateReason,labels"],
                 cwd=target.root,
                 gh_repo=target.gh_repo,
                 timeout=20,
@@ -980,20 +980,26 @@ def _inspect_work_issue_gates(
             if not isinstance(parsed, dict):
                 raise ValueError("gh issue view returned non-dict JSON")
             state = str(parsed.get("state") or "OPEN").strip().upper()
+            state_reason = str(parsed.get("stateReason") or "").strip().upper()
             lbls = set(_extract_label_names(parsed.get("labels")))
-            cache[num] = (state, lbls)
+            cache[num] = (state, state_reason, lbls)
         except (RuntimeError, json.JSONDecodeError, ValueError) as error:
             cache[num] = None
             errors.append(f"work_gate_lookup_failed:#{num}: {error}")
 
     for ti in tracking_nums:
         info = cache.get(ti)
-        if info is None or paused_label in info[1]:
+        if info is None or paused_label in info[2]:
             paused_tracking.add(ti)
 
     for dep in dep_nums:
         info = cache.get(dep)
-        if info is None or info[0] != "CLOSED" or "garden:needs-human" in info[1]:
+        if (
+            info is None
+            or info[0] != "CLOSED"
+            or info[1] != "COMPLETED"
+            or "garden:needs-human" in info[2]
+        ):
             unresolved_deps.add(dep)
 
     return paused_tracking, unresolved_deps, errors

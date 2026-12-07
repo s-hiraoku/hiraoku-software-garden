@@ -8,7 +8,7 @@ from pathlib import Path
 import sys
 
 from garden.catalog import check_repository, read_catalog, register_repository
-from garden.definition import DefinitionError
+from garden.definition import MODE_RANK, DefinitionError
 from garden.doctor import run_doctor
 from garden.engine import run_flow
 from garden.feedback import (
@@ -33,6 +33,7 @@ from garden.harness_setup import (
 from garden.issues import load_issue_context_file
 from garden.metrics import collect_garden_metrics
 from garden.planner import (
+    PlanApplyError,
     PlanValidationError,
     compute_replan_scope,
     materialize_work_plan,
@@ -544,6 +545,7 @@ def build_parser() -> argparse.ArgumentParser:
     plan_apply.add_argument("--target", type=Path, default=Path.cwd())
     plan_apply.add_argument("--plan-file", type=Path, required=True)
     plan_apply.add_argument("--approval-branch", default="main")
+    plan_apply.add_argument("--flow", default=None, help="planning flow name whose effective delegation mode governs apply")
     plan_apply.add_argument("--spec-id", default=None)
     plan_apply.add_argument("--tracking-issue", type=int, default=None)
     plan_apply.add_argument("--previous-plan-file", type=Path, default=None)
@@ -1087,16 +1089,52 @@ def main(argv: list[str] | None = None) -> int:
                 if args.tracking_issue is not None
                 else target_spec.document.tracking_issue
             )
+            active_def = anchor.active_definition
+            if args.flow is not None:
+                flow_cfg = active_def.flows.get(args.flow)
+                if flow_cfg is None:
+                    print(f"error: unknown flow '{args.flow}'", file=sys.stderr)
+                    return 2
+                effective_mode = flow_cfg.delegation.mode
+            else:
+                plan_flows = [
+                    fl
+                    for fl in active_def.flows.values()
+                    if any(st.type == "agent" and st.purpose == "plan" for st in fl.steps)
+                ]
+                if plan_flows:
+                    effective_mode = min(
+                        (fl.delegation.mode for fl in plan_flows),
+                        key=lambda m: MODE_RANK.get(m, 0),
+                    )
+                else:
+                    effective_mode = active_def.delegation.mode
             try:
                 apply_result = materialize_work_plan(
                     validated,
                     tracking_issue=tracking_issue,
-                    delegation_mode=anchor.active_definition.delegation.mode,
+                    delegation_mode=effective_mode,
                     dry_run=not args.execute,
                     previous_order=previous_order,
                     cwd=root,
                     gh_repo=args.gh_repo,
                 )
+            except PlanApplyError as error:
+                print(
+                    json.dumps(
+                        {
+                            "executed": False,
+                            "error": str(error),
+                            "created_issues": error.created_issues,
+                            "reused_issues": error.reused_issues,
+                            "updated_issues": error.updated_issues,
+                        },
+                        ensure_ascii=False,
+                        indent=2,
+                    ),
+                    file=sys.stderr,
+                )
+                return 1
             except RuntimeError as error:
                 print(f"error: {error}", file=sys.stderr)
                 return 1
