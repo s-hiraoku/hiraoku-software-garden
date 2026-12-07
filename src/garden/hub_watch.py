@@ -41,7 +41,7 @@ def watch_hub(
       recorded in each `run.json`.
     - Isolates failures per target so one broken repository never blocks the rest of the fleet.
     """
-    resolved_catalog = catalog_path.resolve()
+    resolved_catalog = catalog_path.parent.resolve() / catalog_path.name
     if not resolved_catalog.is_file():
         raise ValueError(f"Control Plane catalog not found: {resolved_catalog}")
     if not flow_name or not flow_name.strip():

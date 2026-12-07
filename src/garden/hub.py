@@ -11,6 +11,7 @@ import subprocess
 import tomllib
 from typing import Any
 
+from garden import __version__
 from garden.catalog import _REPO_ID_RE, _slugify_repo_id, read_catalog
 from garden.definition import GARDEN_DEF_REL_PATH, DefinitionError
 from garden.git_utils import GitError, git_output, git_run, repo_root
@@ -260,7 +261,7 @@ def init_hub(
     target: Path,
     *,
     hub_id: str | None = None,
-    nursery_ref: str = "main",
+    nursery_ref: str = f"v{__version__}",
     force: bool = False,
 ) -> dict[str, Any]:
     """Initialize a user-created Control Plane repository (MVP-9 §3.2)."""
