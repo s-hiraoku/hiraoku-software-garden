@@ -727,7 +727,7 @@ class IntakeScanAndLifecycleTests(unittest.TestCase):
             )
             sym_res = scan_intake(catalog, min_age_sec=0)
             self.assertEqual(sym_res["exit_code"], 1)
-            self.assertEqual(len(sym_res["errors"]), 1)
+            self.assertTrue(any(e["file"] == "sym.md" for e in sym_res["errors"]))
             self.assertFalse((escape_dir / "sym.json").exists())
 
     def test_duplicate_of_rejects_cross_repo_and_digest_and_rejects_overlapping_box_store(self) -> None:
@@ -809,6 +809,10 @@ class IntakeScanAndLifecycleTests(unittest.TestCase):
             ev_path.write_bytes(b'{"type":"received"}\n{corrupt_mid\n{"type":"signal"}\n')
             with self.assertRaises(json.JSONDecodeError):
                 _read_jsonl(ev_path)
+            # Terminated (LF-ending) corrupt final line must also raise JSONDecodeError (not treated as partial tail)
+            ev_path.write_bytes(b'{"type":"received"}\n{corrupt_terminated\n')
+            with self.assertRaises(json.JSONDecodeError):
+                _read_jsonl(ev_path)
 
         with tempfile.TemporaryDirectory() as tmp:
             cp = Path(tmp) / "hub"
@@ -831,13 +835,18 @@ class IntakeScanAndLifecycleTests(unittest.TestCase):
                 scan_intake(catalog, min_age_sec=0)
             (cp / ".gitignore").write_text(".garden/proposals/\n.garden/intake/\n", encoding="utf-8")
 
-            # Thread [6]: --dry-run enforces daily quota across multiple candidates in one batch
+            # Thread [6]: --dry-run enforces daily quota AND tracks simulated receipts across the batch
             inbox = cp / ".garden" / "intake" / "inbox" / "signals"
             inbox.mkdir(parents=True)
             (inbox / "a.md").write_bytes(_make_proposal_md(client_ref="q-1", source_keys="mail:q1"))
+            (inbox / "a_replay.md").write_bytes(_make_proposal_md(client_ref="q-1", source_keys="mail:q1"))
             (inbox / "b.md").write_bytes(_make_proposal_md(client_ref="q-2", source_keys="mail:q2"))
             dry = scan_intake(catalog, dry_run=True, min_age_sec=0)
-            self.assertEqual([r["action"] for r in dry["processed"]], ["accepted", "digested"])
+            self.assertEqual(
+                [r["action"] for r in dry["processed"]],
+                ["accepted", "resumed_from_receipt", "digested"],
+            )
+            (inbox / "a_replay.md").unlink()
 
             # Thread [9] & [8]: pending handoff cannot be manually completed without --dropped;
             # committed reject/resolve status is recoverable if status write fails
@@ -921,6 +930,8 @@ class IntakeScanAndLifecycleTests(unittest.TestCase):
             _git(wrong_repo, "config", "user.email", "t@example.invalid")
             _git(wrong_repo, "config", "commit.gpgsign", "false")
             _git(wrong_repo, "remote", "add", "origin", "https://github.com/wrong-org/other.git")
+            # Even if a secondary remote matches the catalog, mismatched `origin` must be rejected
+            _git(wrong_repo, "remote", "add", "upstream", "https://github.com/expected-org/app.git")
             (wrong_repo / "docs" / "specs").mkdir(parents=True)
             (wrong_repo / "docs" / "specs" / "notifications.md").write_text(
                 "---\nspec_id: notifications\nversion: 1\nstatus: approved\ntitle: T\n---\n- **AC-004**: ok\n",
@@ -959,6 +970,32 @@ class IntakeScanAndLifecycleTests(unittest.TestCase):
 
             specs_map = load_approved_specs_by_repo(cfg, workspace=ws)
             self.assertEqual(specs_map["app"], {})
+
+        # Thread [9] follow-up: manual resolve (without --dropped) rejected for `fix` even with adapter="none"
+        with tempfile.TemporaryDirectory() as tmp:
+            cp = Path(tmp) / "hub"
+            catalog = _init_control_plane(cp, handoff_adapter="none")
+            inbox = cp / ".garden" / "intake" / "inbox" / "signals"
+            inbox.mkdir(parents=True)
+            (inbox / "fix1.md").write_bytes(_make_proposal_md(client_ref="f-1", source_keys="mail:f1"))
+            pid_fix = scan_intake(catalog, min_age_sec=0)["processed"][0]["proposal_id"]
+            shown_fix = show_proposal(catalog, pid_fix)
+            with mock.patch("sys.stdin.isatty", return_value=True):
+                adopt_proposal(catalog, pid_fix, "fix", summary_sha=shown_fix["summary_sha"])
+            with self.assertRaises(IntakeOperationError):
+                resolve_proposal(catalog, pid_fix)
+            dropped_fix = resolve_proposal(catalog, pid_fix, dropped=True)
+            self.assertEqual(dropped_fix["outcome"], "dropped")
+
+            # Thread [8] follow-up: reconciliation error during scan produces exit_code=1
+            st_dir = cp / ".garden/intake/status/signals"
+            import shutil
+
+            shutil.rmtree(st_dir)
+            st_dir.symlink_to(cp / "gardens" / "example-app")
+            rec_res = scan_intake(catalog, min_age_sec=0)
+            self.assertEqual(rec_res["exit_code"], 1)
+            self.assertGreaterEqual(len(rec_res["errors"]), 1)
 
 
 if __name__ == "__main__":

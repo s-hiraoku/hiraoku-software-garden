@@ -192,8 +192,8 @@ def _scan_jsonl_valid_prefix(raw_bytes: bytes) -> tuple[list[dict[str, Any]], in
             if not isinstance(obj, dict):
                 raise ValueError("JSONL entry must be a JSON object")
         except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
-            if idx == last_idx:
-                # Incomplete trailing append (crash/short write) — ignore tail without losing history.
+            if idx == last_idx and not has_lf:
+                # Unterminated trailing append (interrupted write before LF) — ignore tail without losing history.
                 break
             raise
         if not has_lf and idx == last_idx:
@@ -460,19 +460,25 @@ class ProposalStore:
         return self.root / "tracked_blobs.jsonl"
 
     @contextmanager
-    def lock(self, *, blocking: bool = True) -> Iterator[bool]:
-        """Acquire exclusive plane-local lock (`state.lock`) via fcntl.flock."""
+    def lock(self, *, blocking: bool = True, shared: bool = False) -> Iterator[bool]:
+        """Acquire plane-local lock (`state.lock`) via fcntl.flock (shared for readers, exclusive for writers)."""
         if fcntl is None:
             raise RuntimeError(
                 "fcntl is unavailable on this platform; refusing unlocked ProposalStore access"
             )
+        if shared and not self.lock_path.is_file():
+            # Avoid creating the store directory during read-only operations before any store exists.
+            if not self.root.is_dir():
+                yield True
+                return
         self.root.mkdir(parents=True, exist_ok=True)
         if self.lock_path.is_symlink():
             raise ValueError(f"refusing to lock symlink: {self.lock_path}")
         fd = os.open(str(self.lock_path), os.O_CREAT | os.O_RDWR, 0o600)
         acquired = False
         try:
-            flags = fcntl.LOCK_EX if blocking else (fcntl.LOCK_EX | fcntl.LOCK_NB)
+            base_flag = fcntl.LOCK_SH if shared else fcntl.LOCK_EX
+            flags = base_flag if blocking else (base_flag | fcntl.LOCK_NB)
             try:
                 fcntl.flock(fd, flags)
                 acquired = True

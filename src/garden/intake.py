@@ -192,16 +192,13 @@ def _load_approved_definition_for_repo(
                     remotes = list_remotes(cand)
                 except GitError:
                     continue
-                matched = False
-                for rurl in remotes.values():
-                    if expected_ident is not None:
-                        if parse_repo_identity(rurl) == expected_ident:
-                            matched = True
-                            break
-                    elif rurl.strip() == expected_remote:
-                        matched = True
-                        break
-                if not matched:
+                origin_url = (remotes.get("origin") or "").strip()
+                if not origin_url:
+                    continue
+                if expected_ident is not None:
+                    if parse_repo_identity(origin_url) != expected_ident:
+                        continue
+                elif origin_url != expected_remote:
                     continue
             try:
                 _, branch_sha = resolve_branch_commit(cand, cfg.approval_branch)
@@ -414,10 +411,11 @@ def _reconcile_committed_statuses(
     store: ProposalStore,
     *,
     updated_at: str,
-) -> list[str]:
+) -> tuple[list[str], list[dict[str, Any]]]:
     """Repair any missing or stale owned status files from committed proposal history."""
     owners = store.latest_slot_owners()
     repaired: list[str] = []
+    reconcile_errors: list[dict[str, Any]] = []
     for snap in store.list_proposals():
         if snap.state not in ("adopted", "rejected", "resolved", "reopened"):
             continue
@@ -428,9 +426,16 @@ def _reconcile_committed_statuses(
                         cfg, snap, slot_owners=owners, updated_at=updated_at
                     )
                 )
-            except (OSError, ValueError):
-                pass
-    return repaired
+            except (OSError, ValueError) as exc:
+                reconcile_errors.append(
+                    {
+                        "sender": snap.sender,
+                        "file": snap.files[0][0] if snap.files else snap.proposal_id,
+                        "proposal_id": snap.proposal_id,
+                        "error": str(exc),
+                    }
+                )
+    return repaired, reconcile_errors
 
 
 def _write_context_files_if_changed(
@@ -947,6 +952,17 @@ def scan_intake(
                             store.record_tracked_blob(
                                 cand.tracked_rel_path, cand.tracked_blob_sha, at=ts
                             )
+                    else:
+                        receipt_index[rkey] = ReceiptRecord(
+                            sender=rkey[0],
+                            key_id=rkey[1],
+                            file_name=cand.file_name,
+                            client_ref=cref,
+                            proposal_id=None,
+                            state="rejected_input",
+                            reason=reason_code,
+                            at=ts,
+                        )
                     results.append(
                         {
                             "sender": cand.sender_dir,
@@ -1026,6 +1042,18 @@ def scan_intake(
                             store.record_tracked_blob(
                                 cand.tracked_rel_path, cand.tracked_blob_sha, at=ts
                             )
+                    else:
+                        receipt_index[rkey] = ReceiptRecord(
+                            sender=rkey[0],
+                            key_id=rkey[1],
+                            file_name=cand.file_name,
+                            client_ref=parsed.client_ref,
+                            proposal_id=dup_target.proposal_id,
+                            state="merged",
+                            reason=None,
+                            at=ts,
+                            reopen=reopened,
+                        )
                     results.append(
                         {
                             "sender": sender_cfg.id,
@@ -1097,6 +1125,18 @@ def scan_intake(
                             store.record_tracked_blob(
                                 cand.tracked_rel_path, cand.tracked_blob_sha, at=ts
                             )
+                    else:
+                        receipt_index[rkey] = ReceiptRecord(
+                            sender=rkey[0],
+                            key_id=rkey[1],
+                            file_name=cand.file_name,
+                            client_ref=parsed.client_ref,
+                            proposal_id=digest_id,
+                            state="digested",
+                            reason=None,
+                            at=ts,
+                            reopen=digest_reopened,
+                        )
                     results.append(
                         {
                             "sender": sender_cfg.id,
@@ -1136,6 +1176,17 @@ def scan_intake(
                         store.record_tracked_blob(
                             cand.tracked_rel_path, cand.tracked_blob_sha, at=ts
                         )
+                else:
+                    receipt_index[rkey] = ReceiptRecord(
+                        sender=rkey[0],
+                        key_id=rkey[1],
+                        file_name=cand.file_name,
+                        client_ref=parsed.client_ref,
+                        proposal_id=pid,
+                        state="open",
+                        reason=None,
+                        at=ts,
+                    )
                 sim_daily_counts[sender_cfg.id] = today_count + 1
                 results.append(
                     {
@@ -1159,7 +1210,8 @@ def scan_intake(
 
         context_written: list[str] = []
         if not dry_run:
-            _reconcile_committed_statuses(cfg, store, updated_at=ts)
+            _, reconcile_errors = _reconcile_committed_statuses(cfg, store, updated_at=ts)
+            errors.extend(reconcile_errors)
             context_written = _write_context_files_if_changed(
                 cfg, store, approved_specs, now=ref_now
             )
@@ -1178,7 +1230,8 @@ def scan_intake(
         }
 
     if dry_run:
-        return _run_scan_body()
+        with store.lock(blocking=True, shared=True):
+            return _run_scan_body()
     with store.lock(blocking=True):
         return _run_scan_body()
 
@@ -1238,7 +1291,8 @@ def check_proposal_file(
     raw_bytes = resolved_file.read_bytes()
     approved_specs = load_approved_specs_by_repo(cfg, workspace=workspace)
     store = ProposalStore(cfg.store_path)
-    sender_existing_by_repo = _existing_non_digest_ids_by_repo(store, sender_cfg.id)
+    with store.lock(blocking=True, shared=True):
+        sender_existing_by_repo = _existing_non_digest_ids_by_repo(store, sender_cfg.id)
     res = check_proposal_bytes(
         raw_bytes,
         sender_id=sender_cfg.id,
@@ -1285,7 +1339,11 @@ def list_proposals(
     except (ValueError, GitError) as exc:
         raise IntakeConfigError(str(exc)) from exc
     store = ProposalStore(cfg.store_path)
-    snaps = store.list_proposals(sender=sender, state=state)
+    with store.lock(blocking=True, shared=True):
+        snaps = store.list_proposals(sender=sender, state=state)
+        rejected_inputs = (
+            store.list_rejected_inputs(sender=sender) if include_rejected_inputs else None
+        )
     items = [
         {
             "proposal_id": s.proposal_id,
@@ -1308,8 +1366,8 @@ def list_proposals(
         "proposals": items,
         "exit_code": 0,
     }
-    if include_rejected_inputs:
-        out["rejected_inputs"] = store.list_rejected_inputs(sender=sender)
+    if rejected_inputs is not None:
+        out["rejected_inputs"] = rejected_inputs
     return out
 
 
@@ -1701,10 +1759,10 @@ def resolve_proposal(
                     f"proposal {proposal_id} has a pending required handoff; "
                     "resume `garden proposal adopt` to hand it off or pass `--dropped` to cancel it"
                 )
-            if latest is not None and latest.handoff == "required" and latest.verb != "spec":
+            if latest is None or latest.verb != "spec":
                 raise IntakeOperationError(
-                    f"proposal {proposal_id} (verb={latest.verb!r}, handoff=required) is completed via "
-                    "`garden proposal sync`; pass `--dropped` only to cancel it manually"
+                    f"manual completion via `garden proposal resolve` is restricted to verb='spec' "
+                    f"(got verb={latest.verb if latest else None!r}); pass `--dropped` to cancel manually"
                 )
         verb = latest.verb if latest else None
         public_result = format_public_result(
