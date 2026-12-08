@@ -2618,27 +2618,6 @@ def poll_worker_once(
 
             issue_reserved_credit = [0]
             issue_reserved_ids: list[str] = []
-            if reserve_agent_run is not None:
-                res_ok, res_reason, res_is_err, res_id = reserve_agent_run("issue")
-                if not res_ok:
-                    skipped_issues.append(
-                        {
-                            "repo": target.repo_id,
-                            "number": cand.number,
-                            "reason": res_reason or "daily_budget_exceeded",
-                        }
-                    )
-                    if res_is_err:
-                        repo_errors.append(
-                            {
-                                "repo": target.repo_id,
-                                "error": f"issue #{cand.number} {res_reason}",
-                            }
-                        )
-                    elif res_reason:
-                        budget_exhausted_reason = res_reason
-                    continue
-                issue_reserved_credit[0] = 1
 
             launched += 1
             work_extra: dict[str, Any] = {}
@@ -2650,27 +2629,11 @@ def poll_worker_once(
             nested_watch_cb_fired = False
             nested_reserved_credit = [0]
             nested_reserved_ids: list[str] = []
-            step_invocations_seen = [0]
             if state_data is not None:
                 def _before_work_agent_step(step_info: dict[str, Any]) -> tuple[bool, str | None]:
-                    step_invocations_seen[0] += 1
                     est_cost = float(step_info.get("max_cost_usd") or 0.0)
-                    # First step consumes the pre-launch run slot while still reserving in-flight cost;
-                    # subsequent retry/fix steps reserve BOTH a fresh run slot AND in-flight cost via CAS.
-                    if step_invocations_seen[0] == 1 and issue_reserved_credit[0] > 0:
-                        if reserve_agent_run is not None and est_cost > 0.0:
-                            ok_c, r_c, is_err_c, res_id_c = reserve_agent_run(
-                                "issue_cost", reserved_cost_usd=est_cost, runs_delta=0
-                            )
-                            if not ok_c:
-                                if is_err_c and r_c:
-                                    repo_errors.append(
-                                        {"repo": target.repo_id, "error": f"issue #{cand.number} {r_c}"}
-                                    )
-                                return False, r_c
-                            if res_id_c:
-                                issue_reserved_ids.append(res_id_c)
-                        return True, None
+                    # Atomically reserve BOTH the run slot AND in-flight cost in one CAS write
+                    # immediately before each agent invocation (never leaks a run if cost is rejected).
                     if reserve_agent_run is not None:
                         ok_s, r_s, is_err_s, res_id_s = reserve_agent_run(
                             "issue_step", reserved_cost_usd=est_cost, runs_delta=1
