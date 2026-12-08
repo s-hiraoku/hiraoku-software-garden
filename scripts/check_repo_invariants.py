@@ -82,9 +82,89 @@ def check_numeric_bool_guards(src_root: Path = SRC_ROOT) -> list[str]:
     return errors
 
 
+def check_cross_module_call_signatures(src_root: Path = SRC_ROOT) -> list[str]:
+    """Statically verify every `from garden.* import fn` call site against `inspect.signature(fn)`.
+
+    Walks ALL branches (including OS-gated `sys.platform.startswith("linux")` branches that
+    do not execute on macOS) so missing keyword-only arguments like `_bwrap_usable()` fail
+    immediately before push.
+    """
+    src_parent = str(src_root.parent)
+    if src_parent not in sys.path:
+        sys.path.insert(0, src_parent)
+
+    errors: list[str] = []
+    sentinel = object()
+    for path in _iter_source_files(src_root):
+        text = path.read_text(encoding="utf-8")
+        tree = ast.parse(text, filename=str(path))
+
+        imported_callables: dict[str, tuple[str, str, inspect.Signature]] = {}
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.ImportFrom) or not node.module:
+                continue
+            if node.level != 0 or not (
+                node.module == "garden" or node.module.startswith("garden.")
+            ):
+                continue
+            try:
+                mod = importlib.import_module(node.module)
+            except Exception:
+                continue
+            for alias in node.names:
+                if alias.name == "*":
+                    continue
+                obj = getattr(mod, alias.name, None)
+                if not callable(obj):
+                    continue
+                if isinstance(obj, type) and issubclass(obj, BaseException):
+                    continue
+                try:
+                    sig = inspect.signature(obj)
+                except (TypeError, ValueError):
+                    continue
+                local_name = alias.asname or alias.name
+                imported_callables[local_name] = (node.module, alias.name, sig)
+
+        if not imported_callables:
+            continue
+
+        # Exclude local function/method definitions that shadow an imported name.
+        defined_locally = {
+            n.name
+            for n in tree.body
+            if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
+        }
+
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Name):
+                continue
+            fn_name = node.func.id
+            if fn_name not in imported_callables or fn_name in defined_locally:
+                continue
+            has_star_args = any(isinstance(a, ast.Starred) for a in node.args)
+            has_double_star = any(kw.arg is None for kw in node.keywords)
+            if has_star_args or has_double_star:
+                continue
+            mod_name, orig_name, sig = imported_callables[fn_name]
+            dummy_args = [sentinel] * len(node.args)
+            dummy_kwargs = {kw.arg: sentinel for kw in node.keywords if kw.arg is not None}
+            try:
+                sig.bind(*dummy_args, **dummy_kwargs)
+            except TypeError as exc:
+                rel = path.relative_to(REPO_ROOT) if path.is_relative_to(REPO_ROOT) else path
+                errors.append(
+                    f"{rel}:{node.lineno}: call to {mod_name}.{orig_name}{sig} failed signature check: {exc}"
+                )
+    return errors
+
+
 def run_all_checks(repo_root: Path = REPO_ROOT) -> list[str]:
     src_root = repo_root / "src" / "garden"
-    return [*check_numeric_bool_guards(src_root)]
+    return [
+        *check_numeric_bool_guards(src_root),
+        *check_cross_module_call_signatures(src_root),
+    ]
 
 
 def main() -> int:
