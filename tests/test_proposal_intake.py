@@ -973,6 +973,34 @@ class IntakeScanAndLifecycleTests(unittest.TestCase):
             specs_map = load_approved_specs_by_repo(cfg, workspace=ws)
             self.assertEqual(specs_map["app"], {})
 
+            # Also verify missing and blank `remote` are rejected for in-repo targets
+            for remote_line in ("", 'remote = "   "\n'):
+                cat.write_text(
+                    '[hub]\nid = "hub1"\n'
+                    f'[repositories.app]\npath = "app"\n{remote_line}'
+                    '[intake]\nbox = ".garden/intake"\nstore = ".garden/proposals"\n'
+                    '[[intake.senders]]\nid = "signals"\nrepos = ["app"]\n',
+                    encoding="utf-8",
+                )
+                _commit_all(cp, f"test remote={remote_line!r}")
+                cfg_no_rem = read_intake_config(cat)
+                self.assertEqual(load_approved_specs_by_repo(cfg_no_rem, workspace=ws)["app"], {})
+
+        # Thread [6] follow-up: limit=2 with [new, same-source-key merge, second new] -> [accepted, merged, accepted]
+        with tempfile.TemporaryDirectory() as tmp:
+            cp = Path(tmp) / "hub"
+            catalog = _init_control_plane(cp, max_per_day=2)
+            inbox = cp / ".garden" / "intake" / "inbox" / "signals"
+            inbox.mkdir(parents=True)
+            (inbox / "m1.md").write_bytes(_make_proposal_md(client_ref="k-1", source_keys="mail:k1"))
+            (inbox / "m2.md").write_bytes(_make_proposal_md(client_ref="k-2", source_keys="mail:k1"))
+            (inbox / "m3.md").write_bytes(_make_proposal_md(client_ref="k-3", source_keys="mail:k3"))
+            dry2 = scan_intake(catalog, dry_run=True, min_age_sec=0)
+            self.assertEqual(
+                [r["action"] for r in dry2["processed"]],
+                ["accepted", "merged", "accepted"],
+            )
+
         # Thread [9] follow-up: manual resolve (without --dropped) rejected for `fix` even with adapter="none"
         with tempfile.TemporaryDirectory() as tmp:
             cp = Path(tmp) / "hub"

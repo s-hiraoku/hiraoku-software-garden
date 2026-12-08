@@ -467,11 +467,10 @@ class ProposalStore:
                 "fcntl is unavailable on this platform; refusing unlocked ProposalStore access"
             )
         if shared and not self.lock_path.is_file():
-            # Avoid creating the store directory during read-only operations before any store exists;
-            # yield False so callers treat the store as empty without reading disk unlocked.
-            if not self.root.is_dir():
-                yield False
-                return
+            # Writers always create `state.lock` before committing; if it does not exist yet,
+            # avoid creating files on read-only paths and let callers treat the store as empty.
+            yield False
+            return
         self.root.mkdir(parents=True, exist_ok=True)
         if self.lock_path.is_symlink():
             raise ValueError(f"refusing to lock symlink: {self.lock_path}")

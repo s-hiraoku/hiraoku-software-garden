@@ -542,6 +542,7 @@ def _discover_untracked_inbox_candidates(
     *,
     store: ProposalStore,
     dry_run: bool = False,
+    include_claiming: bool = True,
     min_age_sec: float = DEFAULT_MIN_FILE_AGE_SEC,
     now_epoch: float | None = None,
 ) -> tuple[list[_InboxCandidate], list[dict[str, str]]]:
@@ -551,7 +552,7 @@ def _discover_untracked_inbox_candidates(
     claiming_root = store.root / ".claiming"
 
     # 1. Discover any previously claimed submissions left over from an interrupted scan (retryable FIFO).
-    if claiming_root.is_dir() and not claiming_root.is_symlink():
+    if include_claiming and claiming_root.is_dir() and not claiming_root.is_symlink():
         for sdir in sorted(claiming_root.iterdir(), key=lambda p: p.name):
             if sdir.is_symlink() or not sdir.is_dir():
                 continue
@@ -811,6 +812,7 @@ def scan_intake(
                 cfg,
                 store=store,
                 dry_run=dry_run,
+                include_claiming=store_locked,
                 min_age_sec=min_age_sec,
                 now_epoch=ref_now.timestamp(),
             )
