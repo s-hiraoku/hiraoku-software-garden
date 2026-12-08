@@ -56,6 +56,11 @@ class RepoInvariantsTests(unittest.TestCase):
                 "    return isinstance(v, int) or isinstance(v, bool)\n"
                 "def h_bad_return(v):\n"
                 "    return isinstance(v, bool) or not isinstance(v, int)\n"
+                "def h_bad_two_stmt(v):\n"
+                "    if isinstance(v, bool) or not isinstance(v, int):\n"
+                "        result = True\n"
+                "        return result\n"
+                "    return False\n"
                 "def ok_and(v):\n"
                 "    return isinstance(v, int) and not isinstance(v, bool)\n"
                 "def ok_or(v):\n"
@@ -65,10 +70,11 @@ class RepoInvariantsTests(unittest.TestCase):
                 encoding="utf-8",
             )
             errs = self.chk.check_numeric_bool_guards(Path(tmp))
-            self.assertEqual(len(errs), 3, errs)
+            self.assertEqual(len(errs), 4, errs)
             self.assertIn("garden.fs_utils.is_finite_number", errs[0])
             self.assertIn("garden.fs_utils.is_strict_int", errs[1])
             self.assertIn(":8:", errs[2])
+            self.assertIn(":10:", errs[3])
 
     def test_cross_module_signature_check_fails_on_os_gated_bwrap_bug(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -79,6 +85,7 @@ class RepoInvariantsTests(unittest.TestCase):
                 "def probe_shadowed(_bwrap_usable):\n"
                 "    return _bwrap_usable()\n"
                 "class Probe:\n"
+                "    before_shadow = _bwrap_usable()\n"
                 "    _bwrap_usable = None\n"
                 "    def run(self):\n"
                 "        return _bwrap_usable()\n"
@@ -89,11 +96,11 @@ class RepoInvariantsTests(unittest.TestCase):
                 encoding="utf-8",
             )
             errs = self.chk.check_cross_module_call_signatures(Path(tmp))
-            self.assertEqual(len(errs), 2, errs)
-            self.assertIn("_bwrap_usable", errs[0])
-            self.assertIn(":8:", errs[0])
-            self.assertIn(":11:", errs[1])
-            self.assertIn("allow_network", errs[1])
+            self.assertEqual(len(errs), 3, errs)
+            self.assertIn(":6:", errs[0])
+            self.assertIn(":9:", errs[1])
+            self.assertIn(":12:", errs[2])
+            self.assertIn("allow_network", errs[2])
 
     def test_single_source_helper_check_fails_on_duplicates(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -131,6 +138,12 @@ class RepoInvariantsTests(unittest.TestCase):
             "        with:\n"
             "          path: |\n"
             "            persist-credentials: false\n"
+            "      - name: CheckoutMultilineQuote\n"
+            "        uses: actions/checkout@v4\n"
+            "        with:\n"
+            "          path: \"folder\n"
+            "          persist-credentials: false\n"
+            "          \"\n"
             "      - name: Run\n"
             "        env:\n"
             "          GARDEN_STATE_TOKEN: ${{ secrets.GARDEN_STATE_TOKEN || github.token }}\n"
@@ -138,7 +151,7 @@ class RepoInvariantsTests(unittest.TestCase):
         errs = self.chk.check_control_plane_workflow_checkout_credentials(
             {"bad.yml": bad_wf}
         )
-        self.assertEqual(len(errs), 4, errs)
+        self.assertEqual(len(errs), 5, errs)
         joined = "\n".join(errs)
         self.assertIn("with.persist-credentials: false", joined)
         self.assertIn("secrets.GARDEN_STATE_TOKEN", joined)

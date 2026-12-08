@@ -43,10 +43,37 @@ def _is_negated_bool_isinstance(expr: ast.AST, target_src: str) -> bool:
     )
 
 
+def _is_falsy_rejection_return(value: ast.AST | None) -> bool:
+    if value is None:
+        return True
+    if isinstance(value, ast.Constant) and value.value in (None, False):
+        return True
+    if (
+        isinstance(value, ast.Tuple)
+        and value.elts
+        and isinstance(value.elts[0], ast.Constant)
+        and value.elts[0].value in (None, False)
+    ):
+        return True
+    return False
+
+
+def _is_explicit_rejection_body(body: list[ast.stmt]) -> bool:
+    """Allow `isinstance(x, bool) or not isinstance(x, int)` only on explicit early-rejection branches."""
+    if len(body) != 1:
+        return False
+    stmt = body[0]
+    if isinstance(stmt, (ast.Raise, ast.Continue, ast.Break)):
+        return True
+    if isinstance(stmt, ast.Return):
+        return _is_falsy_rejection_return(stmt.value)
+    return False
+
+
 def _is_rejection_if_context(
     or_node: ast.AST, parents: dict[ast.AST, ast.AST]
 ) -> bool:
-    """Return True only when an `isinstance(x, bool) or not isinstance(x, int)` test guards an `if` rejection branch."""
+    """Return True only when an `isinstance(x, bool) or not isinstance(x, int)` test guards an explicit rejection `if`."""
     cur = or_node
     while True:
         anc = parents.get(cur)
@@ -56,15 +83,7 @@ def _is_rejection_if_context(
             cur = anc
             continue
         if isinstance(anc, ast.If) and anc.test is cur:
-            # Reject trivial acceptance branches like `if isinstance(x, bool) or not isinstance(x, int): return True`.
-            if (
-                len(anc.body) == 1
-                and isinstance(anc.body[0], ast.Return)
-                and isinstance(anc.body[0].value, ast.Constant)
-                and anc.body[0].value.value is True
-            ):
-                return False
-            return True
+            return _is_explicit_rejection_body(anc.body)
         return False
 
 
@@ -326,10 +345,14 @@ class _ScopedCallChecker(ast.NodeVisitor):
             self.visit(base)
         for kw in node.keywords:
             self.visit(kw)
-        self.scopes.append((True, _collect_scope_bindings(node.body)))
+        # Class body statements execute sequentially: bindings take effect only after
+        # the statement that defines them, and are never inherited by nested methods.
+        class_scope: dict[str, _ImportedBinding] = {}
+        self.scopes.append((True, class_scope))
         try:
             for stmt in node.body:
                 self.visit(stmt)
+                class_scope.update(_collect_scope_bindings([stmt]))
         finally:
             self.scopes.pop()
 
@@ -452,18 +475,39 @@ _YAML_PERSIST_CREDS_FALSE_RE = re.compile(r"^persist-credentials\s*:\s*(?:false|
 _YAML_BLOCK_SCALAR_HEADER_RE = re.compile(r":\s*[|>][+-]?\d*$")
 
 
+def _strip_yaml_comment_and_quote_state(
+    line: str, quote_state: str | None
+) -> tuple[str, str | None]:
+    """Strip unquoted YAML `#` comments while tracking multiline quoted string state."""
+    state = quote_state
+    idx = 0
+    length = len(line)
+    while idx < length:
+        ch = line[idx]
+        if state == "'":
+            if ch == "'":
+                if idx + 1 < length and line[idx + 1] == "'":
+                    idx += 2
+                    continue
+                state = None
+        elif state == '"':
+            if ch == "\\" and idx + 1 < length:
+                idx += 2
+                continue
+            if ch == '"':
+                state = None
+        else:
+            if ch in ("'", '"'):
+                state = ch
+            elif ch == "#" and (idx == 0 or line[idx - 1].isspace()):
+                return line[:idx], None
+        idx += 1
+    return line, state
+
+
 def _strip_yaml_comment(line: str) -> str:
-    in_single = False
-    in_double = False
-    for idx, ch in enumerate(line):
-        if ch == "'" and not in_double:
-            in_single = not in_single
-        elif ch == '"' and not in_single:
-            in_double = not in_double
-        elif ch == "#" and not in_single and not in_double:
-            if idx == 0 or line[idx - 1].isspace():
-                return line[:idx]
-    return line
+    active, _ = _strip_yaml_comment_and_quote_state(line, None)
+    return active
 
 
 def check_control_plane_workflow_checkout_credentials(
@@ -495,9 +539,15 @@ def check_control_plane_workflow_checkout_credentials(
                 with_indent = -1
                 with_child_indent: int | None = None
                 block_scalar_key_indent: int | None = None
+                quote_state: str | None = None
                 has_persist_false = False
                 for next_line in lines[idx + 1 :]:
-                    next_active = _strip_yaml_comment(next_line)
+                    was_quoted = quote_state is not None
+                    next_active, quote_state = _strip_yaml_comment_and_quote_state(
+                        next_line, quote_state
+                    )
+                    if was_quoted:
+                        continue
                     next_stripped = next_active.strip()
                     if not next_stripped:
                         continue
@@ -525,7 +575,9 @@ def check_control_plane_workflow_checkout_credentials(
                             if _YAML_BLOCK_SCALAR_HEADER_RE.search(next_stripped):
                                 block_scalar_key_indent = cur_indent
                                 continue
-                            if _YAML_PERSIST_CREDS_FALSE_RE.match(next_stripped):
+                            if quote_state is None and _YAML_PERSIST_CREDS_FALSE_RE.match(
+                                next_stripped
+                            ):
                                 has_persist_false = True
                                 break
                 if not has_persist_false:
