@@ -90,25 +90,27 @@ def parse_github_owner_repo(url_or_slug: str | None) -> tuple[str, str] | None:
 def fetch_authenticated_gh_login(
     cwd: Path,
     *,
-    hostname: str = "github.com",
+    hostname: str | None = None,
     gh_runner: Callable[..., subprocess.CompletedProcess[str]] | None = None,
 ) -> tuple[str | None, str | None]:
     """Query the currently authenticated `gh` identity login (App or user).
 
     Returns `(login_lower, error_detail)`. Single source of truth used by `worker`,
-    `pr_watch`, and `doctor --cloud-worker`.
+    `pr_watch`, and `doctor --cloud-worker`. When `hostname` is omitted or empty,
+    `--hostname` is not passed so `gh` honors `GH_HOST` / default host resolution.
     """
     last_err = "gh authentication check failed"
     gh_path = shutil.which("gh") if gh_runner is None else None
     if gh_runner is None and not gh_path:
         return None, "gh CLI not found in PATH"
 
+    host_clean = (hostname or "").strip()
+    host_args = ["--hostname", host_clean] if host_clean else []
     queries = (
         [
             "api",
             "graphql",
-            "--hostname",
-            hostname,
+            *host_args,
             "-f",
             "query=query { viewer { login } }",
             "--jq",
@@ -117,8 +119,7 @@ def fetch_authenticated_gh_login(
         [
             "api",
             "user",
-            "--hostname",
-            hostname,
+            *host_args,
             "--jq",
             ".login",
         ],

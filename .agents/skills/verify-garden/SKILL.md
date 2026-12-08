@@ -68,7 +68,7 @@ All proof artifacts live under `$GARDEN_PROOF_DIR` (outside `$GARDEN_VERIFY_DIR`
 
 Proof standards:
 - Exercise the real `python3 garden.py` entrypoint; never bypass it with internal Python imports for end-to-end verification.
-- Run under the isolated empty `HOME` provisioned by `verify-garden-harness.py` (`HOME`, `XDG_CONFIG_HOME`, `GH_CONFIG_DIR`, `GIT_CONFIG_NOSYSTEM=1`, `GIT_CONFIG_GLOBAL`, with ambient `GH_TOKEN`/`GITHUB_TOKEN` unset) so host `~/.gitconfig`, `~/.config/gh`, or globally installed harness plugins never mask clean-CI failures.
+- Run under the isolated empty `HOME` provisioned by `verify-garden-harness.py` (`HOME`, `XDG_CONFIG_HOME`, `GH_CONFIG_DIR`, `GIT_CONFIG_NOSYSTEM=1`, `GIT_CONFIG_GLOBAL`, with ambient `GH_TOKEN`/`GITHUB_TOKEN` and inherited `GIT_CONFIG_COUNT`/`GIT_CONFIG_PARAMETERS`/`GIT_CONFIG_KEY_*`/`GIT_CONFIG_VALUE_*` unset) so host `~/.gitconfig`, `~/.config/gh`, Git env overrides, or globally installed harness plugins never mask clean-CI failures.
 - Capture both the action and the resulting state: every `cli` invocation records the exact command array, `isolated_home`, exit code, stdout, stderr, and UTC timestamp in `$GARDEN_PROOF_DIR/<label>.json`.
 - Verify filesystem side effects alongside stdout by snapshotting generated artifacts (`run.json`, `summary.md`, `steps/`, `interventions/`, generated `.garden/garden.toml`) into `$GARDEN_PROOF_DIR` and inspecting them with a second read-only check.
 - When a change wires shared behavior across multiple CLI entry points (for example, both `garden run` and `garden pr-watch`), verify each entry point's persisted artifacts (`request.json`, `prompt.md`, `run.json`) independently rather than treating one entry point as proof for the others.

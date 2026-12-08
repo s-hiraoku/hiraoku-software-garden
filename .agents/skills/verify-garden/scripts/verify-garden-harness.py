@@ -212,6 +212,11 @@ def _isolated_env(verify_dir: Path) -> dict[str, str]:
     env["GIT_CONFIG_GLOBAL"] = str(isolated_home / ".gitconfig")
     env.pop("GH_TOKEN", None)
     env.pop("GITHUB_TOKEN", None)
+    env.pop("GIT_CONFIG_COUNT", None)
+    env.pop("GIT_CONFIG_PARAMETERS", None)
+    for key in list(env):
+        if key.startswith(("GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_")):
+            env.pop(key, None)
     return env
 
 

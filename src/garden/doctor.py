@@ -30,7 +30,11 @@ from garden.harness import (
     load_harness_manifest,
     resolve_flow_skill,
 )
-from garden.issues import fetch_authenticated_gh_login, parse_github_owner_repo
+from garden.issues import (
+    fetch_authenticated_gh_login,
+    parse_github_owner_repo,
+    parse_repo_identity,
+)
 from garden.pr_watch import _bwrap_usable
 from garden.spec import verify_trust_anchor
 from garden.state_store import (
@@ -94,10 +98,12 @@ def _check_branch_protection(
         )
     owner_repo: tuple[str, str] | None = None
     for url in remotes.values():
-        parsed = parse_github_owner_repo(url)
-        if parsed is not None:
-            owner_repo = parsed
-            break
+        ident = parse_repo_identity(url)
+        if ident is not None:
+            host, owner, repo = ident.split("/", 2)
+            if host == "github.com":
+                owner_repo = (owner, repo)
+                break
     if owner_repo is None:
         return DiagnosticItem(
             id="branch_protection",

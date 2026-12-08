@@ -24,18 +24,58 @@ def _iter_source_files(src_root: Path = SRC_ROOT) -> list[Path]:
     return sorted(p for p in src_root.rglob("*.py") if "__pycache__" not in p.parts)
 
 
-def _has_bool_guard(enclosing: ast.AST, target_src: str) -> bool:
-    for node in ast.walk(enclosing):
-        if (
-            isinstance(node, ast.Call)
-            and isinstance(node.func, ast.Name)
-            and node.func.id == "isinstance"
-            and len(node.args) == 2
-            and ast.unparse(node.args[0]) == target_src
-            and ast.unparse(node.args[1]) == "bool"
-        ):
-            return True
-    return False
+def _is_bool_isinstance(expr: ast.AST, target_src: str) -> bool:
+    return (
+        isinstance(expr, ast.Call)
+        and isinstance(expr.func, ast.Name)
+        and expr.func.id == "isinstance"
+        and len(expr.args) == 2
+        and ast.unparse(expr.args[0]) == target_src
+        and ast.unparse(expr.args[1]) == "bool"
+    )
+
+
+def _is_negated_bool_isinstance(expr: ast.AST, target_src: str) -> bool:
+    return (
+        isinstance(expr, ast.UnaryOp)
+        and isinstance(expr.op, ast.Not)
+        and _is_bool_isinstance(expr.operand, target_src)
+    )
+
+
+def _has_bool_guard(
+    node: ast.Call, parents: dict[ast.AST, ast.AST], target_src: str
+) -> bool:
+    """Return True only when a bool check actually excludes bool from numeric acceptance."""
+    parent = parents.get(node)
+    if isinstance(parent, ast.UnaryOp) and isinstance(parent.op, ast.Not):
+        # Pattern: `isinstance(x, bool) or not isinstance(x, int)`
+        cur: ast.AST = parent
+        while True:
+            anc = parents.get(cur)
+            if isinstance(anc, ast.BoolOp) and isinstance(anc.op, ast.Or):
+                if any(
+                    v is not cur and _is_bool_isinstance(v, target_src)
+                    for v in anc.values
+                ):
+                    return True
+                cur = anc
+                continue
+            return False
+
+    # Pattern: `not isinstance(x, bool) and isinstance(x, int)`
+    cur = node
+    while True:
+        anc = parents.get(cur)
+        if isinstance(anc, ast.BoolOp) and isinstance(anc.op, ast.And):
+            if any(
+                v is not cur and _is_negated_bool_isinstance(v, target_src)
+                for v in anc.values
+            ):
+                return True
+            cur = anc
+            continue
+        return False
 
 
 def check_numeric_bool_guards(src_root: Path = SRC_ROOT) -> list[str]:
@@ -61,14 +101,7 @@ def check_numeric_bool_guards(src_root: Path = SRC_ROOT) -> list[str]:
             if type_src not in ("int", "(int, float)", "(float, int)"):
                 continue
             target_src = ast.unparse(node.args[0])
-            cur: ast.AST = node
-            while cur in parents and not isinstance(
-                parents[cur],
-                (ast.If, ast.IfExp, ast.Return, ast.Assign, ast.FunctionDef, ast.Module),
-            ):
-                cur = parents[cur]
-            enclosing = parents.get(cur, cur)
-            if not _has_bool_guard(enclosing, target_src):
+            if not _has_bool_guard(node, parents, target_src):
                 rel = path.relative_to(REPO_ROOT) if path.is_relative_to(REPO_ROOT) else path
                 helper = (
                     "garden.fs_utils.is_strict_int"
@@ -82,80 +115,273 @@ def check_numeric_bool_guards(src_root: Path = SRC_ROOT) -> list[str]:
     return errors
 
 
+_ImportedBinding = tuple[str, str, inspect.Signature] | None
+
+
+def _resolve_garden_import_bindings(
+    node: ast.ImportFrom,
+) -> dict[str, _ImportedBinding]:
+    bindings: dict[str, _ImportedBinding] = {}
+    if not node.module or node.level != 0 or not (
+        node.module == "garden" or node.module.startswith("garden.")
+    ):
+        for alias in node.names:
+            if alias.name != "*":
+                bindings[alias.asname or alias.name] = None
+        return bindings
+    try:
+        mod = importlib.import_module(node.module)
+    except Exception:
+        for alias in node.names:
+            if alias.name != "*":
+                bindings[alias.asname or alias.name] = None
+        return bindings
+    for alias in node.names:
+        if alias.name == "*":
+            continue
+        local_name = alias.asname or alias.name
+        obj = getattr(mod, alias.name, None)
+        if not callable(obj) or (isinstance(obj, type) and issubclass(obj, BaseException)):
+            bindings[local_name] = None
+            continue
+        try:
+            sig = inspect.signature(obj)
+        except (TypeError, ValueError):
+            bindings[local_name] = None
+            continue
+        bindings[local_name] = (node.module, alias.name, sig)
+    return bindings
+
+
+def _collect_target_names(target: ast.AST, out: set[str]) -> None:
+    if isinstance(target, ast.Name):
+        out.add(target.id)
+    elif isinstance(target, (ast.Tuple, ast.List)):
+        for elt in target.elts:
+            _collect_target_names(elt, out)
+    elif isinstance(target, ast.Starred):
+        _collect_target_names(target.value, out)
+
+
+def _collect_scope_bindings(
+    stmts: list[ast.stmt], *, initial: dict[str, _ImportedBinding] | None = None
+) -> dict[str, _ImportedBinding]:
+    """Collect lexical bindings declared directly in a scope (without descending into nested scopes)."""
+    bindings: dict[str, _ImportedBinding] = dict(initial or {})
+    globals_declared: set[str] = set()
+    assigned_non_imports: set[str] = set()
+
+    def _walk_block(nodes: Iterable[ast.AST]) -> None:
+        for node in nodes:
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                assigned_non_imports.add(node.name)
+                continue
+            if isinstance(node, ast.Lambda):
+                continue
+            if isinstance(node, ast.Global):
+                globals_declared.update(node.names)
+                continue
+            if isinstance(node, ast.Nonlocal):
+                globals_declared.update(node.names)
+                continue
+            if isinstance(node, ast.ImportFrom):
+                for name, val in _resolve_garden_import_bindings(node).items():
+                    if name not in assigned_non_imports:
+                        bindings[name] = val
+                continue
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    top = alias.asname or alias.name.split(".", 1)[0]
+                    assigned_non_imports.add(top)
+                continue
+            if isinstance(node, ast.Assign):
+                for t in node.targets:
+                    _collect_target_names(t, assigned_non_imports)
+            elif isinstance(node, (ast.AnnAssign, ast.AugAssign)):
+                _collect_target_names(node.target, assigned_non_imports)
+            elif isinstance(node, (ast.For, ast.AsyncFor)):
+                _collect_target_names(node.target, assigned_non_imports)
+            elif isinstance(node, (ast.With, ast.AsyncWith)):
+                for item in node.items:
+                    if item.optional_vars is not None:
+                        _collect_target_names(item.optional_vars, assigned_non_imports)
+            elif isinstance(node, ast.ExceptHandler) and node.name:
+                assigned_non_imports.add(node.name)
+            elif isinstance(node, ast.NamedExpr):
+                _collect_target_names(node.target, assigned_non_imports)
+            _walk_block(ast.iter_child_nodes(node))
+
+    _walk_block(stmts)
+    for name in assigned_non_imports:
+        if name not in globals_declared:
+            bindings[name] = None
+    for name in globals_declared:
+        bindings.pop(name, None)
+    return bindings
+
+
+def _arg_names(args: ast.arguments) -> dict[str, _ImportedBinding]:
+    names: dict[str, _ImportedBinding] = {}
+    for arg in (*args.posonlyargs, *args.args, *args.kwonlyargs):
+        names[arg.arg] = None
+    if args.vararg is not None:
+        names[args.vararg.arg] = None
+    if args.kwarg is not None:
+        names[args.kwarg.arg] = None
+    return names
+
+
+class _ScopedCallChecker(ast.NodeVisitor):
+    def __init__(self, rel_path: Path | str) -> None:
+        self.rel_path = rel_path
+        self.scopes: list[dict[str, _ImportedBinding]] = []
+        self.errors: list[str] = []
+        self._sentinel = object()
+
+    def _lookup(self, name: str) -> _ImportedBinding:
+        for scope in reversed(self.scopes):
+            if name in scope:
+                return scope[name]
+        return None
+
+    def visit_Module(self, node: ast.Module) -> None:
+        self.scopes.append(_collect_scope_bindings(node.body))
+        try:
+            self.generic_visit(node)
+        finally:
+            self.scopes.pop()
+
+    def _visit_func(self, node: ast.FunctionDef | ast.AsyncFunctionDef) -> None:
+        for dec in node.decorator_list:
+            self.visit(dec)
+        for default in (*node.args.defaults, *(d for d in node.args.kw_defaults if d is not None)):
+            self.visit(default)
+        for arg in (*node.args.posonlyargs, *node.args.args, *node.args.kwonlyargs):
+            if arg.annotation is not None:
+                self.visit(arg.annotation)
+        if node.args.vararg and node.args.vararg.annotation:
+            self.visit(node.args.vararg.annotation)
+        if node.args.kwarg and node.args.kwarg.annotation:
+            self.visit(node.args.kwarg.annotation)
+        if node.returns is not None:
+            self.visit(node.returns)
+        scope = _collect_scope_bindings(node.body, initial=_arg_names(node.args))
+        self.scopes.append(scope)
+        try:
+            for stmt in node.body:
+                self.visit(stmt)
+        finally:
+            self.scopes.pop()
+
+    def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
+        self._visit_func(node)
+
+    def visit_AsyncFunctionDef(self, node: ast.AsyncFunctionDef) -> None:
+        self._visit_func(node)
+
+    def visit_Lambda(self, node: ast.Lambda) -> None:
+        for default in (*node.args.defaults, *(d for d in node.args.kw_defaults if d is not None)):
+            self.visit(default)
+        self.scopes.append(_arg_names(node.args))
+        try:
+            self.visit(node.body)
+        finally:
+            self.scopes.pop()
+
+    def visit_ClassDef(self, node: ast.ClassDef) -> None:
+        for dec in node.decorator_list:
+            self.visit(dec)
+        for base in node.bases:
+            self.visit(base)
+        for kw in node.keywords:
+            self.visit(kw)
+        self.scopes.append(_collect_scope_bindings(node.body))
+        try:
+            for stmt in node.body:
+                self.visit(stmt)
+        finally:
+            self.scopes.pop()
+
+    def _visit_comprehension(
+        self, generators: list[ast.comprehension], exprs: list[ast.AST]
+    ) -> None:
+        bound: set[str] = set()
+        for idx, gen in enumerate(generators):
+            if idx == 0:
+                self.visit(gen.iter)
+            else:
+                self.scopes.append({n: None for n in bound})
+                try:
+                    self.visit(gen.iter)
+                finally:
+                    self.scopes.pop()
+            _collect_target_names(gen.target, bound)
+            self.scopes.append({n: None for n in bound})
+            try:
+                for cond in gen.ifs:
+                    self.visit(cond)
+            finally:
+                self.scopes.pop()
+        self.scopes.append({n: None for n in bound})
+        try:
+            for expr in exprs:
+                self.visit(expr)
+        finally:
+            self.scopes.pop()
+
+    def visit_ListComp(self, node: ast.ListComp) -> None:
+        self._visit_comprehension(node.generators, [node.elt])
+
+    def visit_SetComp(self, node: ast.SetComp) -> None:
+        self._visit_comprehension(node.generators, [node.elt])
+
+    def visit_GeneratorExp(self, node: ast.GeneratorExp) -> None:
+        self._visit_comprehension(node.generators, [node.elt])
+
+    def visit_DictComp(self, node: ast.DictComp) -> None:
+        self._visit_comprehension(node.generators, [node.key, node.value])
+
+    def visit_Call(self, node: ast.Call) -> None:
+        if isinstance(node.func, ast.Name):
+            binding = self._lookup(node.func.id)
+            if binding is not None:
+                has_star_args = any(isinstance(a, ast.Starred) for a in node.args)
+                has_double_star = any(kw.arg is None for kw in node.keywords)
+                if not has_star_args and not has_double_star:
+                    mod_name, orig_name, sig = binding
+                    dummy_args = [self._sentinel] * len(node.args)
+                    dummy_kwargs = {
+                        kw.arg: self._sentinel for kw in node.keywords if kw.arg is not None
+                    }
+                    try:
+                        sig.bind(*dummy_args, **dummy_kwargs)
+                    except TypeError as exc:
+                        self.errors.append(
+                            f"{self.rel_path}:{node.lineno}: call to {mod_name}.{orig_name}{sig} "
+                            f"failed signature check: {exc}"
+                        )
+        self.generic_visit(node)
+
+
 def check_cross_module_call_signatures(src_root: Path = SRC_ROOT) -> list[str]:
     """Statically verify every `from garden.* import fn` call site against `inspect.signature(fn)`.
 
     Walks ALL branches (including OS-gated `sys.platform.startswith("linux")` branches that
-    do not execute on macOS) so missing keyword-only arguments like `_bwrap_usable()` fail
-    immediately before push.
+    do not execute on macOS) with lexical scope resolution so shadowed parameters/locals are
+    not mischecked while unshadowed cross-module signature mismatches fail before push.
     """
     src_parent = str(src_root.parent)
     if src_parent not in sys.path:
         sys.path.insert(0, src_parent)
 
     errors: list[str] = []
-    sentinel = object()
     for path in _iter_source_files(src_root):
         text = path.read_text(encoding="utf-8")
         tree = ast.parse(text, filename=str(path))
-
-        imported_callables: dict[str, tuple[str, str, inspect.Signature]] = {}
-        for node in ast.walk(tree):
-            if not isinstance(node, ast.ImportFrom) or not node.module:
-                continue
-            if node.level != 0 or not (
-                node.module == "garden" or node.module.startswith("garden.")
-            ):
-                continue
-            try:
-                mod = importlib.import_module(node.module)
-            except Exception:
-                continue
-            for alias in node.names:
-                if alias.name == "*":
-                    continue
-                obj = getattr(mod, alias.name, None)
-                if not callable(obj):
-                    continue
-                if isinstance(obj, type) and issubclass(obj, BaseException):
-                    continue
-                try:
-                    sig = inspect.signature(obj)
-                except (TypeError, ValueError):
-                    continue
-                local_name = alias.asname or alias.name
-                imported_callables[local_name] = (node.module, alias.name, sig)
-
-        if not imported_callables:
-            continue
-
-        # Exclude local function/method definitions that shadow an imported name.
-        defined_locally = {
-            n.name
-            for n in tree.body
-            if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
-        }
-
-        for node in ast.walk(tree):
-            if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Name):
-                continue
-            fn_name = node.func.id
-            if fn_name not in imported_callables or fn_name in defined_locally:
-                continue
-            has_star_args = any(isinstance(a, ast.Starred) for a in node.args)
-            has_double_star = any(kw.arg is None for kw in node.keywords)
-            if has_star_args or has_double_star:
-                continue
-            mod_name, orig_name, sig = imported_callables[fn_name]
-            dummy_args = [sentinel] * len(node.args)
-            dummy_kwargs = {kw.arg: sentinel for kw in node.keywords if kw.arg is not None}
-            try:
-                sig.bind(*dummy_args, **dummy_kwargs)
-            except TypeError as exc:
-                rel = path.relative_to(REPO_ROOT) if path.is_relative_to(REPO_ROOT) else path
-                errors.append(
-                    f"{rel}:{node.lineno}: call to {mod_name}.{orig_name}{sig} failed signature check: {exc}"
-                )
+        rel = path.relative_to(REPO_ROOT) if path.is_relative_to(REPO_ROOT) else path
+        checker = _ScopedCallChecker(rel)
+        checker.visit(tree)
+        errors.extend(checker.errors)
     return errors
 
 
@@ -189,6 +415,25 @@ def check_single_source_helpers(src_root: Path = SRC_ROOT) -> list[str]:
     return errors
 
 
+_YAML_USES_CHECKOUT_RE = re.compile(r"^(?:-\s+)?uses\s*:\s*actions/checkout@")
+_YAML_WITH_KEY_RE = re.compile(r"^with\s*:$")
+_YAML_PERSIST_CREDS_FALSE_RE = re.compile(r"^persist-credentials\s*:\s*(?:false|False|FALSE)$")
+
+
+def _strip_yaml_comment(line: str) -> str:
+    in_single = False
+    in_double = False
+    for idx, ch in enumerate(line):
+        if ch == "'" and not in_double:
+            in_single = not in_single
+        elif ch == '"' and not in_single:
+            in_double = not in_double
+        elif ch == "#" and not in_single and not in_double:
+            if idx == 0 or line[idx - 1].isspace():
+                return line[:idx]
+    return line
+
+
 def check_control_plane_workflow_checkout_credentials(
     workflows: dict[str, str] | None = None,
 ) -> list[str]:
@@ -208,22 +453,41 @@ def check_control_plane_workflow_checkout_credentials(
     for name, text in sorted(workflows.items()):
         lines = text.splitlines()
         for idx, line in enumerate(lines):
-            if "actions/checkout@" in line:
-                step_indent = len(line) - len(line.lstrip(" "))
-                window: list[str] = []
+            active = _strip_yaml_comment(line)
+            stripped = active.strip()
+            if not stripped:
+                continue
+            if _YAML_USES_CHECKOUT_RE.match(stripped):
+                key_indent = active.index("uses:")
+                in_with = False
+                with_indent = -1
+                has_persist_false = False
                 for next_line in lines[idx + 1 :]:
-                    if not next_line.strip():
+                    next_active = _strip_yaml_comment(next_line)
+                    next_stripped = next_active.strip()
+                    if not next_stripped:
+                        continue
+                    cur_indent = len(next_active) - len(next_active.lstrip(" "))
+                    if cur_indent < key_indent or (
+                        cur_indent == key_indent and next_stripped.startswith("- ")
+                    ):
                         break
-                    cur_indent = len(next_line) - len(next_line.lstrip(" "))
-                    if cur_indent <= step_indent and next_line.lstrip(" ").startswith("- "):
-                        break
-                    window.append(next_line)
-                if not any("persist-credentials: false" in w for w in window):
+                    if in_with and cur_indent <= with_indent:
+                        in_with = False
+                    if cur_indent == key_indent and _YAML_WITH_KEY_RE.match(next_stripped):
+                        in_with = True
+                        with_indent = cur_indent
+                        continue
+                    if in_with and cur_indent > with_indent:
+                        if _YAML_PERSIST_CREDS_FALSE_RE.match(next_stripped):
+                            has_persist_false = True
+                            break
+                if not has_persist_false:
                     errors.append(
-                        f"{name}:{idx + 1}: actions/checkout step must set `persist-credentials: false` "
+                        f"{name}:{idx + 1}: actions/checkout step must set `with.persist-credentials: false` "
                         "so untrusted checks/agents cannot read github.token from .git/config"
                     )
-            if "GARDEN_STATE_TOKEN" in line and "github.token" in line:
+            if "GARDEN_STATE_TOKEN" in active and "github.token" in active:
                 errors.append(
                     f"{name}:{idx + 1}: GARDEN_STATE_TOKEN must not fall back to read-only github.token; "
                     "require secrets.GARDEN_STATE_TOKEN explicitly"

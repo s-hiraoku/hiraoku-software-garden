@@ -24,7 +24,7 @@ def is_valid_git_ref_name(name: str) -> bool:
     if any(ch in forbidden_chars or ord(ch) < 32 or ord(ch) == 127 for ch in name):
         return False
     for component in name.split("/"):
-        if not component or component.startswith(".") or component.endswith(".") or component.endswith(".lock"):
+        if not component or component.startswith(".") or component.endswith(".lock"):
             return False
     return True
 
