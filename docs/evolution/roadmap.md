@@ -17,9 +17,9 @@
 
 ```mermaid
 flowchart LR
-    M1["MVP-1〜4 (完了)<br/>決定論的コア・ガード<br/>テンプレート・HAB実証"] --> M5["MVP-5〜6 (中核完了)<br/>多リポ展開・版固定<br/>ハーネス標準化"]
+    M1["MVP-1〜4 (完了)<br/>決定論的コア・ガード<br/>テンプレート・実対象実証"] --> M5["MVP-5〜6 (中核完了)<br/>多リポ展開・版固定<br/>ハーネス標準化"]
     M5 --> M7["MVP-7 (中核完了)<br/>自律育成ループ<br/>propose_pr 実証"]
-    M7 --> M75["MVP-7.5 / v0.3.0 (完了)<br/>Flowスキル・道具箱<br/>極薄TOML・v2・HAB移行"]
+    M7 --> M75["MVP-7.5 / v0.3.0 (完了)<br/>Flowスキル・道具箱<br/>極薄TOML・v2・実対象移行"]
     M75 --> M8["MVP-8 (コア完了)<br/>仕事分割・spec-diff<br/>収穫連携・形式検証横展開"]
     M8 --> M9["MVP-9 (コア完了)<br/>外部コントロールプレーン<br/>複数リポ監視・対象無汚染"]
     M9 --> M10["MVP-10 (設計中)<br/>外部エージェント連携<br/>外の世界からの提案の受け口"]
@@ -31,11 +31,11 @@ flowchart LR
 | 段階 | 状態 | 対象リポジトリ | 既定の委譲モード | 主な到達点 |
 | --- | --- | --- | --- | --- |
 | **MVP-1〜3** | 完了 | フィクスチャ・ナーサリー自身 | `observe_only`（テストでは `propose_pr` も検証） | コアエンジン、事後ガード、4 型テンプレート、再利用ワークフロー、形式検証基盤 |
-| **MVP-4** | 完了 | 1 号目（HAB: CLI 型） | `observe_only` | 実対象での 3 条件実証と実 GitHub Actions 継続稼働 |
+| **MVP-4** | 完了 | 1 号目（CLI 型） | `observe_only` | 実対象での 3 条件実証と実 GitHub Actions 継続稼働 |
 | **MVP-5** | 中核完了（残りは実 CI 細部確認） | 複数型（Web / API / Library 追加） | `observe_only` | タグ付き版固定（`v0.1.0`〜`v0.3.0`）、運用ハードニング実装、複数ガーデン稼働・横断監視 |
 | **MVP-6** | 実装完了（残りは複数実リポ横断確認） | 共通の開発ハーネス＋対象固有のハーネス | `observe_only` | 必須スキル・必須 MCP の宣言スキーマ、`garden doctor` 厳格検査、導入導線の標準化 |
-| **MVP-7** | 中核実証済み（一部残作業は MVP-8 へ移記） | 実対象リポジトリ群 | `propose_pr`（最終マージは人） | 実 GitHub 自律ループ完走（HAB Issue #314 → PR #316 `garden:pr-ready`）、仕様リンク化・PR `verified` 分離、マニフェスト駆動 `harnesses/*.toml`（`mattpocock-skills` 追加）、3 段階 `garden:priority`（仕事分割と `spec-diff` CI 自動化は MVP-8 へ移記） |
-| **MVP-7.5（`v0.3.0`）** | 完了（`v0.3.0` 発行・HAB 実証済み） | 全管理対象リポジトリ | `observe_only` / `propose_pr`（極薄 TOML） | **Flow スキル ＋ 極薄 TOML**: 進め方・例外判断を標準 `garden-flow` スキル＋道具箱（スキルカタログ）へ委譲し、`[flows.*]` 省略可能な極薄 `.garden/garden.toml` と 4 型テンプレート `v2` を整備。HAB PR #321 で極薄移行・実 Actions（Run `47360570653`）および隔離クローン上の実 `agy` 自律実装（`SATISFIED`）を実証（[設計書](../design/flow-skill-and-thin-toml.md)） |
+| **MVP-7** | 中核実証済み（一部残作業は MVP-8 へ移記） | 実対象リポジトリ群 | `propose_pr`（最終マージは人） | 実 GitHub 自律ループ完走（1 号目の対象リポジトリの Issue #314 → PR #316 `garden:pr-ready`）、仕様リンク化・PR `verified` 分離、マニフェスト駆動 `harnesses/*.toml`（`mattpocock-skills` 追加）、3 段階 `garden:priority`（仕事分割と `spec-diff` CI 自動化は MVP-8 へ移記） |
+| **MVP-7.5（`v0.3.0`）** | 完了（`v0.3.0` 発行・実対象リポジトリで実証済み） | 全管理対象リポジトリ | `observe_only` / `propose_pr`（極薄 TOML） | **Flow スキル ＋ 極薄 TOML**: 進め方・例外判断を標準 `garden-flow` スキル＋道具箱（スキルカタログ）へ委譲し、`[flows.*]` 省略可能な極薄 `.garden/garden.toml` と 4 型テンプレート `v2` を整備。1 号目の対象リポジトリの PR #321 で極薄移行・実 Actions（Run `47360570653`）および隔離クローン上の実 `agy` 自律実装（`SATISFIED`）を実証（[設計書](../design/flow-skill-and-thin-toml.md)） |
 | **MVP-8** | コア実装済み（実運用定着中） | 複数ガーデンとナーサリーの循環 | `propose_pr` / `auto_merge` | 介入知見のテンプレート還元、形式検証の横展開、追跡 Issue 仕事分割（`plan.json` / `garden:work`）・`spec-diff` CI 自動化、結実から収穫への連携 |
 | **MVP-9** | コア実装済み（実運用実証中） | ユーザー作成コントロールプレーン × 複数対象リポジトリ | リポジトリごとに選択 | **外部コントロールプレーン**: ユーザー作成の管理リポジトリ（複数並走可）から対象リポジトリを一切汚さずに横断監視・検証・PR 提案・Commit Status 書き戻しを行う 3 層・`N:M` 構成（[設計書](../design/external-control-plane.md)） |
 | **MVP-10** | 設計中（未実装） | コントロールプレーン × 外部エージェント | 提案は人が採用（採用後は対象リポジトリの委譲モードに従う） | **外部エージェント連携**: ソフトウェアガーデンの外側にある自律型 AI エージェントが、自分の手段でコントロールプレーンの受付箱に仕事の提案を置き、運用担当者が採用した提案だけを仕事にし、状態ファイルで結果を返す受け口（[設計書](../design/external-agent.md)） |
@@ -69,21 +69,21 @@ flowchart LR
   - 再利用可能ワークフロー（`garden-reusable.yml`）、ナーサリー自己ドッグフーディング、有界全状態形式検証（`python3 .agents/skills/formal-verify-garden-engine/scripts/verify_invariants.py` で 8 不変条件・48,720 状態を検証）。
 
 ### MVP-4: 1号目の実対象リポジトリ接続と完了判定 3 条件（完了）
-1 号目の実対象リポジトリとして HAB（`s-hiraoku/hiraoku-agent-base`）へ `templates/cli/v1` を導入し、カタログへ登録したうえで、最初の到達点となる次の 3 条件を実証した。
+1 号目の実対象リポジトリ（CLI 型）へ `templates/cli/v1` を導入し、カタログへ登録したうえで、最初の到達点となる次の 3 条件を実証した。
 
-- **実装内容**（HAB のローカル実証の後、実 GitHub Actions での完了判定までに追加したもの）
+- **実装内容**（1 号目の対象リポジトリでのローカル実証の後、実 GitHub Actions での完了判定までに追加したもの）
   - 再利用ワークフローの Node 準備、`garden register`（カタログ登録）、`garden spec-diff`（承認済み仕様との条件単位差分）。
   - 再利用可能な介入記録ワークフロー（`garden-feedback-reusable.yml`、`open_pr: true` による PR 永続化を含む）。
   - `garden init --nursery-ref` と再利用ワークフローの `nursery_ref` による版固定、非公開ナーサリー向けの `secrets.nursery_token`、`python3 -m garden`、自己ドッグフーディングの `reusable-smoke` ジョブ。
   - `garden report` のラベル自動作成と Workflow Artifacts URL の表示。
 
-| 完了条件 | 確認したこと | HAB での実証結果 |
+| 完了条件 | 確認したこと | 実証結果 |
 | --- | --- | --- |
 | **1. 普段の確認を任せられる** | 定義した事象から実行が始まり、人が同じ操作をやり直さずに証拠から判断できる | ローカル（`pull_request` / `opened`）および実 GitHub Actions（PR #291・`workflow_dispatch`）で `SATISFIED` と結実通知を確認した |
 | **2. 問題時に判断を引き継げる** | 挙動不一致と環境不備による判定不能を区別し、観測事実と未確認段階を渡せる | 回帰注入で `UNSATISFIED`、Node バージョン不備で `INCONCLUSIVE` を明確に区別した |
 | **3. 人の手直しが次に効く** | 介入レコードから切り分け手順を対象固有のハーネスへ取り込み、再発時に根拠付きで報告できる | 介入記録後に対象固有のハーネス v2 で `toolchain-diagnostic.json` を出力し、再実行で原因を証拠付き報告、`verified_rate = 1.0` を確認した |
 
-- 実証記録の詳細: [HAB での MVP-4 実証記録](evidence/mvp4-hab/README.md)
+- 実証記録の詳細: [1 号目の対象リポジトリでの MVP-4 実証記録](evidence/mvp4-hab/README.md)
 
 ---
 
@@ -99,8 +99,8 @@ flowchart LR
      - 過去実行の再表示時に無関係な Actions URL が混入しないよう、`artifacts_url` は `garden run` の記録作成時のみ解決する。
      - 既存ラベルの色と説明を上書きしないよう `gh label create` から `--force` を外す。
      - 実行開始時に `garden:running` を付け、終了時の報告（および重複スキップ・異常終了時）で外す。
-  3. **2 号目以降の対象リポジトリ接続（`kobitokey-studio`・`shift-log` 実 Actions `SATISFIED` 確認済み）**: `kobitokey-studio`（`web-frontend/v1`）と `shift-log`（`http-api/v1`）へ `@v0.1.0` 固定で導入し、カタログ登録と GitHub Actions 継続稼働を確認する。`shift-log` で得た `pnpm@*` および `node_version` の知見を `garden-reusable.yml` へ還元する。
-  4. **対象固有のハーネス改善**: HAB のデモスクリプトで失敗段階の構造化 JSON を出力するなど、MVP-4 で挙がった改善候補を工程⑦サイクルで反映する。
+  3. **2 号目以降の対象リポジトリ接続（2 号目・3 号目で実 Actions `SATISFIED` 確認済み）**: 2 号目（`web-frontend/v1`）と 3 号目（`http-api/v1`）の対象リポジトリへ `@v0.1.0` 固定で導入し、カタログ登録と GitHub Actions 継続稼働を確認する。3 号目で得た `pnpm@*` および `node_version` の知見を `garden-reusable.yml` へ還元する。
+  4. **対象固有のハーネス改善**: 1 号目の対象リポジトリのデモスクリプトで失敗段階の構造化 JSON を出力するなど、MVP-4 で挙がった改善候補を工程⑦サイクルで反映する。
   5. **複数ガーデンの横断監視**: `garden status` を定常運用し、全対象リポジトリの診断結果・テンプレート版・直近判定を一望できるようにする。
 - **完了条件**
   - タグ固定（`v0.1.0` 以降）で 2 つ以上の異なる型の対象リポジトリが GitHub Actions 上で継続稼働している。
@@ -122,9 +122,9 @@ flowchart LR
 ### MVP-7: 自律育成ループと委譲拡大（`observe_only` から `propose_pr` へ・中核実証済み）
 - **目的**: 検証して報告するだけのガーデンから、標準化されたハーネス上で許可範囲を修正し、再検証し、証拠付き PR を提案できるガーデンへ成長させる。
 - **達成済みの取り組み**
-  1. **実エージェントによる実装・`fix_and_retry` 実証（完了）**: HAB 隔離クローン上の実 `codex-cli`（[Phase 4 実証記録](evidence/phase4-autonomous-e2e/README.md)）および実 GitHub 上の実 `agy`（HAB Issue #314 → PR #316）で、実装・事後ガード・再検証 `SATISFIED`・曖昧仕様時の `NEEDS_HUMAN` 安全停止を実証した。
-  2. **工程⑥ `garden reflect`・`garden pr-watch`・`garden work` / `worker` の実運用（完了）**: `propose_pr` モードで `verified_commit` から `Closes #<N>` 付き PR を作成し、CI・コンフリクト・レビュー監視後に `garden:pr-ready` を付与する自律ループを HAB で完走させた（`garden work` / `worker` / `pr-watch` は常に `allow_auto_merge = false`）。
-  3. **運用性・拡張性の拡充（完了）**: 条件 ID の承認コミット行リンク化と PR `verified` / 結実の分離（PR #39）、マニフェスト駆動の共通の開発ハーネス（`harnesses/*.toml`・`mattpocock-skills` 追加、PR #40）、3 段階 `garden:priority:high|middle|low`（PR #41）を完了し、HAB PR #317 で稼働を確認した。
+  1. **実エージェントによる実装・`fix_and_retry` 実証（完了）**: 1 号目の対象リポジトリの隔離クローン上の実 `codex-cli`（[Phase 4 実証記録](evidence/phase4-autonomous-e2e/README.md)）および実 GitHub 上の実 `agy`（1 号目の対象リポジトリの Issue #314 → PR #316）で、実装・事後ガード・再検証 `SATISFIED`・曖昧仕様時の `NEEDS_HUMAN` 安全停止を実証した。
+  2. **工程⑥ `garden reflect`・`garden pr-watch`・`garden work` / `worker` の実運用（完了）**: `propose_pr` モードで `verified_commit` から `Closes #<N>` 付き PR を作成し、CI・コンフリクト・レビュー監視後に `garden:pr-ready` を付与する自律ループを 1 号目の対象リポジトリで完走させた（`garden work` / `worker` / `pr-watch` は常に `allow_auto_merge = false`）。
+  3. **運用性・拡張性の拡充（完了）**: 条件 ID の承認コミット行リンク化と PR `verified` / 結実の分離（PR #39）、マニフェスト駆動の共通の開発ハーネス（`harnesses/*.toml`・`mattpocock-skills` 追加、PR #40）、3 段階 `garden:priority:high|middle|low`（PR #41）を完了し、1 号目の対象リポジトリの PR #317 で稼働を確認した。
   4. **コスト・時間・権限ガードの厳格化（完了）**: `propose_pr` / `auto_merge` で空の `allowed_paths` を設定エラー（終了コード `2`）とし、単体テストと形式検証で確認した。
 - **MVP-8 へ移記した残作業**
   - `spec-diff` の仕様改定 PR 時自動影響解析のワークフロー組み込み（MVP-8 で実装済み）
@@ -137,11 +137,11 @@ flowchart LR
 ### MVP-7.5（`v0.3.0`・完了）: Flow スキルと極薄 TOML
 - **目的**: 実運用で見えた `[flows.*]` ボイラープレート肥大化と固定手順の硬直性を解消し、開発の進め方・例外処理は確率論的な **Flow スキル ＋ 道具箱（スキルカタログ）** に委ね、`.garden/garden.toml` は承認済み仕様・決定的チェック・権限境界だけの極薄契約にする。
 - **設計書**: [Flow スキルと極薄 TOML 設計書](../design/flow-skill-and-thin-toml.md)
-- **達成済みの取り組み（全 4 段階＋HAB 実証完了）**:
+- **達成済みの取り組み（全 4 段階＋実対象リポジトリでの実証完了）**:
   1. 宣言済み共通の開発ハーネス・対象固有のハーネスから `name` / `description` / 解決済み `SKILL.md` パスを自動抽出し、`request.json` と `prompt.md` の道具箱カタログへ注入（PR #43）。
   2. 標準 Flow スキル（`skills/garden-flow/SKILL.md`）をナーサリーへ同梱し、`[workflow].flow_skill` と対象リポジトリ上書き時の Trust Anchor 読み込み・改ざん検知を実装（PR #44）。
   3. `[flows.*]` / `[[triggers]]` 省略時の標準モード（`verify` / `implement`）自動合成を `definition.py` に追加し、`engine` / `work` / `worker` / `pr-watch` / `doctor` と形式検証 8 不変条件（`52,202` 状態）へ拡張（PR #45）。
-  4. 4 型の `templates/*/v2` を極薄 TOML ＋ Flow スキル構成（`v1` 後方互換維持）として公開ゲート（`garden template-gate --all`）を通過（PR #46）、`v0.3.0` タグを発行し、HAB（PR #321・185 行 → 70 行）での実 GitHub Actions（`verify` / PR `auto`）および隔離クローン上での実 `agy` 合成 `implement` 完走（道具箱 22 スキル自動注入・`SATISFIED`）を実証。
+  4. 4 型の `templates/*/v2` を極薄 TOML ＋ Flow スキル構成（`v1` 後方互換維持）として公開ゲート（`garden template-gate --all`）を通過（PR #46）、`v0.3.0` タグを発行し、1 号目の対象リポジトリ（PR #321・185 行 → 70 行）での実 GitHub Actions（`verify` / PR `auto`）および隔離クローン上での実 `agy` 合成 `implement` 完走（道具箱 22 スキル自動注入・`SATISFIED`）を実証。
 
 ### MVP-8（コア実装済み・実運用定着中）: 工程⑦の改善循環・形式検証の深化・仕事分割・収穫連携
 - **目的**: 一つのガーデンで得た知見が他のガーデンを強くする循環（工程⑦）を回し、仕様改定連動・仕事分割・形式検証・結実から人の収穫（リリース）までの流れを定着させる。

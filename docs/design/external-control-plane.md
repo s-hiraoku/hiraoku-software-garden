@@ -59,13 +59,13 @@ flowchart LR
 <user-garden-hub>/                  # ユーザーが作成するコントロールプレーンリポジトリ
 ├── garden.toml                     # コントロールプレーン識別子と監視対象カタログ
 ├── gardens/
-│   ├── hiraoku-agent-base/
+│   ├── example-cli/
 │   │   ├── garden.toml             # 極薄ガーデン定義（対象リポには置かない）
 │   │   ├── specs/
 │   │   │   └── message-relay.md    # 承認済み仕様原本（このリポの main マージで承認）
 │   │   ├── harness/                # 対象固有のハーネス（外向き契約を検証）
 │   │   └── interventions/          # 介入レコード
-│   └── shift-log/
+│   └── example-api/
 │       └── ...
 └── .github/
     └── workflows/
@@ -81,11 +81,11 @@ flowchart LR
 garden hub init --target . --nursery-ref v0.4.0
 
 # 2. 対象リポジトリを External（無汚染）モードで登録
-garden hub add https://github.com/s-hiraoku/hiraoku-agent-base.git --type cli
+garden hub add https://github.com/example-org/example-cli.git --type cli
 
 # 3. 個別の対象を外部定義で診断・検証
-garden doctor --target "$TARGET_PATH" --garden-dir gardens/hiraoku-agent-base
-garden run verify --target "$TARGET_PATH" --garden-dir gardens/hiraoku-agent-base
+garden doctor --target "$TARGET_PATH" --garden-dir gardens/example-cli
+garden run verify --target "$TARGET_PATH" --garden-dir gardens/example-cli
 
 # 4. カタログ全体を検証し、権限がある場合に Commit Status を返す
 garden --catalog garden.toml hub watch --flow verify --post-commit-status --json

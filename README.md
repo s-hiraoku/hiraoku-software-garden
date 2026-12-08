@@ -50,7 +50,7 @@ hiraoku-software-garden/
 | 使い方 | [ナーサリーとガーデンの使い方](docs/guides/usage.md) | 対象リポジトリへの導入、実行、GitHub Actions 連携、カタログ管理、ナーサリー開発手順 |
 | 現在の MVP と成長 | [MVP 成長プラン（ロードマップ）](docs/evolution/roadmap.md) | MVP-1〜MVP-9 の実績と、最終形へ育てる今後の成長段階 |
 | 現在の MVP と成長 | [現在の MVP 設計](docs/evolution/current-mvp.md) | 最終形との差分、現在の実装範囲、割り切り、既知の制約 |
-| 現在の MVP と成長 | [HAB での MVP-4 実証記録](docs/evolution/evidence/mvp4-hab/README.md) | 1 号目の対象リポジトリ（HAB）でのローカル実行と GitHub Actions 実証結果 |
+| 現在の MVP と成長 | [1 号目の対象リポジトリでの MVP-4 実証記録](docs/evolution/evidence/mvp4-hab/README.md) | 1 号目の対象リポジトリでのローカル実行と GitHub Actions 実証結果 |
 
 ### ドキュメント一覧と参考資料
 
