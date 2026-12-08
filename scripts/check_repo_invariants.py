@@ -159,11 +159,85 @@ def check_cross_module_call_signatures(src_root: Path = SRC_ROOT) -> list[str]:
     return errors
 
 
+_VIEWER_LOGIN_RE = re.compile(r"viewer\s*\{\s*login\s*\}")
+_PID_TMP_RE = re.compile(r"os\.getpid\(\)\}\.tmp")
+_GITHUB_URL_REGEX_RE = re.compile(r"github\\\.com")
+
+
+def check_single_source_helpers(src_root: Path = SRC_ROOT) -> list[str]:
+    """Fail if duplicated low-level security/I/O helpers reappear outside their single owner."""
+    errors: list[str] = []
+    for path in _iter_source_files(src_root):
+        rel_to_src = path.relative_to(src_root).as_posix()
+        rel_disp = path.relative_to(REPO_ROOT) if path.is_relative_to(REPO_ROOT) else path
+        for lineno, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+            if rel_to_src != "issues.py" and _VIEWER_LOGIN_RE.search(line):
+                errors.append(
+                    f"{rel_disp}:{lineno}: duplicate gh viewer login query; "
+                    "use garden.issues.fetch_authenticated_gh_login instead"
+                )
+            if _PID_TMP_RE.search(line):
+                errors.append(
+                    f"{rel_disp}:{lineno}: predictable PID temp file write; "
+                    "use garden.fs_utils.atomic_write_private_bytes instead"
+                )
+            if rel_to_src != "issues.py" and _GITHUB_URL_REGEX_RE.search(line):
+                errors.append(
+                    f"{rel_disp}:{lineno}: hand-rolled github.com remote regex; "
+                    "use garden.issues.parse_repo_identity or parse_github_owner_repo instead"
+                )
+    return errors
+
+
+def check_control_plane_workflow_checkout_credentials(
+    workflows: dict[str, str] | None = None,
+) -> list[str]:
+    """Verify generated Control Plane workflows never persist checkout tokens into .git/config."""
+    if workflows is None:
+        src_parent = str(SRC_ROOT.parent)
+        if src_parent not in sys.path:
+            sys.path.insert(0, src_parent)
+        from garden.hub import _render_hub_watch_workflow, _render_hub_worker_workflow
+
+        workflows = {
+            "hub-watch.yml": _render_hub_watch_workflow("v0.0.0"),
+            "worker.yml": _render_hub_worker_workflow(hub_id="check-hub", nursery_ref="v0.0.0"),
+        }
+
+    errors: list[str] = []
+    for name, text in sorted(workflows.items()):
+        lines = text.splitlines()
+        for idx, line in enumerate(lines):
+            if "actions/checkout@" in line:
+                step_indent = len(line) - len(line.lstrip(" "))
+                window: list[str] = []
+                for next_line in lines[idx + 1 :]:
+                    if not next_line.strip():
+                        break
+                    cur_indent = len(next_line) - len(next_line.lstrip(" "))
+                    if cur_indent <= step_indent and next_line.lstrip(" ").startswith("- "):
+                        break
+                    window.append(next_line)
+                if not any("persist-credentials: false" in w for w in window):
+                    errors.append(
+                        f"{name}:{idx + 1}: actions/checkout step must set `persist-credentials: false` "
+                        "so untrusted checks/agents cannot read github.token from .git/config"
+                    )
+            if "GARDEN_STATE_TOKEN" in line and "github.token" in line:
+                errors.append(
+                    f"{name}:{idx + 1}: GARDEN_STATE_TOKEN must not fall back to read-only github.token; "
+                    "require secrets.GARDEN_STATE_TOKEN explicitly"
+                )
+    return errors
+
+
 def run_all_checks(repo_root: Path = REPO_ROOT) -> list[str]:
     src_root = repo_root / "src" / "garden"
     return [
         *check_numeric_bool_guards(src_root),
         *check_cross_module_call_signatures(src_root),
+        *check_single_source_helpers(src_root),
+        *check_control_plane_workflow_checkout_credentials(),
     ]
 
 
