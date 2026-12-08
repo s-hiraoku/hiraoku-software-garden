@@ -471,6 +471,31 @@ class IntakeScanAndLifecycleTests(unittest.TestCase):
             assert snap is not None
             self.assertEqual(snap.signal_count, 0)
 
+    def test_corrected_resubmission_with_same_client_ref_is_checked_afresh(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cp = Path(tmp) / "hub"
+            catalog = _init_control_plane(cp)
+            inbox = cp / ".garden" / "intake" / "inbox" / "signals"
+            inbox.mkdir(parents=True)
+            now = datetime(2026, 12, 8, 6, 0, 0, tzinfo=timezone.utc)
+
+            f = inbox / "fix.md"
+            f.write_bytes(_make_proposal_md(client_ref="c-9", spec="no-such-spec"))
+            first = scan_intake(catalog, min_age_sec=0, now=now)
+            self.assertEqual(first["processed"][0]["state"], "rejected_input")
+            self.assertEqual(first["processed"][0]["reason"], "unknown_spec")
+            self.assertFalse(f.exists())
+
+            # The external agent fixes the file and resubmits it with the same client_ref.
+            f.write_bytes(_make_proposal_md(client_ref="c-9"))
+            second = scan_intake(catalog, min_age_sec=0, now=now + timedelta(minutes=1))
+            self.assertEqual(second["processed"][0]["state"], "open")
+            self.assertTrue(second["processed"][0]["proposal_id"])
+
+            store = ProposalStore(cp / ".garden" / "proposals")
+            rebuilt = store.load_receipts(authoritative=True, persist_on_rebuild=False)
+            self.assertEqual(rebuilt[receipt_key("signals", "c-9")].state, "open")
+
     def test_tracked_box_reads_only_approval_branch_and_rejects_private(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             cp = Path(tmp) / "hub"

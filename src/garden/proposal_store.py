@@ -654,6 +654,13 @@ class ProposalStore:
             if not (isinstance(raw_key, list) and len(raw_key) == 2):
                 continue
             s_id, k_id = str(raw_key[0]), str(raw_key[1])
+            prior = index.get((s_id, k_id))
+            if prior is not None and (
+                prior.state != "rejected_input" or prior.at >= str(rej.get("at") or "")
+            ):
+                # An accepted/merged record outranks a rejection of the same key, and among
+                # rejections of a resubmitted key only the latest one is kept.
+                continue
             index[(s_id, k_id)] = ReceiptRecord(
                 sender=s_id,
                 key_id=k_id,

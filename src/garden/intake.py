@@ -842,6 +842,11 @@ def scan_intake(
 
             try:
                 existing_receipt = receipt_index.get(rkey)
+                # A rejected input never blocks a resubmission: checks are deterministic, so
+                # re-checking an unchanged file yields the same rejection, and a corrected file
+                # reusing the client_ref must be checked afresh rather than echo the stale reason.
+                if existing_receipt is not None and existing_receipt.state == "rejected_input":
+                    existing_receipt = None
                 if existing_receipt is not None:
                     st_info = _status_for_receipt(store, existing_receipt)
                     if not dry_run:
