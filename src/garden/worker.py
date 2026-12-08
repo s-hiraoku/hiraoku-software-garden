@@ -44,6 +44,7 @@ except ImportError:  # pragma: no cover - non-POSIX fallback
 
 from garden.catalog import read_catalog
 from garden.definition import DefinitionError, ensure_flow_available
+from garden.fs_utils import atomic_write_private_bytes
 from garden.git_utils import GitError, repo_root
 from garden.hub import (
     HUB_ID_RE,
@@ -55,7 +56,11 @@ from garden.hub import (
     resolve_garden_layout,
     sync_clean_clone,
 )
-from garden.issues import _is_bot_author, parse_repo_identity
+from garden.issues import (
+    _is_bot_author,
+    fetch_authenticated_gh_login,
+    parse_repo_identity,
+)
 from garden.planner import parse_work_marker
 from garden.pr_watch import (
     DEFAULT_TRUSTED_REVIEW_BOTS,
@@ -352,35 +357,8 @@ def _fetch_authenticated_gh_login(
     cwd: Path, *, hostname: str = "github.com"
 ) -> str | None:
     """Query the currently authenticated `gh` identity login (supports both GitHub Apps and user accounts)."""
-    for api_args in (
-        [
-            "api",
-            "graphql",
-            "--hostname",
-            hostname,
-            "-f",
-            "query=query { viewer { login } }",
-            "--jq",
-            ".data.viewer.login",
-        ],
-        [
-            "api",
-            "user",
-            "--hostname",
-            hostname,
-            "--jq",
-            ".login",
-        ],
-    ):
-        try:
-            proc = _run_gh(api_args, cwd=cwd, timeout=15)
-        except RuntimeError:
-            continue
-        if proc.returncode == 0:
-            login = proc.stdout.strip().splitlines()[0].strip().lower() if proc.stdout.strip() else ""
-            if login and login != "null":
-                return login
-    return None
+    login, _ = fetch_authenticated_gh_login(cwd, hostname=hostname, gh_runner=_run_gh)
+    return login
 
 
 def _parse_iso_timestamp(value: Any) -> float | None:
@@ -1204,13 +1182,7 @@ def _save_failure_state(path: Path, state: dict[str, dict[str, float]]) -> None:
         },
         indent=2,
     )
-    tmp_path = path.with_name(f".{path.name}.{os.getpid()}.tmp")
-    fd = os.open(str(tmp_path), os.O_CREAT | os.O_WRONLY | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0), 0o600)
-    try:
-        os.write(fd, (payload + "\n").encode("utf-8"))
-    finally:
-        os.close(fd)
-    os.replace(tmp_path, path)
+    atomic_write_private_bytes(path, (payload + "\n").encode("utf-8"))
 
 
 def _failure_key(target: WorkerTarget, issue_number: int) -> str:
@@ -1523,24 +1495,11 @@ def _load_pr_care_state(path: Path, *, now: float) -> dict[str, float]:
 
 
 def _save_pr_care_state(path: Path, state: dict[str, float]) -> None:
-    if path.is_symlink():
-        raise ValueError(f"refusing to use symlink worker state file: {path}")
-    path.parent.mkdir(parents=True, exist_ok=True)
     payload = json.dumps(
         {"schema_version": 1, "pr_care": dict(sorted(state.items()))},
         indent=2,
     )
-    tmp_path = path.with_name(f".{path.name}.{os.getpid()}.tmp")
-    fd = os.open(
-        str(tmp_path),
-        os.O_CREAT | os.O_WRONLY | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0),
-        0o600,
-    )
-    try:
-        os.write(fd, (payload + "\n").encode("utf-8"))
-    finally:
-        os.close(fd)
-    os.replace(tmp_path, path)
+    atomic_write_private_bytes(path, (payload + "\n").encode("utf-8"))
 
 
 def _pr_care_key(target: WorkerTarget, pr_number: int) -> str:
@@ -1605,25 +1564,8 @@ def _save_pending_usage(path: Path, entries: list[dict[str, Any]]) -> None:
     if not entries:
         path.unlink(missing_ok=True)
         return
-    path.parent.mkdir(parents=True, exist_ok=True)
     payload = (json.dumps({"schema_version": 1, "entries": entries}, indent=2) + "\n").encode("utf-8")
-    tmp_fd, tmp_name = tempfile.mkstemp(
-        prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent)
-    )
-    tmp_path = Path(tmp_name)
-    try:
-        os.fchmod(tmp_fd, 0o600)
-        os.write(tmp_fd, payload)
-        os.fsync(tmp_fd)
-    except Exception:
-        try:
-            os.close(tmp_fd)
-        except OSError:
-            pass
-        tmp_path.unlink(missing_ok=True)
-        raise
-    os.close(tmp_fd)
-    os.replace(tmp_path, path)
+    atomic_write_private_bytes(path, payload)
 
 
 def _record_and_spool_usage(

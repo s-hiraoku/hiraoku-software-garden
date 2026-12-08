@@ -10,6 +10,25 @@ class GitError(RuntimeError):
     """Raised when a Git command fails."""
 
 
+def is_valid_git_ref_name(name: str) -> bool:
+    """Validate a Git branch/tag/ref name against `git check-ref-format` rules without spawning git."""
+    if not isinstance(name, str) or not name:
+        return False
+    if name.startswith("-") or name.startswith("/") or name.endswith("/"):
+        return False
+    if name in ("@", ".") or name.endswith(".") or name.endswith(".lock"):
+        return False
+    if ".." in name or "@{" in name or "//" in name:
+        return False
+    forbidden_chars = set(" ~^:?*[]\\")
+    if any(ch in forbidden_chars or ord(ch) < 32 or ord(ch) == 127 for ch in name):
+        return False
+    for component in name.split("/"):
+        if not component or component.startswith(".") or component.endswith(".") or component.endswith(".lock"):
+            return False
+    return True
+
+
 def git_run(path: Path, *args: str, text: bool = True) -> subprocess.CompletedProcess:
     return subprocess.run(
         ["git", "-C", str(path), *args],

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 import json
 from pathlib import Path
 import re
@@ -60,6 +61,91 @@ def parse_repo_identity(url_or_slug: str | None) -> str | None:
     if not owner or not repo:
         return None
     return f"{host}/{owner}/{repo}"
+
+
+_GH_OWNER_REPO_SLUG_RE = re.compile(r"^([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)$")
+
+
+def parse_github_owner_repo(url_or_slug: str | None) -> tuple[str, str] | None:
+    """Extract `(owner, repo)` for a github.com URL or `owner/repo` slug.
+
+    Single source of truth built on `parse_repo_identity`; supports `https://`,
+    `ssh://git@`, `git@github.com:`, dotted repository names, and trailing `/`.
+    """
+    raw = str(url_or_slug or "").strip()
+    if not raw:
+        return None
+    slug_match = _GH_OWNER_REPO_SLUG_RE.match(raw)
+    if slug_match:
+        return slug_match.group(1), slug_match.group(2)
+    ident = parse_repo_identity(raw)
+    if ident is None:
+        return None
+    parts = ident.split("/")
+    if len(parts) == 3 and parts[0] == "github.com":
+        return parts[1], parts[2]
+    return None
+
+
+def fetch_authenticated_gh_login(
+    cwd: Path,
+    *,
+    hostname: str = "github.com",
+    gh_runner: Callable[..., subprocess.CompletedProcess[str]] | None = None,
+) -> tuple[str | None, str | None]:
+    """Query the currently authenticated `gh` identity login (App or user).
+
+    Returns `(login_lower, error_detail)`. Single source of truth used by `worker`,
+    `pr_watch`, and `doctor --cloud-worker`.
+    """
+    last_err = "gh authentication check failed"
+    gh_path = shutil.which("gh") if gh_runner is None else None
+    if gh_runner is None and not gh_path:
+        return None, "gh CLI not found in PATH"
+
+    queries = (
+        [
+            "api",
+            "graphql",
+            "--hostname",
+            hostname,
+            "-f",
+            "query=query { viewer { login } }",
+            "--jq",
+            ".data.viewer.login",
+        ],
+        [
+            "api",
+            "user",
+            "--hostname",
+            hostname,
+            "--jq",
+            ".login",
+        ],
+    )
+    for api_args in queries:
+        try:
+            if gh_runner is not None:
+                proc = gh_runner(api_args, cwd=cwd, timeout=15)
+            else:
+                assert gh_path is not None
+                proc = subprocess.run(
+                    [gh_path, *api_args],
+                    cwd=str(cwd),
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
+                    check=False,
+                )
+        except (RuntimeError, OSError, subprocess.TimeoutExpired) as error:
+            last_err = str(error)
+            continue
+        if proc.returncode == 0 and proc.stdout.strip():
+            login = proc.stdout.strip().splitlines()[0].strip().lower()
+            if login and login != "null":
+                return login, None
+        last_err = proc.stderr.strip() or proc.stdout.strip() or last_err
+    return None, last_err
 
 
 def _is_bot_author(author_raw: Any) -> bool:

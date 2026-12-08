@@ -30,6 +30,7 @@ from garden.harness import (
     load_harness_manifest,
     resolve_flow_skill,
 )
+from garden.issues import fetch_authenticated_gh_login, parse_github_owner_repo
 from garden.pr_watch import _bwrap_usable
 from garden.spec import verify_trust_anchor
 from garden.state_store import (
@@ -39,10 +40,6 @@ from garden.state_store import (
 )
 
 
-GITHUB_REMOTE_RE = re.compile(
-    r"(?:https?://github\.com/|ssh://git@github\.com/|git@github\.com:)([^/]+)/([^/]+?)(?:\.git)?/?$"
-)
-_GH_SLUG_RE = re.compile(r"^([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)$")
 _GH_VERSION_RE = re.compile(r"gh version (\d+)\.(\d+)\.(\d+)")
 MIN_GH_VERSION = (2, 48, 0)
 _REQUIRED_ADAPTER_AUTH_ENV_ANY: dict[str, tuple[str, ...]] = {
@@ -97,9 +94,9 @@ def _check_branch_protection(
         )
     owner_repo: tuple[str, str] | None = None
     for url in remotes.values():
-        match = GITHUB_REMOTE_RE.match(url.strip())
-        if match:
-            owner_repo = (match.group(1), match.group(2))
+        parsed = parse_github_owner_repo(url)
+        if parsed is not None:
+            owner_repo = parsed
             break
     if owner_repo is None:
         return DiagnosticItem(
@@ -603,16 +600,7 @@ def _parse_github_owner_repo(
     raw = repository.strip()
     if resolve_git_branch_local_path(raw, base_dir=base_dir) is not None:
         return None
-    slug_match = _GH_SLUG_RE.match(raw)
-    if slug_match:
-        return slug_match.group(1), slug_match.group(2)
-    url_match = GITHUB_REMOTE_RE.match(raw)
-    if url_match:
-        repo_name = url_match.group(2)
-        if repo_name.endswith(".git"):
-            repo_name = repo_name[:-4]
-        return url_match.group(1), repo_name
-    return None
+    return parse_github_owner_repo(raw)
 
 
 def _check_gh_version() -> tuple[bool, str]:
@@ -645,40 +633,7 @@ def _check_gh_version() -> tuple[bool, str]:
 
 
 def _check_cloud_machine_identity(cwd: Path) -> tuple[str | None, str | None]:
-    gh_path = shutil.which("gh")
-    if not gh_path:
-        return None, "gh CLI not found in PATH"
-    last_err = "gh authentication check failed"
-    for api_args in (
-        [
-            gh_path,
-            "api",
-            "graphql",
-            "-f",
-            "query=query { viewer { login } }",
-            "--jq",
-            ".data.viewer.login",
-        ],
-        [gh_path, "api", "user", "--jq", ".login"],
-    ):
-        try:
-            proc = subprocess.run(
-                api_args,
-                cwd=str(cwd),
-                capture_output=True,
-                text=True,
-                timeout=15,
-                check=False,
-            )
-        except (OSError, subprocess.TimeoutExpired) as error:
-            last_err = str(error)
-            continue
-        if proc.returncode == 0 and proc.stdout.strip():
-            login = proc.stdout.strip().splitlines()[0].strip()
-            if login and login.lower() != "null":
-                return login, None
-        last_err = proc.stderr.strip() or proc.stdout.strip() or last_err
-    return None, last_err
+    return fetch_authenticated_gh_login(cwd)
 
 
 def _check_git_branch_repo_private(owner: str, repo: str, *, cwd: Path) -> tuple[bool | None, str]:

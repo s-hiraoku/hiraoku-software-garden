@@ -63,7 +63,11 @@ from garden.harness import (
     resolve_flow_skill,
 )
 from garden.hub import HUB_ID_RE, resolve_garden_layout
-from garden.issues import _is_bot_author, parse_repo_identity
+from garden.issues import (
+    _is_bot_author,
+    fetch_authenticated_gh_login,
+    parse_repo_identity,
+)
 from garden.report import (
     MANAGED_LABEL_SPECS,
     filter_trusted_claim_comments,
@@ -2131,35 +2135,8 @@ def _fetch_authenticated_pr_watch_login(
     cwd: Path, *, hostname: str = "github.com"
 ) -> str | None:
     """Query the currently authenticated `gh` identity for standalone `pr-watch --once`."""
-    for api_args in (
-        [
-            "api",
-            "graphql",
-            "--hostname",
-            hostname,
-            "-f",
-            "query=query { viewer { login } }",
-            "--jq",
-            ".data.viewer.login",
-        ],
-        [
-            "api",
-            "user",
-            "--hostname",
-            hostname,
-            "--jq",
-            ".login",
-        ],
-    ):
-        try:
-            proc = _run_gh(api_args, cwd=cwd, timeout=15)
-        except RuntimeError:
-            continue
-        if proc.returncode == 0 and proc.stdout.strip():
-            login = proc.stdout.strip().splitlines()[0].strip().lower()
-            if login and login != "null":
-                return login
-    return None
+    login, _ = fetch_authenticated_gh_login(cwd, hostname=hostname, gh_runner=_run_gh)
+    return login
 
 
 def _filter_pr_watch_round_comments(

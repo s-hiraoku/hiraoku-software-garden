@@ -11,6 +11,7 @@ from typing import Any
 
 from garden.resources import nursery_root as _resolve_nursery_root
 from garden.definition import GARDEN_DEF_REL_PATH, load_definition
+from garden.git_utils import is_valid_git_ref_name
 from garden.spec import SpecError, parse_spec_markdown
 
 
@@ -23,23 +24,8 @@ TEMPLATE_VERSION_LINE_RE = re.compile(
 
 def _validate_nursery_ref(nursery_ref: str) -> None:
     """Validate nursery_ref against git check-ref-format rules (branches, tags, or commit SHAs)."""
-    if (
-        not NURSERY_REF_RE.match(nursery_ref)
-        or ".." in nursery_ref
-        or "//" in nursery_ref
-        or "@{" in nursery_ref
-        or nursery_ref.endswith("/")
-        or nursery_ref.endswith(".")
-    ):
+    if not NURSERY_REF_RE.match(nursery_ref) or not is_valid_git_ref_name(nursery_ref):
         raise ValueError(f"invalid nursery_ref {nursery_ref!r}")
-    for segment in nursery_ref.split("/"):
-        if (
-            not segment
-            or segment.startswith(".")
-            or segment.endswith(".")
-            or segment.endswith(".lock")
-        ):
-            raise ValueError(f"invalid nursery_ref {nursery_ref!r}")
 
 
 @dataclass(frozen=True)

@@ -20,6 +20,7 @@ try:
 except ImportError:  # pragma: no cover - non-POSIX fallback
     fcntl = None  # type: ignore[assignment]
 
+from garden.fs_utils import atomic_write_private_bytes
 from garden.hub import WorkerStateConfig
 
 
@@ -458,31 +459,9 @@ class DirectoryStateStore:
                 raise StateStoreConflictError(
                     f"directory state version mismatch: expected {expected_version!r}, found {current_version!r}"
                 )
-            tmp_fd, tmp_name = tempfile.mkstemp(
-                prefix=f".{STATE_FILENAME}.", suffix=".tmp", dir=str(self.directory)
-            )
-            tmp_path = Path(tmp_name)
-            try:
-                os.fchmod(tmp_fd, 0o600)
-                view = memoryview(payload)
-                written = 0
-                while written < len(view):
-                    n = os.write(tmp_fd, view[written:])
-                    if n <= 0:
-                        raise OSError("short write to directory state store temp file")
-                    written += n
-                os.fsync(tmp_fd)
-            except Exception:
-                try:
-                    os.close(tmp_fd)
-                except OSError:
-                    pass
-                tmp_path.unlink(missing_ok=True)
-                raise
-            os.close(tmp_fd)
-            os.replace(tmp_path, self.state_file)
+            atomic_write_private_bytes(self.state_file, payload)
             return hashlib.sha256(payload).hexdigest()
-        except OSError as error:
+        except (OSError, ValueError) as error:
             raise StateStoreError(f"failed to write directory state store: {error}") from error
         finally:
             if fcntl is not None:
