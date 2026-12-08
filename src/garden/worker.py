@@ -1066,7 +1066,12 @@ def _verify_ready_label_authorized(
     normalized_intake_bots = {
         u.strip().lower() for u in intake_bot_logins if isinstance(u, str) and u.strip()
     }
-    if raw_login and normalized_intake_bots and raw_login in normalized_intake_bots:
+
+    def _verify_proposal_issue(
+        *, require_marker: bool
+    ) -> tuple[bool, str, bool] | None:
+        """Run §8 verification. Returns None when the Issue has no proposal-origin marker
+        for this hub and `require_marker` is False."""
         if intake_catalog_path is None:
             return False, "proposal_store_unconfigured", True
         live_issue, fetch_err = _fetch_live_issue_for_proposal(target, issue_number)
@@ -1076,9 +1081,9 @@ def _verify_ready_label_authorized(
         issue_body = str(live_issue.get("body") or "")
         origin, body_after_marker = parse_proposal_origin_marker(issue_body)
         if origin is None:
-            return False, "proposal_origin_missing", False
+            return (False, "proposal_origin_missing", False) if require_marker else None
         if not target.hub_id or origin.hub != target.hub_id:
-            return False, "proposal_origin_hub_mismatch", False
+            return (False, "proposal_origin_hub_mismatch", False) if require_marker else None
         work_ref = f"{owner}/{repo}#{issue_number}"
         try:
             ok, reason, meta = verify_adoption(
@@ -1096,6 +1101,10 @@ def _verify_ready_label_authorized(
         except (IntakeConfigError, GitError, ValueError, OSError) as exc:
             return False, f"proposal_store_error:{exc}", True
         if not ok:
+            if not require_marker and origin.flow != "investigate":
+                # A human may still authorize writable work on an Issue whose marker no
+                # longer verifies; only an investigation must stay on its observe_only path.
+                return None
             return False, reason, False
         if verified_proposal_out is not None:
             sanitized_issue = dict(live_issue)
@@ -1107,6 +1116,11 @@ def _verify_ready_label_authorized(
             if meta is not None:
                 verified_proposal_out["meta"] = meta
         return True, reason, False
+
+    if raw_login and normalized_intake_bots and raw_login in normalized_intake_bots:
+        verified = _verify_proposal_issue(require_marker=True)
+        assert verified is not None
+        return verified
 
     if _is_bot_author(latest_actor):
         return False, "bot_ready_labeler_disallowed", False
@@ -1122,16 +1136,27 @@ def _verify_ready_label_authorized(
         ):
             return False, "machine_identity_ready_labeler_disallowed", False
     if login in trusted_reviewers:
-        return True, f"authorized:{login}(explicit)", False
-
-    perm = _fetch_user_repo_permission(
-        owner, repo, login, cwd=target.root, cache=permission_cache, hostname=host
-    )
-    if perm is None:
-        return False, f"ready_labeler_permission_lookup_failed:{login}", True
-    if perm in _WRITE_PERMISSIONS:
-        return True, f"authorized:{login}({perm})", False
-    return False, f"untrusted_ready_labeler:{login}({perm})", False
+        human_reason = f"authorized:{login}(explicit)"
+    else:
+        perm = _fetch_user_repo_permission(
+            owner, repo, login, cwd=target.root, cache=permission_cache, hostname=host
+        )
+        if perm is None:
+            return False, f"ready_labeler_permission_lookup_failed:{login}", True
+        if perm not in _WRITE_PERMISSIONS:
+            return False, f"untrusted_ready_labeler:{login}({perm})", False
+        human_reason = f"authorized:{login}({perm})"
+    if normalized_intake_bots:
+        # A human may label a proposal Issue, for example after the handoff could not attach
+        # the label. Verify it like a bot-labeled one so the adopted flow (and `observe_only`
+        # for investigations) still applies.
+        verified = _verify_proposal_issue(require_marker=False)
+        if verified is not None:
+            ok, reason, is_err = verified
+            if ok:
+                return True, f"{human_reason};{reason}", False
+            return False, reason, is_err
+    return True, human_reason, False
 
 
 def _admit_issue_for_launch(

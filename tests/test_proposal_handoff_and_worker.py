@@ -307,6 +307,19 @@ class HandoffAdapterTests(unittest.TestCase):
                                         }
                                     },
                                 },
+                                # `connected` carries no PR in the REST timeline; never read as evidence
+                                {
+                                    "event": "connected",
+                                    "source": {
+                                        "issue": {
+                                            "html_url": "https://github.com/example-org/example-app/pull/57",
+                                            "pull_request": {
+                                                "url": "...",
+                                                "merged_at": "2026-12-08T00:00:00Z",
+                                            },
+                                        }
+                                    },
+                                },
                                 {"event": "closed", "commit_id": "abc123"},
                             ]
                         ),
@@ -863,6 +876,68 @@ class WorkerProposalAuthorizationTests(unittest.TestCase):
             garden_dir=cp / "gardens/example-app",
             hub_id=hub_id,
         )
+
+    def test_human_labeled_proposal_issue_keeps_the_adopted_investigate_flow(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cp = Path(tmp) / "hub"
+            catalog, pid, decision_id, cap = self._setup_adopted_proposal(
+                cp, verb="investigate", issue_num=123, investigate_mode="observe_only"
+            )
+            target = self._make_target(cp)
+            valid_issue = {
+                "number": 123,
+                "title": cap["title"],
+                "body": f"{cap['marker']}\n{cap['body']}",
+                "labels": [{"name": "garden:ready"}],
+                "url": "https://github.com/example-org/example-app/issues/123",
+                "repository": "github.com/example-org/example-app",
+                "state": "OPEN",
+                "comments": [],
+            }
+            human = {"login": "repo-maintainer", "type": "User"}
+
+            def _check(issue_payload: dict) -> tuple[bool, str, bool, dict]:
+                verified: dict = {}
+                with (
+                    mock.patch("garden.worker._fetch_ready_label_event", return_value=(human, 100.0, None)),
+                    mock.patch(
+                        "garden.worker._fetch_live_issue_for_proposal", return_value=(issue_payload, None)
+                    ),
+                    mock.patch("garden.worker._fetch_user_repo_permission", return_value="write"),
+                ):
+                    ok, reason, is_err = _verify_ready_label_authorized(
+                        target,
+                        123,
+                        ready_label="garden:ready",
+                        trusted_reviewers=frozenset(),
+                        permission_cache={},
+                        intake_catalog_path=catalog,
+                        intake_bot_logins=frozenset({"example-garden-app[bot]"}),
+                        verified_proposal_out=verified,
+                    )
+                return ok, reason, is_err, verified
+
+            # The handoff could not attach the label and a maintainer added it by hand:
+            # the Issue still runs as the adopted investigation.
+            ok, reason, is_err, verified = _check(valid_issue)
+            self.assertTrue(ok, reason)
+            self.assertFalse(is_err)
+            self.assertEqual(verified["flow"], "investigate")
+            self.assertIn("authorized:proposal(", reason)
+
+            # A tampered investigation Issue is refused even with a maintainer's label
+            ok, reason, _, verified = _check(
+                valid_issue | {"body": f"{cap['marker']}\n{cap['body']}\n追記"}
+            )
+            self.assertFalse(ok)
+            self.assertEqual(reason, "work_body_changed")
+            self.assertNotIn("flow", verified)
+
+            # An ordinary Issue without a marker stays a plain human authorization
+            ok, reason, _, verified = _check(valid_issue | {"body": "普通の Issue"})
+            self.assertTrue(ok, reason)
+            self.assertEqual(reason, "authorized:repo-maintainer(write)")
+            self.assertNotIn("flow", verified)
 
     def test_all_section_8_denial_reasons_and_machine_user_non_bypass(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
