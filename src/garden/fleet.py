@@ -4,14 +4,21 @@ from __future__ import annotations
 
 from collections import Counter
 from pathlib import Path
+import tomllib
 from typing import Any
 
 from garden.catalog import read_catalog
 from garden.definition import GARDEN_DEF_REL_PATH, DefinitionError, load_definition
 from garden.doctor import run_doctor
 from garden.git_utils import GitError, head_commit, is_dirty, repo_root
-from garden.hub import resolve_garden_layout
+from garden.hub import read_hub_config, read_worker_config, resolve_garden_layout
 from garden.metrics import collect_garden_metrics
+from garden.state_store import (
+    StateStoreError,
+    get_daily_ledger_entry,
+    open_state_store,
+    resolve_git_branch_local_path,
+)
 from garden.templates import available_template_versions, default_nursery_root
 
 
@@ -339,7 +346,10 @@ def collect_fleet_status(
 
     health_counts = Counter(g["health"] for g in gardens)
     has_failure = any(g["health"] in ("error", "unavailable") for g in gardens)
-    return {
+    worker_summary = _collect_worker_status(catalog_path, skip_network=skip_network)
+    if isinstance(worker_summary, dict) and worker_summary.get("state_error"):
+        has_failure = True
+    payload: dict[str, Any] = {
         "schema_version": 1,
         "catalog": str(catalog_path.resolve()),
         "total_gardens": len(gardens),
@@ -347,3 +357,73 @@ def collect_fleet_status(
         "has_errors": has_failure,
         "gardens": gardens,
     }
+    if worker_summary is not None:
+        payload["worker"] = worker_summary
+    return payload
+
+
+def _collect_worker_status(
+    catalog_path: Path, *, skip_network: bool = True
+) -> dict[str, Any] | None:
+    """Read cloud worker last_run and daily_ledger when `[worker]` is configured in catalog."""
+    resolved = catalog_path.expanduser().resolve()
+    if not resolved.is_file():
+        return None
+    try:
+        with resolved.open("rb") as fh:
+            raw = tomllib.load(fh)
+    except (OSError, tomllib.TOMLDecodeError):
+        return None
+    if not isinstance(raw, dict) or "worker" not in raw:
+        return None
+
+    try:
+        hub_cfg = read_hub_config(resolved)
+        worker_cfg = read_worker_config(resolved)
+    except (OSError, ValueError) as error:
+        return {
+            "hub_id": None,
+            "runner_id": None,
+            "state_backend": None,
+            "last_run": None,
+            "daily_ledger": None,
+            "state_error": str(error),
+        }
+
+    effective_hub_id = hub_cfg.hub_id or worker_cfg.hub_id
+    info: dict[str, Any] = {
+        "hub_id": effective_hub_id,
+        "runner_id": worker_cfg.runner_id,
+        "state_backend": worker_cfg.state.backend if worker_cfg.state else None,
+        "last_run": None,
+        "daily_ledger": None,
+        "state_error": None,
+    }
+    if worker_cfg.state is None:
+        return info
+
+    should_read = worker_cfg.state.backend == "directory" or not skip_network
+    if (
+        worker_cfg.state.backend == "git_branch"
+        and worker_cfg.state.repository
+        and resolve_git_branch_local_path(
+            worker_cfg.state.repository, base_dir=resolved.parent
+        )
+        is not None
+    ):
+        should_read = True
+
+    if not should_read:
+        info["state_skipped"] = True
+        return info
+
+    try:
+        store = open_state_store(
+            worker_cfg.state, hub_id=effective_hub_id, base_dir=resolved.parent
+        )
+        snap = store.read()
+        info["last_run"] = snap.data.get("last_run")
+        info["daily_ledger"] = get_daily_ledger_entry(snap.data)
+    except (StateStoreError, ValueError) as error:
+        info["state_error"] = str(error)
+    return info

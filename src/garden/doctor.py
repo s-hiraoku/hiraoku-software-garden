@@ -3,16 +3,26 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import json
+import os
 from pathlib import Path
 import re
 import shutil
 import subprocess
+import sys
 from typing import Any
 
+from garden.catalog import read_catalog
 from garden.resources import nursery_root as _resolve_nursery_root
 from garden.definition import GARDEN_DEF_REL_PATH, DefinitionError, load_definition
+from garden.env_sanitize import DEFAULT_ADAPTER_ALLOWED_ENV_KEYS
 from garden.git_utils import GitError, list_remotes, repo_root
-from garden.hub import resolve_garden_layout
+from garden.hub import (
+    RUNNER_ID_RE,
+    read_hub_config,
+    read_worker_config,
+    resolve_garden_layout,
+)
 from garden.harness import (
     FlowSkillError,
     definition_real_adapters,
@@ -20,12 +30,21 @@ from garden.harness import (
     load_harness_manifest,
     resolve_flow_skill,
 )
+from garden.pr_watch import _bwrap_usable
 from garden.spec import verify_trust_anchor
+from garden.state_store import (
+    StateStoreError,
+    open_state_store,
+    resolve_git_branch_local_path,
+)
 
 
 GITHUB_REMOTE_RE = re.compile(
-    r"(?:https?://github\.com/|git@github\.com:)([^/]+)/([^/.]+?)(?:\.git)?$"
+    r"(?:https?://github\.com/|ssh://git@github\.com/|git@github\.com:)([^/]+)/([^/]+?)(?:\.git)?/?$"
 )
+_GH_SLUG_RE = re.compile(r"^([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)$")
+_GH_VERSION_RE = re.compile(r"gh version (\d+)\.(\d+)\.(\d+)")
+MIN_GH_VERSION = (2, 48, 0)
 
 
 @dataclass(frozen=True)
@@ -555,6 +574,488 @@ def run_doctor(
             anchor_remotes, approval_branch, skip_network=skip_network
         )
     )
+
+    has_error = any(item.status == "error" for item in items)
+    return (1 if has_error else 0), items
+
+
+def _parse_github_owner_repo(
+    repository: str, *, base_dir: Path | None = None
+) -> tuple[str, str] | None:
+    raw = repository.strip()
+    if resolve_git_branch_local_path(raw, base_dir=base_dir) is not None:
+        return None
+    slug_match = _GH_SLUG_RE.match(raw)
+    if slug_match:
+        return slug_match.group(1), slug_match.group(2)
+    url_match = GITHUB_REMOTE_RE.match(raw)
+    if url_match:
+        repo_name = url_match.group(2)
+        if repo_name.endswith(".git"):
+            repo_name = repo_name[:-4]
+        return url_match.group(1), repo_name
+    return None
+
+
+def _check_gh_version() -> tuple[bool, str]:
+    gh_path = shutil.which("gh")
+    if not gh_path:
+        return False, "gh CLI not found in PATH (requires >= 2.48.0)"
+    try:
+        proc = subprocess.run(
+            [gh_path, "--version"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as error:
+        return False, f"failed to run gh --version: {error}"
+    if proc.returncode != 0:
+        return False, proc.stderr.strip() or proc.stdout.strip() or "gh --version failed"
+    match = _GH_VERSION_RE.search(proc.stdout)
+    if not match:
+        return False, f"unable to parse gh version from: {proc.stdout.strip()!r}"
+    ver = (int(match.group(1)), int(match.group(2)), int(match.group(3)))
+    if ver < MIN_GH_VERSION:
+        return (
+            False,
+            f"gh version {ver[0]}.{ver[1]}.{ver[2]} is below minimum "
+            f"{MIN_GH_VERSION[0]}.{MIN_GH_VERSION[1]}.{MIN_GH_VERSION[2]}",
+        )
+    return True, f"gh {ver[0]}.{ver[1]}.{ver[2]}"
+
+
+def _check_cloud_machine_identity(cwd: Path) -> tuple[str | None, str | None]:
+    gh_path = shutil.which("gh")
+    if not gh_path:
+        return None, "gh CLI not found in PATH"
+    last_err = "gh authentication check failed"
+    for api_args in (
+        [
+            gh_path,
+            "api",
+            "graphql",
+            "-f",
+            "query=query { viewer { login } }",
+            "--jq",
+            ".data.viewer.login",
+        ],
+        [gh_path, "api", "user", "--jq", ".login"],
+    ):
+        try:
+            proc = subprocess.run(
+                api_args,
+                cwd=str(cwd),
+                capture_output=True,
+                text=True,
+                timeout=15,
+                check=False,
+            )
+        except (OSError, subprocess.TimeoutExpired) as error:
+            last_err = str(error)
+            continue
+        if proc.returncode == 0 and proc.stdout.strip():
+            login = proc.stdout.strip().splitlines()[0].strip()
+            if login and login.lower() != "null":
+                return login, None
+        last_err = proc.stderr.strip() or proc.stdout.strip() or last_err
+    return None, last_err
+
+
+def _check_git_branch_repo_private(owner: str, repo: str, *, cwd: Path) -> tuple[bool | None, str]:
+    gh_path = shutil.which("gh")
+    if not gh_path:
+        return None, "gh CLI not installed; cannot verify state repository visibility"
+    env = os.environ.copy()
+    state_token = (env.get("GARDEN_STATE_TOKEN") or "").strip()
+    if state_token:
+        env["GH_TOKEN"] = state_token
+    try:
+        proc = subprocess.run(
+            [gh_path, "api", f"repos/{owner}/{repo}"],
+            cwd=str(cwd),
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as error:
+        return None, f"failed to query repos/{owner}/{repo}: {error}"
+    if proc.returncode != 0:
+        return None, proc.stderr.strip() or proc.stdout.strip() or f"gh api repos/{owner}/{repo} failed"
+    try:
+        payload = json.loads(proc.stdout)
+    except json.JSONDecodeError as error:
+        return None, f"invalid JSON from repos/{owner}/{repo}: {error}"
+    if not isinstance(payload, dict):
+        return None, f"unexpected response for repos/{owner}/{repo}"
+    is_private = payload.get("private")
+    if is_private is False:
+        return False, f"{owner}/{repo} is PUBLIC; git_branch state store must use a private repository (§7.3)"
+    if is_private is not True:
+        return None, f"unexpected .private value for {owner}/{repo}: {is_private!r}"
+    perms = payload.get("permissions")
+    if isinstance(perms, dict) and perms.get("push") is False:
+        return (
+            False,
+            f"state token lacks push permission on private state repository {owner}/{repo}",
+        )
+    return True, f"{owner}/{repo} is private and writable"
+
+
+def run_cloud_worker_doctor(
+    catalog_path: Path,
+    *,
+    skip_network: bool = False,
+    workspace: Path | None = None,
+) -> tuple[int, list[DiagnosticItem]]:
+    """Run cloud worker preflight diagnostics against a Control Plane catalog (§11.2)."""
+    items: list[DiagnosticItem] = []
+    resolved_catalog = catalog_path.expanduser().resolve()
+    catalog_dir = resolved_catalog.parent
+    ws_root = (workspace or catalog_dir.parent).expanduser().resolve()
+
+    # 1. Runtime versions (Python >= 3.11, git, gh >= 2.48.0)
+    py_ok = sys.version_info >= (3, 11)
+    git_ok = shutil.which("git") is not None
+    gh_ok, gh_detail = _check_gh_version()
+    py_ver = f"python {sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}"
+    if py_ok and git_ok and gh_ok:
+        items.append(
+            DiagnosticItem(
+                id="runtime_versions",
+                status="ok",
+                detail=f"{py_ver}, git available, {gh_detail}",
+            )
+        )
+    else:
+        problems = []
+        if not py_ok:
+            problems.append(f"{py_ver} is below minimum 3.11")
+        if not git_ok:
+            problems.append("git CLI not found in PATH")
+        if not gh_ok:
+            problems.append(gh_detail)
+        items.append(
+            DiagnosticItem(
+                id="runtime_versions",
+                status="error",
+                detail="; ".join(problems),
+            )
+        )
+
+    # 2. Control Plane & [worker] config validation
+    if not resolved_catalog.is_file():
+        items.append(
+            DiagnosticItem(
+                id="worker_config",
+                status="error",
+                detail=f"catalog not found: {resolved_catalog}",
+            )
+        )
+        return 1, items
+
+    try:
+        hub_cfg = read_hub_config(resolved_catalog)
+        worker_cfg = read_worker_config(resolved_catalog)
+        repositories = read_catalog(resolved_catalog)
+    except (OSError, ValueError) as error:
+        items.append(
+            DiagnosticItem(
+                id="worker_config",
+                status="error",
+                detail=str(error),
+            )
+        )
+        return 1, items
+
+    effective_hub_id = hub_cfg.hub_id or worker_cfg.hub_id
+    env_runner = (os.environ.get("GARDEN_RUNNER_ID") or "").strip() or None
+    effective_runner_id = env_runner or worker_cfg.runner_id
+    cfg_errors: list[str] = []
+    if not effective_hub_id:
+        cfg_errors.append("explicit hub_id missing in [hub].id or [worker].hub_id")
+    if not effective_runner_id:
+        cfg_errors.append("runner_id missing in [worker].runner_id and GARDEN_RUNNER_ID")
+    elif not RUNNER_ID_RE.match(effective_runner_id):
+        cfg_errors.append(
+            f"invalid runner_id {effective_runner_id!r}: must match {RUNNER_ID_RE.pattern}"
+        )
+    needs_state_for_budget = (
+        worker_cfg.daily_cost_usd is not None or worker_cfg.daily_max_runs is not None
+    )
+    if needs_state_for_budget and worker_cfg.state is None:
+        cfg_errors.append(
+            "daily_cost_usd / daily_max_runs require [worker.state] in cloud mode"
+        )
+    if cfg_errors:
+        items.append(
+            DiagnosticItem(
+                id="worker_config",
+                status="error",
+                detail="; ".join(cfg_errors),
+            )
+        )
+    else:
+        items.append(
+            DiagnosticItem(
+                id="worker_config",
+                status="ok",
+                detail=(
+                    f"hub_id={effective_hub_id}, runner_id={effective_runner_id}, "
+                    f"targets={len(repositories)}, claim_ttl={worker_cfg.effective_claim_ttl_sec}s"
+                ),
+            )
+        )
+
+    # 3. State store privacy & read probe
+    if worker_cfg.state is None:
+        items.append(
+            DiagnosticItem(
+                id="state_store",
+                status="error" if needs_state_for_budget else "warn",
+                detail=(
+                    "[worker.state] is required when daily_cost_usd or daily_max_runs is set"
+                    if needs_state_for_budget
+                    else "[worker.state] not configured; daily ledger and remote state disabled"
+                ),
+            )
+        )
+    else:
+        state_cfg = worker_cfg.state
+        state_err: str | None = None
+        state_notes: list[str] = [f"backend={state_cfg.backend}"]
+        should_probe = state_cfg.backend == "directory" or not skip_network
+        if state_cfg.backend == "git_branch" and state_cfg.repository:
+            local_state_repo = resolve_git_branch_local_path(
+                state_cfg.repository, base_dir=catalog_dir
+            )
+            if local_state_repo is not None:
+                should_probe = True
+                state_notes.append(f"local_repo={local_state_repo}")
+            else:
+                gh_owner_repo = _parse_github_owner_repo(
+                    state_cfg.repository, base_dir=catalog_dir
+                )
+                if gh_owner_repo is not None:
+                    # Reject storing state on the Control Plane's own approval branch (§7.3)
+                    try:
+                        cp_remotes = list_remotes(repo_root(catalog_dir))
+                    except GitError:
+                        cp_remotes = {}
+                    for rem_url in cp_remotes.values():
+                        rem_or = _parse_github_owner_repo(rem_url)
+                        if (
+                            rem_or is not None
+                            and rem_or[0].lower() == gh_owner_repo[0].lower()
+                            and rem_or[1].lower() == gh_owner_repo[1].lower()
+                            and state_cfg.branch in ("main", "master")
+                        ):
+                            state_err = (
+                                f"git_branch state branch {state_cfg.branch!r} collides with "
+                                f"approval branch on Control Plane repo {gh_owner_repo[0]}/{gh_owner_repo[1]} (§7.3)"
+                            )
+                            break
+                    if state_err is None:
+                        if skip_network:
+                            state_notes.append("privacy check skipped (--skip-network)")
+                        else:
+                            is_priv, priv_msg = _check_git_branch_repo_private(
+                                gh_owner_repo[0], gh_owner_repo[1], cwd=catalog_dir
+                            )
+                            if is_priv is True:
+                                state_notes.append(priv_msg)
+                            else:
+                                state_err = priv_msg
+                elif not skip_network:
+                    state_err = (
+                        f"unable to verify privacy of non-GitHub git_branch state repository "
+                        f"{state_cfg.repository!r} (§7.3)"
+                    )
+        if state_err is None and should_probe:
+            try:
+                store = open_state_store(
+                    state_cfg, hub_id=effective_hub_id, base_dir=catalog_dir
+                )
+                snap = store.read()
+                state_notes.append(
+                    f"readable (version={(snap.version or 'empty')[:12]})"
+                )
+            except (StateStoreError, ValueError) as error:
+                state_err = f"state store read probe failed: {error}"
+        elif state_err is None:
+            state_notes.append("remote read probe skipped (--skip-network)")
+
+        if state_err is not None:
+            items.append(
+                DiagnosticItem(
+                    id="state_store",
+                    status="error",
+                    detail=state_err,
+                )
+            )
+        elif skip_network and not should_probe:
+            items.append(
+                DiagnosticItem(
+                    id="state_store",
+                    status="warn",
+                    detail="; ".join(state_notes),
+                )
+            )
+        else:
+            items.append(
+                DiagnosticItem(
+                    id="state_store",
+                    status="ok",
+                    detail="; ".join(state_notes),
+                )
+            )
+
+    # 4. Machine identity authentication
+    if skip_network:
+        items.append(
+            DiagnosticItem(
+                id="machine_identity",
+                status="warn",
+                detail="skipped gh authentication check (--skip-network)",
+            )
+        )
+    else:
+        login, auth_err = _check_cloud_machine_identity(catalog_dir)
+        if login is None:
+            items.append(
+                DiagnosticItem(
+                    id="machine_identity",
+                    status="error",
+                    detail=f"gh not authenticated for machine identity: {auth_err}",
+                )
+            )
+        else:
+            items.append(
+                DiagnosticItem(
+                    id="machine_identity",
+                    status="ok",
+                    detail=f"authenticated as {login}",
+                )
+            )
+
+    # 5. OS Sandbox availability
+    if sys.platform == "darwin":
+        sb_path = shutil.which("sandbox-exec")
+        if sb_path:
+            items.append(
+                DiagnosticItem(
+                    id="sandbox",
+                    status="ok",
+                    detail=f"macOS sandbox-exec available ({sb_path})",
+                )
+            )
+        else:
+            items.append(
+                DiagnosticItem(
+                    id="sandbox",
+                    status="warn",
+                    detail="sandbox-exec not found; configure --sandbox-cmd or isolated VM boundary",
+                )
+            )
+    elif sys.platform.startswith("linux"):
+        if _bwrap_usable():
+            items.append(
+                DiagnosticItem(
+                    id="sandbox",
+                    status="ok",
+                    detail="Linux bubblewrap (bwrap) usable",
+                )
+            )
+        else:
+            items.append(
+                DiagnosticItem(
+                    id="sandbox",
+                    status="warn",
+                    detail=(
+                        "Linux bwrap unavailable or restricted by kernel/AppArmor; "
+                        "configure --sandbox-cmd or use a disposable VM boundary with --trust-pr-code (§9.4)"
+                    ),
+                )
+            )
+    else:
+        items.append(
+            DiagnosticItem(
+                id="sandbox",
+                status="warn",
+                detail=f"no built-in OS sandbox on {sys.platform}; configure --sandbox-cmd",
+            )
+        )
+
+    # 6. Registered targets' agent env_allow & CLI executable availability
+    missing_env_notes: list[str] = []
+    missing_cli_notes: list[str] = []
+    def_error_notes: list[str] = []
+    checked_agents = 0
+    for repo_id, entry in repositories.items():
+        def_path: Path | None = None
+        if entry.get("mode") == "external" and entry.get("garden_dir"):
+            def_path = (catalog_dir / entry["garden_dir"]).resolve() / "garden.toml"
+        elif entry.get("path"):
+            cand_ws = (ws_root / entry["path"]).resolve() / GARDEN_DEF_REL_PATH
+            cand_cat = (catalog_dir.parent / entry["path"]).resolve() / GARDEN_DEF_REL_PATH
+            def_path = cand_ws if cand_ws.is_file() else cand_cat
+        if def_path is None or not def_path.is_file():
+            continue
+        try:
+            definition = load_definition(def_path)
+        except (DefinitionError, OSError) as error:
+            def_error_notes.append(f"{repo_id}: {error}")
+            continue
+        for agent_name, agent_cfg in definition.agents.items():
+            if agent_cfg.adapter == "mock":
+                continue
+            checked_agents += 1
+            if agent_cfg.command and shutil.which(agent_cfg.command[0]) is None:
+                missing_cli_notes.append(
+                    f"{repo_id}.{agent_name} CLI not found: {agent_cfg.command[0]}"
+                )
+            effective_allow = (
+                agent_cfg.env_allow
+                if agent_cfg.env_allow_declared
+                else DEFAULT_ADAPTER_ALLOWED_ENV_KEYS.get(agent_cfg.adapter, ())
+            )
+            unset = [k for k in effective_allow if not (os.environ.get(k) or "").strip()]
+            if unset:
+                missing_env_notes.append(
+                    f"{repo_id}.{agent_name} missing env: {', '.join(unset)}"
+                )
+    if def_error_notes:
+        items.append(
+            DiagnosticItem(
+                id="agent_env_allow",
+                status="error",
+                detail=f"invalid target garden definition(s): {'; '.join(def_error_notes)}",
+            )
+        )
+    elif missing_env_notes or missing_cli_notes:
+        details = [*missing_cli_notes, *missing_env_notes]
+        items.append(
+            DiagnosticItem(
+                id="agent_env_allow",
+                status="warn" if skip_network else "error",
+                detail="; ".join(details),
+            )
+        )
+    else:
+        items.append(
+            DiagnosticItem(
+                id="agent_env_allow",
+                status="ok",
+                detail=(
+                    f"all {checked_agents} configured real agent CLI(s) and env_allow key(s) present"
+                    if checked_agents
+                    else "no real agents with missing env_allow keys detected"
+                ),
+            )
+        )
 
     has_error = any(item.status == "error" for item in items)
     return (1 if has_error else 0), items

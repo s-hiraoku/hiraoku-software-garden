@@ -74,6 +74,14 @@ from garden.report import (
     post_github_claim_marker,
 )
 from garden.spec import verify_trust_anchor
+from garden.state_store import (
+    StateSnapshot,
+    StateStoreError,
+    check_daily_budget,
+    get_daily_ledger_entry,
+    open_state_store,
+    record_ledger_usage,
+)
 from garden.work import work_issue
 
 
@@ -1571,6 +1579,101 @@ def _verify_pr_still_care_eligible(
     return True, "eligible", False
 
 
+def _record_watch_round_usage(
+    state_data: dict[str, Any],
+    round_res: dict[str, Any],
+    *,
+    date_str: str,
+) -> bool:
+    """Record a single PR-watch fix round into the daily ledger if an agent was invoked."""
+    invoked = round_res.get("agent_invoked")
+    if invoked is False:
+        return False
+    step_cost = round_res.get("cost_usd")
+    if invoked is None and not (
+        round_res.get("pushed")
+        or step_cost is None
+        or (isinstance(step_cost, (int, float)) and not isinstance(step_cost, bool) and float(step_cost) > 0.0)
+    ):
+        return False
+    record_ledger_usage(
+        state_data,
+        cost_usd=step_cost,
+        cost_unknown=(step_cost is None),
+        fallback_max_cost_usd=round_res.get("max_cost_usd"),
+        runs_delta=1,
+        date_str=date_str,
+    )
+    return True
+
+
+def _record_watch_result_usage(
+    state_data: dict[str, Any],
+    wres: dict[str, Any],
+    *,
+    date_str: str,
+) -> None:
+    """Fallback ledger recording from a `watch_pr` return dict when callbacks did not fire."""
+    executed_rounds = wres.get("rounds")
+    if isinstance(executed_rounds, list):
+        for r in executed_rounds:
+            if isinstance(r, dict):
+                _record_watch_round_usage(state_data, r, date_str=date_str)
+        return
+    if (
+        int(wres.get("rounds_used", 0)) > 0
+        or bool(wres.get("cost_unknown"))
+        or (wres.get("cost_usd") is not None and float(wres.get("cost_usd") or 0.0) > 0.0)
+    ):
+        record_ledger_usage(
+            state_data,
+            cost_usd=wres.get("cost_usd"),
+            cost_unknown=bool(wres.get("cost_unknown", False)),
+            fallback_max_cost_usd=wres.get("fallback_max_cost_usd"),
+            runs_delta=1,
+            date_str=date_str,
+        )
+
+
+def _record_work_usage_payload(
+    state_data: dict[str, Any],
+    usage_info: dict[str, Any],
+    *,
+    date_str: str,
+) -> bool:
+    """Record a `work_issue` flow execution into the daily ledger (fail-closed on usage activity)."""
+    if usage_info.get("skipped_duplicate"):
+        return False
+    raw_usage = usage_info.get("usage")
+    usage = raw_usage if isinstance(raw_usage, dict) else {}
+    agent_steps = usage_info.get("agent_steps_executed")
+    has_usage_activity = (
+        bool(usage.get("cost_unknown"))
+        or int(usage.get("input_tokens") or 0) > 0
+        or int(usage.get("output_tokens") or 0) > 0
+        or (
+            usage.get("cost_usd") is not None
+            and not isinstance(usage.get("cost_usd"), bool)
+            and float(usage.get("cost_usd") or 0.0) > 0.0
+        )
+    )
+    if isinstance(agent_steps, int) and not isinstance(agent_steps, bool):
+        ran_agent = agent_steps > 0 or has_usage_activity
+    else:
+        ran_agent = has_usage_activity or isinstance(raw_usage, dict)
+    if not ran_agent:
+        return False
+    record_ledger_usage(
+        state_data,
+        cost_usd=usage.get("cost_usd"),
+        cost_unknown=bool(usage.get("cost_unknown", usage.get("cost_usd") is None)),
+        fallback_max_cost_usd=usage_info.get("max_cost_usd"),
+        runs_delta=1,
+        date_str=date_str,
+    )
+    return True
+
+
 def _care_for_open_prs(
     resolved_targets: list[WorkerTarget],
     *,
@@ -1593,6 +1696,10 @@ def _care_for_open_prs(
     should_stop: Callable[[], bool] | None,
     pr_care_state: dict[str, float] | None = None,
     clock: Callable[[], float] = time.time,
+    state_data: dict[str, Any] | None = None,
+    daily_cost_usd: float | None = None,
+    daily_max_runs: int | None = None,
+    budget_blocked_reason: str | None = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]], list[dict[str, str]], bool]:
     """Run one `watch_pr(..., once=True)` pass over this plane's open PRs before Issue pickup (§6.6).
 
@@ -1750,6 +1857,25 @@ def _care_for_open_prs(
             watch_extra["hub_id"] = target.hub_id
         if claim_trusted_bots:
             watch_extra["claim_trusted_bots"] = claim_trusted_bots
+        today_utc = datetime.fromtimestamp(clock(), tz=timezone.utc).strftime("%Y-%m-%d")
+        allow_fixes = budget_blocked_reason is None
+        if allow_fixes and state_data is not None:
+            within_budget, _ = check_daily_budget(
+                state_data,
+                daily_cost_usd=daily_cost_usd,
+                daily_max_runs=daily_max_runs,
+                date_str=today_utc,
+            )
+            allow_fixes = within_budget
+        if not allow_fixes:
+            watch_extra["allow_agent_fixes"] = False
+        round_cb_fired = False
+        if state_data is not None:
+            def _on_care_round(round_res: dict[str, Any], _day: str = today_utc) -> None:
+                nonlocal round_cb_fired
+                round_cb_fired = True
+                _record_watch_round_usage(state_data, round_res, date_str=_day)
+            watch_extra["on_round_complete"] = _on_care_round
         try:
             wres = watch_pr(
                 target.root,
@@ -1769,6 +1895,8 @@ def _care_for_open_prs(
                 **watch_extra,
             )
             care_state[_pr_care_key(target, pr_num)] = clock()
+            if state_data is not None and not round_cb_fired:
+                _record_watch_result_usage(state_data, wres, date_str=today_utc)
             processed.append(
                 {
                     "repo": target.repo_id,
@@ -1833,6 +1961,10 @@ def poll_worker_once(
     own_pr_authors: frozenset[str] = frozenset(),
     own_pr_authors_by_host: dict[str, frozenset[str]] | None = None,
     pr_care_state: dict[str, float] | None = None,
+    state_data: dict[str, Any] | None = None,
+    daily_cost_usd: float | None = None,
+    daily_max_runs: int | None = None,
+    budget_blocked_reason: str | None = None,
 ) -> dict[str, Any]:
     """Execute a single poll cycle across resolved_targets, processing up to max_issues.
 
@@ -1912,6 +2044,10 @@ def poll_worker_once(
             should_stop=should_stop,
             pr_care_state=pr_care_state,
             clock=clock,
+            state_data=state_data,
+            daily_cost_usd=daily_cost_usd,
+            daily_max_runs=daily_max_runs,
+            budget_blocked_reason=budget_blocked_reason,
         )
         repo_errors.extend(pr_care_errors)
         if pr_stop_requested:
@@ -2093,8 +2229,30 @@ def poll_worker_once(
                 continue
         discovered.append(item)
 
+    budget_exhausted_reason: str | None = budget_blocked_reason
+    if budget_exhausted_reason is None and state_data is not None:
+        within_budget, b_reason = check_daily_budget(
+            state_data,
+            daily_cost_usd=daily_cost_usd,
+            daily_max_runs=daily_max_runs,
+            date_str=datetime.fromtimestamp(clock(), tz=timezone.utc).strftime("%Y-%m-%d"),
+        )
+        if not within_budget:
+            budget_exhausted_reason = b_reason
+
     if dry_run:
-        selected = discovered[:max_issues]
+        if budget_exhausted_reason is not None:
+            for item in discovered:
+                skipped_issues.append(
+                    {
+                        "repo": item["target"].repo_id,
+                        "number": item["candidate"].number,
+                        "reason": budget_exhausted_reason,
+                    }
+                )
+            selected: list[dict[str, Any]] = []
+        else:
+            selected = discovered[:max_issues]
         dry_payload: dict[str, Any] = {
             "status": "dry_run",
             "dry_run": True,
@@ -2118,6 +2276,14 @@ def poll_worker_once(
                 "skipped": pr_care_skipped,
                 "processed": [],
             }
+        if budget_exhausted_reason is not None:
+            dry_payload["budget_exhausted"] = True
+            dry_payload["budget_reason"] = budget_exhausted_reason
+        if state_data is not None:
+            dry_payload["daily_ledger"] = get_daily_ledger_entry(
+                state_data,
+                date_str=datetime.fromtimestamp(clock(), tz=timezone.utc).strftime("%Y-%m-%d"),
+            )
         return dry_payload
 
     launched = 0
@@ -2126,6 +2292,25 @@ def poll_worker_once(
             break
         target: WorkerTarget = item["target"]
         cand: CandidateIssue = item["candidate"]
+        today_utc = datetime.fromtimestamp(clock(), tz=timezone.utc).strftime("%Y-%m-%d")
+        if budget_exhausted_reason is None and state_data is not None:
+            within_budget, b_reason = check_daily_budget(
+                state_data,
+                daily_cost_usd=daily_cost_usd,
+                daily_max_runs=daily_max_runs,
+                date_str=today_utc,
+            )
+            if not within_budget:
+                budget_exhausted_reason = b_reason
+        if budget_exhausted_reason is not None:
+            skipped_issues.append(
+                {
+                    "repo": target.repo_id,
+                    "number": cand.number,
+                    "reason": budget_exhausted_reason,
+                }
+            )
+            continue
         if should_stop is not None and should_stop():
             stop_requested = True
             skipped_issues.append(
@@ -2246,6 +2431,30 @@ def poll_worker_once(
                 work_extra["garden_dir"] = target.garden_dir
             if target.hub_id is not None:
                 work_extra["hub_id"] = target.hub_id
+            work_usage_cb_fired = False
+            nested_watch_cb_fired = False
+            if state_data is not None:
+                def _on_work_usage(info: dict[str, Any]) -> None:
+                    nonlocal work_usage_cb_fired
+                    work_usage_cb_fired = True
+                    _record_work_usage_payload(
+                        state_data,
+                        info,
+                        date_str=datetime.fromtimestamp(clock(), tz=timezone.utc).strftime("%Y-%m-%d"),
+                    )
+
+                def _on_nested_watch_round(round_res: dict[str, Any]) -> None:
+                    nonlocal nested_watch_cb_fired
+                    nested_watch_cb_fired = True
+                    _record_watch_round_usage(
+                        state_data,
+                        round_res,
+                        date_str=datetime.fromtimestamp(clock(), tz=timezone.utc).strftime("%Y-%m-%d"),
+                    )
+
+                work_extra["on_usage"] = _on_work_usage
+                if effective_work_watch:
+                    work_extra["on_pr_watch_round"] = _on_nested_watch_round
             work_res = work_issue(
                 target.root,
                 issue_number=cand.number,
@@ -2265,6 +2474,13 @@ def poll_worker_once(
                 trust_pr_code=trust_pr_code,
                 **work_extra,
             )
+            if state_data is not None:
+                usage_day = datetime.fromtimestamp(clock(), tz=timezone.utc).strftime("%Y-%m-%d")
+                if not work_usage_cb_fired:
+                    _record_work_usage_payload(state_data, work_res, date_str=usage_day)
+                nested_watch = work_res.get("watch")
+                if isinstance(nested_watch, dict) and not nested_watch_cb_fired:
+                    _record_watch_result_usage(state_data, nested_watch, date_str=usage_day)
             blocked = _reflect_blocked(work_res)
             exit_code = int(work_res.get("exit_code", 0))
             handoff_note_failed = bool(
@@ -2360,6 +2576,16 @@ def poll_worker_once(
                 except Exception:
                     pass
 
+    if budget_exhausted_reason is None and state_data is not None:
+        within_after, b_reason_after = check_daily_budget(
+            state_data,
+            daily_cost_usd=daily_cost_usd,
+            daily_max_runs=daily_max_runs,
+            date_str=datetime.fromtimestamp(clock(), tz=timezone.utc).strftime("%Y-%m-%d"),
+        )
+        if not within_after:
+            budget_exhausted_reason = b_reason_after
+
     has_error = (
         bool(repo_errors)
         or any(int(p.get("exit_code", 0)) not in (0, 4) for p in processed)
@@ -2384,6 +2610,14 @@ def poll_worker_once(
             "processed": pr_care_processed,
             "skipped": pr_care_skipped,
         }
+    if budget_exhausted_reason is not None:
+        res_payload["budget_exhausted"] = True
+        res_payload["budget_reason"] = budget_exhausted_reason
+    if state_data is not None:
+        res_payload["daily_ledger"] = get_daily_ledger_entry(
+            state_data,
+            date_str=datetime.fromtimestamp(clock(), tz=timezone.utc).strftime("%Y-%m-%d"),
+        )
     return res_payload
 
 
@@ -2510,6 +2744,13 @@ def run_worker(
             f"cloud worker execution (runner_id={effective_runner_id!r}) requires an explicit "
             "hub_id in [hub].id or [worker].hub_id"
         )
+    if (
+        (worker_cfg.daily_cost_usd is not None or worker_cfg.daily_max_runs is not None)
+        and worker_cfg.state is None
+    ):
+        raise ValueError(
+            "worker execution with daily_cost_usd or daily_max_runs requires [worker.state]"
+        )
 
     # Trust resolution (§8 #3 & §6.4 #6): in cloud mode, approved `[worker]` config
     # takes precedence so CLI arguments cannot widen trusted reviewers or bots.
@@ -2607,7 +2848,28 @@ def run_worker(
         pr_care_path = _pr_care_state_path(effective_lock_file)
         pr_care_state = _load_pr_care_state(pr_care_path, now=time.time())
 
+        remote_state_store = (
+            open_state_store(
+                worker_cfg.state,
+                hub_id=effective_hub_id,
+                base_dir=catalog_path.resolve().parent if catalog_path is not None else None,
+            )
+            if worker_cfg.state is not None
+            else None
+        )
+
         def _cycle(*, is_dry_run: bool) -> dict[str, Any]:
+            state_snapshot: StateSnapshot | None = None
+            state_read_err: str | None = None
+            if remote_state_store is not None:
+                try:
+                    state_snapshot = remote_state_store.read()
+                    for k, v in (state_snapshot.data.get("pr_care") or {}).items():
+                        if isinstance(k, str) and isinstance(v, (int, float)):
+                            pr_care_state[k] = max(pr_care_state.get(k, 0.0), float(v))
+                except StateStoreError as error:
+                    state_read_err = str(error)
+
             result = poll_worker_once(
                 resolved_targets,
                 ready_label=ready_label,
@@ -2640,7 +2902,19 @@ def run_worker(
                 own_pr_authors=frozenset(self_logins),
                 own_pr_authors_by_host=self_logins_by_host if cloud_mode else None,
                 pr_care_state=pr_care_state,
+                state_data=state_snapshot.data if state_snapshot is not None else None,
+                daily_cost_usd=worker_cfg.daily_cost_usd,
+                daily_max_runs=worker_cfg.daily_max_runs,
+                budget_blocked_reason="state_store_unreadable" if state_read_err else None,
             )
+            if state_read_err is not None:
+                result = result | {
+                    "repo_errors": [
+                        *(result.get("repo_errors") or []),
+                        {"repo": "*", "error": f"state_store_read_failed: {state_read_err}"},
+                    ],
+                    "exit_code": 1,
+                }
             if not is_dry_run:
                 try:
                     _save_failure_state(state_path, failure_state)
@@ -2654,6 +2928,36 @@ def run_worker(
                         ],
                         "exit_code": 1,
                     }
+                if remote_state_store is not None and state_snapshot is not None:
+                    pr_care_cutoff = time.time() - 7 * 24 * 3600
+                    state_snapshot.data["pr_care"] = {
+                        k: v
+                        for k, v in pr_care_state.items()
+                        if isinstance(k, str)
+                        and not isinstance(v, bool)
+                        and isinstance(v, (int, float))
+                        and float(v) >= pr_care_cutoff
+                    }
+                    state_snapshot.data["last_run"] = {
+                        "runner_id": effective_runner_id,
+                        "finished_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                        "status": result.get("status"),
+                        "exit_code": int(result.get("exit_code", 0)),
+                        "issues_processed": len(result.get("processed") or []),
+                        "prs_cared": len((result.get("pr_care") or {}).get("processed") or []),
+                    }
+                    try:
+                        remote_state_store.write(
+                            state_snapshot.data, expected_version=state_snapshot.version
+                        )
+                    except StateStoreError as error:
+                        result = result | {
+                            "repo_errors": [
+                                *(result.get("repo_errors") or []),
+                                {"repo": "*", "error": f"state_store_write_failed: {error}"},
+                            ],
+                            "exit_code": 1,
+                        }
             return result
 
         if dry_run:

@@ -11,6 +11,7 @@ import re
 import subprocess
 import tomllib
 from typing import Any
+from urllib.parse import urlsplit
 
 from garden import __version__
 from garden.catalog import _REPO_ID_RE, _slugify_repo_id, read_catalog
@@ -177,6 +178,23 @@ def _require_string_list(raw: Any, *, field: str, source: Path, normalize_lower:
     return tuple(items)
 
 
+def _is_valid_git_branch_name(name: str) -> bool:
+    """Validate a branch name against git check-ref-format rules without spawning git."""
+    if not name or name.startswith("-") or name.startswith("/") or name.endswith("/"):
+        return False
+    if name in ("@", ".") or name.endswith(".") or name.endswith(".lock"):
+        return False
+    if ".." in name or "@{" in name or "//" in name:
+        return False
+    forbidden_chars = set(" ~^:?*[]\\")
+    if any(ch in forbidden_chars or ord(ch) < 32 or ord(ch) == 127 for ch in name):
+        return False
+    for component in name.split("/"):
+        if not component or component.startswith(".") or component.endswith(".lock"):
+            return False
+    return True
+
+
 def _parse_worker_state_config(raw_state: Any, *, source: Path) -> WorkerStateConfig:
     if not isinstance(raw_state, dict):
         raise ValueError(f"{source}: [worker.state] must be a table")
@@ -202,14 +220,16 @@ def _parse_worker_state_config(raw_state: Any, *, source: Path) -> WorkerStateCo
         raw_branch = raw_state.get("branch")
         if not isinstance(raw_repo, str) or not raw_repo.strip() or raw_repo.strip().startswith("-"):
             raise ValueError(f"{source}: [worker.state].repository is required for backend='git_branch'")
-        if (
-            not isinstance(raw_branch, str)
-            or not raw_branch.strip()
-            or raw_branch.strip().startswith("-")
-            or any(ch.isspace() for ch in raw_branch.strip())
-        ):
+        cleaned_repo = raw_repo.strip()
+        if "://" in cleaned_repo:
+            parsed_url = urlsplit(cleaned_repo)
+            if parsed_url.username is not None or parsed_url.password is not None:
+                raise ValueError(
+                    f"{source}: [worker.state].repository must not embed credentials; use GARDEN_STATE_TOKEN"
+                )
+        if not isinstance(raw_branch, str) or not _is_valid_git_branch_name(raw_branch.strip()):
             raise ValueError(f"{source}: [worker.state].branch must be a valid branch name for backend='git_branch'")
-        repository = raw_repo.strip()
+        repository = cleaned_repo
         branch = raw_branch.strip()
     elif backend_name == "directory":
         raw_path = raw_state.get("path")
@@ -530,12 +550,113 @@ def _render_hub_watch_workflow(nursery_ref: str) -> str:
     )
 
 
+def _render_hub_worker_workflow(*, hub_id: str, nursery_ref: str) -> str:
+    return (
+        "name: Garden Cloud Worker\n\n"
+        "on:\n"
+        "  schedule:\n"
+        "    - cron: '*/30 * * * *'\n"
+        "  workflow_dispatch:\n"
+        "    inputs:\n"
+        "      repo:\n"
+        "        description: 'Optional repository ID to process (empty = all registered targets)'\n"
+        "        required: false\n"
+        "        default: ''\n"
+        "      flow:\n"
+        "        description: 'Optional flow name override'\n"
+        "        required: false\n"
+        "        default: ''\n"
+        "      dry_run:\n"
+        "        description: 'Preview PR care and Issue selection without writing'\n"
+        "        required: false\n"
+        "        type: boolean\n"
+        "        default: false\n\n"
+        "permissions:\n"
+        "  contents: read\n\n"
+        "concurrency:\n"
+        f"  group: garden-worker-{hub_id}\n"
+        "  cancel-in-progress: false\n\n"
+        "jobs:\n"
+        "  worker:\n"
+        "    runs-on: ubuntu-latest\n"
+        "    timeout-minutes: 60\n"
+        "    steps:\n"
+        "      - name: Checkout control plane\n"
+        "        uses: actions/checkout@v4\n"
+        "        with:\n"
+        "          fetch-depth: 0\n"
+        "          persist-credentials: false\n\n"
+        "      - name: Checkout Nursery CLI\n"
+        "        uses: actions/checkout@v4\n"
+        "        with:\n"
+        "          repository: s-hiraoku/hiraoku-software-garden\n"
+        f"          ref: {nursery_ref}\n"
+        "          path: .garden/nursery-cli\n"
+        "          persist-credentials: false\n\n"
+        "      - name: Set up Python\n"
+        "        uses: actions/setup-python@v5\n"
+        "        with:\n"
+        "          python-version: '3.12'\n\n"
+        "      - name: Preflight cloud worker diagnostics\n"
+        "        env:\n"
+        "          GH_TOKEN: ${{ secrets.GARDEN_TARGET_TOKEN }}\n"
+        "          GARDEN_STATE_TOKEN: ${{ secrets.GARDEN_STATE_TOKEN }}\n"
+        "          GARDEN_RUNNER_ID: cloud-ci\n"
+        "          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}\n"
+        "          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}\n"
+        "          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}\n"
+        "        run: |\n"
+        "          python3 .garden/nursery-cli/garden.py --catalog garden.toml doctor --cloud-worker --json\n\n"
+        "      - name: Run Garden cloud worker (--once)\n"
+        "        env:\n"
+        "          GH_TOKEN: ${{ secrets.GARDEN_TARGET_TOKEN }}\n"
+        "          GARDEN_STATE_TOKEN: ${{ secrets.GARDEN_STATE_TOKEN }}\n"
+        "          GARDEN_RUNNER_ID: cloud-ci\n"
+        "          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}\n"
+        "          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}\n"
+        "          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}\n"
+        "          WORKER_REPO: ${{ inputs.repo }}\n"
+        "          WORKER_FLOW: ${{ inputs.flow }}\n"
+        "          WORKER_DRY_RUN: ${{ inputs.dry_run || 'false' }}\n"
+        "          # Disposable VM opt-in (§9.4): set repository variable GARDEN_TRUST_PR_CODE=true\n"
+        "          # only on ephemeral CI runners when OS bwrap is restricted, or pass --sandbox-cmd.\n"
+        "          GARDEN_TRUST_PR_CODE: ${{ vars.GARDEN_TRUST_PR_CODE || 'false' }}\n"
+        "        run: |\n"
+        "          if [ -n \"$GH_TOKEN\" ]; then\n"
+        "            gh auth setup-git || true\n"
+        "          fi\n"
+        "          ARGS=(--catalog garden.toml worker --once --runner-id cloud-ci --json)\n"
+        "          if [ -n \"$WORKER_REPO\" ]; then\n"
+        "            ARGS+=(\"--repo=$WORKER_REPO\")\n"
+        "          fi\n"
+        "          if [ -n \"$WORKER_FLOW\" ]; then\n"
+        "            ARGS+=(\"--flow=$WORKER_FLOW\")\n"
+        "          fi\n"
+        "          if [ \"$WORKER_DRY_RUN\" = \"true\" ]; then\n"
+        "            ARGS+=(--dry-run)\n"
+        "          fi\n"
+        "          if [ \"$GARDEN_TRUST_PR_CODE\" = \"true\" ]; then\n"
+        "            ARGS+=(--trust-pr-code)\n"
+        "          fi\n"
+        "          python3 .garden/nursery-cli/garden.py \"${ARGS[@]}\"\n\n"
+        "      - name: Upload worker run artifacts\n"
+        "        if: always()\n"
+        "        uses: actions/upload-artifact@v4\n"
+        "        with:\n"
+        "          name: garden-cloud-worker-runs\n"
+        "          path: gardens/*/runs/\n"
+        "          if-no-files-found: ignore\n"
+        "          retention-days: 30\n"
+    )
+
+
 def init_hub(
     target: Path,
     *,
     hub_id: str | None = None,
     nursery_ref: str = f"v{__version__}",
     force: bool = False,
+    with_worker_workflow: bool = False,
 ) -> dict[str, Any]:
     """Initialize a user-created Control Plane repository (MVP-9 §3.2)."""
     root = target.resolve()
@@ -554,12 +675,33 @@ def init_hub(
     safe_ref = nursery_ref.strip()
     _validate_nursery_ref(safe_ref)
 
+    worker_toml_block = (
+        "\n[worker]\n"
+        'runner_id = "cloud-ci"\n'
+        "max_runtime_sec = 3600\n"
+        "claim_ttl_sec = 4500\n"
+        "max_issues_per_run = 1\n"
+        "max_prs_per_run = 5\n"
+        "daily_cost_usd = 10.0\n"
+        "daily_max_runs = 20\n"
+        "trusted_reviewers = []\n"
+        "trusted_bots = []\n\n"
+        "# Configure a private state store before enabling daily_cost_usd / daily_max_runs in cloud mode:\n"
+        "# [worker.state]\n"
+        '# backend = "git_branch"\n'
+        '# repository = "owner/private-garden-state"\n'
+        '# branch = "garden-state"\n'
+        if with_worker_workflow
+        else ""
+    )
+
     files_to_create: dict[Path, str] = {
         root / "garden.toml": (
             f"# Software Garden Control Plane catalog\n"
             f"[hub]\n"
             f"id = {json.dumps(resolved_hub_id)}\n"
-            f"nursery_ref = {json.dumps(safe_ref)}\n\n"
+            f"nursery_ref = {json.dumps(safe_ref)}\n"
+            f"{worker_toml_block}\n"
             f"[repositories]\n"
         ),
         root / "gardens" / ".gitkeep": "",
@@ -574,6 +716,13 @@ def init_hub(
             safe_ref
         ),
     }
+    if with_worker_workflow:
+        files_to_create[root / ".github" / "workflows" / "worker.yml"] = (
+            _render_hub_worker_workflow(
+                hub_id=resolved_hub_id,
+                nursery_ref=safe_ref,
+            )
+        )
 
     existing = [p for p in files_to_create if p.exists()]
     if existing and not force:
