@@ -1934,16 +1934,29 @@ def sync_intake(
                         continue
                     work_ref = found_ref
                     if not dry_run:
-                        store.append_event(
-                            snap.proposal_id,
-                            {
-                                "at": ts,
-                                "type": "handed_off",
-                                "decision_id": latest.decision_id,
-                                "adapter": cfg.handoff.adapter,
-                                "work_ref": work_ref,
-                            },
-                        )
+                        try:
+                            store.append_event(
+                                snap.proposal_id,
+                                {
+                                    "at": ts,
+                                    "type": "handed_off",
+                                    "decision_id": latest.decision_id,
+                                    "adapter": cfg.handoff.adapter,
+                                    "work_ref": work_ref,
+                                },
+                            )
+                        except (OSError, ValueError) as exc:
+                            # Not committed: the next sync finds the Issue again and retries this step.
+                            errors.append(
+                                {
+                                    "proposal_id": snap.proposal_id,
+                                    "decision_id": latest.decision_id,
+                                    "work_ref": work_ref,
+                                    "stage": "record_handed_off",
+                                    "error": str(exc),
+                                }
+                            )
+                            continue
                     recovered_handoffs.append(
                         {
                             "proposal_id": snap.proposal_id,
@@ -1955,7 +1968,7 @@ def sync_intake(
                 if eff_adapter is None:
                     continue
                 try:
-                    ws = eff_adapter.work_state(work_ref)
+                    ws = eff_adapter.work_state(work_ref, repo_id=snap.repo)
                 except Exception as exc:
                     errors.append(
                         {
@@ -1991,16 +2004,28 @@ def sync_intake(
                     outcome=ws.status,
                 )
                 if not dry_run:
-                    store.append_event(
-                        snap.proposal_id,
-                        {
-                            "at": ts,
-                            "type": "resolved",
-                            "outcome": ws.status,
-                            "links": list(ws.links),
-                            "public_result": public_result,
-                        },
-                    )
+                    try:
+                        store.append_event(
+                            snap.proposal_id,
+                            {
+                                "at": ts,
+                                "type": "resolved",
+                                "outcome": ws.status,
+                                "links": list(ws.links),
+                                "public_result": public_result,
+                            },
+                        )
+                    except (OSError, ValueError) as exc:
+                        # Not committed: the proposal stays adopted and the next sync polls it again.
+                        errors.append(
+                            {
+                                "proposal_id": snap.proposal_id,
+                                "work_ref": work_ref,
+                                "stage": "record_resolved",
+                                "error": str(exc),
+                            }
+                        )
+                        continue
                     reloaded = store.load_proposal(snap.proposal_id)
                     if reloaded is not None:
                         try:

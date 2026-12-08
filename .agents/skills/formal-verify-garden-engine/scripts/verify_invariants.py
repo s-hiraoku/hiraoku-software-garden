@@ -37,6 +37,9 @@ WATCHED_SOURCE_FILES: tuple[str, ...] = (
     "src/garden/definition.py",
     "src/garden/guard.py",
     "src/garden/publish.py",
+    "src/garden/intake.py",
+    "src/garden/worker.py",
+    "src/garden/handoff/__init__.py",
 )
 
 # --update-fingerprint rewrites the dict between these two comment lines.
@@ -44,11 +47,14 @@ _FINGERPRINT_BEGIN = "# BEGIN SOURCE_FINGERPRINTS"
 _FINGERPRINT_END = "# END SOURCE_FINGERPRINTS"
 # BEGIN SOURCE_FINGERPRINTS
 SOURCE_FINGERPRINTS: dict[str, str] = {
-    "src/garden/engine.py": "b6070a925d1e18b33b3cf5ed48f23515fdb47c8129dcfd16cf2cdb0d94b4d78d",
+    "src/garden/engine.py": "dc6e051ff7ce1c7afbe685151e9e56a34c4e5f3be76ad4bbfa504bd78a8fdd1e",
     "src/garden/artifacts.py": "f2fca6a48276cbfe5cd65f130b7bbdeaa25d137176d5bcda1b7d854be6fa9b76",
     "src/garden/definition.py": "39b8cd21f4e88302fc3828e60e562ae0134767fc38f4a7b933397c729310d2b0",
     "src/garden/guard.py": "c57f5e1d28d497ba88054bf6702bf5d38ac6a1c74deb08815083b6dbcf83654b",
     "src/garden/publish.py": "fb8b7c70dbd7b6417e09d789fd4bda33718edee084f1a3efaaf4871f32998368",
+    "src/garden/intake.py": "55e1616d43fb9977f1f51d950f27651b4d7dfe072c48878d516d85f4630076b9",
+    "src/garden/worker.py": "f4a6afd0c7cd6149ee89fdbdf731647f376b31f7c8183a0ea20fd1a826e53a43",
+    "src/garden/handoff/__init__.py": "6775ac6c4bad944dfffed9009e84e8d4332a567bf2e0744db80b17458b3c56c8",
 }
 # END SOURCE_FINGERPRINTS
 
@@ -1735,7 +1741,10 @@ def check_intake_no_direct_work_invariants() -> dict[str, Any]:
       2. The Issue body starts with a valid `garden:proposal-origin` marker matching `hub_id`,
       3. The Control Plane's Proposal Store has an active `adopted` record for `origin.decision`
          with matching `verb == origin.flow`, `summary_sha == origin.summary_sha`, and
-         `handed_off.work_ref == owner/repo#number`,
+         `handed_off.work_ref == owner/repo#number`; a decision superseded by a later
+         adoption of the same proposal never matches,
+      3b. The Issue's full repository identity (host/owner/name) matches the catalog remote of
+         the proposal's repository,
       4. Recomputing `summary_sha` from the live Issue title + post-marker body matches
          `origin.summary_sha`, and
       5. When `origin.flow == "investigate"`, the target's approved `investigate` flow has
@@ -2124,6 +2133,113 @@ def check_intake_no_direct_work_invariants() -> dict[str, Any]:
                             },
                         }
                     )
+
+            # History case: a superseded decision must stay unauthorized after the proposal is
+            # resolved, reopened, and adopted again; only the latest handed-off decision launches.
+            with store.lock(blocking=True):
+                h_pid, h_did1, h_title, h_rest, h_sha = _seed_proposal(
+                    "history-fix", state_kind="resolved", verb="fix", issue_num=901
+                )
+                store.append_event(
+                    h_pid,
+                    {
+                        "at": "2026-12-08T00:04:00Z",
+                        "type": "signal",
+                        "key": ["signals", "ref:reopen-history-fix"],
+                        "file": "reopen-history-fix.md",
+                        "reopen": True,
+                    },
+                )
+                h_did2 = f"D-{h_pid}-2"
+                store.append_event(
+                    h_pid,
+                    {
+                        "at": "2026-12-08T00:05:00Z",
+                        "type": "adopted",
+                        "decision_id": h_did2,
+                        "verb": "fix",
+                        "summary_sha": h_sha,
+                        "decided_by": "op",
+                        "handoff": "required",
+                    },
+                )
+            history_cases: list[tuple[str, str, int, bool]] = [
+                ("superseded_before_new_handoff", h_did1, 901, False),
+                ("pending_new_handoff", h_did2, 902, False),
+            ]
+            for phase in ("pending", "handed_off"):
+                if phase == "handed_off":
+                    with store.lock(blocking=True):
+                        store.append_event(
+                            h_pid,
+                            {
+                                "at": "2026-12-08T00:06:00Z",
+                                "type": "handed_off",
+                                "decision_id": h_did2,
+                                "adapter": "github_issue",
+                                "work_ref": f"{owner_repo}#902",
+                            },
+                        )
+                    history_cases = [
+                        ("superseded_after_new_handoff", h_did1, 901, False),
+                        ("latest_handed_off", h_did2, 902, True),
+                    ]
+                for case_name, case_did, case_num, case_expected in history_cases:
+                    states_checked += 1
+                    h_marker = format_proposal_origin_marker(
+                        Origin(
+                            hub=hub_id,
+                            proposal=h_pid,
+                            decision=case_did,
+                            summary_sha=h_sha,
+                            flow="fix",
+                        )
+                    )
+                    h_issue = {
+                        "number": case_num,
+                        "title": h_title,
+                        "body": f"{h_marker}\n{h_rest}",
+                        "labels": [{"name": "garden:ready"}],
+                        "url": f"https://github.com/{owner_repo}/issues/{case_num}",
+                        "repository": target.repo_identity,
+                        "state": "OPEN",
+                        "comments": [],
+                    }
+                    h_out: dict[str, Any] = {}
+                    with (
+                        patch(
+                            "garden.worker._fetch_ready_label_event",
+                            return_value=(actor_specs["app_bot_in_list"], 1000.0, None),
+                        ),
+                        patch(
+                            "garden.worker._fetch_live_issue_for_proposal",
+                            return_value=(h_issue, None),
+                        ),
+                        patch(
+                            "garden.intake._load_approved_definition_for_repo",
+                            return_value=(def_observe_only, cp_root, "a" * 40, ""),
+                        ),
+                    ):
+                        h_ok, h_reason, h_err = _verify_ready_label_authorized(
+                            target,
+                            case_num,
+                            ready_label="garden:ready",
+                            trusted_reviewers=trusted_reviewers,
+                            permission_cache={},
+                            intake_catalog_path=cp_root / "garden.toml",
+                            intake_bot_logins=bot_logins,
+                            verified_proposal_out=h_out,
+                        )
+                    if (h_ok != case_expected or h_err) and len(violations) < 5:
+                        violations.append(
+                            {
+                                "description": (
+                                    f"INV-INTAKE-NO-DIRECT-WORK history mismatch: ok={h_ok} "
+                                    f"(expected {case_expected}), reason={h_reason!r}, is_err={h_err}"
+                                ),
+                                "meta": {"case": case_name, "decision": case_did, "issue": case_num},
+                            }
+                        )
 
     return {"states_checked": states_checked, "violations": violations}
 

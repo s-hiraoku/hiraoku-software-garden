@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import re
-from typing import Literal, Protocol
+from typing import Any, Literal, Protocol
 
 
 PROPOSAL_ORIGIN_PREFIX = "<!-- garden:proposal-origin v1 "
@@ -41,7 +41,7 @@ class HandoffAdapter(Protocol):
 
     def find_work(self, repo_id: str, decision_id: str) -> str | None: ...
 
-    def work_state(self, work_ref: str) -> WorkState: ...
+    def work_state(self, work_ref: str, repo_id: str | None = None) -> WorkState: ...
 
 
 def format_proposal_origin_marker(origin: Origin) -> str:

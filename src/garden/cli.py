@@ -2090,19 +2090,22 @@ def main(argv: list[str] | None = None) -> int:
             elif act == "resolve":
                 print(f"resolved {res['proposal_id']} outcome={res['outcome']} result={res['public_result']}")
             elif act == "sync":
+                preview = "(dry-run, nothing recorded) " if res.get("dry_run") else ""
+                recovered_word = "would recover" if res.get("dry_run") else "recovered"
+                resolved_word = "would resolve" if res.get("dry_run") else "resolved"
                 print(
-                    f"hub={res['hub_id']} recovered={len(res['recovered_handoffs'])} "
+                    f"{preview}hub={res['hub_id']} recovered={len(res['recovered_handoffs'])} "
                     f"resolved={len(res['resolved'])} open={len(res['still_open'])} "
                     f"pending={len(res['pending_handoff'])} errors={len(res['errors'])}"
                 )
                 for item in res.get("recovered_handoffs") or ():
                     print(
-                        f"  - recovered {item['proposal_id']} decision={item['decision_id']} "
+                        f"  - {recovered_word} {item['proposal_id']} decision={item['decision_id']} "
                         f"work_ref={item['work_ref']}"
                     )
                 for item in res.get("resolved") or ():
                     print(
-                        f"  - resolved {item['proposal_id']} outcome={item['outcome']} "
+                        f"  - {resolved_word} {item['proposal_id']} outcome={item['outcome']} "
                         f"work_ref={item['work_ref']} result={item['public_result']}"
                     )
                 for err in res.get("errors") or ():

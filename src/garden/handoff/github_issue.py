@@ -74,13 +74,20 @@ class GitHubIssueHandoffAdapter:
         host, owner, repo = ident.split("/", 2)
         return host, owner, repo
 
-    def _host_args(self, host: str | None) -> list[str]:
-        if host and host != "github.com":
-            return ["--hostname", host]
-        return []
+    def _host_args(self, host: str) -> list[str]:
+        # Always name the host, including github.com, so an inherited GH_HOST never redirects the request.
+        return ["--hostname", host]
 
-    def _host_for_owner_repo(self, owner: str, repo: str) -> str | None:
+    def _host_for_work_ref(self, owner: str, repo: str, repo_id: str | None) -> str:
         target = f"{owner.lower()}/{repo.lower()}"
+        if repo_id is not None:
+            host, r_owner, r_repo = self._resolve_repo_host_owner_repo(repo_id)
+            if f"{r_owner.lower()}/{r_repo.lower()}" != target:
+                raise ValueError(
+                    f"work_ref {owner}/{repo} does not belong to repository '{repo_id}'"
+                )
+            return host
+        hosts: set[str] = set()
         for entry in self.cfg.repositories.values():
             if not isinstance(entry, dict):
                 continue
@@ -89,8 +96,54 @@ class GitHubIssueHandoffAdapter:
             if ident is not None:
                 h, o, r = ident.split("/", 2)
                 if f"{o}/{r}" == target:
-                    return h
-        return None
+                    hosts.add(h)
+        if len(hosts) != 1:
+            raise ValueError(
+                f"cannot resolve a unique host for {owner}/{repo} "
+                f"({'ambiguous' if hosts else 'not in catalog'}); pass the proposal's repository"
+            )
+        return hosts.pop()
+
+    def _ensure_ready_label(
+        self, host: str, owner: str, repo: str, number: int, payload: dict[str, Any]
+    ) -> None:
+        if self._has_ready_label(payload.get("labels")):
+            return
+        ref = f"{owner}/{repo}#{number}"
+        proc = self._gh(
+            [
+                "api",
+                "--method",
+                "POST",
+                *self._host_args(host),
+                f"repos/{owner}/{repo}/issues/{number}/labels",
+                "-f",
+                f"labels[]={self.ready_label}",
+            ],
+            cwd=self.cfg.control_plane_root,
+            timeout=30,
+        )
+        labels: Any = None
+        if proc.returncode == 0:
+            try:
+                labels = json.loads(proc.stdout)
+            except json.JSONDecodeError:
+                labels = None
+        if not self._has_ready_label(labels):
+            raise RuntimeError(
+                f"issue {ref} was created without the '{self.ready_label}' label "
+                "(the handoff credentials may lack triage access); add the label to "
+                f"{ref} and re-run adopt, which reuses that Issue"
+            )
+
+    def _has_ready_label(self, labels: Any) -> bool:
+        if not isinstance(labels, list):
+            return False
+        for lab in labels:
+            name = lab.get("name") if isinstance(lab, dict) else lab
+            if isinstance(name, str) and name == self.ready_label:
+                return True
+        return False
 
     def create_work(
         self,
@@ -139,6 +192,7 @@ class GitHubIssueHandoffAdapter:
         num = payload.get("number") if isinstance(payload, dict) else None
         if isinstance(num, bool) or not isinstance(num, int) or num <= 0:
             raise RuntimeError(f"unexpected issue number in response: {payload!r}")
+        self._ensure_ready_label(host, owner, repo, num, payload)
         return f"{owner}/{repo}#{num}"
 
     def find_work(self, repo_id: str, decision_id: str) -> str | None:
@@ -209,13 +263,17 @@ class GitHubIssueHandoffAdapter:
                 page += 1
         return None
 
-    def work_state(self, work_ref: str) -> WorkState:
-        """Inspect GitHub Issue state, state_reason, and closing PR links (§7.2)."""
+    def work_state(self, work_ref: str, repo_id: str | None = None) -> WorkState:
+        """Inspect GitHub Issue state, state_reason, and closing PR links (§7.2).
+
+        Pass the proposal's `repo_id` so the host comes from that catalog entry; without it the
+        host must be unique among catalog entries with the same `owner/repo`.
+        """
         parsed = parse_work_ref(work_ref)
         if parsed is None:
             raise ValueError(f"invalid GitHub work_ref: {work_ref!r}")
         owner, repo, number = parsed
-        host = self._host_for_owner_repo(owner, repo)
+        host = self._host_for_work_ref(owner, repo, repo_id)
         proc = self._gh(
             [
                 "api",
@@ -262,10 +320,17 @@ class GitHubIssueHandoffAdapter:
         repo: str,
         number: int,
         *,
-        host: str | None,
+        host: str,
         fallback_url: str,
     ) -> tuple[str, ...]:
-        expected_ident = f"{(host or 'github.com').lower()}/{owner.lower()}/{repo.lower()}"
+        """Find merged same-repository PRs that closed the Issue.
+
+        Only closing relationships count: `connected` (linked as closing) and the commit on the
+        `closed` event. A plain `cross-referenced` mention is not closing evidence. A failed lookup
+        raises so `sync` leaves the proposal open for retry; the Issue URL is used only after
+        every lookup succeeded and found no qualifying PR.
+        """
+        expected_ident = f"{host.lower()}/{owner.lower()}/{repo.lower()}"
         links: list[str] = []
         closing_commits: list[str] = []
         page = 1
@@ -282,18 +347,23 @@ class GitHubIssueHandoffAdapter:
                 timeout=30,
             )
             if proc.returncode != 0:
-                break
+                detail = (proc.stderr or proc.stdout or "").strip()
+                raise RuntimeError(
+                    f"gh issue timeline failed for {owner}/{repo}#{number} ({proc.returncode}): {detail}"
+                )
             try:
                 events = json.loads(proc.stdout)
-            except json.JSONDecodeError:
-                break
-            if not isinstance(events, list) or not events:
+            except json.JSONDecodeError as exc:
+                raise RuntimeError(f"invalid JSON from gh issue timeline: {exc}") from exc
+            if not isinstance(events, list):
+                raise RuntimeError(f"unexpected timeline payload for {owner}/{repo}#{number}")
+            if not events:
                 break
             for ev in events:
                 if not isinstance(ev, dict):
                     continue
                 ev_type = str(ev.get("event") or "").lower()
-                if ev_type in ("cross-referenced", "connected"):
+                if ev_type == "connected":
                     src = ev.get("source")
                     if not isinstance(src, dict):
                         continue
@@ -317,6 +387,10 @@ class GitHubIssueHandoffAdapter:
             if len(events) < 100:
                 break
             page += 1
+        else:
+            raise RuntimeError(
+                f"gh issue timeline pagination exceeded 100 pages for {owner}/{repo}#{number}"
+            )
 
         if not links and closing_commits:
             for sha in closing_commits:
@@ -332,13 +406,16 @@ class GitHubIssueHandoffAdapter:
                     timeout=30,
                 )
                 if cproc.returncode != 0:
-                    continue
+                    detail = (cproc.stderr or cproc.stdout or "").strip()
+                    raise RuntimeError(
+                        f"gh commit pulls lookup failed for {sha} ({cproc.returncode}): {detail}"
+                    )
                 try:
                     pulls = json.loads(cproc.stdout)
-                except json.JSONDecodeError:
-                    continue
+                except json.JSONDecodeError as exc:
+                    raise RuntimeError(f"invalid JSON from gh commit pulls: {exc}") from exc
                 if not isinstance(pulls, list):
-                    continue
+                    raise RuntimeError(f"unexpected commit pulls payload for {sha}")
                 for pr in pulls:
                     if not isinstance(pr, dict) or not pr.get("merged_at"):
                         continue

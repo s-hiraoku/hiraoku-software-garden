@@ -635,7 +635,7 @@ class IntakeScanAndLifecycleTests(unittest.TestCase):
                     def create_work(self, repo_id, title, body, origin, flow) -> str:
                         raise RuntimeError("simulated GitHub write failure")
 
-                    def work_state(self, work_ref: str):
+                    def work_state(self, work_ref: str, repo_id: str | None = None):
                         raise NotImplementedError
 
                 shown_def = show_proposal(catalog, pids["defect1.md"])
@@ -668,7 +668,7 @@ class IntakeScanAndLifecycleTests(unittest.TestCase):
                         self.created += 1
                         return f"example-org/{repo_id}#123"
 
-                    def work_state(self, work_ref: str):
+                    def work_state(self, work_ref: str, repo_id: str | None = None):
                         raise NotImplementedError
 
                 fake = _FakeAdapter()
@@ -906,9 +906,31 @@ class IntakeScanAndLifecycleTests(unittest.TestCase):
             res = scan_intake(catalog, min_age_sec=0)
             pid = res["processed"][0]["proposal_id"]
             shown = show_proposal(catalog, pid)
+
+            # Simulated handoff failure: never contact GitHub from this test
+            class _PendingHandoffAdapter:
+                def find_work(self, repo_id: str, decision_id: str) -> str | None:
+                    return None
+
+                def create_work(self, repo_id, title, body, origin, flow) -> str:
+                    raise RuntimeError("simulated GitHub write failure")
+
+                def work_state(self, work_ref: str, repo_id: str | None = None):
+                    raise NotImplementedError
+
             with mock.patch("sys.stdin.isatty", return_value=True):
                 with self.assertRaises(IntakeHandoffError):
-                    adopt_proposal(catalog, pid, "fix", summary_sha=shown["summary_sha"])
+                    adopt_proposal(
+                        catalog,
+                        pid,
+                        "fix",
+                        summary_sha=shown["summary_sha"],
+                        handoff_adapter=_PendingHandoffAdapter(),
+                    )
+            pending_item = next(
+                p for p in list_proposals(catalog)["proposals"] if p["proposal_id"] == pid
+            )
+            self.assertTrue(pending_item["pending_handoff"])
             with self.assertRaises(IntakeOperationError):
                 resolve_proposal(catalog, pid)
             dropped = resolve_proposal(catalog, pid, dropped=True)

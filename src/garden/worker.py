@@ -1232,6 +1232,22 @@ def _remove_ready_label(
     return None
 
 
+def _close_completed_investigation(target: WorkerTarget, issue_number: int) -> str | None:
+    """Close an Issue whose investigation report was posted. Returns an error string on failure."""
+    try:
+        proc = _run_gh(
+            ["issue", "close", str(issue_number), "--reason", "completed"],
+            cwd=target.root,
+            gh_repo=target.gh_repo,
+            timeout=20,
+        )
+    except RuntimeError as error:
+        return str(error)
+    if proc.returncode != 0:
+        return proc.stderr.strip() or proc.stdout.strip() or "issue close failed"
+    return None
+
+
 def _failure_state_path(lock_path: Path) -> Path:
     """Failure backoff state lives next to the lock file so `--once` runs share it."""
     resolved = lock_path.expanduser()
@@ -1344,6 +1360,10 @@ def _check_worker_target_flow_ready(
 ) -> tuple[str, str] | None:
     """Return `("skip", reason)` or `("error", detail)` if target cannot run a worker flow, else `None`.
 
+    With `allow_investigate_fallback`, a target whose default flow is unavailable but whose
+    `investigate` flow is `observe_only` returns `("investigate_only", reason)`: only Issues
+    verified as investigate-origin proposals may launch there.
+
     Synthetic test targets without `.garden/garden.toml` are not pre-filtered so existing
     unit tests that mock `work_issue` directly continue to exercise polling logic.
     """
@@ -1380,7 +1400,7 @@ def _check_worker_target_flow_ready(
                 else definition.delegation.mode
             )
             if inv_mode == "observe_only":
-                return None
+                return ("investigate_only", str(error))
         return ("skip", str(error))
     return None
 
@@ -2318,6 +2338,7 @@ def poll_worker_once(
             stop_requested = True
 
     all_candidates: list[dict[str, Any]] = []
+    investigate_only_targets: dict[str, str] = {}
     for target in resolved_targets:
         readiness = _check_worker_target_flow_ready(
             target,
@@ -2325,6 +2346,9 @@ def poll_worker_once(
             approval_branch=approval_branch,
             allow_investigate_fallback=bool(intake_bot_logins),
         )
+        if readiness is not None and readiness[0] == "investigate_only":
+            investigate_only_targets[target.repo_id] = readiness[1]
+            readiness = None
         if readiness is not None:
             kind, detail = readiness
             if kind == "skip":
@@ -2633,6 +2657,19 @@ def poll_worker_once(
                     }
                 )
             continue
+        if (
+            target.repo_id in investigate_only_targets
+            and verified_proposal.get("flow") != "investigate"
+        ):
+            # The default flow is unavailable here; only verified investigations may launch.
+            skipped_issues.append(
+                {
+                    "repo": target.repo_id,
+                    "number": cand.number,
+                    "reason": f"flow_unavailable: {investigate_only_targets[target.repo_id]}",
+                }
+            )
+            continue
         # The admission lookups above can take a while; a stop requested meanwhile
         # must still prevent this launch.
         if should_stop is not None and should_stop():
@@ -2716,11 +2753,12 @@ def poll_worker_once(
                 work_extra["garden_dir"] = target.garden_dir
             if target.hub_id is not None:
                 work_extra["hub_id"] = target.hub_id
-            effective_flow_name = (
-                "investigate"
-                if verified_proposal.get("flow") == "investigate"
-                else flow_name
-            )
+            is_proposal_investigation = verified_proposal.get("flow") == "investigate"
+            effective_flow_name = "investigate" if is_proposal_investigation else flow_name
+            if is_proposal_investigation:
+                # Re-checked when the engine loads the definition, so an approval-branch change
+                # after admission cannot run this Issue under a writable mode.
+                work_extra["require_observe_only"] = True
             verified_issue_payload = verified_proposal.get("issue")
             if isinstance(verified_issue_payload, dict):
                 verified_issue_tmp_dir = Path(
@@ -2876,21 +2914,41 @@ def poll_worker_once(
             )
             blocked = _reflect_blocked(work_res) and not expected_observe_only_complete
             exit_code = int(work_res.get("exit_code", 0))
+            investigation_close_failed: str | None = None
+            if expected_observe_only_complete:
+                # A successful investigation ends with its report on the Issue and the Issue
+                # closed; `sync` reads that closure as the proposal's completion.
+                investigation_close_failed = _close_completed_investigation(
+                    target, cand.number
+                )
             handoff_note_failed = bool(
                 not effective_work_watch
                 and work_res.get("pr_number") is not None
                 and work_res.get("issue_note_warning")
             )
             ready_remove_warn: str | None = None
-            # Keep the ready label when publication was blocked or cloud PR-marker handoff failed so a later poll can retry.
-            if not handoff_note_failed and (
+            # Keep the ready label when publication was blocked, cloud PR-marker handoff failed,
+            # or a finished investigation could not be closed, so a later poll can retry.
+            if not handoff_note_failed and investigation_close_failed is None and (
                 work_res.get("pr_number") is not None
                 or (work_res.get("verdict") == "SATISFIED" and not blocked)
             ):
                 ready_remove_warn = _remove_ready_label(
                     target, cand.number, ready_label=ready_label
                 )
-            launch_failed = blocked or handoff_note_failed or exit_code not in (0, 4)
+            if investigation_close_failed is not None:
+                repo_errors.append(
+                    {
+                        "repo": target.repo_id,
+                        "error": f"issue #{cand.number} investigation_close_failed: {investigation_close_failed}",
+                    }
+                )
+            launch_failed = (
+                blocked
+                or handoff_note_failed
+                or investigation_close_failed is not None
+                or exit_code not in (0, 4)
+            )
             outcome_now = clock()
             retry_at = _record_launch_outcome(
                 failure_state,
@@ -3285,7 +3343,7 @@ def run_worker(
             # workers observe updated `bot_logins` and fail closed if `[intake]` breaks.
             cycle_intake_catalog = intake_catalog_path
             cycle_intake_bots = intake_bot_logins
-            if catalog_path is not None and (intake_enabled or intake_catalog_path is not None):
+            if catalog_path is not None:
                 try:
                     fresh_intake = (
                         read_intake_config(catalog_path, approval_branch=approval_branch)

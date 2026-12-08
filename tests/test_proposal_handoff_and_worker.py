@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import io
 import json
 import os
@@ -218,15 +219,28 @@ class HandoffAdapterTests(unittest.TestCase):
             def fake_gh(args: list[str], *, cwd: Path, timeout: int = 30) -> subprocess.CompletedProcess[str]:
                 calls.append(list(args))
                 endpoint = args[-1] if args[0] == "api" and not args[-1].startswith("-") else ""
+                # Every request names the host, including github.com (never rely on GH_HOST)
+                self.assertEqual(args[args.index("--hostname") + 1], "github.com")
                 if "--method" in args and args[args.index("--method") + 1] == "POST":
-                    return subprocess.CompletedProcess(args, 0, stdout=json.dumps({"number": 42}), stderr="")
+                    return subprocess.CompletedProcess(
+                        args,
+                        0,
+                        stdout=json.dumps({"number": 42, "labels": [{"name": "garden:ready"}]}),
+                        stderr="",
+                    )
                 if "issues?state=all" in endpoint:
                     # Assert creator with [bot] is URL-encoded and search API is NEVER used
                     self.assertNotIn("search/issues", endpoint)
                     if "creator=example-garden-app%5Bbot%5D" in endpoint and "&page=1" in endpoint:
                         # Page 1: 100 items, including a PR with the same marker (must skip PR!)
                         page1 = [
-                            {"number": 999, "body": f"{marker}\nBody", "pull_request": {"url": "..."}},
+                            # Same allowed author, so only the pull_request check can skip it
+                            {
+                                "number": 999,
+                                "body": f"{marker}\nBody",
+                                "pull_request": {"url": "..."},
+                                "user": {"login": "example-garden-app[bot]"},
+                            },
                         ] + [{"number": i, "body": "other"} for i in range(1, 100)]
                         return subprocess.CompletedProcess(args, 0, stdout=json.dumps(page1), stderr="")
                     if "creator=example-garden-app%5Bbot%5D" in endpoint and "&page=2" in endpoint:
@@ -280,11 +294,12 @@ class HandoffAdapterTests(unittest.TestCase):
                                         }
                                     },
                                 },
+                                # A merged same-repo PR that only mentions the Issue is not closing evidence
                                 {
                                     "event": "cross-referenced",
                                     "source": {
                                         "issue": {
-                                            "html_url": "https://github.com/example-org/example-app/pull/55",
+                                            "html_url": "https://github.com/example-org/example-app/pull/56",
                                             "pull_request": {
                                                 "url": "...",
                                                 "merged_at": "2026-12-08T00:00:00Z",
@@ -292,6 +307,21 @@ class HandoffAdapterTests(unittest.TestCase):
                                         }
                                     },
                                 },
+                                {"event": "closed", "commit_id": "abc123"},
+                            ]
+                        ),
+                        stderr="",
+                    )
+                if endpoint.endswith("commits/abc123/pulls"):
+                    return subprocess.CompletedProcess(
+                        args,
+                        0,
+                        stdout=json.dumps(
+                            [
+                                {
+                                    "html_url": "https://github.com/example-org/example-app/pull/55",
+                                    "merged_at": "2026-12-08T00:00:00Z",
+                                }
                             ]
                         ),
                         stderr="",
@@ -369,6 +399,132 @@ class HandoffAdapterTests(unittest.TestCase):
             )
             ws_open = adapter.work_state("example-org/example-app#44")
             self.assertEqual(ws_open, WorkState(status="open", links=()))
+
+    def test_create_work_adds_missing_ready_label_or_reports_the_created_issue(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cp = Path(tmp) / "hub"
+            catalog = _init_control_plane(cp)
+            cfg = read_intake_config(catalog)
+            origin = Origin(
+                hub="example-hub",
+                proposal="P-20261208-0001",
+                decision="D-P-20261208-0001-1",
+                summary_sha="1f0c2a9b3d4e",
+                flow="fix",
+            )
+
+            def make_gh(label_add_ok: bool, calls: list[list[str]]):
+                def gh(args, *, cwd, timeout=30):
+                    calls.append(list(args))
+                    if "issues/42/labels" in " ".join(args):
+                        if label_add_ok:
+                            return subprocess.CompletedProcess(
+                                args, 0, stdout=json.dumps([{"name": "garden:ready"}]), stderr=""
+                            )
+                        return subprocess.CompletedProcess(args, 1, stdout="", stderr="HTTP 403")
+                    # GitHub silently drops labels when the token lacks triage access
+                    return subprocess.CompletedProcess(
+                        args, 0, stdout=json.dumps({"number": 42, "labels": []}), stderr=""
+                    )
+
+                return gh
+
+            calls_ok: list[list[str]] = []
+            adapter = GitHubIssueHandoffAdapter(cfg, gh_runner=make_gh(True, calls_ok))
+            self.assertEqual(
+                adapter.create_work("example-app", "T", "B", origin, "fix"),
+                "example-org/example-app#42",
+            )
+            self.assertEqual(len(calls_ok), 2)
+
+            calls_fail: list[list[str]] = []
+            adapter = GitHubIssueHandoffAdapter(cfg, gh_runner=make_gh(False, calls_fail))
+            with self.assertRaisesRegex(RuntimeError, "example-org/example-app#42"):
+                adapter.create_work("example-app", "T", "B", origin, "fix")
+            # Exactly one Issue creation: the retry path reuses it through find_work
+            self.assertEqual(
+                sum(1 for c in calls_fail if "repos/example-org/example-app/issues" in c),
+                1,
+            )
+
+    def test_work_state_propagates_lookup_failures_instead_of_falling_back(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cp = Path(tmp) / "hub"
+            catalog = _init_control_plane(cp)
+            cfg = read_intake_config(catalog)
+
+            def make_gh(fail: str):
+                def gh(args, *, cwd, timeout=30):
+                    endpoint = args[-1]
+                    if endpoint.endswith("issues/42"):
+                        return subprocess.CompletedProcess(
+                            args,
+                            0,
+                            stdout=json.dumps(
+                                {
+                                    "state": "closed",
+                                    "state_reason": "completed",
+                                    "html_url": "https://github.com/example-org/example-app/issues/42",
+                                }
+                            ),
+                            stderr="",
+                        )
+                    if "timeline" in endpoint:
+                        if fail == "timeline":
+                            return subprocess.CompletedProcess(args, 1, stdout="", stderr="HTTP 502")
+                        return subprocess.CompletedProcess(
+                            args, 0, stdout=json.dumps([{"event": "closed", "commit_id": "abc"}]), stderr=""
+                        )
+                    if endpoint.endswith("commits/abc/pulls"):
+                        if fail == "pulls":
+                            return subprocess.CompletedProcess(args, 1, stdout="", stderr="HTTP 502")
+                        return subprocess.CompletedProcess(args, 0, stdout="[]", stderr="")
+                    raise AssertionError(f"unexpected gh call: {args}")
+
+                return gh
+
+            for fail in ("timeline", "pulls"):
+                adapter = GitHubIssueHandoffAdapter(cfg, gh_runner=make_gh(fail))
+                with self.assertRaises(RuntimeError, msg=fail):
+                    adapter.work_state("example-org/example-app#42", repo_id="example-app")
+            # A successful lookup that finds no qualifying PR falls back to the Issue URL
+            adapter = GitHubIssueHandoffAdapter(cfg, gh_runner=make_gh("none"))
+            self.assertEqual(
+                adapter.work_state("example-org/example-app#42", repo_id="example-app"),
+                WorkState(
+                    status="completed",
+                    links=("https://github.com/example-org/example-app/issues/42",),
+                ),
+            )
+
+    def test_work_state_uses_the_proposal_repository_host(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cp = Path(tmp) / "hub"
+            catalog = _init_control_plane(cp)
+            cfg = read_intake_config(catalog)
+            repos = dict(cfg.repositories)
+            repos["example-app-ghe"] = {
+                "mode": "external",
+                "remote": "https://ghe.example/example-org/example-app.git",
+            }
+            cfg = dataclasses.replace(cfg, repositories=repos)
+            hosts: list[str] = []
+
+            def gh(args, *, cwd, timeout=30):
+                hosts.append(args[args.index("--hostname") + 1])
+                return subprocess.CompletedProcess(args, 0, stdout=json.dumps({"state": "open"}), stderr="")
+
+            adapter = GitHubIssueHandoffAdapter(cfg, gh_runner=gh)
+            # Same owner/repo on two hosts: never guess
+            with self.assertRaises(ValueError):
+                adapter.work_state("example-org/example-app#42")
+            self.assertEqual(
+                adapter.work_state("example-org/example-app#42", repo_id="example-app-ghe"),
+                WorkState(status="open"),
+            )
+            self.assertEqual(hosts, ["ghe.example"])
+            with self.assertRaises(ValueError):
+                adapter.work_state("other-org/other-app#42", repo_id="example-app")
 
     def test_find_work_skips_missing_user_and_errors_on_pagination_truncation(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -456,7 +612,7 @@ class IntakeSyncTests(unittest.TestCase):
                 def create_work(self, repo_id, title, body, origin, flow) -> str:
                     raise RuntimeError("simulated crash after Issue created on GitHub")
 
-                def work_state(self, work_ref: str) -> WorkState:
+                def work_state(self, work_ref: str, repo_id: str | None = None) -> WorkState:
                     return WorkState(status="open")
 
             class _SyncAdapter:
@@ -486,7 +642,7 @@ class IntakeSyncTests(unittest.TestCase):
                     self.create_called += 1
                     raise AssertionError("sync must NEVER call create_work")
 
-                def work_state(self, work_ref: str) -> WorkState:
+                def work_state(self, work_ref: str, repo_id: str | None = None) -> WorkState:
                     return self.states[work_ref]
 
             class _NormalCreateAdapter:
@@ -501,7 +657,7 @@ class IntakeSyncTests(unittest.TestCase):
                     self.next_num += 1
                     return f"example-org/{repo_id}#{num}"
 
-                def work_state(self, work_ref: str) -> WorkState:
+                def work_state(self, work_ref: str, repo_id: str | None = None) -> WorkState:
                     return WorkState(status="open")
 
             with mock.patch("sys.stdin.isatty", return_value=True):
@@ -571,7 +727,7 @@ class IntakeSyncTests(unittest.TestCase):
                 def create_work(self, r, t, b, o, f):
                     return "example-org/example-app#77"
 
-                def work_state(self, ref):
+                def work_state(self, ref, repo_id=None):
                     raise RuntimeError("GitHub 502 Bad Gateway")
 
             with mock.patch("sys.stdin.isatty", return_value=True):
@@ -582,6 +738,56 @@ class IntakeSyncTests(unittest.TestCase):
             self.assertEqual(res["exit_code"], 1)
             self.assertEqual(len(res["errors"]), 1)
             self.assertEqual(res["errors"][0]["stage"], "work_state")
+
+    def test_sync_event_write_failure_stays_local_to_its_proposal(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cp = Path(tmp) / "hub"
+            catalog = _init_control_plane(cp)
+            inbox = cp / ".garden/intake/inbox/signals"
+            inbox.mkdir(parents=True)
+            (inbox / "p1.md").write_bytes(_make_proposal_md(client_ref="r1", source_keys="m:1"))
+            (inbox / "p2.md").write_bytes(
+                _make_proposal_md(client_ref="r2", title="二件目", source_keys="m:2")
+            )
+            pids = [r["proposal_id"] for r in scan_intake(catalog, min_age_sec=0)["processed"]]
+            refs = {pids[0]: "example-org/example-app#71", pids[1]: "example-org/example-app#72"}
+
+            class _Adapter:
+                def find_work(self, r, d):
+                    return None
+
+                def create_work(self, r, t, b, o, f):
+                    return refs[o.proposal]
+
+                def work_state(self, ref, repo_id=None):
+                    return WorkState(status="completed", links=(f"https://github.com/{ref}",))
+
+            with mock.patch("sys.stdin.isatty", return_value=True):
+                for pid in pids:
+                    sha = show_proposal(catalog, pid)["summary_sha"]
+                    adopt_proposal(catalog, pid, "fix", summary_sha=sha, handoff_adapter=_Adapter())
+
+            from garden.proposal_store import ProposalStore
+
+            real_append = ProposalStore.append_event
+
+            def flaky_append(self, proposal_id, event):
+                if proposal_id == pids[0] and event.get("type") == "resolved":
+                    raise OSError("disk full")
+                return real_append(self, proposal_id, event)
+
+            with mock.patch.object(ProposalStore, "append_event", flaky_append):
+                res = sync_intake(catalog, handoff_adapter=_Adapter())
+            self.assertEqual(res["exit_code"], 1)
+            self.assertEqual(
+                [(e["proposal_id"], e["stage"]) for e in res["errors"]],
+                [(pids[0], "record_resolved")],
+            )
+            self.assertEqual([r["proposal_id"] for r in res["resolved"]], [pids[1]])
+            # The failed proposal stays adopted and resolves on the next sync
+            res2 = sync_intake(catalog, handoff_adapter=_Adapter())
+            self.assertEqual(res2["exit_code"], 0, res2)
+            self.assertEqual([r["proposal_id"] for r in res2["resolved"]], [pids[0]])
 
 
 class WorkerProposalAuthorizationTests(unittest.TestCase):
@@ -622,7 +828,7 @@ class WorkerProposalAuthorizationTests(unittest.TestCase):
                     raise RuntimeError("interrupted before handed_off")
                 return f"example-org/{repo_id}#{issue_num}"
 
-            def work_state(self, ref):
+            def work_state(self, ref, repo_id=None):
                 return WorkState(status="open")
 
         with mock.patch("sys.stdin.isatty", return_value=True):
@@ -824,6 +1030,7 @@ class WorkerProposalAuthorizationTests(unittest.TestCase):
             # to prove `garden:ready` is still removed and NO failure backoff / retry is scheduled!
             def fake_work_issue(root, **kwargs):
                 captured_work_call["flow_name"] = kwargs.get("flow_name")
+                captured_work_call["require_observe_only"] = kwargs.get("require_observe_only")
                 ifile = kwargs.get("issue_file")
                 captured_work_call["issue_file_path"] = ifile
                 if ifile is not None:
@@ -846,6 +1053,11 @@ class WorkerProposalAuthorizationTests(unittest.TestCase):
                 }
             ]
             failure_state: dict = {}
+            gh_calls: list[list[str]] = []
+
+            def fake_run_gh(args, **kwargs):
+                gh_calls.append(list(args))
+                return subprocess.CompletedProcess([], 0, stdout='{"comments": []}', stderr="")
 
             with (
                 mock.patch("garden.worker._fetch_open_linked_issue_numbers", return_value=(set(), True, None)),
@@ -874,10 +1086,7 @@ class WorkerProposalAuthorizationTests(unittest.TestCase):
                 mock.patch("garden.worker._fetch_live_issue_for_proposal", return_value=(live_issue, None)),
                 mock.patch("garden.worker._verify_issue_still_eligible", return_value=(True, "ok", False)),
                 mock.patch("garden.worker.post_github_claim_marker", return_value=("", 1000)),
-                mock.patch(
-                    "garden.worker._run_gh",
-                    return_value=subprocess.CompletedProcess([], 0, stdout='{"comments": []}', stderr=""),
-                ),
+                mock.patch("garden.worker._run_gh", side_effect=fake_run_gh),
                 mock.patch(
                     "garden.worker._remove_ready_label",
                     side_effect=lambda tgt, num, **kw: removed_labels.append(num) and None,
@@ -900,6 +1109,10 @@ class WorkerProposalAuthorizationTests(unittest.TestCase):
             self.assertEqual(failure_state, {})
             # Even though worker had flow_name="implement_issue", investigate MUST override explicitly!
             self.assertEqual(captured_work_call["flow_name"], "investigate")
+            # The engine re-checks observe_only at launch, not only at admission
+            self.assertIs(captured_work_call["require_observe_only"], True)
+            # A finished investigation closes its Issue so `sync` can record the completion
+            self.assertIn(["issue", "close", "88", "--reason", "completed"], gh_calls)
             self.assertIsNotNone(captured_work_call["issue_file_path"])
             self.assertEqual(captured_work_call["issue_file_content"]["body"], valid_body)
             # Unverified comments MUST be stripped from issue_file (C2)
@@ -941,6 +1154,126 @@ class WorkerProposalAuthorizationTests(unittest.TestCase):
             self.assertFalse(ok)
             self.assertEqual(reason, "investigate_flow_not_observe_only")
 
+    def _poll_with_admitted_issue(
+        self,
+        cp: Path,
+        *,
+        verified_flow: str | None,
+        close_ok: bool = True,
+        flow_name: str = "implement_issue",
+    ) -> tuple[dict, list[int], list[list[str]], dict, list[dict]]:
+        target = self._make_target(cp)
+        removed: list[int] = []
+        gh_calls: list[list[str]] = []
+        work_calls: list[dict] = []
+        failure_state: dict = {}
+
+        def fake_admit(tgt, num, **kwargs):
+            out = kwargs.get("verified_proposal_out")
+            if out is not None and verified_flow is not None:
+                out["flow"] = verified_flow
+            return True, "ok", False
+
+        def fake_run_gh(args, **kwargs):
+            gh_calls.append(list(args))
+            if args[:2] == ["issue", "close"] and not close_ok:
+                return subprocess.CompletedProcess([], 1, stdout="", stderr="HTTP 502")
+            return subprocess.CompletedProcess([], 0, stdout='{"comments": []}', stderr="")
+
+        def fake_work_issue(root, **kwargs):
+            work_calls.append(kwargs)
+            return {
+                "verdict": "SATISFIED",
+                "reflect": {"allowed_action": "blocked", "reasons": ["mode_observe_only"]},
+                "exit_code": 4,
+            }
+
+        with (
+            mock.patch("garden.worker._fetch_open_linked_issue_numbers", return_value=(set(), True, None)),
+            mock.patch(
+                "garden.worker._fetch_ready_issues",
+                return_value=(
+                    [
+                        {
+                            "number": 77,
+                            "title": "Issue",
+                            "body": "Body",
+                            "labels": [{"name": "garden:ready"}],
+                            "createdAt": "2026-12-08T00:00:00Z",
+                            "url": "https://github.com/example-org/example-app/issues/77",
+                        }
+                    ],
+                    True,
+                    None,
+                ),
+            ),
+            mock.patch("garden.worker._fetch_issue_claim_comments", return_value=[]),
+            mock.patch(
+                "garden.worker._verify_ready_label_authorized", return_value=(True, "ok", False)
+            ),
+            mock.patch("garden.worker._admit_issue_for_launch", side_effect=fake_admit),
+            mock.patch("garden.worker.post_github_claim_marker", return_value=("", 1000)),
+            mock.patch("garden.worker._run_gh", side_effect=fake_run_gh),
+            mock.patch(
+                "garden.worker._remove_ready_label",
+                side_effect=lambda tgt, num, **kw: removed.append(num) and None,
+            ),
+            mock.patch("garden.worker.work_issue", side_effect=fake_work_issue),
+        ):
+            res = poll_worker_once(
+                [target],
+                flow_name=flow_name,
+                failure_state=failure_state,
+                intake_catalog_path=cp / "garden.toml",
+                intake_bot_logins=frozenset({"example-garden-app[bot]"}),
+            )
+        return res, removed, gh_calls, failure_state, work_calls
+
+    def test_unavailable_default_flow_admits_only_verified_investigations(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cp = Path(tmp) / "hub"
+            self._setup_adopted_proposal(
+                cp, verb="investigate", issue_num=77, investigate_mode="observe_only"
+            )
+            # The worker's default flow is not defined here; only the investigate fallback applies.
+            # A plain ready Issue (not a verified investigation) must not consume the launch.
+            res, removed, _, failure_state, work_calls = self._poll_with_admitted_issue(
+                cp, verified_flow=None, flow_name="release_notes"
+            )
+            self.assertEqual(work_calls, [])
+            self.assertEqual(removed, [])
+            self.assertEqual(failure_state, {})
+            self.assertTrue(
+                any(
+                    str(item.get("reason", "")).startswith("flow_unavailable:")
+                    for item in res["skipped_issues"]
+                ),
+                res,
+            )
+            # A verified investigation on the same target still runs
+            res2, _, _, _, work_calls2 = self._poll_with_admitted_issue(
+                cp, verified_flow="investigate", flow_name="release_notes"
+            )
+            self.assertEqual(len(work_calls2), 1, res2)
+            self.assertEqual(work_calls2[0]["flow_name"], "investigate")
+
+    def test_investigation_close_failure_keeps_ready_label_for_retry(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cp = Path(tmp) / "hub"
+            self._setup_adopted_proposal(
+                cp, verb="investigate", issue_num=77, investigate_mode="observe_only"
+            )
+            res, removed, gh_calls, failure_state, _ = self._poll_with_admitted_issue(
+                cp, verified_flow="investigate", close_ok=False
+            )
+            self.assertIn(["issue", "close", "77", "--reason", "completed"], gh_calls)
+            self.assertEqual(removed, [])
+            self.assertTrue(failure_state, res)
+            self.assertTrue(
+                any("investigation_close_failed" in e.get("error", "") for e in res["repo_errors"]),
+                res,
+            )
+
 
 class CliAndStoreDurabilityTests(unittest.TestCase):
     def test_cli_proposal_sync_and_worker_intake_flag(self) -> None:
@@ -955,6 +1288,13 @@ class CliAndStoreDurabilityTests(unittest.TestCase):
             out = json.loads(buf.getvalue())
             self.assertEqual(out["hub_id"], "example-hub")
             self.assertTrue(out["dry_run"])
+
+            # Text output marks a dry run as a preview
+            buf_text = io.StringIO()
+            with mock.patch("sys.stdout", buf_text):
+                rc = cli_main(["proposal", "sync", "--catalog", str(catalog), "--dry-run"])
+            self.assertEqual(rc, 0, buf_text.getvalue())
+            self.assertIn("dry-run, nothing recorded", buf_text.getvalue())
 
             # `garden worker --intake` invokes scan_intake + sync_intake before poll_worker_once
             call_order: list[str] = []
