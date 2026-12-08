@@ -156,7 +156,11 @@ class RepoInvariantsTests(unittest.TestCase):
             "      - uses: actions/checkout@v4\n"
             "        with:\n"
             "          path: don't\n"
-            "      - name: don't persist credentials\n"
+            "      - uses: actions/checkout@v4\n"
+            "        with:\n"
+            "          path: |\n"
+            "            example: \"\n"
+            "      - name: 'name with \" character'\n"
             "        uses: actions/checkout@v4\n"
             "        with:\n"
             "          persist-credentials: false\n"
@@ -167,7 +171,7 @@ class RepoInvariantsTests(unittest.TestCase):
         errs = self.chk.check_control_plane_workflow_checkout_credentials(
             {"bad.yml": bad_wf}
         )
-        self.assertEqual(len(errs), 6, errs)
+        self.assertEqual(len(errs), 7, errs)
         joined = "\n".join(errs)
         self.assertIn("with.persist-credentials: false", joined)
         self.assertIn("secrets.GARDEN_STATE_TOKEN", joined)

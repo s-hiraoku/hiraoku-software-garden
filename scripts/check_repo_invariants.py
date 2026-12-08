@@ -592,6 +592,13 @@ def check_control_plane_workflow_checkout_credentials(
                 quote_state: str | None = None
                 has_persist_false = False
                 for next_line in lines[idx + 1 :]:
+                    if block_scalar_key_indent is not None:
+                        if not next_line.strip():
+                            continue
+                        raw_indent = len(next_line) - len(next_line.lstrip(" "))
+                        if raw_indent > block_scalar_key_indent:
+                            continue
+                        block_scalar_key_indent = None
                     was_quoted = quote_state is not None
                     next_active, quote_state = _strip_yaml_comment_and_quote_state(
                         next_line, quote_state
@@ -602,10 +609,6 @@ def check_control_plane_workflow_checkout_credentials(
                     if not next_stripped:
                         continue
                     cur_indent = len(next_active) - len(next_active.lstrip(" "))
-                    if block_scalar_key_indent is not None:
-                        if cur_indent > block_scalar_key_indent:
-                            continue
-                        block_scalar_key_indent = None
                     if cur_indent < key_indent or (
                         cur_indent == key_indent and next_stripped.startswith("- ")
                     ):
