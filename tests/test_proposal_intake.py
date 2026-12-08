@@ -835,18 +835,20 @@ class IntakeScanAndLifecycleTests(unittest.TestCase):
                 scan_intake(catalog, min_age_sec=0)
             (cp / ".gitignore").write_text(".garden/proposals/\n.garden/intake/\n", encoding="utf-8")
 
-            # Thread [6]: --dry-run enforces daily quota AND tracks simulated receipts across the batch
+            # Thread [6]: --dry-run enforces daily quota AND tracks simulated receipts + source_keys across the batch
             inbox = cp / ".garden" / "intake" / "inbox" / "signals"
             inbox.mkdir(parents=True)
             (inbox / "a.md").write_bytes(_make_proposal_md(client_ref="q-1", source_keys="mail:q1"))
             (inbox / "a_replay.md").write_bytes(_make_proposal_md(client_ref="q-1", source_keys="mail:q1"))
+            (inbox / "a_same_sk.md").write_bytes(_make_proposal_md(client_ref="q-1b", source_keys="mail:q1"))
             (inbox / "b.md").write_bytes(_make_proposal_md(client_ref="q-2", source_keys="mail:q2"))
             dry = scan_intake(catalog, dry_run=True, min_age_sec=0)
             self.assertEqual(
                 [r["action"] for r in dry["processed"]],
-                ["accepted", "resumed_from_receipt", "digested"],
+                ["accepted", "resumed_from_receipt", "merged", "digested"],
             )
             (inbox / "a_replay.md").unlink()
+            (inbox / "a_same_sk.md").unlink()
 
             # Thread [9] & [8]: pending handoff cannot be manually completed without --dropped;
             # committed reject/resolve status is recoverable if status write fails

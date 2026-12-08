@@ -174,7 +174,9 @@ def _load_approved_definition_for_repo(
     raw_path = entry.get("path")
     if isinstance(raw_path, str) and raw_path.strip():
         expected_remote = str(entry.get("remote") or "").strip()
-        expected_ident = parse_repo_identity(expected_remote) if expected_remote else None
+        if not expected_remote:
+            return None, None, None, ""
+        expected_ident = parse_repo_identity(expected_remote)
         candidates: list[Path] = []
         if workspace is not None:
             candidates.append((workspace / raw_path).resolve())
@@ -782,22 +784,25 @@ def scan_intake(
     iso_date = ref_now.strftime("%Y-%m-%d")
     approved_specs = load_approved_specs_by_repo(cfg, workspace=workspace)
 
-    def _run_scan_body() -> dict[str, Any]:
+    def _run_scan_body(*, store_locked: bool = True) -> dict[str, Any]:
         pruned_count = 0
         if not dry_run:
             pruned_count = store.prune_rejected_inputs(now=ref_now)
         # Load authoritative receipt index once per scan (never persists during --dry-run!)
-        receipt_index = store.load_receipts(
-            authoritative=(dry_run or pruned_count > 0 or not store.receipts_path.is_file()),
-            persist_on_rebuild=not dry_run,
-        )
-        # Ensure crash-lagged events not yet reflected in receipts.jsonl are still visible once
-        if not dry_run and pruned_count == 0 and store.receipts_path.is_file():
-            authoritative_index = store._rebuild_receipts_index(persist=False)
-            if len(authoritative_index) != len(receipt_index) or authoritative_index != receipt_index:
-                receipt_index = store._rebuild_receipts_index(persist=True)
+        if not store_locked:
+            receipt_index: dict[tuple[str, str], ReceiptRecord] = {}
+        else:
+            receipt_index = store.load_receipts(
+                authoritative=(dry_run or pruned_count > 0 or not store.receipts_path.is_file()),
+                persist_on_rebuild=not dry_run,
+            )
+            # Ensure crash-lagged events not yet reflected in receipts.jsonl are still visible once
+            if not dry_run and pruned_count == 0 and store.receipts_path.is_file():
+                authoritative_index = store._rebuild_receipts_index(persist=False)
+                if len(authoritative_index) != len(receipt_index) or authoritative_index != receipt_index:
+                    receipt_index = store._rebuild_receipts_index(persist=True)
 
-        seen_blobs = store.load_tracked_blobs() if cfg.box_tracked else set()
+        seen_blobs = (store.load_tracked_blobs() if store_locked else set()) if cfg.box_tracked else set()
         if cfg.box_tracked:
             candidates = _discover_tracked_inbox_candidates(cfg, seen_blobs)
             skipped: list[dict[str, str]] = []
@@ -813,6 +818,7 @@ def scan_intake(
         results: list[dict[str, Any]] = []
         errors: list[dict[str, Any]] = []
         sim_daily_counts: dict[str, int] = {}
+        sim_source_keys: dict[tuple[str, str], set[str]] = {}
 
         for cand in candidates:
             if cand.read_error is not None:
@@ -904,8 +910,10 @@ def scan_intake(
                     check_reason = "too_large"
                     parsed = None
                 else:
-                    sender_existing_by_repo = _existing_non_digest_ids_by_repo(
-                        store, sender_cfg.id
+                    sender_existing_by_repo = (
+                        _existing_non_digest_ids_by_repo(store, sender_cfg.id)
+                        if store_locked
+                        else {}
                     )
                     check_res = check_proposal_bytes(
                         raw_bytes,
@@ -977,7 +985,8 @@ def scan_intake(
 
                 # Valid proposal: check Duplicate (explicit duplicate_of in same sender+repo non-digest, or source_keys)
                 dup_target: ProposalSnapshot | None = None
-                if parsed.duplicate_of is not None:
+                dry_run_sim_dup = False
+                if store_locked and parsed.duplicate_of is not None:
                     dup_cand = store.load_proposal(parsed.duplicate_of)
                     if (
                         dup_cand is not None
@@ -986,17 +995,26 @@ def scan_intake(
                         and not dup_cand.is_digest
                     ):
                         dup_target = dup_cand
-                if dup_target is None:
+                if store_locked and dup_target is None:
                     dup_target = store.find_duplicate_proposal(
                         sender=sender_cfg.id,
                         repo=parsed.repo,
                         source_keys=parsed.source_keys,
                         exclude_key=rkey,
                     )
+                if dry_run and dup_target is None:
+                    sim_keys = sim_source_keys.get((sender_cfg.id, parsed.repo), set())
+                    if sim_keys.intersection(parsed.source_keys):
+                        dry_run_sim_dup = True
 
-                if dup_target is not None:
-                    reopened = dup_target.state in ("rejected", "resolved")
+                if dup_target is not None or dry_run_sim_dup:
+                    reopened = (
+                        dup_target.state in ("rejected", "resolved")
+                        if dup_target is not None
+                        else False
+                    )
                     if not dry_run:
+                        assert dup_target is not None
                         reopened, sig_rec = store.append_signal(
                             proposal_id=dup_target.proposal_id,
                             key=rkey,
@@ -1043,12 +1061,16 @@ def scan_intake(
                                 cand.tracked_rel_path, cand.tracked_blob_sha, at=ts
                             )
                     else:
+                        sim_pid = dup_target.proposal_id if dup_target is not None else None
+                        sim_source_keys.setdefault((sender_cfg.id, parsed.repo), set()).update(
+                            parsed.source_keys
+                        )
                         receipt_index[rkey] = ReceiptRecord(
                             sender=rkey[0],
                             key_id=rkey[1],
                             file_name=cand.file_name,
                             client_ref=parsed.client_ref,
-                            proposal_id=dup_target.proposal_id,
+                            proposal_id=sim_pid,
                             state="merged",
                             reason=None,
                             at=ts,
@@ -1060,7 +1082,7 @@ def scan_intake(
                             "file": cand.file_name,
                             "action": "merged",
                             "state": "merged",
-                            "proposal_id": dup_target.proposal_id,
+                            "proposal_id": dup_target.proposal_id if dup_target is not None else None,
                             "reopened": reopened,
                             "reason": None,
                         }
@@ -1069,8 +1091,10 @@ def scan_intake(
 
                 # Check daily limit (OverLimit) using in-memory counter so --dry-run enforces quota across the batch
                 if sender_cfg.id not in sim_daily_counts:
-                    sim_daily_counts[sender_cfg.id] = store.count_sender_proposals_on_date(
-                        sender_cfg.id, ymd
+                    sim_daily_counts[sender_cfg.id] = (
+                        store.count_sender_proposals_on_date(sender_cfg.id, ymd)
+                        if store_locked
+                        else 0
                     )
                 today_count = sim_daily_counts[sender_cfg.id]
                 if today_count >= sender_cfg.max_proposals_per_day:
@@ -1177,6 +1201,9 @@ def scan_intake(
                             cand.tracked_rel_path, cand.tracked_blob_sha, at=ts
                         )
                 else:
+                    sim_source_keys.setdefault((sender_cfg.id, parsed.repo), set()).update(
+                        parsed.source_keys
+                    )
                     receipt_index[rkey] = ReceiptRecord(
                         sender=rkey[0],
                         key_id=rkey[1],
@@ -1230,10 +1257,10 @@ def scan_intake(
         }
 
     if dry_run:
-        with store.lock(blocking=True, shared=True):
-            return _run_scan_body()
+        with store.lock(blocking=True, shared=True) as locked:
+            return _run_scan_body(store_locked=locked)
     with store.lock(blocking=True):
-        return _run_scan_body()
+        return _run_scan_body(store_locked=True)
 
 
 def check_proposal_file(
@@ -1291,8 +1318,10 @@ def check_proposal_file(
     raw_bytes = resolved_file.read_bytes()
     approved_specs = load_approved_specs_by_repo(cfg, workspace=workspace)
     store = ProposalStore(cfg.store_path)
-    with store.lock(blocking=True, shared=True):
-        sender_existing_by_repo = _existing_non_digest_ids_by_repo(store, sender_cfg.id)
+    with store.lock(blocking=True, shared=True) as locked:
+        sender_existing_by_repo = (
+            _existing_non_digest_ids_by_repo(store, sender_cfg.id) if locked else {}
+        )
     res = check_proposal_bytes(
         raw_bytes,
         sender_id=sender_cfg.id,
@@ -1339,11 +1368,15 @@ def list_proposals(
     except (ValueError, GitError) as exc:
         raise IntakeConfigError(str(exc)) from exc
     store = ProposalStore(cfg.store_path)
-    with store.lock(blocking=True, shared=True):
-        snaps = store.list_proposals(sender=sender, state=state)
-        rejected_inputs = (
-            store.list_rejected_inputs(sender=sender) if include_rejected_inputs else None
-        )
+    with store.lock(blocking=True, shared=True) as locked:
+        if locked:
+            snaps = store.list_proposals(sender=sender, state=state)
+            rejected_inputs = (
+                store.list_rejected_inputs(sender=sender) if include_rejected_inputs else None
+            )
+        else:
+            snaps = []
+            rejected_inputs = [] if include_rejected_inputs else None
     items = [
         {
             "proposal_id": s.proposal_id,
