@@ -54,6 +54,8 @@ class RepoInvariantsTests(unittest.TestCase):
                 "    return 0.0\n"
                 "def g(v):\n"
                 "    return isinstance(v, int) or isinstance(v, bool)\n"
+                "def h_bad_return(v):\n"
+                "    return isinstance(v, bool) or not isinstance(v, int)\n"
                 "def ok_and(v):\n"
                 "    return isinstance(v, int) and not isinstance(v, bool)\n"
                 "def ok_or(v):\n"
@@ -63,9 +65,10 @@ class RepoInvariantsTests(unittest.TestCase):
                 encoding="utf-8",
             )
             errs = self.chk.check_numeric_bool_guards(Path(tmp))
-            self.assertEqual(len(errs), 2, errs)
+            self.assertEqual(len(errs), 3, errs)
             self.assertIn("garden.fs_utils.is_finite_number", errs[0])
             self.assertIn("garden.fs_utils.is_strict_int", errs[1])
+            self.assertIn(":8:", errs[2])
 
     def test_cross_module_signature_check_fails_on_os_gated_bwrap_bug(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -75,6 +78,10 @@ class RepoInvariantsTests(unittest.TestCase):
                 "from garden.pr_watch import _bwrap_usable\n"
                 "def probe_shadowed(_bwrap_usable):\n"
                 "    return _bwrap_usable()\n"
+                "class Probe:\n"
+                "    _bwrap_usable = None\n"
+                "    def run(self):\n"
+                "        return _bwrap_usable()\n"
                 "def probe_real():\n"
                 "    if sys.platform.startswith('linux'):\n"
                 "        return _bwrap_usable()\n"
@@ -82,10 +89,11 @@ class RepoInvariantsTests(unittest.TestCase):
                 encoding="utf-8",
             )
             errs = self.chk.check_cross_module_call_signatures(Path(tmp))
-            self.assertEqual(len(errs), 1, errs)
+            self.assertEqual(len(errs), 2, errs)
             self.assertIn("_bwrap_usable", errs[0])
-            self.assertIn("allow_network", errs[0])
-            self.assertIn(":7:", errs[0])
+            self.assertIn(":8:", errs[0])
+            self.assertIn(":11:", errs[1])
+            self.assertIn("allow_network", errs[1])
 
     def test_single_source_helper_check_fails_on_duplicates(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -118,6 +126,11 @@ class RepoInvariantsTests(unittest.TestCase):
             "        uses: actions/checkout@v4\n"
             "        env:\n"
             "          persist-credentials: false\n"
+            "      - name: CheckoutBlockScalar\n"
+            "        uses: actions/checkout@v4\n"
+            "        with:\n"
+            "          path: |\n"
+            "            persist-credentials: false\n"
             "      - name: Run\n"
             "        env:\n"
             "          GARDEN_STATE_TOKEN: ${{ secrets.GARDEN_STATE_TOKEN || github.token }}\n"
@@ -125,7 +138,7 @@ class RepoInvariantsTests(unittest.TestCase):
         errs = self.chk.check_control_plane_workflow_checkout_credentials(
             {"bad.yml": bad_wf}
         )
-        self.assertEqual(len(errs), 3, errs)
+        self.assertEqual(len(errs), 4, errs)
         joined = "\n".join(errs)
         self.assertIn("with.persist-credentials: false", joined)
         self.assertIn("secrets.GARDEN_STATE_TOKEN", joined)
@@ -229,6 +242,8 @@ class CanonicalHelperUnitTests(unittest.TestCase):
                     "GIT_CONFIG_KEY_0": "core.excludesFile",
                     "GIT_CONFIG_VALUE_0": "/tmp/evil",
                     "GIT_CONFIG_PARAMETERS": "'core.excludesFile=/tmp/evil'",
+                    "GARDEN_SKILL_PATHS": "/tmp/host-skills",
+                    "GARDEN_MCP_CONFIG_PATHS": "/tmp/host-mcp.json",
                     "GH_TOKEN": "tok",
                     "GITHUB_TOKEN": "tok2",
                 },
@@ -240,6 +255,8 @@ class CanonicalHelperUnitTests(unittest.TestCase):
                 "GIT_CONFIG_KEY_0",
                 "GIT_CONFIG_VALUE_0",
                 "GIT_CONFIG_PARAMETERS",
+                "GARDEN_SKILL_PATHS",
+                "GARDEN_MCP_CONFIG_PATHS",
                 "GH_TOKEN",
                 "GITHUB_TOKEN",
             ):

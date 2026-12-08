@@ -43,13 +43,38 @@ def _is_negated_bool_isinstance(expr: ast.AST, target_src: str) -> bool:
     )
 
 
+def _is_rejection_if_context(
+    or_node: ast.AST, parents: dict[ast.AST, ast.AST]
+) -> bool:
+    """Return True only when an `isinstance(x, bool) or not isinstance(x, int)` test guards an `if` rejection branch."""
+    cur = or_node
+    while True:
+        anc = parents.get(cur)
+        if anc is None:
+            return False
+        if isinstance(anc, ast.BoolOp) and isinstance(anc.op, (ast.And, ast.Or)):
+            cur = anc
+            continue
+        if isinstance(anc, ast.If) and anc.test is cur:
+            # Reject trivial acceptance branches like `if isinstance(x, bool) or not isinstance(x, int): return True`.
+            if (
+                len(anc.body) == 1
+                and isinstance(anc.body[0], ast.Return)
+                and isinstance(anc.body[0].value, ast.Constant)
+                and anc.body[0].value.value is True
+            ):
+                return False
+            return True
+        return False
+
+
 def _has_bool_guard(
     node: ast.Call, parents: dict[ast.AST, ast.AST], target_src: str
 ) -> bool:
     """Return True only when a bool check actually excludes bool from numeric acceptance."""
     parent = parents.get(node)
     if isinstance(parent, ast.UnaryOp) and isinstance(parent.op, ast.Not):
-        # Pattern: `isinstance(x, bool) or not isinstance(x, int)`
+        # Pattern: `if isinstance(x, bool) or not isinstance(x, int): <reject>`
         cur: ast.AST = parent
         while True:
             anc = parents.get(cur)
@@ -58,7 +83,7 @@ def _has_bool_guard(
                     v is not cur and _is_bool_isinstance(v, target_src)
                     for v in anc.values
                 ):
-                    return True
+                    return _is_rejection_if_context(anc, parents)
                 cur = anc
                 continue
             return False
@@ -234,18 +259,24 @@ def _arg_names(args: ast.arguments) -> dict[str, _ImportedBinding]:
 class _ScopedCallChecker(ast.NodeVisitor):
     def __init__(self, rel_path: Path | str) -> None:
         self.rel_path = rel_path
-        self.scopes: list[dict[str, _ImportedBinding]] = []
+        # Each entry is (is_class_scope, bindings). Per Python LEGB rules, class scopes
+        # are visible inside the class body itself but NOT to nested functions/methods.
+        self.scopes: list[tuple[bool, dict[str, _ImportedBinding]]] = []
         self.errors: list[str] = []
         self._sentinel = object()
 
     def _lookup(self, name: str) -> _ImportedBinding:
-        for scope in reversed(self.scopes):
+        last_idx = len(self.scopes) - 1
+        for idx in range(last_idx, -1, -1):
+            is_class, scope = self.scopes[idx]
+            if is_class and idx < last_idx:
+                continue
             if name in scope:
                 return scope[name]
         return None
 
     def visit_Module(self, node: ast.Module) -> None:
-        self.scopes.append(_collect_scope_bindings(node.body))
+        self.scopes.append((False, _collect_scope_bindings(node.body)))
         try:
             self.generic_visit(node)
         finally:
@@ -266,7 +297,7 @@ class _ScopedCallChecker(ast.NodeVisitor):
         if node.returns is not None:
             self.visit(node.returns)
         scope = _collect_scope_bindings(node.body, initial=_arg_names(node.args))
-        self.scopes.append(scope)
+        self.scopes.append((False, scope))
         try:
             for stmt in node.body:
                 self.visit(stmt)
@@ -282,7 +313,7 @@ class _ScopedCallChecker(ast.NodeVisitor):
     def visit_Lambda(self, node: ast.Lambda) -> None:
         for default in (*node.args.defaults, *(d for d in node.args.kw_defaults if d is not None)):
             self.visit(default)
-        self.scopes.append(_arg_names(node.args))
+        self.scopes.append((False, _arg_names(node.args)))
         try:
             self.visit(node.body)
         finally:
@@ -295,7 +326,7 @@ class _ScopedCallChecker(ast.NodeVisitor):
             self.visit(base)
         for kw in node.keywords:
             self.visit(kw)
-        self.scopes.append(_collect_scope_bindings(node.body))
+        self.scopes.append((True, _collect_scope_bindings(node.body)))
         try:
             for stmt in node.body:
                 self.visit(stmt)
@@ -310,19 +341,19 @@ class _ScopedCallChecker(ast.NodeVisitor):
             if idx == 0:
                 self.visit(gen.iter)
             else:
-                self.scopes.append({n: None for n in bound})
+                self.scopes.append((False, {n: None for n in bound}))
                 try:
                     self.visit(gen.iter)
                 finally:
                     self.scopes.pop()
             _collect_target_names(gen.target, bound)
-            self.scopes.append({n: None for n in bound})
+            self.scopes.append((False, {n: None for n in bound}))
             try:
                 for cond in gen.ifs:
                     self.visit(cond)
             finally:
                 self.scopes.pop()
-        self.scopes.append({n: None for n in bound})
+        self.scopes.append((False, {n: None for n in bound}))
         try:
             for expr in exprs:
                 self.visit(expr)
@@ -418,6 +449,7 @@ def check_single_source_helpers(src_root: Path = SRC_ROOT) -> list[str]:
 _YAML_USES_CHECKOUT_RE = re.compile(r"^(?:-\s+)?uses\s*:\s*actions/checkout@")
 _YAML_WITH_KEY_RE = re.compile(r"^with\s*:$")
 _YAML_PERSIST_CREDS_FALSE_RE = re.compile(r"^persist-credentials\s*:\s*(?:false|False|FALSE)$")
+_YAML_BLOCK_SCALAR_HEADER_RE = re.compile(r":\s*[|>][+-]?\d*$")
 
 
 def _strip_yaml_comment(line: str) -> str:
@@ -461,6 +493,8 @@ def check_control_plane_workflow_checkout_credentials(
                 key_indent = active.index("uses:")
                 in_with = False
                 with_indent = -1
+                with_child_indent: int | None = None
+                block_scalar_key_indent: int | None = None
                 has_persist_false = False
                 for next_line in lines[idx + 1 :]:
                     next_active = _strip_yaml_comment(next_line)
@@ -468,20 +502,32 @@ def check_control_plane_workflow_checkout_credentials(
                     if not next_stripped:
                         continue
                     cur_indent = len(next_active) - len(next_active.lstrip(" "))
+                    if block_scalar_key_indent is not None:
+                        if cur_indent > block_scalar_key_indent:
+                            continue
+                        block_scalar_key_indent = None
                     if cur_indent < key_indent or (
                         cur_indent == key_indent and next_stripped.startswith("- ")
                     ):
                         break
                     if in_with and cur_indent <= with_indent:
                         in_with = False
+                        with_child_indent = None
                     if cur_indent == key_indent and _YAML_WITH_KEY_RE.match(next_stripped):
                         in_with = True
                         with_indent = cur_indent
+                        with_child_indent = None
                         continue
                     if in_with and cur_indent > with_indent:
-                        if _YAML_PERSIST_CREDS_FALSE_RE.match(next_stripped):
-                            has_persist_false = True
-                            break
+                        if with_child_indent is None:
+                            with_child_indent = cur_indent
+                        if cur_indent == with_child_indent:
+                            if _YAML_BLOCK_SCALAR_HEADER_RE.search(next_stripped):
+                                block_scalar_key_indent = cur_indent
+                                continue
+                            if _YAML_PERSIST_CREDS_FALSE_RE.match(next_stripped):
+                                has_persist_false = True
+                                break
                 if not has_persist_false:
                     errors.append(
                         f"{name}:{idx + 1}: actions/checkout step must set `with.persist-credentials: false` "
