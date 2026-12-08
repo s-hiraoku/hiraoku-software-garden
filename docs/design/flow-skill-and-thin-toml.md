@@ -1,15 +1,15 @@
 # Flow スキルと極薄 TOML 設計書（確率論的フローと決定論的境界の分離）
 
-この文書は、[ソフトウェアガーデンの思想](../philosophy.md) および [概要設計書](overview.md)・[詳細設計書](detailed-design.md) を土台に、実対象リポジトリ（HAB）での自律ループ実証から得た知見を踏まえて、**「開発の進め方（確率論的・柔軟）」** と **「安全境界・合否判定（決定論的・強制）」** を明確に分離する次期アーキテクチャ（`v0.3.0` 相当）を定義します。用語は [用語集（ユビキタス言語）](../../GLOSSARY.md) に従います。
+この文書は、[ソフトウェアガーデンの思想](../philosophy.md) および [概要設計書](overview.md)・[詳細設計書](detailed-design.md) を土台に、実対象リポジトリでの自律ループ実証から得た知見を踏まえて、**「開発の進め方（確率論的・柔軟）」** と **「安全境界・合否判定（決定論的・強制）」** を明確に分離する次期アーキテクチャ（`v0.3.0` 相当）を定義します。用語は [用語集（ユビキタス言語）](../../GLOSSARY.md) に従います。
 
 > **文書の状態（ナーサリー実装・テンプレート v2 完了 / 実対象リポジトリ展開は随時）**
-> 本設計書のうち **Step 1（道具箱カタログ自動注入と `step.skill` / `step.skills` の実パス解決）**・**Step 2（標準 `garden-flow` スキル同梱、`[workflow].flow_skill`、承認ブランチ Trust Anchor 読み込み・注入）**・**Step 3（`[flows.*]` / `[[triggers]]` 省略時の `verify` / `implement` 自動合成と形式検証 8 不変条件拡張）**・**Step 4 のナーサリー側（4 型テンプレート `v2` の極薄 TOML 化と `garden template-gate --all` 公開ゲート通過）** は実装・検証済みです。実対象リポジトリ（HAB 等）への極薄 TOML 移行は対象リポジトリ側の運用判断で順次実施します。現行の実装範囲は [現在の MVP 設計](../evolution/current-mvp.md) を参照してください。
+> 本設計書のうち **Step 1（道具箱カタログ自動注入と `step.skill` / `step.skills` の実パス解決）**・**Step 2（標準 `garden-flow` スキル同梱、`[workflow].flow_skill`、承認ブランチ Trust Anchor 読み込み・注入）**・**Step 3（`[flows.*]` / `[[triggers]]` 省略時の `verify` / `implement` 自動合成と形式検証 8 不変条件拡張）**・**Step 4 のナーサリー側（4 型テンプレート `v2` の極薄 TOML 化と `garden template-gate --all` 公開ゲート通過）** は実装・検証済みです。実対象リポジトリへの極薄 TOML 移行は対象リポジトリ側の運用判断で順次実施します。現行の実装範囲は [現在の MVP 設計](../evolution/current-mvp.md) を参照してください。
 
 ---
 
 ## 1. 背景と課題
 
-HAB での実 GitHub 自律ループ（Issue 起票 → `garden worker` → 実エージェント実装 → 事後ガード → PR 作成 → `garden pr-watch` → `garden:pr-ready`）を通し実証したことで、現行の `.garden/garden.toml` 中心のフロー定義に次の 3 つの構造的課題が見えました。
+1 号目の対象リポジトリでの実 GitHub 自律ループ（Issue 起票 → `garden worker` → 実エージェント実装 → 事後ガード → PR 作成 → `garden pr-watch` → `garden:pr-ready`）を通し実証したことで、現行の `.garden/garden.toml` 中心のフロー定義に次の 3 つの構造的課題が見えました。
 
 1. **TOML の `[flows.*]` ボイラープレートが肥大化している**
    - 対象リポジトリの `.garden/garden.toml`（約 180 行）の半分以上が、`check` → `agent` → `check`（`fix_and_retry`）→ `gate` → `report` という毎回ほぼ同じステップ羅列になっている。
@@ -225,7 +225,7 @@ flow_skill = "garden-flow"
 
 ### 5.3 後方互換性
 
-- 既存の `[flows.*]` と `[[triggers]]` を明示的に書いている対象リポジトリ（HAB・`kobitokey-studio`・`shift-log`・ナーサリー自身）は **そのまま 100% 動作** します。
+- 既存の `[flows.*]` と `[[triggers]]` を明示的に書いている対象リポジトリ（1〜3 号目の対象リポジトリとナーサリー自身）は **そのまま 100% 動作** します。
 - 特殊なチェック順序や別エージェントの混在（例: 実装は `antigravity`、修正は `codex`）が必要なリポジトリは、これまでどおり `[flows.*]` を明示して上書きできます。
 
 ---
@@ -263,7 +263,7 @@ flow_skill = "garden-flow"
 | **Step 1: 道具箱カタログの自動注入（実装済み）** | 宣言済み共通の開発ハーネス＋対象固有のハーネスから `name` / `description` / 解決済み `SKILL.md` パスを抽出し、`request.json` と `prompt.md` へ注入する（`step.skill` / `step.skills` の実パス解決と `pr_watch` の `pr_fix` 経路も含む） | 単体・結合テストで `pstack`・`mattpocock-skills` の実パスと `description` が `prompt.md` に入ることを確認 |
 | **Step 2: 標準 Flow スキル（`garden-flow`）の導入（実装済み）** | ナーサリーに `skills/garden-flow/SKILL.md` を同梱し、`[workflow].flow_skill` と対象リポジトリ上書き時の Trust Anchor 読み込み・改ざん検知・`prompt.md` 注入を実装する（`engine.py`・`pr_watch.py` の双方対応） | 実エージェント / 結合テストで通常 Issue と曖昧仕様 Issue（`needs_spec_decision`）の両方で期待どおり分岐し、作業ブランチ改ざんが遮断されることを確認 |
 | **Step 3: `[flows.*]` 省略時の標準モード自動合成（実装済み）** | `definition.py` に `[workflow]` と `verify` / `implement`（および既定 `[[triggers]]`）の自動合成を追加し、`engine.py` / `work.py` / `pr_watch.py` / `doctor.py` / `verify_invariants.py` を対応させる | `[flows.*]` なしの極薄 `.garden/garden.toml` で `doctor`・`run verify`・`run auto`・`run implement`・`work`・`pr-watch` と形式検証 8 不変条件（`52,202` 状態）がすべて通ることを確認 |
-| **Step 4: テンプレートと実対象リポジトリへの反映（ナーサリー側完了）** | 4 型の `templates/*/v2` を極薄 TOML ＋ Flow スキル構成（`v1` 後方互換維持）として公開ゲート（`garden template-gate --all`）を通過させ、ドキュメントを同期する（実対象リポジトリ HAB への反映は対象側で順次実施） | 全 4 型 `v2` の `garden template-gate --all` 通過（新規導入＋`v1 → v2` 更新）とドキュメント同期（HAB 実移行は任意・随時） |
+| **Step 4: テンプレートと実対象リポジトリへの反映（ナーサリー側完了）** | 4 型の `templates/*/v2` を極薄 TOML ＋ Flow スキル構成（`v1` 後方互換維持）として公開ゲート（`garden template-gate --all`）を通過させ、ドキュメントを同期する（実対象リポジトリへの反映は対象側で順次実施） | 全 4 型 `v2` の `garden template-gate --all` 通過（新規導入＋`v1 → v2` 更新）とドキュメント同期（実対象リポジトリへの移行は任意・随時） |
 
 ---
 
