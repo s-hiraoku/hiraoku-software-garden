@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 import hashlib
@@ -451,6 +452,8 @@ def run_flow(
     issue_context: dict[str, Any] | None = None,
     fetch_issue: bool = False,
     garden_dir: Path | None = None,
+    before_agent_step: Callable[[dict[str, Any]], bool | tuple[bool, str | None]] | None = None,
+    on_agent_usage: Callable[[dict[str, Any]], None] | None = None,
 ) -> EngineRunResult:
     started_dt = datetime.now(timezone.utc)
     started_mono = time.monotonic()
@@ -953,6 +956,33 @@ def run_flow(
             context=enriched_context,
         )
 
+        if before_agent_step is not None:
+            gate = before_agent_step(
+                {
+                    "step_id": agent_step.id,
+                    "agent": agent_cfg.name,
+                    "max_cost_usd": effective_step_cost_cap,
+                }
+            )
+            if isinstance(gate, tuple):
+                gate_ok, gate_reason = bool(gate[0]), gate[1]
+            else:
+                gate_ok, gate_reason = bool(gate), None
+            if not gate_ok:
+                needs_human = True
+                escalation = {
+                    "kind": "escalation",
+                    "reason": str(gate_reason or "daily_budget_exceeded"),
+                    "detail": f"agent step '{agent_step.id}' blocked by budget/reservation gate",
+                }
+                return (
+                    AgentResponse(
+                        outcome="failed",
+                        summary=str(gate_reason or "daily_budget_exceeded"),
+                    ),
+                    False,
+                )
+
         if agent_cfg.adapter == "mock":
             response, exit_code = run_mock_adapter(
                 agent_cfg, request, worktree=worktree_path, step_dir=sdir
@@ -962,24 +992,54 @@ def run_flow(
                 agent_cfg, request, worktree=worktree_path, step_dir=sdir
             )
 
+        step_cost_usd = response.usage.cost_usd
+        if (
+            response.outcome == "timeout"
+            and step_cost_usd == 0.0
+            and response.usage.input_tokens == 0
+            and response.usage.output_tokens == 0
+        ):
+            step_cost_usd = None
+
         usage_totals["input_tokens"] += response.usage.input_tokens
         usage_totals["output_tokens"] += response.usage.output_tokens
-        if response.usage.cost_usd is None:
+        if step_cost_usd is None:
             usage_totals["cost_unknown"] = True
             usage_totals["cost_usd"] = None
         else:
             usage_totals["cost_known_usd"] = round(
-                usage_totals["cost_known_usd"] + response.usage.cost_usd, 6
+                usage_totals["cost_known_usd"] + step_cost_usd, 6
             )
             if not usage_totals["cost_unknown"]:
                 usage_totals["cost_usd"] = usage_totals["cost_known_usd"]
+
+        if on_agent_usage is not None:
+            step_max_cost = (
+                agent_cfg.max_cost_usd
+                if agent_cfg.max_cost_usd is not None
+                else eff_delegation.max_cost_usd
+            )
+            on_agent_usage(
+                {
+                    "step_id": agent_step.id,
+                    "usage": {
+                        "input_tokens": response.usage.input_tokens,
+                        "output_tokens": response.usage.output_tokens,
+                        "cost_usd": step_cost_usd,
+                        "cost_unknown": step_cost_usd is None,
+                    },
+                    "max_cost_usd": step_max_cost,
+                    "agent_steps_executed": 1,
+                    "skipped_duplicate": False,
+                }
+            )
 
         elapsed = time.monotonic() - started_mono
         guard_res = verify_post_agent_guard(
             worktree_path,
             target_commit,
             eff_delegation,
-            step_cost_usd=response.usage.cost_usd,
+            step_cost_usd=step_cost_usd,
             agent_max_cost_usd=agent_cfg.max_cost_usd,
             cumulative_cost_usd=usage_totals["cost_known_usd"],
             allow_unknown_cost=agent_cfg.allow_unknown_cost,

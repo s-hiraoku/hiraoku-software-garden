@@ -10,7 +10,7 @@ import sys
 from garden import __version__
 from garden.catalog import check_repository, read_catalog, register_repository
 from garden.definition import MODE_RANK, DefinitionError
-from garden.doctor import run_doctor
+from garden.doctor import run_cloud_worker_doctor, run_doctor
 from garden.engine import run_flow
 from garden.feedback import (
     VALID_CATEGORIES,
@@ -152,6 +152,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--trust-project-mcp",
         action="store_true",
         help="explicitly approve launching stdio MCP commands defined in project-local config files during --probe-mcp",
+    )
+    doc_cmd.add_argument(
+        "--cloud-worker",
+        action="store_true",
+        help="run cloud worker preflight diagnostics against --catalog (Control Plane garden.toml)",
     )
 
     har_cmd = commands.add_parser(
@@ -702,6 +707,11 @@ def build_parser() -> argparse.ArgumentParser:
         default=f"v{__version__}",
         help="Nursery Git ref (tag, branch, or SHA) pinned in hub-watch.yml (defaults to v<__version__>)",
     )
+    hub_init.add_argument(
+        "--with-worker-workflow",
+        action="store_true",
+        help="also generate CI cloud worker workflow (.github/workflows/worker.yml) and [worker] defaults",
+    )
     hub_init.add_argument("--force", action="store_true")
 
     hub_add = hub_sub.add_parser(
@@ -870,15 +880,22 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.action == "doctor":
-        code, items = run_doctor(
-            args.target,
-            skip_network=args.skip_network,
-            approval_branch=args.approval_branch,
-            strict_harness=args.strict_harness,
-            probe_mcp=args.probe_mcp,
-            trust_project_mcp=args.trust_project_mcp,
-            garden_dir=args.garden_dir,
-        )
+        if args.cloud_worker:
+            code, items = run_cloud_worker_doctor(
+                args.catalog,
+                skip_network=args.skip_network,
+                workspace=args.workspace,
+            )
+        else:
+            code, items = run_doctor(
+                args.target,
+                skip_network=args.skip_network,
+                approval_branch=args.approval_branch,
+                strict_harness=args.strict_harness,
+                probe_mcp=args.probe_mcp,
+                trust_project_mcp=args.trust_project_mcp,
+                garden_dir=args.garden_dir,
+            )
         if args.as_json:
             print(
                 json.dumps(
@@ -1241,6 +1258,33 @@ def main(argv: list[str] | None = None) -> int:
                 print(
                     f"[{g['health'].upper():12}] {g['repo']} ({tpl_str}) latest={verdict}"
                 )
+            worker_info = fleet.get("worker")
+            if isinstance(worker_info, dict):
+                last_run = (
+                    worker_info.get("last_run")
+                    if isinstance(worker_info.get("last_run"), dict)
+                    else {}
+                )
+                runner = last_run.get("runner_id") or worker_info.get("runner_id") or "-"
+                finished = last_run.get("finished_at") or "-"
+                if worker_info.get("state_error"):
+                    w_result = f"state_error({worker_info['state_error']})"
+                elif worker_info.get("state_skipped"):
+                    w_result = "skipped(--skip-network)"
+                elif last_run:
+                    lr_status = str(last_run.get("status") or "unknown")
+                    lr_exit = last_run.get("exit_code")
+                    w_result = (
+                        f"{lr_status}(exit={lr_exit})"
+                        if isinstance(lr_exit, int) and lr_exit != 0
+                        else lr_status
+                    )
+                else:
+                    w_result = "never"
+                print(
+                    f"[{'WORKER':12}] hub={worker_info.get('hub_id') or '-'} "
+                    f"last_runner={runner} at={finished} result={w_result}"
+                )
         return 1 if fleet["has_errors"] else 0
 
     if args.action == "spec-diff":
@@ -1525,6 +1569,7 @@ def main(argv: list[str] | None = None) -> int:
                     hub_id=args.hub_id,
                     nursery_ref=args.nursery_ref,
                     force=args.force,
+                    with_worker_workflow=args.with_worker_workflow,
                 )
             elif args.hub_action == "add":
                 hub_root, _ = _resolve_hub_target(

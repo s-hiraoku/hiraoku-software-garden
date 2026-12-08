@@ -13,6 +13,7 @@ spec-verified `garden:harvest-ready` label).
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import hashlib
@@ -1379,6 +1380,8 @@ def _run_pr_fix_round(
     sandbox_cmd: tuple[str, ...] = (),
     trust_pr_code: bool = False,
     garden_dir: Path | None = None,
+    before_agent_invoke: Callable[[float], bool | tuple[bool, str | None]] | None = None,
+    on_agent_usage: Callable[[dict[str, Any]], None] | None = None,
 ) -> dict[str, Any]:
     """Execute one isolated, sandboxed, commit-before-verify fix round for a PR."""
     round_started_mono = time.monotonic()
@@ -1413,6 +1416,7 @@ def _run_pr_fix_round(
                     "detail": fetch_approval.stderr.strip() or fetch_approval.stdout.strip(),
                     "pushed": False,
                     "cost_usd": 0.0,
+                    "agent_invoked": False,
                 }
         else:
             anchor_prefer_remote = False
@@ -1430,6 +1434,7 @@ def _run_pr_fix_round(
                 "detail": fetch_approval.stderr.strip() or fetch_approval.stdout.strip(),
                 "pushed": False,
                 "cost_usd": 0.0,
+                "agent_invoked": False,
             }
 
     fetch_head = git_run(
@@ -1445,6 +1450,7 @@ def _run_pr_fix_round(
             "detail": fetch_head.stderr.strip() or fetch_head.stdout.strip(),
             "pushed": False,
             "cost_usd": 0.0,
+            "agent_invoked": False,
         }
 
     if layout.mode == "external" or snapshot.base_ref_name != approval_branch:
@@ -1461,6 +1467,7 @@ def _run_pr_fix_round(
                 "detail": fetch_base.stderr.strip() or fetch_base.stdout.strip(),
                 "pushed": False,
                 "cost_usd": 0.0,
+                "agent_invoked": False,
             }
 
     add_wt = git_run(
@@ -1482,6 +1489,7 @@ def _run_pr_fix_round(
             "detail": add_wt.stderr.strip() or add_wt.stdout.strip(),
             "pushed": False,
             "cost_usd": 0.0,
+            "agent_invoked": False,
         }
 
     try:
@@ -1493,6 +1501,7 @@ def _run_pr_fix_round(
                 "detail": f"expected {snapshot.head_ref_oid[:12]}, remote is now {actual_head[:12]}",
                 "pushed": False,
                 "cost_usd": 0.0,
+                "agent_invoked": False,
             }
 
         # Verify Trust Anchor strictly against freshly fetched origin/<approval_branch>
@@ -1515,6 +1524,7 @@ def _run_pr_fix_round(
                 "detail": anchor.spec_failure_reason or "approved specs unavailable",
                 "pushed": False,
                 "cost_usd": 0.0,
+                "agent_invoked": False,
             }
 
         definition = anchor.active_definition
@@ -1533,6 +1543,7 @@ def _run_pr_fix_round(
                 ),
                 "pushed": False,
                 "cost_usd": 0.0,
+                "agent_invoked": False,
             }
 
         if eff_delegation.mode == "observe_only":
@@ -1545,6 +1556,7 @@ def _run_pr_fix_round(
                 ),
                 "pushed": False,
                 "cost_usd": 0.0,
+                "agent_invoked": False,
             }
 
         # Fail-closed sandbox check BEFORE executing any PR-branch agent or check!
@@ -1568,6 +1580,7 @@ def _run_pr_fix_round(
                 ),
                 "pushed": False,
                 "cost_usd": 0.0,
+                "agent_invoked": False,
             }
 
         if agent_cfg.adapter != "mock":
@@ -1585,6 +1598,7 @@ def _run_pr_fix_round(
                     or "missing required skills or MCP servers",
                     "pushed": False,
                     "cost_usd": 0.0,
+                    "agent_invoked": False,
                 }
 
         baseline_untracked = snapshot_untracked_files(wt_path)
@@ -1620,6 +1634,7 @@ def _run_pr_fix_round(
                         "detail": merge_proc.stderr.strip() or merge_proc.stdout.strip(),
                         "pushed": False,
                         "cost_usd": 0.0,
+                        "agent_invoked": False,
                     }
                 conflict_set = set(conflict_files)
                 for rel in _list_diff_paths_z(wt_path, actual_head):
@@ -1637,7 +1652,13 @@ def _run_pr_fix_round(
         ]
         needs_agent = bool(conflict_files or failed_checks or selected_findings_dicts)
 
+        round_max_cost_usd = (
+            agent_cfg.max_cost_usd
+            if agent_cfg.max_cost_usd is not None
+            else eff_delegation.max_cost_usd
+        )
         step_cost_usd: float | None = 0.0
+        agent_invoked = False
         agent_response: AgentResponse | None = None
         if needs_agent:
             remaining_budget = max(0.0, eff_delegation.max_cost_usd - cumulative_cost_known)
@@ -1646,6 +1667,21 @@ def _run_pr_fix_round(
                 if agent_cfg.max_cost_usd is not None
                 else remaining_budget
             )
+            if before_agent_invoke is not None:
+                inv_gate = before_agent_invoke(effective_step_cap)
+                if isinstance(inv_gate, tuple):
+                    inv_ok, inv_reason = bool(inv_gate[0]), inv_gate[1]
+                else:
+                    inv_ok, inv_reason = bool(inv_gate), None
+                if not inv_ok:
+                    return {
+                        "outcome": "waiting",
+                        "reason": str(inv_reason or "agent_fixes_deferred_budget_or_state"),
+                        "detail": "PR fix agent blocked by live daily budget/reservation gate",
+                        "pushed": False,
+                        "cost_usd": 0.0,
+                        "agent_invoked": False,
+                    }
             specs_block: list[dict[str, Any]] = []
             approved_specs_dir: Path | None = None
             if layout.mode == "external" and anchor.approval_commit:
@@ -1685,6 +1721,7 @@ def _run_pr_fix_round(
                     "detail": str(error),
                     "pushed": False,
                     "cost_usd": 0.0,
+                    "agent_invoked": False,
                 }
             toolbox_skills = collect_skill_catalog(
                 wt_path,
@@ -1745,6 +1782,23 @@ def _run_pr_fix_round(
                     command_prefix=agent_sandbox,
                 )
             step_cost_usd = agent_response.usage.cost_usd
+            if (
+                agent_response.outcome == "timeout"
+                and step_cost_usd == 0.0
+                and agent_response.usage.input_tokens == 0
+                and agent_response.usage.output_tokens == 0
+            ):
+                step_cost_usd = None
+            agent_invoked = True
+            if on_agent_usage is not None:
+                on_agent_usage(
+                    {
+                        "cost_usd": step_cost_usd,
+                        "cost_unknown": step_cost_usd is None,
+                        "max_cost_usd": round_max_cost_usd,
+                        "agent_invoked": True,
+                    }
+                )
 
             if agent_response.outcome == "needs_spec_decision":
                 return {
@@ -1754,6 +1808,8 @@ def _run_pr_fix_round(
                     "question": agent_response.question,
                     "pushed": False,
                     "cost_usd": step_cost_usd,
+                    "max_cost_usd": round_max_cost_usd,
+                    "agent_invoked": agent_invoked,
                 }
             if agent_response.outcome != "completed":
                 return {
@@ -1762,6 +1818,8 @@ def _run_pr_fix_round(
                     "detail": agent_response.summary,
                     "pushed": False,
                     "cost_usd": step_cost_usd,
+                    "max_cost_usd": round_max_cost_usd,
+                    "agent_invoked": agent_invoked,
                 }
 
         remaining_unmerged = _list_unmerged_files(wt_path)
@@ -1775,6 +1833,8 @@ def _run_pr_fix_round(
                 "detail": f"unresolved conflict marker(s) in: {', '.join(still_conflicted)}",
                 "pushed": False,
                 "cost_usd": step_cost_usd,
+                "max_cost_usd": round_max_cost_usd,
+                "agent_invoked": agent_invoked,
             }
 
         # Distinguish cleanly auto-merged base paths untouched by agent from agent edits/resolutions
@@ -1809,6 +1869,8 @@ def _run_pr_fix_round(
                 "detail": "; ".join(guard_res.violations),
                 "pushed": False,
                 "cost_usd": step_cost_usd,
+                "max_cost_usd": round_max_cost_usd,
+                "agent_invoked": agent_invoked,
             }
 
         if not guard_res.changed_files and not merged_base_cleanly and not remaining_unmerged:
@@ -1818,6 +1880,8 @@ def _run_pr_fix_round(
                 "detail": "fix round produced no file changes to push",
                 "pushed": False,
                 "cost_usd": step_cost_usd,
+                "max_cost_usd": round_max_cost_usd,
+                "agent_invoked": agent_invoked,
             }
 
         # 2) Freeze the exact candidate commit BEFORE running checks so checks cannot
@@ -1834,6 +1898,8 @@ def _run_pr_fix_round(
                     "detail": add_proc.stderr.strip(),
                     "pushed": False,
                     "cost_usd": step_cost_usd,
+                    "max_cost_usd": round_max_cost_usd,
+                    "agent_invoked": agent_invoked,
                 }
 
         status_proc = git_run(wt_path, "status", "--porcelain")
@@ -1849,6 +1915,8 @@ def _run_pr_fix_round(
                     "detail": commit_proc.stderr.strip() or commit_proc.stdout.strip(),
                     "pushed": False,
                     "cost_usd": step_cost_usd,
+                    "max_cost_usd": round_max_cost_usd,
+                    "agent_invoked": agent_invoked,
                 }
 
         candidate_sha = head_commit(wt_path)
@@ -1859,6 +1927,8 @@ def _run_pr_fix_round(
                 "detail": "fix round produced no new commit to push",
                 "pushed": False,
                 "cost_usd": step_cost_usd,
+                "max_cost_usd": round_max_cost_usd,
+                "agent_invoked": agent_invoked,
             }
 
         # 3) Checkout an immutable clean verification worktree at candidate_sha and verify there!
@@ -1872,6 +1942,8 @@ def _run_pr_fix_round(
                 "detail": add_verify_wt.stderr.strip() or add_verify_wt.stdout.strip(),
                 "pushed": False,
                 "cost_usd": step_cost_usd,
+                "max_cost_usd": round_max_cost_usd,
+                "agent_invoked": agent_invoked,
             }
 
         # Re-verify Trust Anchor on the frozen candidate commit (catches upstream criteria edits)
@@ -1890,6 +1962,8 @@ def _run_pr_fix_round(
                         "detail": refetch_approval.stderr.strip() or refetch_approval.stdout.strip(),
                         "pushed": False,
                         "cost_usd": step_cost_usd,
+                        "max_cost_usd": round_max_cost_usd,
+                        "agent_invoked": agent_invoked,
                     }
             post_anchor = verify_trust_anchor(
                 layout.config_repo_root,
@@ -1912,6 +1986,8 @@ def _run_pr_fix_round(
                     ),
                     "pushed": False,
                     "cost_usd": step_cost_usd,
+                    "max_cost_usd": round_max_cost_usd,
+                    "agent_invoked": agent_invoked,
                 }
         else:
             post_anchor = verify_trust_anchor(
@@ -1924,6 +2000,8 @@ def _run_pr_fix_round(
                     "detail": "candidate commit differs from approved evaluation criteria on approval_branch",
                     "pushed": False,
                     "cost_usd": step_cost_usd,
+                    "max_cost_usd": round_max_cost_usd,
+                    "agent_invoked": agent_invoked,
                 }
 
         checks_to_run = _checks_to_verify_before_push(definition, flow_cfg, eff_delegation)
@@ -1947,6 +2025,8 @@ def _run_pr_fix_round(
                     "detail": "no sandbox available for local check verification",
                     "pushed": False,
                     "cost_usd": step_cost_usd,
+                    "max_cost_usd": round_max_cost_usd,
+                    "agent_invoked": agent_invoked,
                 }
             res = run_check(
                 chk,
@@ -1965,6 +2045,8 @@ def _run_pr_fix_round(
                     "detail": res.detail,
                     "pushed": False,
                     "cost_usd": step_cost_usd,
+                    "max_cost_usd": round_max_cost_usd,
+                    "agent_invoked": agent_invoked,
                 }
             if res.status != "passed":
                 return {
@@ -1973,6 +2055,8 @@ def _run_pr_fix_round(
                     "detail": res.detail,
                     "pushed": False,
                     "cost_usd": step_cost_usd,
+                    "max_cost_usd": round_max_cost_usd,
+                    "agent_invoked": agent_invoked,
                 }
 
         # 4) Verify remote PR branch still exists at actual_head before pushing (never recreate deleted branch)
@@ -1987,6 +2071,8 @@ def _run_pr_fix_round(
                 "detail": f"remote branch refs/heads/{snapshot.head_ref_name} no longer exists; refusing to recreate",
                 "pushed": False,
                 "cost_usd": step_cost_usd,
+                "max_cost_usd": round_max_cost_usd,
+                "agent_invoked": agent_invoked,
             }
         remote_sha = remote_lines[0].split()[0]
         if remote_sha != actual_head:
@@ -1996,6 +2082,8 @@ def _run_pr_fix_round(
                 "detail": f"remote branch advanced to {remote_sha[:12]} during verification",
                 "pushed": False,
                 "cost_usd": step_cost_usd,
+                "max_cost_usd": round_max_cost_usd,
+                "agent_invoked": agent_invoked,
             }
 
         # Push the EXACT verified candidate_sha non-force!
@@ -2012,6 +2100,8 @@ def _run_pr_fix_round(
                 "detail": push_proc.stderr.strip() or push_proc.stdout.strip(),
                 "pushed": False,
                 "cost_usd": step_cost_usd,
+                "max_cost_usd": round_max_cost_usd,
+                "agent_invoked": agent_invoked,
             }
 
         return {
@@ -2027,6 +2117,8 @@ def _run_pr_fix_round(
             "changed_files": list(guard_res.changed_files),
             "delivered_finding_versions": delivered_finding_versions,
             "cost_usd": step_cost_usd,
+            "max_cost_usd": round_max_cost_usd,
+            "agent_invoked": agent_invoked,
         }
     finally:
         for path_to_clean in (verify_wt_path, wt_path):
@@ -2238,6 +2330,10 @@ def watch_pr(
     garden_dir: Path | None = None,
     claim_trusted_bots: frozenset[str] = frozenset(),
     hub_id: str | None = None,
+    allow_agent_fixes: bool = True,
+    can_run_agent_fix: Callable[..., bool | tuple[bool, str | None]] | None = None,
+    on_agent_usage: Callable[[dict[str, Any]], None] | None = None,
+    on_round_complete: Callable[[dict[str, Any]], None] | None = None,
 ) -> dict[str, Any]:
     """Watch an open PR until merge_ready (`garden:pr-ready`, never auto-merges) or bounded stop."""
     if isinstance(pr_number, bool) or not isinstance(pr_number, int) or pr_number <= 0:
@@ -2260,6 +2356,7 @@ def watch_pr(
     rounds_used = 0
     cumulative_cost_known = 0.0
     cost_unknown = False
+    last_round_max_cost: float | None = None
     round_history: list[dict[str, Any]] = []
     stale_pre_push_head: str | None = None
     addressed_finding_versions: set[str] = set()
@@ -2358,6 +2455,9 @@ def watch_pr(
                 "reasons": [],
                 "rounds_used": rounds_used,
                 "rounds": round_history,
+                "cost_usd": None if cost_unknown else cumulative_cost_known,
+                "cost_unknown": cost_unknown,
+                "fallback_max_cost_usd": last_round_max_cost,
                 "exit_code": 0,
             }
 
@@ -2369,6 +2469,9 @@ def watch_pr(
                 "reasons": classification["reasons"],
                 "rounds_used": rounds_used,
                 "rounds": round_history,
+                "cost_usd": None if cost_unknown else cumulative_cost_known,
+                "cost_unknown": cost_unknown,
+                "fallback_max_cost_usd": last_round_max_cost,
                 "exit_code": 1,
             }
 
@@ -2381,6 +2484,9 @@ def watch_pr(
                 "detail": snapshot.review_threads_error,
                 "rounds_used": rounds_used,
                 "rounds": round_history,
+                "cost_usd": None if cost_unknown else cumulative_cost_known,
+                "cost_unknown": cost_unknown,
+                "fallback_max_cost_usd": last_round_max_cost,
                 "exit_code": VERDICT_EXIT_CODES["INCONCLUSIVE"],
             }
 
@@ -2394,6 +2500,9 @@ def watch_pr(
                     "reasons": ["awaiting_refresh_after_push"],
                     "rounds_used": rounds_used,
                     "rounds": round_history,
+                    "cost_usd": None if cost_unknown else cumulative_cost_known,
+                    "cost_unknown": cost_unknown,
+                    "fallback_max_cost_usd": last_round_max_cost,
                     "exit_code": 0,
                 }
             _sleep_capped()
@@ -2415,6 +2524,7 @@ def watch_pr(
                 "rounds": round_history,
                 "cost_usd": None if cost_unknown else cumulative_cost_known,
                 "cost_unknown": cost_unknown,
+                "fallback_max_cost_usd": last_round_max_cost,
                 "labels": label_res,
                 "label_warning": label_res.get("label_warning"),
                 "exit_code": 0,
@@ -2431,6 +2541,9 @@ def watch_pr(
                 "reasons": classification["reasons"],
                 "rounds_used": rounds_used,
                 "rounds": round_history,
+                "cost_usd": None if cost_unknown else cumulative_cost_known,
+                "cost_unknown": cost_unknown,
+                "fallback_max_cost_usd": last_round_max_cost,
                 "labels": label_res,
                 "exit_code": VERDICT_EXIT_CODES["NEEDS_HUMAN"],
             }
@@ -2444,6 +2557,9 @@ def watch_pr(
                     "reasons": classification["reasons"],
                     "rounds_used": rounds_used,
                     "rounds": round_history,
+                    "cost_usd": None if cost_unknown else cumulative_cost_known,
+                    "cost_unknown": cost_unknown,
+                    "fallback_max_cost_usd": last_round_max_cost,
                     "exit_code": 0,
                 }
             if time.monotonic() >= deadline_mono:
@@ -2466,6 +2582,9 @@ def watch_pr(
                     "reasons": ["max_wait_sec_exceeded", *classification["reasons"]],
                     "rounds_used": rounds_used,
                     "rounds": round_history,
+                    "cost_usd": None if cost_unknown else cumulative_cost_known,
+                    "cost_unknown": cost_unknown,
+                    "fallback_max_cost_usd": last_round_max_cost,
                     "labels": label_res,
                     "exit_code": VERDICT_EXIT_CODES["NEEDS_HUMAN"],
                 }
@@ -2493,6 +2612,9 @@ def watch_pr(
                 "reasons": ["max_wait_sec_exceeded", *classification["reasons"]],
                 "rounds_used": rounds_used,
                 "rounds": round_history,
+                "cost_usd": None if cost_unknown else cumulative_cost_known,
+                "cost_unknown": cost_unknown,
+                "fallback_max_cost_usd": last_round_max_cost,
                 "labels": label_res,
                 "exit_code": VERDICT_EXIT_CODES["NEEDS_HUMAN"],
             }
@@ -2535,8 +2657,25 @@ def watch_pr(
                 "reasons": ["awaiting_review_thread_resolution"],
                 "rounds_used": rounds_used,
                 "rounds": round_history,
+                "cost_usd": None if cost_unknown else cumulative_cost_known,
+                "cost_unknown": cost_unknown,
+                "fallback_max_cost_usd": last_round_max_cost,
                 "labels": label_res,
                 "exit_code": VERDICT_EXIT_CODES["NEEDS_HUMAN"],
+            }
+
+        if not allow_agent_fixes:
+            return {
+                "pr_number": pr_number,
+                "pr_url": snapshot.url,
+                "status": "waiting",
+                "reasons": ["agent_fixes_deferred_budget_or_state", *classification["reasons"]],
+                "rounds_used": rounds_used,
+                "rounds": round_history,
+                "cost_usd": None if cost_unknown else cumulative_cost_known,
+                "cost_unknown": cost_unknown,
+                "fallback_max_cost_usd": last_round_max_cost,
+                "exit_code": 0,
             }
 
         if rounds_used >= max_rounds:
@@ -2559,11 +2698,47 @@ def watch_pr(
                 "reasons": ["max_rounds_exceeded", *classification["reasons"]],
                 "rounds_used": rounds_used,
                 "rounds": round_history,
+                "cost_usd": None if cost_unknown else cumulative_cost_known,
+                "cost_unknown": cost_unknown,
+                "fallback_max_cost_usd": last_round_max_cost,
                 "labels": label_res,
                 "exit_code": VERDICT_EXIT_CODES["NEEDS_HUMAN"],
             }
 
+        if can_run_agent_fix is not None:
+            gate_res = can_run_agent_fix()
+            if isinstance(gate_res, tuple):
+                gate_ok, gate_reason = bool(gate_res[0]), gate_res[1]
+            else:
+                gate_ok, gate_reason = bool(gate_res), None
+            if not gate_ok:
+                defer_reasons = ["agent_fixes_deferred_budget_or_state"]
+                if gate_reason:
+                    defer_reasons.append(str(gate_reason))
+                defer_reasons.extend(classification["reasons"])
+                return {
+                    "pr_number": pr_number,
+                    "pr_url": snapshot.url,
+                    "status": "waiting",
+                    "reasons": defer_reasons,
+                    "rounds_used": rounds_used,
+                    "rounds": round_history,
+                    "cost_usd": None if cost_unknown else cumulative_cost_known,
+                    "cost_unknown": cost_unknown,
+                    "fallback_max_cost_usd": last_round_max_cost,
+                    "exit_code": 0,
+                }
+
         rounds_used += 1
+        usage_emitted_in_round = False
+        round_extra: dict[str, Any] = {}
+        if on_agent_usage is not None:
+            def _round_agent_usage_cb(u_info: dict[str, Any]) -> None:
+                nonlocal usage_emitted_in_round
+                usage_emitted_in_round = True
+                on_agent_usage(u_info)
+
+            round_extra["on_agent_usage"] = _round_agent_usage_cb
         round_res = _run_pr_fix_round(
             root,
             snapshot,
@@ -2577,13 +2752,21 @@ def watch_pr(
             sandbox_cmd=sandbox_cmd,
             trust_pr_code=trust_pr_code,
             garden_dir=garden_dir,
+            **round_extra,
         )
+        if usage_emitted_in_round:
+            round_res["usage_reported"] = True
         round_history.append(round_res)
+        if on_round_complete is not None:
+            on_round_complete(round_res)
         step_cost = round_res.get("cost_usd")
         if step_cost is None:
             cost_unknown = True
         else:
             cumulative_cost_known = round(cumulative_cost_known + float(step_cost), 6)
+        round_max_cost = round_res.get("max_cost_usd")
+        if round_max_cost is not None:
+            last_round_max_cost = round_max_cost
 
         outcome = round_res["outcome"]
         if outcome == "pushed":
@@ -2623,6 +2806,7 @@ def watch_pr(
                     "rounds": round_history,
                     "cost_usd": None if cost_unknown else cumulative_cost_known,
                     "cost_unknown": cost_unknown,
+                    "fallback_max_cost_usd": round_max_cost,
                     "exit_code": 0,
                 }
                 if round_marker_warning is not None:
@@ -2638,6 +2822,7 @@ def watch_pr(
                     "rounds": round_history,
                     "cost_usd": None if cost_unknown else cumulative_cost_known,
                     "cost_unknown": cost_unknown,
+                    "fallback_max_cost_usd": round_max_cost,
                     "exit_code": 0,
                 }
             _sleep_capped()
@@ -2654,6 +2839,7 @@ def watch_pr(
                     "rounds": round_history,
                     "cost_usd": None if cost_unknown else cumulative_cost_known,
                     "cost_unknown": cost_unknown,
+                    "fallback_max_cost_usd": round_max_cost,
                     "exit_code": 0,
                 }
             _sleep_capped()
@@ -2673,6 +2859,7 @@ def watch_pr(
                 "rounds": round_history,
                 "cost_usd": None if cost_unknown else cumulative_cost_known,
                 "cost_unknown": cost_unknown,
+                "fallback_max_cost_usd": round_max_cost,
                 "labels": label_res,
                 "exit_code": VERDICT_EXIT_CODES["INCONCLUSIVE"],
             }
@@ -2706,6 +2893,7 @@ def watch_pr(
                     "rounds": round_history,
                     "cost_usd": None if cost_unknown else cumulative_cost_known,
                     "cost_unknown": cost_unknown,
+                    "fallback_max_cost_usd": round_max_cost,
                     "labels": label_res,
                     "exit_code": VERDICT_EXIT_CODES["NEEDS_HUMAN"],
                 }
@@ -2743,6 +2931,7 @@ def watch_pr(
             "rounds": round_history,
             "cost_usd": None if cost_unknown else cumulative_cost_known,
             "cost_unknown": cost_unknown,
+            "fallback_max_cost_usd": round_max_cost,
             "labels": label_res,
             "exit_code": VERDICT_EXIT_CODES["NEEDS_HUMAN"],
         }

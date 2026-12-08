@@ -14,6 +14,7 @@ Connects:
 
 from __future__ import annotations
 
+from collections.abc import Callable
 import json
 from pathlib import Path
 import shutil
@@ -189,6 +190,33 @@ def _resolve_work_flow_name(
     return ranked[0][0]
 
 
+def _count_executed_agent_steps(run_dir: Path | None, raw_steps: Any) -> int:
+    """Count executed `type == "agent"` steps from `run.json`'s step record list.
+
+    `engine.py` records relative JSON paths (e.g. `steps/01-implement/step.json`)
+    in `run_data["steps"]`; this inspects each step file safely without mutating `engine.py`.
+    """
+    if not isinstance(raw_steps, list):
+        return 0
+    count = 0
+    for item in raw_steps:
+        if isinstance(item, dict):
+            if item.get("type") == "agent":
+                count += 1
+            continue
+        if isinstance(item, str) and run_dir is not None:
+            step_path = (run_dir / item).resolve()
+            try:
+                step_path.relative_to(run_dir.resolve())
+                if step_path.is_file():
+                    step_data = json.loads(step_path.read_text(encoding="utf-8"))
+                    if isinstance(step_data, dict) and step_data.get("type") == "agent":
+                        count += 1
+            except (OSError, ValueError, json.JSONDecodeError):
+                continue
+    return count
+
+
 def work_issue(
     target_path: Path,
     *,
@@ -211,6 +239,11 @@ def work_issue(
     trust_pr_code: bool = False,
     garden_dir: Path | None = None,
     hub_id: str | None = None,
+    before_agent_step: Callable[[dict[str, Any]], bool | tuple[bool, str | None]] | None = None,
+    on_usage: Callable[[dict[str, Any]], None] | None = None,
+    on_pr_watch_round: Callable[[dict[str, Any]], None] | None = None,
+    on_pr_watch_agent_usage: Callable[[dict[str, Any]], None] | None = None,
+    can_run_pr_agent_fix: Callable[..., bool | tuple[bool, str | None]] | None = None,
 ) -> dict[str, Any]:
     """Execute the end-to-end Issue -> Verified PR -> PR Watch workflow for a single Issue."""
     if issue_number is None and issue_file is None:
@@ -274,6 +307,18 @@ def work_issue(
         marked_running = True
 
     try:
+        reported_via_engine = False
+        run_flow_extra: dict[str, Any] = {}
+        if before_agent_step is not None:
+            run_flow_extra["before_agent_step"] = before_agent_step
+        if on_usage is not None:
+            def _engine_usage_cb(step_info: dict[str, Any]) -> None:
+                nonlocal reported_via_engine
+                reported_via_engine = True
+                on_usage(step_info)
+
+            run_flow_extra["on_agent_usage"] = _engine_usage_cb
+
         run_res = run_flow(
             root,
             resolved_flow,
@@ -285,9 +330,26 @@ def work_issue(
             issue_context=issue_ctx,
             fetch_issue=False,
             garden_dir=garden_dir,
+            **run_flow_extra,
         )
 
         actual_flow = str(run_res.run_data.get("flow") or resolved_flow)
+        agent_steps_executed = _count_executed_agent_steps(
+            run_res.run_dir, run_res.run_data.get("steps")
+        )
+        usage_payload = run_res.run_data.get("usage")
+        max_cost_usd = (run_res.run_data.get("effective_delegation") or {}).get(
+            "max_cost_usd"
+        )
+        if on_usage is not None and not reported_via_engine:
+            on_usage(
+                {
+                    "usage": usage_payload,
+                    "max_cost_usd": max_cost_usd,
+                    "agent_steps_executed": agent_steps_executed,
+                    "skipped_duplicate": run_res.skipped_duplicate,
+                }
+            )
         summary: dict[str, Any] = {
             "target": str(root),
             "issue_number": effective_issue_num,
@@ -302,6 +364,9 @@ def work_issue(
             "pr_url": None,
             "pr_number": None,
             "issue_note_warning": None,
+            "usage": usage_payload,
+            "max_cost_usd": max_cost_usd,
+            "agent_steps_executed": agent_steps_executed,
             "watch": None,
             "exit_code": run_res.exit_code,
         }
@@ -425,9 +490,15 @@ def work_issue(
             )
             return summary
 
-        watch_extra: dict[str, Any] = (
-            {"garden_dir": garden_dir} if garden_dir is not None else {}
-        )
+        watch_extra: dict[str, Any] = {}
+        if garden_dir is not None:
+            watch_extra["garden_dir"] = garden_dir
+        if on_pr_watch_round is not None:
+            watch_extra["on_round_complete"] = on_pr_watch_round
+        if on_pr_watch_agent_usage is not None:
+            watch_extra["on_agent_usage"] = on_pr_watch_agent_usage
+        if can_run_pr_agent_fix is not None:
+            watch_extra["can_run_agent_fix"] = can_run_pr_agent_fix
         watch_res = watch_pr(
             root,
             int(summary["pr_number"]),
