@@ -50,6 +50,7 @@ from garden.intake import (
     resolve_proposal,
     scan_intake,
     show_proposal,
+    sync_intake,
 )
 from garden.issues import load_issue_context_file
 from garden.metrics import collect_garden_metrics
@@ -541,6 +542,11 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="explicitly allow running PR-branch code without an OS sandbox during pr-watch",
     )
+    worker_cmd.add_argument(
+        "--intake",
+        action="store_true",
+        help="run `garden proposal scan` and `garden proposal sync` before each worker cycle (MVP-10)",
+    )
     worker_cmd.add_argument("--json", action="store_true", dest="as_json")
 
     # Phase-7 intervention feedback
@@ -806,6 +812,13 @@ def build_parser() -> argparse.ArgumentParser:
     )
     _add_proposal_common_args(prop_scan)
     prop_scan.add_argument("--dry-run", action="store_true")
+
+    prop_sync = prop_sub.add_parser(
+        "sync",
+        help="poll handed-off work items for completion and recover missing handed_off records (MVP-10)",
+    )
+    _add_proposal_common_args(prop_sync)
+    prop_sync.add_argument("--dry-run", action="store_true")
 
     prop_list = prop_sub.add_parser("list", help="list proposals from the Proposal Store")
     _add_proposal_common_args(prop_list)
@@ -1864,6 +1877,7 @@ def main(argv: list[str] | None = None) -> int:
                 sandbox_cmd=sandbox_cmd,
                 trust_pr_code=args.trust_pr_code,
                 runner_id=args.runner_id,
+                intake_enabled=args.intake,
             )
         except (DefinitionError, GitError, ValueError, OSError) as error:
             print(f"error: {error}", file=sys.stderr)
@@ -1940,6 +1954,13 @@ def main(argv: list[str] | None = None) -> int:
         try:
             if args.proposal_action == "scan":
                 res = scan_intake(
+                    eff_catalog,
+                    approval_branch=args.approval_branch,
+                    workspace=args.workspace,
+                    dry_run=args.dry_run,
+                )
+            elif args.proposal_action == "sync":
+                res = sync_intake(
                     eff_catalog,
                     approval_branch=args.approval_branch,
                     workspace=args.workspace,
@@ -2068,6 +2089,30 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"rejected {res['proposal_id']} reason={res['reason']}")
             elif act == "resolve":
                 print(f"resolved {res['proposal_id']} outcome={res['outcome']} result={res['public_result']}")
+            elif act == "sync":
+                preview = "(dry-run, nothing recorded) " if res.get("dry_run") else ""
+                recovered_word = "would recover" if res.get("dry_run") else "recovered"
+                resolved_word = "would resolve" if res.get("dry_run") else "resolved"
+                print(
+                    f"{preview}hub={res['hub_id']} recovered={len(res['recovered_handoffs'])} "
+                    f"resolved={len(res['resolved'])} open={len(res['still_open'])} "
+                    f"pending={len(res['pending_handoff'])} errors={len(res['errors'])}"
+                )
+                for item in res.get("recovered_handoffs") or ():
+                    print(
+                        f"  - {recovered_word} {item['proposal_id']} decision={item['decision_id']} "
+                        f"work_ref={item['work_ref']}"
+                    )
+                for item in res.get("resolved") or ():
+                    print(
+                        f"  - {resolved_word} {item['proposal_id']} outcome={item['outcome']} "
+                        f"work_ref={item['work_ref']} result={item['public_result']}"
+                    )
+                for err in res.get("errors") or ():
+                    print(
+                        f"error [{err.get('proposal_id')}] {err.get('stage')}: {err.get('error')}",
+                        file=sys.stderr,
+                    )
         return int(res.get("exit_code", 0))
 
     parser.error(f"unknown action: {args.action}")

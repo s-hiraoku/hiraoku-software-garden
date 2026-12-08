@@ -1,7 +1,7 @@
-"""External Agent Intake orchestration: scan, check, list, show, adopt, reject, resolve (MVP-10).
+"""External Agent Intake orchestration: scan, check, list, show, adopt, reject, resolve, sync (MVP-10).
 
 This module deliberately knows nothing about GitHub APIs. External work creation
-is delegated strictly through an optional HandoffAdapter (wired in Step 2).
+and completion polling are delegated strictly through HandoffAdapter (`garden.handoff`).
 """
 
 from __future__ import annotations
@@ -14,7 +14,7 @@ import os
 from pathlib import Path, PurePosixPath
 import sys
 import time
-from typing import Any, Mapping, Protocol
+from typing import Any, Literal, Mapping
 
 from garden.definition import (
     GARDEN_DEF_REL_PATH,
@@ -31,6 +31,7 @@ from garden.git_utils import (
     resolve_branch_commit,
     try_git_output,
 )
+from garden.handoff import HandoffAdapter, Origin, create_handoff_adapter
 from garden.hub import (
     IntakeConfig,
     IntakeSenderConfig,
@@ -78,16 +79,16 @@ class IntakeHandoffError(RuntimeError):
     """Raised when external handoff fails after adoption is recorded (exit code 3)."""
 
 
-class HandoffAdapterProtocol(Protocol):
-    def find_work(self, repo_id: str, decision_id: str) -> str | None: ...
-    def create_work(
-        self,
-        repo_id: str,
-        title: str,
-        body: str,
-        origin: Mapping[str, Any],
-        flow: str,
-    ) -> str: ...
+def _default_handoff_adapter(cfg: IntakeConfig) -> HandoffAdapter | None:
+    try:
+        return create_handoff_adapter(cfg)
+    except ValueError as exc:
+        raise IntakeConfigError(str(exc)) from exc
+
+
+def validate_intake_git_safety(cfg: IntakeConfig) -> None:
+    """Enforce §3 / §5.3 / §11 Git-ignore and anti-symlink boundaries before any read/write."""
+    _validate_intake_git_safety(cfg)
 
 
 def _validate_intake_git_safety(cfg: IntakeConfig) -> None:
@@ -147,7 +148,11 @@ def _normalize_rel_posix_dir(raw: str) -> str:
 
 
 def _load_approved_definition_for_repo(
-    cfg: IntakeConfig, repo_id: str, *, workspace: Path | None = None
+    cfg: IntakeConfig,
+    repo_id: str,
+    *,
+    workspace: Path | None = None,
+    target_root: Path | None = None,
 ) -> tuple[GardenDefinition | None, Path | None, str | None, str]:
     """Load the approved GardenDefinition for `repo_id` from its Trust Anchor branch.
 
@@ -172,50 +177,53 @@ def _load_approved_definition_for_repo(
         return defn, cfg.control_plane_root, cfg.approval_commit, gdir_rel
 
     raw_path = entry.get("path")
+    expected_remote = str(entry.get("remote") or "").strip()
+    if not expected_remote:
+        return None, None, None, ""
+    expected_ident = parse_repo_identity(expected_remote)
+    candidates: list[Path] = []
+    if target_root is not None:
+        candidates.append(target_root.resolve())
     if isinstance(raw_path, str) and raw_path.strip():
-        expected_remote = str(entry.get("remote") or "").strip()
-        if not expected_remote:
-            return None, None, None, ""
-        expected_ident = parse_repo_identity(expected_remote)
-        candidates: list[Path] = []
         if workspace is not None:
-            candidates.append((workspace / raw_path).resolve())
+            ws_cand = (workspace / raw_path).resolve()
+            if ws_cand not in candidates:
+                candidates.append(ws_cand)
         cp_cand = (cfg.control_plane_root / raw_path).resolve()
         if cp_cand not in candidates:
             candidates.append(cp_cand)
         parent_cand = (cfg.control_plane_root.parent / raw_path).resolve()
         if parent_cand not in candidates:
             candidates.append(parent_cand)
-        for cand in candidates:
-            if not cand.is_dir():
+    for cand in candidates:
+        if not cand.is_dir():
+            continue
+        try:
+            remotes = list_remotes(cand)
+        except GitError:
+            continue
+        origin_url = (remotes.get("origin") or "").strip()
+        if not origin_url:
+            continue
+        if expected_ident is not None:
+            if parse_repo_identity(origin_url) != expected_ident:
                 continue
-            if expected_remote:
-                try:
-                    remotes = list_remotes(cand)
-                except GitError:
-                    continue
-                origin_url = (remotes.get("origin") or "").strip()
-                if not origin_url:
-                    continue
-                if expected_ident is not None:
-                    if parse_repo_identity(origin_url) != expected_ident:
-                        continue
-                elif origin_url != expected_remote:
-                    continue
-            try:
-                _, branch_sha = resolve_branch_commit(cand, cfg.approval_branch)
-            except GitError:
-                continue
-            raw = read_file_at(cand, branch_sha, GARDEN_DEF_REL_PATH)
-            if raw is None:
-                continue
-            try:
-                defn = load_definition_bytes(
-                    raw, source=f"{cfg.approval_branch}:{GARDEN_DEF_REL_PATH}"
-                )
-            except DefinitionError:
-                continue
-            return defn, cand, branch_sha, ""
+        elif origin_url != expected_remote:
+            continue
+        try:
+            _, branch_sha = resolve_branch_commit(cand, cfg.approval_branch)
+        except GitError:
+            continue
+        raw = read_file_at(cand, branch_sha, GARDEN_DEF_REL_PATH)
+        if raw is None:
+            continue
+        try:
+            defn = load_definition_bytes(
+                raw, source=f"{cfg.approval_branch}:{GARDEN_DEF_REL_PATH}"
+            )
+        except DefinitionError:
+            continue
+        return defn, cand, branch_sha, ""
     return None, None, None, ""
 
 
@@ -413,12 +421,15 @@ def _reconcile_committed_statuses(
     store: ProposalStore,
     *,
     updated_at: str,
+    exclude_proposal_ids: set[str] | frozenset[str] = frozenset(),
 ) -> tuple[list[str], list[dict[str, Any]]]:
     """Repair any missing or stale owned status files from committed proposal history."""
     owners = store.latest_slot_owners()
     repaired: list[str] = []
     reconcile_errors: list[dict[str, Any]] = []
     for snap in store.list_proposals():
+        if snap.proposal_id in exclude_proposal_ids:
+            continue
         if snap.state not in ("adopted", "rejected", "resolved", "reopened"):
             continue
         if _needs_status_repair(cfg, snap, owners):
@@ -1485,10 +1496,14 @@ def _resolve_decided_by(cp_root: Path) -> str:
 
 
 def _require_observe_only_investigate_flow(
-    cfg: IntakeConfig, repo_id: str, *, workspace: Path | None = None
+    cfg: IntakeConfig,
+    repo_id: str,
+    *,
+    workspace: Path | None = None,
+    target_root: Path | None = None,
 ) -> None:
     defn, _, _, _ = _load_approved_definition_for_repo(
-        cfg, repo_id, workspace=workspace
+        cfg, repo_id, workspace=workspace, target_root=target_root
     )
     if defn is None or "investigate" not in defn.flows:
         raise IntakeOperationError(
@@ -1514,7 +1529,7 @@ def adopt_proposal(
     summary_sha: str,
     approval_branch: str = "main",
     workspace: Path | None = None,
-    handoff_adapter: HandoffAdapterProtocol | None = None,
+    handoff_adapter: HandoffAdapter | None = None,
 ) -> dict[str, Any]:
     """Adopt a proposal interactively per §7.1 (TTY required; no non-interactive override)."""
     if not sys.stdin.isatty():
@@ -1628,27 +1643,39 @@ def adopt_proposal(
             )
 
         if handoff_mode == "required":
-            if handoff_adapter is None:
+            eff_adapter = (
+                handoff_adapter
+                if handoff_adapter is not None
+                else _default_handoff_adapter(cfg)
+            )
+            if eff_adapter is None:
                 raise IntakeHandoffError(
                     f"handoff adapter '{cfg.handoff.adapter}' is not wired in this command; "
                     f"adoption '{decision_id}' was recorded and can be resumed once handoff is enabled"
                 )
             try:
-                existing_ref = handoff_adapter.find_work(snap.repo, decision_id)
+                existing_ref = eff_adapter.find_work(snap.repo, decision_id)
                 if existing_ref is not None:
                     work_ref = existing_ref
                 else:
-                    origin_meta = {
-                        "hub": cfg.effective_hub_id,
-                        "proposal": proposal_id,
-                        "decision": decision_id,
-                        "summary_sha": current_sha,
-                        "flow": verb,
-                    }
+                    if not cfg.hub_id:
+                        raise IntakeConfigError(
+                            "external handoff requires an explicit [hub].id (never write local_namespace to GitHub)"
+                        )
+                    handoff_flow: Literal["fix", "investigate"] = (
+                        "fix" if verb == "fix" else "investigate"
+                    )
+                    origin = Origin(
+                        hub=cfg.hub_id,
+                        proposal=proposal_id,
+                        decision=decision_id,
+                        summary_sha=current_sha,
+                        flow=handoff_flow,
+                    )
                     # Transcribed body excluding leading `# <title>\n\n` line (§7.2)
                     body_without_title = snap.transcribed_body.split("\n\n", 1)[1]
-                    work_ref = handoff_adapter.create_work(
-                        snap.repo, snap.title, body_without_title, origin_meta, verb
+                    work_ref = eff_adapter.create_work(
+                        snap.repo, snap.title, body_without_title, origin, handoff_flow
                     )
             except Exception as exc:
                 raise IntakeHandoffError(
@@ -1833,3 +1860,332 @@ def resolve_proposal(
         "links": list(links),
         "exit_code": 0,
     }
+
+
+def sync_intake(
+    catalog_path: Path,
+    *,
+    approval_branch: str = "main",
+    workspace: Path | None = None,
+    dry_run: bool = False,
+    handoff_adapter: HandoffAdapter | None = None,
+    now: datetime | None = None,
+) -> dict[str, Any]:
+    """Poll handed-off external work items for completion and recover missing `handed_off` events (§7.3)."""
+    try:
+        cfg = read_intake_config(catalog_path, approval_branch=approval_branch)
+    except (ValueError, GitError) as exc:
+        raise IntakeConfigError(str(exc)) from exc
+    _validate_intake_git_safety(cfg)
+
+    eff_adapter = (
+        handoff_adapter if handoff_adapter is not None else _default_handoff_adapter(cfg)
+    )
+    store = ProposalStore(cfg.store_path)
+    ref_now = now or datetime.now(timezone.utc)
+    ts = ref_now.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    recovered_handoffs: list[dict[str, Any]] = []
+    resolved_items: list[dict[str, Any]] = []
+    still_open: list[dict[str, Any]] = []
+    pending_handoff: list[dict[str, Any]] = []
+    errors: list[dict[str, Any]] = []
+    context_updated: list[str] = []
+    status_write_failed_ids: set[str] = set()
+
+    with store.lock(blocking=True, shared=dry_run) as locked:
+        if locked:
+            adopted_snaps = store.list_proposals(state="adopted")
+            slot_owners = store.latest_slot_owners()
+            for snap in adopted_snaps:
+                latest = snap.latest_adoption
+                if latest is None or latest.handoff != "required":
+                    continue
+                work_ref = latest.work_ref
+
+                if work_ref is None:
+                    if eff_adapter is None:
+                        pending_handoff.append(
+                            {
+                                "proposal_id": snap.proposal_id,
+                                "decision_id": latest.decision_id,
+                            }
+                        )
+                        continue
+                    try:
+                        found_ref = eff_adapter.find_work(snap.repo, latest.decision_id)
+                    except Exception as exc:
+                        errors.append(
+                            {
+                                "proposal_id": snap.proposal_id,
+                                "decision_id": latest.decision_id,
+                                "stage": "find_work",
+                                "error": str(exc),
+                            }
+                        )
+                        continue
+                    if found_ref is None:
+                        pending_handoff.append(
+                            {
+                                "proposal_id": snap.proposal_id,
+                                "decision_id": latest.decision_id,
+                            }
+                        )
+                        continue
+                    work_ref = found_ref
+                    if not dry_run:
+                        try:
+                            store.append_event(
+                                snap.proposal_id,
+                                {
+                                    "at": ts,
+                                    "type": "handed_off",
+                                    "decision_id": latest.decision_id,
+                                    "adapter": cfg.handoff.adapter,
+                                    "work_ref": work_ref,
+                                },
+                            )
+                        except (OSError, ValueError) as exc:
+                            # Not committed: the next sync finds the Issue again and retries this step.
+                            errors.append(
+                                {
+                                    "proposal_id": snap.proposal_id,
+                                    "decision_id": latest.decision_id,
+                                    "work_ref": work_ref,
+                                    "stage": "record_handed_off",
+                                    "error": str(exc),
+                                }
+                            )
+                            continue
+                    recovered_handoffs.append(
+                        {
+                            "proposal_id": snap.proposal_id,
+                            "decision_id": latest.decision_id,
+                            "work_ref": work_ref,
+                        }
+                    )
+
+                if eff_adapter is None:
+                    continue
+                try:
+                    ws = eff_adapter.work_state(work_ref, repo_id=snap.repo)
+                except Exception as exc:
+                    errors.append(
+                        {
+                            "proposal_id": snap.proposal_id,
+                            "work_ref": work_ref,
+                            "stage": "work_state",
+                            "error": str(exc),
+                        }
+                    )
+                    continue
+                if ws.status == "open":
+                    still_open.append(
+                        {
+                            "proposal_id": snap.proposal_id,
+                            "work_ref": work_ref,
+                        }
+                    )
+                    continue
+                if ws.status not in ("completed", "dropped"):
+                    errors.append(
+                        {
+                            "proposal_id": snap.proposal_id,
+                            "work_ref": work_ref,
+                            "stage": "work_state",
+                            "error": f"unexpected work status: {ws.status!r}",
+                        }
+                    )
+                    continue
+
+                public_result = format_public_result(
+                    title=snap.title,
+                    verb=latest.verb,
+                    outcome=ws.status,
+                )
+                if not dry_run:
+                    try:
+                        store.append_event(
+                            snap.proposal_id,
+                            {
+                                "at": ts,
+                                "type": "resolved",
+                                "outcome": ws.status,
+                                "links": list(ws.links),
+                                "public_result": public_result,
+                            },
+                        )
+                    except (OSError, ValueError) as exc:
+                        # Not committed: the proposal stays adopted and the next sync polls it again.
+                        errors.append(
+                            {
+                                "proposal_id": snap.proposal_id,
+                                "work_ref": work_ref,
+                                "stage": "record_resolved",
+                                "error": str(exc),
+                            }
+                        )
+                        continue
+                    reloaded = store.load_proposal(snap.proposal_id)
+                    if reloaded is not None:
+                        try:
+                            _sync_proposal_status_files(
+                                cfg, reloaded, slot_owners=slot_owners, updated_at=ts
+                            )
+                        except (OSError, ValueError) as exc:
+                            status_write_failed_ids.add(snap.proposal_id)
+                            errors.append(
+                                {
+                                    "proposal_id": snap.proposal_id,
+                                    "work_ref": work_ref,
+                                    "stage": "status_write",
+                                    "error": str(exc),
+                                }
+                            )
+                resolved_items.append(
+                    {
+                        "proposal_id": snap.proposal_id,
+                        "work_ref": work_ref,
+                        "outcome": ws.status,
+                        "public_result": public_result,
+                        "links": list(ws.links),
+                    }
+                )
+
+            if not dry_run:
+                _, reconcile_errors = _reconcile_committed_statuses(
+                    cfg,
+                    store,
+                    updated_at=ts,
+                    exclude_proposal_ids=status_write_failed_ids,
+                )
+                for rerr in reconcile_errors:
+                    errors.append(
+                        {
+                            "proposal_id": rerr.get("proposal_id"),
+                            "stage": "status_reconcile",
+                            "error": rerr.get("error"),
+                        }
+                    )
+                approved_specs = load_approved_specs_by_repo(cfg, workspace=workspace)
+                context_updated = _write_context_files_if_changed(
+                    cfg, store, approved_specs, now=ref_now
+                )
+
+    return {
+        "hub_id": cfg.effective_hub_id,
+        "dry_run": dry_run,
+        "recovered_handoffs": recovered_handoffs,
+        "resolved": resolved_items,
+        "still_open": still_open,
+        "pending_handoff": pending_handoff,
+        "context_updated": context_updated,
+        "errors": errors,
+        "exit_code": 1 if errors else 0,
+    }
+
+
+def verify_adoption(
+    catalog_path: Path,
+    *,
+    expected_hub_id: str | None,
+    origin: Origin,
+    issue_title: str,
+    issue_body_after_marker: str,
+    work_ref: str,
+    expected_repo_identity: str | None = None,
+    approval_branch: str = "main",
+    workspace: Path | None = None,
+    target_root: Path | None = None,
+) -> tuple[bool, str, dict[str, Any] | None]:
+    """Verify a bot-labeled proposal-origin Issue against the Control Plane's Proposal Store (§8 steps 3–6).
+
+    Raises `IntakeConfigError` / `GitError` / `OSError` when `[intake]` config or
+    Git-ignore safety cannot be verified (callers must fail closed and report an error).
+    Returns `(ok, reason, verified_meta)` for policy checks.
+    """
+    try:
+        cfg = read_intake_config(catalog_path, approval_branch=approval_branch)
+    except (ValueError, GitError) as exc:
+        raise IntakeConfigError(str(exc)) from exc
+    _validate_intake_git_safety(cfg)
+
+    # Step 3: explicit hub_id match (never accept local_namespace)
+    if (
+        not expected_hub_id
+        or not cfg.hub_id
+        or origin.hub != expected_hub_id
+        or cfg.hub_id != expected_hub_id
+    ):
+        return False, "proposal_origin_hub_mismatch", None
+
+    # Step 4: Proposal Store lookup & adoption verification
+    store = ProposalStore(cfg.store_path)
+    with store.lock(blocking=True, shared=True) as locked:
+        if not locked:
+            return False, "proposal_unknown", None
+        try:
+            snap = store.load_proposal(origin.proposal)
+        except ValueError:
+            return False, "proposal_unknown", None
+        if snap is None:
+            return False, "proposal_unknown", None
+
+        latest = snap.latest_adoption
+        if (
+            snap.state != "adopted"
+            or latest is None
+            or latest.decision_id != origin.decision
+        ):
+            return False, "adoption_unknown", None
+
+        if origin.flow not in ("fix", "investigate") or latest.verb != origin.flow:
+            return False, "adoption_verb_mismatch", None
+
+        if latest.summary_sha != origin.summary_sha:
+            return False, "adoption_sha_mismatch", None
+
+        if (
+            latest.handoff != "required"
+            or not latest.work_ref
+            or latest.work_ref.strip().lower() != work_ref.strip().lower()
+        ):
+            return False, "work_ref_mismatch", None
+
+        if expected_repo_identity is not None:
+            repo_entry = cfg.repositories.get(snap.repo)
+            raw_remote = (
+                str(repo_entry.get("remote") or "").strip()
+                if isinstance(repo_entry, dict)
+                else ""
+            )
+            parsed_ident = parse_repo_identity(raw_remote) if raw_remote else None
+            if parsed_ident is None or parsed_ident != expected_repo_identity.strip().lower():
+                return False, "work_ref_mismatch", None
+
+    # Step 5: Issue title + body after marker must reproduce summary_sha
+    reconstructed = f"# {issue_title}\n\n{issue_body_after_marker}"
+    if compute_summary_sha(reconstructed) != origin.summary_sha:
+        return False, "work_body_changed", None
+
+    # Step 6: investigate flow must be observe_only on the approval branch
+    if origin.flow == "investigate":
+        try:
+            _require_observe_only_investigate_flow(
+                cfg, snap.repo, workspace=workspace, target_root=target_root
+            )
+        except IntakeOperationError:
+            return False, "investigate_flow_not_observe_only", None
+
+    return (
+        True,
+        f"authorized:proposal({latest.decided_by})",
+        {
+            "proposal_id": snap.proposal_id,
+            "decision_id": latest.decision_id,
+            "repo": snap.repo,
+            "flow": origin.flow,
+            "decided_by": latest.decided_by,
+            "summary_sha": origin.summary_sha,
+        },
+    )

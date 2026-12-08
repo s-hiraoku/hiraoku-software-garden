@@ -29,6 +29,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import signal
 import tempfile
 import threading
@@ -46,15 +47,25 @@ from garden.catalog import read_catalog
 from garden.definition import DefinitionError, ensure_flow_available
 from garden.fs_utils import atomic_write_private_bytes, is_finite_number, is_strict_int
 from garden.git_utils import GitError, repo_root
+from garden.handoff import parse_proposal_origin_marker
 from garden.hub import (
     HUB_ID_RE,
     RUNNER_ID_RE,
     WorkerConfig,
     default_plane_lock_file,
     read_hub_config,
+    read_intake_config,
+    read_optional_intake_config,
     read_worker_config,
     resolve_garden_layout,
     sync_clean_clone,
+)
+from garden.intake import (
+    IntakeConfigError,
+    scan_intake,
+    sync_intake,
+    validate_intake_git_safety,
+    verify_adoption,
 )
 from garden.issues import (
     _is_bot_author,
@@ -975,6 +986,47 @@ def _fetch_ready_label_timestamp(
     return labeled_at
 
 
+def _fetch_live_issue_for_proposal(
+    target: WorkerTarget,
+    issue_number: int,
+) -> tuple[dict[str, Any] | None, str | None]:
+    """Fetch the live GitHub Issue payload used for proposal-origin verification (§8 step 2).
+
+    Deliberately omits `comments` so content outside `summary_sha` can never enter
+    `issue_file` or agent prompts.
+    """
+    try:
+        proc = _run_gh(
+            [
+                "issue",
+                "view",
+                str(issue_number),
+                "--json",
+                "number,title,body,labels,url,state,updatedAt",
+            ],
+            cwd=target.root,
+            gh_repo=target.gh_repo,
+            timeout=20,
+        )
+    except RuntimeError as error:
+        return None, f"proposal_issue_fetch_failed:{error}"
+    if proc.returncode != 0:
+        detail = proc.stderr.strip() or proc.stdout.strip() or "gh issue view failed"
+        return None, f"proposal_issue_fetch_failed:{detail}"
+    try:
+        data = json.loads(proc.stdout)
+    except json.JSONDecodeError as error:
+        return None, f"proposal_issue_fetch_invalid_json:{error}"
+    if not isinstance(data, dict):
+        return None, "proposal_issue_fetch_non_object"
+    payload = dict(data)
+    payload.setdefault("number", issue_number)
+    payload["comments"] = []
+    if not payload.get("repository"):
+        payload["repository"] = target.repo_identity
+    return payload, None
+
+
 def _verify_ready_label_authorized(
     target: WorkerTarget,
     issue_number: int,
@@ -983,14 +1035,20 @@ def _verify_ready_label_authorized(
     trusted_reviewers: frozenset[str],
     permission_cache: dict[str, str | None],
     disallowed_labelers: frozenset[str] = frozenset(),
+    intake_catalog_path: Path | None = None,
+    intake_bot_logins: frozenset[str] = frozenset(),
+    approval_branch: str = "main",
+    workspace: Path | None = None,
+    verified_proposal_out: dict[str, Any] | None = None,
 ) -> tuple[bool, str, bool]:
     """Verify the most recent actor who attached `ready_label` may authorize work.
 
-    A non-bot labeler is authorized when listed in `trusted_reviewers` or holding
-    write/maintain/admin permission on the target repository. Bots (and the cloud
-    worker's own machine identity) are never authorized. Returns
-    `(authorized, reason, is_lookup_error)`; lookup failures are distinguished
-    from policy denials so callers can report them as errors.
+    When the latest labeler's login is listed in `[intake.handoff].bot_logins`
+    (regardless of GitHub account type), authorization MUST pass full
+    proposal-origin + Proposal Store verification (§8) and never falls through
+    to human write-permission checks. Otherwise, non-bot labelers are authorized
+    via `trusted_reviewers` or write/maintain/admin permission, and bots (or
+    `disallowed_labelers`) are rejected. Returns `(authorized, reason, is_lookup_error)`.
     """
     ident = _split_repo_identity(target)
     if ident is None:
@@ -1003,10 +1061,57 @@ def _verify_ready_label_authorized(
         return False, lookup_err, True
     if latest_actor is None:
         return False, "ready_label_event_not_found", False
+
+    raw_login = str(latest_actor.get("login") or "").strip().lower()
+    normalized_intake_bots = {
+        u.strip().lower() for u in intake_bot_logins if isinstance(u, str) and u.strip()
+    }
+    if raw_login and normalized_intake_bots and raw_login in normalized_intake_bots:
+        if intake_catalog_path is None:
+            return False, "proposal_store_unconfigured", True
+        live_issue, fetch_err = _fetch_live_issue_for_proposal(target, issue_number)
+        if fetch_err is not None or live_issue is None:
+            return False, fetch_err or "proposal_issue_fetch_failed", True
+        issue_title = str(live_issue.get("title") or "")
+        issue_body = str(live_issue.get("body") or "")
+        origin, body_after_marker = parse_proposal_origin_marker(issue_body)
+        if origin is None:
+            return False, "proposal_origin_missing", False
+        if not target.hub_id or origin.hub != target.hub_id:
+            return False, "proposal_origin_hub_mismatch", False
+        work_ref = f"{owner}/{repo}#{issue_number}"
+        try:
+            ok, reason, meta = verify_adoption(
+                intake_catalog_path,
+                expected_hub_id=target.hub_id,
+                origin=origin,
+                issue_title=issue_title,
+                issue_body_after_marker=body_after_marker,
+                work_ref=work_ref,
+                expected_repo_identity=target.repo_identity,
+                approval_branch=approval_branch,
+                workspace=workspace,
+                target_root=target.root,
+            )
+        except (IntakeConfigError, GitError, ValueError, OSError) as exc:
+            return False, f"proposal_store_error:{exc}", True
+        if not ok:
+            return False, reason, False
+        if verified_proposal_out is not None:
+            sanitized_issue = dict(live_issue)
+            sanitized_issue["comments"] = []
+            verified_proposal_out.clear()
+            verified_proposal_out["issue"] = sanitized_issue
+            verified_proposal_out["origin"] = origin
+            verified_proposal_out["flow"] = origin.flow
+            if meta is not None:
+                verified_proposal_out["meta"] = meta
+        return True, reason, False
+
     if _is_bot_author(latest_actor):
         return False, "bot_ready_labeler_disallowed", False
 
-    login = str(latest_actor.get("login") or "").strip().lower()
+    login = raw_login
     if not login:
         return False, "ready_labeler_unknown", False
     if disallowed_labelers:
@@ -1042,6 +1147,11 @@ def _admit_issue_for_launch(
     claim_ttl_sec: int = DEFAULT_CLAIM_TTL_SEC,
     disallowed_labelers: frozenset[str] = frozenset(),
     now: float | None = None,
+    intake_catalog_path: Path | None = None,
+    intake_bot_logins: frozenset[str] = frozenset(),
+    approval_branch: str = "main",
+    workspace: Path | None = None,
+    verified_proposal_out: dict[str, Any] | None = None,
 ) -> tuple[bool, str, bool]:
     """Live admission check run immediately before each `work_issue` launch.
 
@@ -1063,6 +1173,14 @@ def _admit_issue_for_launch(
         }
         if disallowed_labelers:
             auth_kwargs["disallowed_labelers"] = disallowed_labelers
+        if intake_bot_logins:
+            auth_kwargs["intake_catalog_path"] = intake_catalog_path
+            auth_kwargs["intake_bot_logins"] = intake_bot_logins
+            auth_kwargs["approval_branch"] = approval_branch
+            if workspace is not None:
+                auth_kwargs["workspace"] = workspace
+            if verified_proposal_out is not None:
+                auth_kwargs["verified_proposal_out"] = verified_proposal_out
         auth_ok, auth_reason, auth_is_error = _verify_ready_label_authorized(
             target,
             issue_number,
@@ -1111,6 +1229,22 @@ def _remove_ready_label(
         return str(error)
     if proc.returncode != 0:
         return proc.stderr.strip() or proc.stdout.strip() or "remove-label failed"
+    return None
+
+
+def _close_completed_investigation(target: WorkerTarget, issue_number: int) -> str | None:
+    """Close an Issue whose investigation report was posted. Returns an error string on failure."""
+    try:
+        proc = _run_gh(
+            ["issue", "close", str(issue_number), "--reason", "completed"],
+            cwd=target.root,
+            gh_repo=target.gh_repo,
+            timeout=20,
+        )
+    except RuntimeError as error:
+        return str(error)
+    if proc.returncode != 0:
+        return proc.stderr.strip() or proc.stdout.strip() or "issue close failed"
     return None
 
 
@@ -1222,8 +1356,13 @@ def _check_worker_target_flow_ready(
     *,
     flow_name: str | None,
     approval_branch: str,
+    allow_investigate_fallback: bool = False,
 ) -> tuple[str, str] | None:
     """Return `("skip", reason)` or `("error", detail)` if target cannot run a worker flow, else `None`.
+
+    With `allow_investigate_fallback`, a target whose default flow is unavailable but whose
+    `investigate` flow is `observe_only` returns `("investigate_only", reason)`: only Issues
+    verified as investigate-origin proposals may launch there.
 
     Synthetic test targets without `.garden/garden.toml` are not pre-filtered so existing
     unit tests that mock `work_issue` directly continue to exercise polling logic.
@@ -1253,6 +1392,15 @@ def _check_worker_target_flow_ready(
         elif definition.flows_synthesized and "implement" not in definition.flows:
             ensure_flow_available(definition, "implement")
     except DefinitionError as error:
+        if allow_investigate_fallback and "investigate" in definition.flows:
+            inv_flow = definition.flows["investigate"]
+            inv_mode = (
+                inv_flow.delegation.mode
+                if inv_flow.delegation is not None
+                else definition.delegation.mode
+            )
+            if inv_mode == "observe_only":
+                return ("investigate_only", str(error))
         return ("skip", str(error))
     return None
 
@@ -2096,6 +2244,9 @@ def poll_worker_once(
     budget_blocked_reason: str | None = None,
     reserve_agent_run: Callable[..., tuple[bool, str | None, bool, str | None]] | None = None,
     cycle_usage_entries: list[dict[str, Any]] | None = None,
+    intake_catalog_path: Path | None = None,
+    intake_bot_logins: frozenset[str] = frozenset(),
+    workspace: Path | None = None,
 ) -> dict[str, Any]:
     """Execute a single poll cycle across resolved_targets, processing up to max_issues.
 
@@ -2187,10 +2338,17 @@ def poll_worker_once(
             stop_requested = True
 
     all_candidates: list[dict[str, Any]] = []
+    investigate_only_targets: dict[str, str] = {}
     for target in resolved_targets:
         readiness = _check_worker_target_flow_ready(
-            target, flow_name=flow_name, approval_branch=approval_branch
+            target,
+            flow_name=flow_name,
+            approval_branch=approval_branch,
+            allow_investigate_fallback=bool(intake_bot_logins),
         )
+        if readiness is not None and readiness[0] == "investigate_only":
+            investigate_only_targets[target.repo_id] = readiness[1]
+            readiness = None
         if readiness is not None:
             kind, detail = readiness
             if kind == "skip":
@@ -2339,6 +2497,12 @@ def poll_worker_once(
             }
             if disallowed_ready_labelers:
                 auth_kwargs["disallowed_labelers"] = disallowed_ready_labelers
+            if intake_bot_logins:
+                auth_kwargs["intake_catalog_path"] = intake_catalog_path
+                auth_kwargs["intake_bot_logins"] = intake_bot_logins
+                auth_kwargs["approval_branch"] = approval_branch
+                if workspace is not None:
+                    auth_kwargs["workspace"] = workspace
             auth_ok, auth_reason, auth_is_error = _verify_ready_label_authorized(
                 target,
                 cand.number,
@@ -2450,6 +2614,7 @@ def poll_worker_once(
                 {"repo": target.repo_id, "number": cand.number, "reason": "stop_requested"}
             )
             continue
+        verified_proposal: dict[str, Any] = {}
         admit_kwargs: dict[str, Any] = {
             "ready_label": ready_label,
             "paused_label": paused_label,
@@ -2463,6 +2628,13 @@ def poll_worker_once(
             admit_kwargs["claim_ttl_sec"] = effective_claim_ttl
         if disallowed_ready_labelers:
             admit_kwargs["disallowed_labelers"] = disallowed_ready_labelers
+        if intake_bot_logins:
+            admit_kwargs["intake_catalog_path"] = intake_catalog_path
+            admit_kwargs["intake_bot_logins"] = intake_bot_logins
+            admit_kwargs["approval_branch"] = approval_branch
+            if workspace is not None:
+                admit_kwargs["workspace"] = workspace
+            admit_kwargs["verified_proposal_out"] = verified_proposal
         admit_kwargs["now"] = clock()
         admitted, pre_reason, pre_is_error = _admit_issue_for_launch(
             target,
@@ -2485,6 +2657,19 @@ def poll_worker_once(
                     }
                 )
             continue
+        if (
+            target.repo_id in investigate_only_targets
+            and verified_proposal.get("flow") != "investigate"
+        ):
+            # The default flow is unavailable here; only verified investigations may launch.
+            skipped_issues.append(
+                {
+                    "repo": target.repo_id,
+                    "number": cand.number,
+                    "reason": f"flow_unavailable: {investigate_only_targets[target.repo_id]}",
+                }
+            )
+            continue
         # The admission lookups above can take a while; a stop requested meanwhile
         # must still prevent this launch.
         if should_stop is not None and should_stop():
@@ -2500,6 +2685,7 @@ def poll_worker_once(
         claim_release_failures: int | None = None
         claim_release_retry_after: int | None = None
         claim_release_ts: int | None = None
+        verified_issue_tmp_dir: Path | None = None
         try:
             if target.hub_id is not None:
                 claim_start_ts = int(clock())
@@ -2567,6 +2753,23 @@ def poll_worker_once(
                 work_extra["garden_dir"] = target.garden_dir
             if target.hub_id is not None:
                 work_extra["hub_id"] = target.hub_id
+            is_proposal_investigation = verified_proposal.get("flow") == "investigate"
+            effective_flow_name = "investigate" if is_proposal_investigation else flow_name
+            if is_proposal_investigation:
+                # Re-checked when the engine loads the definition, so an approval-branch change
+                # after admission cannot run this Issue under a writable mode.
+                work_extra["require_observe_only"] = True
+            verified_issue_payload = verified_proposal.get("issue")
+            if isinstance(verified_issue_payload, dict):
+                verified_issue_tmp_dir = Path(
+                    tempfile.mkdtemp(prefix="garden-verified-issue-")
+                )
+                verified_issue_path = verified_issue_tmp_dir / f"issue-{cand.number}.json"
+                atomic_write_private_bytes(
+                    verified_issue_path,
+                    json.dumps(verified_issue_payload, ensure_ascii=False).encode("utf-8"),
+                )
+                work_extra["issue_file"] = verified_issue_path
             work_usage_cb_fired = False
             nested_watch_cb_fired = False
             nested_reserved_credit = [0]
@@ -2664,7 +2867,7 @@ def poll_worker_once(
             work_res = work_issue(
                 target.root,
                 issue_number=cand.number,
-                flow_name=flow_name,
+                flow_name=effective_flow_name,
                 agent_name=agent_name,
                 base_branch=base_branch,
                 approval_branch=approval_branch,
@@ -2701,23 +2904,51 @@ def poll_worker_once(
                         reserved_ids=nested_reserved_ids,
                         cycle_usage_entries=cycle_usage_entries,
                     )
-            blocked = _reflect_blocked(work_res)
+            reflect_info = work_res.get("reflect")
+            expected_observe_only_complete = (
+                effective_flow_name == "investigate"
+                and work_res.get("verdict") == "SATISFIED"
+                and isinstance(reflect_info, dict)
+                and reflect_info.get("allowed_action") == "blocked"
+                and list(reflect_info.get("reasons") or ()) == ["mode_observe_only"]
+            )
+            blocked = _reflect_blocked(work_res) and not expected_observe_only_complete
             exit_code = int(work_res.get("exit_code", 0))
+            investigation_close_failed: str | None = None
+            if expected_observe_only_complete:
+                # A successful investigation ends with its report on the Issue and the Issue
+                # closed; `sync` reads that closure as the proposal's completion.
+                investigation_close_failed = _close_completed_investigation(
+                    target, cand.number
+                )
             handoff_note_failed = bool(
                 not effective_work_watch
                 and work_res.get("pr_number") is not None
                 and work_res.get("issue_note_warning")
             )
             ready_remove_warn: str | None = None
-            # Keep the ready label when publication was blocked or cloud PR-marker handoff failed so a later poll can retry.
-            if not handoff_note_failed and (
+            # Keep the ready label when publication was blocked, cloud PR-marker handoff failed,
+            # or a finished investigation could not be closed, so a later poll can retry.
+            if not handoff_note_failed and investigation_close_failed is None and (
                 work_res.get("pr_number") is not None
                 or (work_res.get("verdict") == "SATISFIED" and not blocked)
             ):
                 ready_remove_warn = _remove_ready_label(
                     target, cand.number, ready_label=ready_label
                 )
-            launch_failed = blocked or handoff_note_failed or exit_code not in (0, 4)
+            if investigation_close_failed is not None:
+                repo_errors.append(
+                    {
+                        "repo": target.repo_id,
+                        "error": f"issue #{cand.number} investigation_close_failed: {investigation_close_failed}",
+                    }
+                )
+            launch_failed = (
+                blocked
+                or handoff_note_failed
+                or investigation_close_failed is not None
+                or exit_code not in (0, 4)
+            )
             outcome_now = clock()
             retry_at = _record_launch_outcome(
                 failure_state,
@@ -2775,6 +3006,8 @@ def poll_worker_once(
                 }
             )
         finally:
+            if verified_issue_tmp_dir is not None:
+                shutil.rmtree(verified_issue_tmp_dir, ignore_errors=True)
             if claim_posted and target.hub_id is not None:
                 try:
                     release_kwargs: dict[str, Any] = {
@@ -2915,6 +3148,7 @@ def run_worker(
     require_authorized_labeler: bool = True,
     failure_retry_sec: int = DEFAULT_FAILURE_RETRY_SEC,
     runner_id: str | None = None,
+    intake_enabled: bool = False,
 ) -> dict[str, Any]:
     """Run the Garden label-polling worker once or continuously until SIGINT/SIGTERM."""
     worker_cfg = (
@@ -2971,6 +3205,31 @@ def run_worker(
         raise ValueError(
             "worker execution with daily_cost_usd or daily_max_runs requires [worker.state]"
         )
+
+    intake_catalog_path: Path | None = None
+    intake_bot_logins: frozenset[str] = frozenset()
+    if intake_enabled:
+        if catalog_path is None:
+            raise ValueError("worker --intake requires a Control Plane catalog (--catalog)")
+        intake_cfg = read_intake_config(catalog_path, approval_branch=approval_branch)
+        validate_intake_git_safety(intake_cfg)
+        intake_catalog_path = catalog_path
+        intake_bot_logins = frozenset(
+            b.strip().lower() for b in intake_cfg.handoff.bot_logins if b.strip()
+        )
+        if intake_cfg.hub_id is not None:
+            effective_hub_id = intake_cfg.hub_id
+    elif catalog_path is not None:
+        intake_cfg = read_optional_intake_config(
+            catalog_path, approval_branch=approval_branch
+        )
+        if intake_cfg is not None:
+            intake_catalog_path = catalog_path
+            intake_bot_logins = frozenset(
+                b.strip().lower() for b in intake_cfg.handoff.bot_logins if b.strip()
+            )
+            if intake_cfg.hub_id is not None:
+                effective_hub_id = intake_cfg.hub_id
 
     # Trust resolution (§8 #3 & §6.4 #6): in cloud mode, approved `[worker]` config
     # takes precedence so CLI arguments cannot widen trusted reviewers or bots.
@@ -3080,6 +3339,88 @@ def run_worker(
         )
 
         def _cycle(*, is_dry_run: bool) -> dict[str, Any]:
+            # Refresh `[intake]` from `approval_branch` on every cycle so continuous
+            # workers observe updated `bot_logins` and fail closed if `[intake]` breaks.
+            cycle_intake_catalog = intake_catalog_path
+            cycle_intake_bots = intake_bot_logins
+            if catalog_path is not None:
+                try:
+                    fresh_intake = (
+                        read_intake_config(catalog_path, approval_branch=approval_branch)
+                        if intake_enabled
+                        else read_optional_intake_config(
+                            catalog_path, approval_branch=approval_branch
+                        )
+                    )
+                except (ValueError, GitError) as err:
+                    return {
+                        "status": "error",
+                        "dry_run": is_dry_run,
+                        "targets_checked": [t.repo_id for t in resolved_targets],
+                        "skipped_targets": [],
+                        "eligible_count": 0,
+                        "processed": [],
+                        "skipped_issues": [],
+                        "repo_errors": [
+                            {"repo": "*", "error": f"intake_config_reload_failed: {err}"}
+                        ],
+                        "stop_requested": False,
+                        "exit_code": 1,
+                    }
+                if fresh_intake is not None:
+                    cycle_intake_catalog = catalog_path
+                    cycle_intake_bots = frozenset(
+                        b.strip().lower()
+                        for b in fresh_intake.handoff.bot_logins
+                        if b.strip()
+                    )
+                else:
+                    cycle_intake_catalog = None
+                    cycle_intake_bots = frozenset()
+
+            intake_summary: dict[str, Any] | None = None
+            intake_cycle_errors: list[dict[str, str]] = []
+            if intake_enabled and cycle_intake_catalog is not None:
+                scan_res: dict[str, Any] | None = None
+                sync_res: dict[str, Any] | None = None
+                try:
+                    scan_res = scan_intake(
+                        cycle_intake_catalog,
+                        approval_branch=approval_branch,
+                        workspace=workspace,
+                        dry_run=is_dry_run,
+                    )
+                    if int(scan_res.get("exit_code", 0)) != 0:
+                        intake_cycle_errors.append(
+                            {
+                                "repo": "*",
+                                "error": f"intake_scan_partial_failure: {len(scan_res.get('errors') or [])} error(s)",
+                            }
+                        )
+                except (IntakeConfigError, GitError, ValueError, OSError) as err:
+                    intake_cycle_errors.append(
+                        {"repo": "*", "error": f"intake_scan_failed: {err}"}
+                    )
+                try:
+                    sync_res = sync_intake(
+                        cycle_intake_catalog,
+                        approval_branch=approval_branch,
+                        workspace=workspace,
+                        dry_run=is_dry_run,
+                    )
+                    if int(sync_res.get("exit_code", 0)) != 0:
+                        intake_cycle_errors.append(
+                            {
+                                "repo": "*",
+                                "error": f"intake_sync_partial_failure: {len(sync_res.get('errors') or [])} error(s)",
+                            }
+                        )
+                except (IntakeConfigError, GitError, ValueError, OSError) as err:
+                    intake_cycle_errors.append(
+                        {"repo": "*", "error": f"intake_sync_failed: {err}"}
+                    )
+                intake_summary = {"scan": scan_res, "sync": sync_res}
+
             state_snapshot: StateSnapshot | None = None
             state_read_err: str | None = None
             pending_entries: list[dict[str, Any]] = []
@@ -3192,7 +3533,20 @@ def run_worker(
                 budget_blocked_reason="state_store_unreadable" if state_read_err else None,
                 reserve_agent_run=reserve_cb,
                 cycle_usage_entries=cycle_usage_entries,
+                intake_catalog_path=cycle_intake_catalog,
+                intake_bot_logins=cycle_intake_bots,
+                workspace=workspace,
             )
+            if intake_summary is not None:
+                result = result | {"intake": intake_summary}
+            if intake_cycle_errors:
+                result = result | {
+                    "repo_errors": [
+                        *(result.get("repo_errors") or []),
+                        *intake_cycle_errors,
+                    ],
+                    "exit_code": 1,
+                }
             if state_read_err is not None:
                 result = result | {
                     "repo_errors": [

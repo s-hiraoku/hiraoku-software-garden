@@ -180,6 +180,17 @@ require_checks = ["unit", "e2e", "formal_inv"]
 
 
 class EngineIntegrationTests(unittest.TestCase):
+    def test_require_observe_only_refuses_a_writable_flow_at_launch(self):
+        from garden.definition import DefinitionError
+        from garden.engine import run_flow
+
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = _build_fixture_repo(Path(tmp) / "repo")
+            with self.assertRaisesRegex(DefinitionError, "observe_only"):
+                run_flow(repo, "verify_and_fix", require_observe_only=True)
+            res = run_flow(repo, "partial_verify", require_observe_only=True)
+            self.assertEqual(res.run_data["effective_delegation"]["mode"], "observe_only")
+
     def test_mvp1_satisfied_full_flow_and_harvest_marker_and_duplicate_skip(self):
         with tempfile.TemporaryDirectory() as tmp:
             repo = _build_fixture_repo(Path(tmp) / "repo")

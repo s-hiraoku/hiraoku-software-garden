@@ -454,6 +454,7 @@ def run_flow(
     garden_dir: Path | None = None,
     before_agent_step: Callable[[dict[str, Any]], bool | tuple[bool, str | None]] | None = None,
     on_agent_usage: Callable[[dict[str, Any]], None] | None = None,
+    require_observe_only: bool = False,
 ) -> EngineRunResult:
     started_dt = datetime.now(timezone.utc)
     started_mono = time.monotonic()
@@ -525,6 +526,11 @@ def run_flow(
         trigger_id, flow_name = resolved
     flow = ensure_flow_available(definition, flow_name)
     eff_delegation = _apply_effective_delegation(flow.delegation, anchor)
+    if require_observe_only and eff_delegation.mode != "observe_only":
+        raise DefinitionError(
+            f"flow '{flow_name}' must run in observe_only mode for this launch, "
+            f"but the approval branch now resolves it to '{eff_delegation.mode}'"
+        )
 
     issue_key: str | None = None
     if resolved_issue is not None:

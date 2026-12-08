@@ -245,8 +245,13 @@ def work_issue(
     on_pr_watch_round: Callable[[dict[str, Any]], None] | None = None,
     on_pr_watch_agent_usage: Callable[[dict[str, Any]], None] | None = None,
     can_run_pr_agent_fix: Callable[..., bool | tuple[bool, str | None]] | None = None,
+    require_observe_only: bool = False,
 ) -> dict[str, Any]:
-    """Execute the end-to-end Issue -> Verified PR -> PR Watch workflow for a single Issue."""
+    """Execute the end-to-end Issue -> Verified PR -> PR Watch workflow for a single Issue.
+
+    `require_observe_only` makes the engine refuse the run unless the flow's effective
+    delegation mode, read from the approval branch at launch, is `observe_only`.
+    """
     if issue_number is None and issue_file is None:
         raise ValueError("either --issue <N> or --issue-file <PATH> is required")
     if issue_number is not None and (
@@ -331,6 +336,7 @@ def work_issue(
             issue_context=issue_ctx,
             fetch_issue=False,
             garden_dir=garden_dir,
+            require_observe_only=require_observe_only,
             **run_flow_extra,
         )
 

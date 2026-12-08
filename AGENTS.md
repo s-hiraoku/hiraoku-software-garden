@@ -13,7 +13,7 @@
 | ルール | 強制手段（単一オーナー / 自動検証） |
 | --- | --- |
 | バージョン文字列の原本は `src/garden/__init__.py` のみ | `tests/test_version.py` + `scripts/check_version_tag.py`（CI） |
-| 状態遷移・委譲単調性・収穫ゲート等の 8 安全不変条件を壊さない | `.agents/skills/formal-verify-garden-engine/scripts/verify_invariants.py`（CI） |
+| 状態遷移・委譲単調性・収穫ゲート・提案からの着手許可等の 9 安全不変条件を壊さない | `.agents/skills/formal-verify-garden-engine/scripts/verify_invariants.py`（CI） |
 | 秘密・ローカル状態ファイルの原子的 0600 書込は `garden.fs_utils.atomic_write_private_bytes` を使う（PID 名 `.tmp` を手書きしない） | `src/garden/fs_utils.py` + `scripts/check_repo_invariants.py`（CI） |
 | GitHub リモート解析・`gh` 認証身元取得は `garden.issues`（`parse_repo_identity` / `parse_github_owner_repo` / `fetch_authenticated_gh_login`）を使う | `src/garden/issues.py` + `scripts/check_repo_invariants.py`（CI） |
 | Git ref / ブランチ名検証は `garden.git_utils.is_valid_git_ref_name` を使う | `src/garden/git_utils.py` |
