@@ -679,9 +679,18 @@ class TestExternalPrWatchAndCommitStatus(unittest.TestCase):
             self.assertFalse(res_adv["pushed"])
 
             # Also verify watch_pr includes hub=<hub_id> in marker comments on max_rounds cap
-            with mock.patch("garden.pr_watch.fetch_pr_snapshot", return_value=snapshot), mock.patch(
-                "garden.pr_watch._set_pr_managed_label", return_value={"label_warning": None}
-            ), mock.patch("garden.pr_watch._post_pr_comment") as mock_cmt:
+            with (
+                mock.patch("garden.pr_watch.fetch_pr_snapshot", return_value=snapshot),
+                mock.patch(
+                    "garden.pr_watch._hydrate_pr_watch_round_state",
+                    return_value=(0, set(), None, True, None),
+                ),
+                mock.patch("garden.pr_watch._fetch_authenticated_pr_watch_login", return_value=None),
+                mock.patch(
+                    "garden.pr_watch._set_pr_managed_label", return_value={"label_warning": None}
+                ),
+                mock.patch("garden.pr_watch._post_pr_comment") as mock_cmt,
+            ):
                 watch_res = watch_pr(
                     target,
                     7,
