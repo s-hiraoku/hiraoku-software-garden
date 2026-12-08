@@ -241,6 +241,8 @@ def work_issue(
     hub_id: str | None = None,
     on_usage: Callable[[dict[str, Any]], None] | None = None,
     on_pr_watch_round: Callable[[dict[str, Any]], None] | None = None,
+    on_pr_watch_agent_usage: Callable[[dict[str, Any]], None] | None = None,
+    can_run_pr_agent_fix: Callable[[], bool | tuple[bool, str | None]] | None = None,
 ) -> dict[str, Any]:
     """Execute the end-to-end Issue -> Verified PR -> PR Watch workflow for a single Issue."""
     if issue_number is None and issue_file is None:
@@ -304,6 +306,16 @@ def work_issue(
         marked_running = True
 
     try:
+        reported_via_engine = False
+        run_flow_extra: dict[str, Any] = {}
+        if on_usage is not None:
+            def _engine_usage_cb(step_info: dict[str, Any]) -> None:
+                nonlocal reported_via_engine
+                reported_via_engine = True
+                on_usage(step_info)
+
+            run_flow_extra["on_agent_usage"] = _engine_usage_cb
+
         run_res = run_flow(
             root,
             resolved_flow,
@@ -315,6 +327,7 @@ def work_issue(
             issue_context=issue_ctx,
             fetch_issue=False,
             garden_dir=garden_dir,
+            **run_flow_extra,
         )
 
         actual_flow = str(run_res.run_data.get("flow") or resolved_flow)
@@ -325,7 +338,7 @@ def work_issue(
         max_cost_usd = (run_res.run_data.get("effective_delegation") or {}).get(
             "max_cost_usd"
         )
-        if on_usage is not None:
+        if on_usage is not None and not reported_via_engine:
             on_usage(
                 {
                     "usage": usage_payload,
@@ -479,6 +492,10 @@ def work_issue(
             watch_extra["garden_dir"] = garden_dir
         if on_pr_watch_round is not None:
             watch_extra["on_round_complete"] = on_pr_watch_round
+        if on_pr_watch_agent_usage is not None:
+            watch_extra["on_agent_usage"] = on_pr_watch_agent_usage
+        if can_run_pr_agent_fix is not None:
+            watch_extra["can_run_agent_fix"] = can_run_pr_agent_fix
         watch_res = watch_pr(
             root,
             int(summary["pr_number"]),

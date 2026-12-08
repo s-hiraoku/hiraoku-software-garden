@@ -47,6 +47,7 @@ def empty_worker_state(*, hub_id: str | None = None) -> dict[str, Any]:
         "schema_version": STATE_SCHEMA_VERSION,
         "hub_id": hub_id,
         "ledger": {},
+        "recorded_executions": {},
         "pr_care": {},
         "last_run": None,
     }
@@ -107,6 +108,18 @@ def _normalize_state_payload(raw: Any, *, hub_id: str | None = None) -> dict[str
             "unbounded_unknown_cost": unbounded_unk,
         }
     base["ledger"] = ledger
+
+    raw_recorded = raw.get("recorded_executions", {})
+    if not isinstance(raw_recorded, dict):
+        raise StateStoreError("state store 'recorded_executions' must be a JSON object")
+    recorded_executions: dict[str, str] = {}
+    for exec_id, day_val in raw_recorded.items():
+        if not isinstance(exec_id, str) or not exec_id.strip() or not isinstance(day_val, str):
+            raise StateStoreError(
+                f"state store recorded_executions[{exec_id!r}] invalid: {day_val!r}"
+            )
+        recorded_executions[exec_id.strip()] = day_val
+    base["recorded_executions"] = recorded_executions
 
     raw_pr_care = raw.get("pr_care", {})
     if not isinstance(raw_pr_care, dict):
@@ -198,6 +211,7 @@ def record_ledger_usage(
     fallback_max_cost_usd: float | None,
     runs_delta: int = 1,
     date_str: str | None = None,
+    exec_id: str | None = None,
 ) -> dict[str, Any]:
     """Add an agent execution's cost and run count to the daily ledger (§9.3).
 
@@ -205,8 +219,20 @@ def record_ledger_usage(
     `fallback_max_cost_usd` (if positive) so unknown costs never undercount spend.
     If no positive `fallback_max_cost_usd` is available, marks `unbounded_unknown_cost=True`
     so `check_daily_budget` fails closed whenever `daily_cost_usd` is configured.
+    When `exec_id` is provided, duplicate calls with the same `exec_id` are ignored
+    (idempotent replay).
     """
     day = date_str or _utc_date_str()
+    recorded = state_data.setdefault("recorded_executions", {})
+    if exec_id is not None:
+        if exec_id in recorded:
+            existing = get_daily_ledger_entry(state_data, date_str=day)
+            return existing | {"charged_usd": 0.0, "duplicate_exec_id": True}
+        recorded[exec_id] = day
+        if len(recorded) > 500:
+            for old_key in list(recorded.keys())[:-500]:
+                recorded.pop(old_key, None)
+
     ledger = state_data.setdefault("ledger", {})
     rec = ledger.setdefault(
         day,
@@ -227,7 +253,7 @@ def record_ledger_usage(
             and math.isfinite(float(fallback_max_cost_usd))
             and float(fallback_max_cost_usd) > 0
         ):
-            charged = float(fallback_max_cost_usd) * max(effective_runs, 1)
+            charged = float(fallback_max_cost_usd)
         else:
             rec["unbounded_unknown_cost"] = True
     else:
@@ -339,6 +365,8 @@ class DirectoryStateStore:
             raise StateStoreError(f"refusing symlink state file: {self.state_file}")
         if not self.state_file.exists():
             return None, None
+        if not self.state_file.is_file():
+            raise StateStoreError(f"state file is not a regular file: {self.state_file}")
         raw_bytes = self.state_file.read_bytes()
         return raw_bytes, hashlib.sha256(raw_bytes).hexdigest()
 
@@ -507,10 +535,14 @@ class GitBranchStateStore:
                     raise StateStoreError(
                         f"refusing symlink {STATE_FILENAME} on {self.repository}:{self.branch}"
                     )
-                if not state_file.is_file():
+                if not state_file.exists():
                     return StateSnapshot(
                         data=empty_worker_state(hub_id=self.hub_id),
                         version=actual_sha,
+                    )
+                if not state_file.is_file():
+                    raise StateStoreError(
+                        f"state entry {STATE_FILENAME} on {self.repository}:{self.branch} is not a regular file"
                     )
                 try:
                     parsed = json.loads(state_file.read_text(encoding="utf-8"))
@@ -594,6 +626,10 @@ class GitBranchStateStore:
                 if state_file.is_symlink():
                     raise StateStoreError(
                         f"refusing symlink {STATE_FILENAME} on {self.repository}:{self.branch}"
+                    )
+                if state_file.exists() and not state_file.is_file():
+                    raise StateStoreError(
+                        f"state entry {STATE_FILENAME} on {self.repository}:{self.branch} is not a regular file"
                     )
                 state_file.write_text(payload_text, encoding="utf-8")
                 add_proc = self._run_git(["add", STATE_FILENAME], cwd=work_dir, env=env)
@@ -688,7 +724,9 @@ class CommandStateStore:
             )
         raw_out = proc.stdout.strip()
         if not raw_out:
-            return StateSnapshot(data=empty_worker_state(hub_id=self.hub_id), version=None)
+            raise StateStoreError(
+                'state store read_command returned blank output; expected JSON object (use {"version": null, "data": null} for empty state)'
+            )
         try:
             parsed = json.loads(raw_out)
         except json.JSONDecodeError as error:
@@ -783,3 +821,98 @@ def open_state_store(
             hub_id=hub_id,
         )
     raise StateStoreError(f"unsupported state store backend: {state_cfg.backend!r}")
+
+
+def reserve_state_store_run(
+    store: DirectoryStateStore | GitBranchStateStore | CommandStateStore,
+    *,
+    daily_cost_usd: float | None,
+    daily_max_runs: int | None,
+    date_str: str,
+    reservation_id: str,
+    max_retries: int = 3,
+) -> tuple[bool, str | None, StateSnapshot]:
+    """Atomically reserve one daily run slot via conditional CAS write before launching an agent.
+
+    Prevents concurrent runners on separate hosts from exceeding `daily_max_runs` /
+    `daily_cost_usd`. Returns `(reserved, blocked_reason, latest_snapshot)`. Raises
+    `StateStoreError` if the store cannot be read or written after `max_retries`.
+    """
+    last_conflict: StateStoreConflictError | None = None
+    for _ in range(max(max_retries, 1)):
+        snap = store.read()
+        within, reason = check_daily_budget(
+            snap.data,
+            daily_cost_usd=daily_cost_usd,
+            daily_max_runs=daily_max_runs,
+            date_str=date_str,
+        )
+        if not within:
+            return False, reason, snap
+        record_ledger_usage(
+            snap.data,
+            cost_usd=0.0,
+            cost_unknown=False,
+            fallback_max_cost_usd=None,
+            runs_delta=1,
+            date_str=date_str,
+            exec_id=reservation_id,
+        )
+        try:
+            new_ver = store.write(snap.data, expected_version=snap.version)
+            return True, None, StateSnapshot(data=snap.data, version=new_ver)
+        except StateStoreConflictError as err:
+            last_conflict = err
+            continue
+    assert last_conflict is not None
+    raise last_conflict
+
+
+def reconcile_state_store_usage(
+    store: DirectoryStateStore | GitBranchStateStore | CommandStateStore,
+    entries: list[dict[str, Any]],
+    *,
+    pr_care_updates: dict[str, float] | None = None,
+    last_run: dict[str, Any] | None = None,
+    max_retries: int = 3,
+) -> StateSnapshot:
+    """Idempotently replay usage entries (keyed by `exec_id`) and metadata via CAS."""
+    last_conflict: StateStoreConflictError | None = None
+    for _ in range(max(max_retries, 1)):
+        snap = store.read()
+        mutated = False
+        for item in entries:
+            exec_id = item.get("exec_id")
+            if not isinstance(exec_id, str) or not exec_id.strip():
+                continue
+            if exec_id in (snap.data.get("recorded_executions") or {}):
+                continue
+            record_ledger_usage(
+                snap.data,
+                cost_usd=item.get("cost_usd"),
+                cost_unknown=bool(item.get("cost_unknown", False)),
+                fallback_max_cost_usd=item.get("fallback_max_cost_usd"),
+                runs_delta=int(item.get("runs_delta", 0)),
+                date_str=str(item.get("date") or _utc_date_str()),
+                exec_id=exec_id,
+            )
+            mutated = True
+        if pr_care_updates:
+            cur_care = snap.data.setdefault("pr_care", {})
+            for k, v in pr_care_updates.items():
+                if float(v) > float(cur_care.get(k, 0.0)):
+                    cur_care[k] = float(v)
+                    mutated = True
+        if last_run is not None:
+            snap.data["last_run"] = dict(last_run)
+            mutated = True
+        if not mutated:
+            return snap
+        try:
+            new_ver = store.write(snap.data, expected_version=snap.version)
+            return StateSnapshot(data=snap.data, version=new_ver)
+        except StateStoreConflictError as err:
+            last_conflict = err
+            continue
+    assert last_conflict is not None
+    raise last_conflict

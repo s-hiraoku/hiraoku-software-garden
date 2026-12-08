@@ -45,6 +45,24 @@ GITHUB_REMOTE_RE = re.compile(
 _GH_SLUG_RE = re.compile(r"^([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)$")
 _GH_VERSION_RE = re.compile(r"gh version (\d+)\.(\d+)\.(\d+)")
 MIN_GH_VERSION = (2, 48, 0)
+_REQUIRED_ADAPTER_AUTH_ENV_ANY: dict[str, tuple[str, ...]] = {
+    "claude": ("ANTHROPIC_API_KEY",),
+    "codex": ("OPENAI_API_KEY",),
+    "gemini": ("GEMINI_API_KEY", "GOOGLE_API_KEY"),
+    "antigravity": ("GEMINI_API_KEY", "GOOGLE_API_KEY"),
+}
+_OPTIONAL_ENV_ALLOW_SUFFIXES: tuple[str, ...] = (
+    "_BASE_URL",
+    "_ENDPOINT",
+    "_HOST",
+    "_URL",
+    "_ORG",
+    "_ORG_ID",
+    "_ORGANIZATION",
+    "_PROJECT",
+    "_PROJECT_ID",
+    "_REGION",
+)
 
 
 @dataclass(frozen=True)
@@ -961,7 +979,7 @@ def run_cloud_worker_doctor(
                 )
             )
     elif sys.platform.startswith("linux"):
-        if _bwrap_usable():
+        if _bwrap_usable(allow_network=False) and _bwrap_usable(allow_network=True):
             items.append(
                 DiagnosticItem(
                     id="sandbox",
@@ -1017,15 +1035,26 @@ def run_cloud_worker_doctor(
                 missing_cli_notes.append(
                     f"{repo_id}.{agent_name} CLI not found: {agent_cfg.command[0]}"
                 )
-            effective_allow = (
-                agent_cfg.env_allow
-                if agent_cfg.env_allow_declared
-                else DEFAULT_ADAPTER_ALLOWED_ENV_KEYS.get(agent_cfg.adapter, ())
-            )
-            unset = [k for k in effective_allow if not (os.environ.get(k) or "").strip()]
-            if unset:
+            required_any = _REQUIRED_ADAPTER_AUTH_ENV_ANY.get(agent_cfg.adapter, ())
+            if agent_cfg.env_allow_declared:
+                declared_keys = tuple(agent_cfg.env_allow)
+                overlap_auth = tuple(k for k in required_any if k in declared_keys)
+                if overlap_auth:
+                    required_candidates = overlap_auth
+                else:
+                    non_optional = tuple(
+                        k
+                        for k in declared_keys
+                        if not k.upper().endswith(_OPTIONAL_ENV_ALLOW_SUFFIXES)
+                    )
+                    required_candidates = non_optional
+            else:
+                required_candidates = required_any
+            if required_candidates and not any(
+                (os.environ.get(k) or "").strip() for k in required_candidates
+            ):
                 missing_env_notes.append(
-                    f"{repo_id}.{agent_name} missing env: {', '.join(unset)}"
+                    f"{repo_id}.{agent_name} missing required auth env (any of: {', '.join(required_candidates)})"
                 )
     if def_error_notes:
         items.append(

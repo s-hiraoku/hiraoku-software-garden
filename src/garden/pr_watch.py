@@ -1380,6 +1380,7 @@ def _run_pr_fix_round(
     sandbox_cmd: tuple[str, ...] = (),
     trust_pr_code: bool = False,
     garden_dir: Path | None = None,
+    on_agent_usage: Callable[[dict[str, Any]], None] | None = None,
 ) -> dict[str, Any]:
     """Execute one isolated, sandboxed, commit-before-verify fix round for a PR."""
     round_started_mono = time.monotonic()
@@ -1765,7 +1766,23 @@ def _run_pr_fix_round(
                     command_prefix=agent_sandbox,
                 )
             step_cost_usd = agent_response.usage.cost_usd
+            if (
+                agent_response.outcome == "timeout"
+                and step_cost_usd == 0.0
+                and agent_response.usage.input_tokens == 0
+                and agent_response.usage.output_tokens == 0
+            ):
+                step_cost_usd = None
             agent_invoked = True
+            if on_agent_usage is not None:
+                on_agent_usage(
+                    {
+                        "cost_usd": step_cost_usd,
+                        "cost_unknown": step_cost_usd is None,
+                        "max_cost_usd": round_max_cost_usd,
+                        "agent_invoked": True,
+                    }
+                )
 
             if agent_response.outcome == "needs_spec_decision":
                 return {
@@ -2298,6 +2315,8 @@ def watch_pr(
     claim_trusted_bots: frozenset[str] = frozenset(),
     hub_id: str | None = None,
     allow_agent_fixes: bool = True,
+    can_run_agent_fix: Callable[[], bool | tuple[bool, str | None]] | None = None,
+    on_agent_usage: Callable[[dict[str, Any]], None] | None = None,
     on_round_complete: Callable[[dict[str, Any]], None] | None = None,
 ) -> dict[str, Any]:
     """Watch an open PR until merge_ready (`garden:pr-ready`, never auto-merges) or bounded stop."""
@@ -2670,7 +2689,40 @@ def watch_pr(
                 "exit_code": VERDICT_EXIT_CODES["NEEDS_HUMAN"],
             }
 
+        if can_run_agent_fix is not None:
+            gate_res = can_run_agent_fix()
+            if isinstance(gate_res, tuple):
+                gate_ok, gate_reason = bool(gate_res[0]), gate_res[1]
+            else:
+                gate_ok, gate_reason = bool(gate_res), None
+            if not gate_ok:
+                defer_reasons = ["agent_fixes_deferred_budget_or_state"]
+                if gate_reason:
+                    defer_reasons.append(str(gate_reason))
+                defer_reasons.extend(classification["reasons"])
+                return {
+                    "pr_number": pr_number,
+                    "pr_url": snapshot.url,
+                    "status": "waiting",
+                    "reasons": defer_reasons,
+                    "rounds_used": rounds_used,
+                    "rounds": round_history,
+                    "cost_usd": None if cost_unknown else cumulative_cost_known,
+                    "cost_unknown": cost_unknown,
+                    "fallback_max_cost_usd": last_round_max_cost,
+                    "exit_code": 0,
+                }
+
         rounds_used += 1
+        usage_emitted_in_round = False
+        round_extra: dict[str, Any] = {}
+        if on_agent_usage is not None:
+            def _round_agent_usage_cb(u_info: dict[str, Any]) -> None:
+                nonlocal usage_emitted_in_round
+                usage_emitted_in_round = True
+                on_agent_usage(u_info)
+
+            round_extra["on_agent_usage"] = _round_agent_usage_cb
         round_res = _run_pr_fix_round(
             root,
             snapshot,
@@ -2684,7 +2736,10 @@ def watch_pr(
             sandbox_cmd=sandbox_cmd,
             trust_pr_code=trust_pr_code,
             garden_dir=garden_dir,
+            **round_extra,
         )
+        if usage_emitted_in_round:
+            round_res["usage_reported"] = True
         round_history.append(round_res)
         if on_round_complete is not None:
             on_round_complete(round_res)

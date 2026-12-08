@@ -30,12 +30,15 @@ from garden.state_store import (
     empty_worker_state,
     get_daily_ledger_entry,
     open_state_store,
+    reconcile_state_store_usage,
     record_ledger_usage,
+    reserve_state_store_run,
 )
 from garden.work import _count_executed_agent_steps
 from garden.worker import (
     WorkerTarget,
     _record_watch_round_usage,
+    _record_work_usage_payload,
     poll_worker_once,
     run_worker,
 )
@@ -1034,6 +1037,213 @@ class TestStep2AdversarialHardening(unittest.TestCase):
             with contextlib.redirect_stdout(buf):
                 cli_main(["--catalog", str(cat), "status", "--no-self", "--skip-network"])
             self.assertIn("result=skipped(--skip-network)", buf.getvalue())
+
+    def test_cloud_worker_doctor_linux_sandbox_probe_passes_allow_network(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            state_bare = _init_bare_repo(tmp_path / "state.git")
+            hub_dir = tmp_path / "hub"
+            hub_dir.mkdir()
+            catalog = hub_dir / "garden.toml"
+            catalog.write_text(
+                '[hub]\nid = "cloud-hub"\n\n'
+                '[worker]\nrunner_id = "cloud-ci"\ndaily_cost_usd = 10.0\n\n'
+                '[worker.state]\nbackend = "git_branch"\n'
+                f'repository = "{state_bare}"\n'
+                'branch = "garden-state"\n\n'
+                '[repositories]\n',
+                encoding="utf-8",
+            )
+            calls: list[bool] = []
+
+            def fake_bwrap(*, allow_network: bool) -> bool:
+                calls.append(allow_network)
+                return True
+
+            with (
+                mock.patch("garden.doctor.sys.platform", "linux"),
+                mock.patch("garden.doctor._bwrap_usable", side_effect=fake_bwrap),
+                mock.patch("garden.doctor._check_gh_version", return_value=(True, "gh 2.60.0")),
+                mock.patch("garden.doctor._check_cloud_machine_identity", return_value=("garden-bot", None)),
+            ):
+                code, items = run_cloud_worker_doctor(catalog, skip_network=False)
+            self.assertEqual(code, 0)
+            self.assertEqual(calls, [False, True])
+            by_id = {i.id: i for i in items}
+            self.assertEqual(by_id["sandbox"].status, "ok")
+
+    def test_doctor_does_not_require_optional_base_url_env_vars(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            state_bare = _init_bare_repo(tmp_path / "state.git")
+            hub_dir = tmp_path / "hub"
+            garden_dir = hub_dir / "gardens" / "app"
+            garden_dir.mkdir(parents=True)
+            (garden_dir / "garden.toml").write_text(
+                'schema_version = 1\n\n'
+                '[template]\nname = "cli"\nversion = 1\n\n'
+                '[spec]\npaths = ["specs/*.md"]\napproval_branch = "main"\n\n'
+                '[common_harness]\nname = "pstack"\nref = "0123456789abcdef0123456789abcdef01234567"\n\n'
+                '[target_harness]\nname = "app"\nversion = 1\nrequired_skills = []\nrequired_mcp = []\n\n'
+                '[checks.unit]\ncommand = ["true"]\n\n'
+                '[agents.codex_dev]\nadapter = "codex"\ncommand = ["python3", "-c", "pass"]\n'
+                'timeout_sec = 60\nmax_cost_usd = 1.0\n\n'
+                '[workflow]\ndefault_agent = "codex_dev"\n\n'
+                '[delegation]\nmode = "propose_pr"\nallowed_paths = ["src/**"]\n'
+                'forbidden_paths = [".garden/**", "specs/**"]\n'
+                'max_retries = 1\nmax_cost_usd = 1.0\nmax_duration_sec = 60\n'
+                'require_checks = ["unit"]\n',
+                encoding="utf-8",
+            )
+            catalog = hub_dir / "garden.toml"
+            catalog.write_text(
+                '[hub]\nid = "cloud-hub"\n\n'
+                '[worker]\nrunner_id = "cloud-ci"\ndaily_cost_usd = 10.0\n\n'
+                '[worker.state]\nbackend = "git_branch"\n'
+                f'repository = "{state_bare}"\n'
+                'branch = "garden-state"\n\n'
+                '[repositories.app]\nmode = "external"\ngarden_dir = "gardens/app"\n'
+                'remote = "https://github.com/org/app.git"\ndescription = "app"\ncheck = ["true"]\n',
+                encoding="utf-8",
+            )
+            env_without_base_url = {k: v for k, v in os.environ.items() if k != "OPENAI_BASE_URL"}
+            env_without_base_url["OPENAI_API_KEY"] = "sk-test-key"
+            with (
+                mock.patch.dict(os.environ, env_without_base_url, clear=True),
+                mock.patch("garden.doctor._check_gh_version", return_value=(True, "gh 2.60.0")),
+                mock.patch("garden.doctor._check_cloud_machine_identity", return_value=("garden-bot", None)),
+                mock.patch("garden.doctor._bwrap_usable", return_value=True),
+            ):
+                code, items = run_cloud_worker_doctor(catalog, skip_network=False)
+            by_id = {i.id: i for i in items}
+            self.assertEqual(by_id["agent_env_allow"].status, "ok", by_id["agent_env_allow"].detail)
+            self.assertEqual(code, 0)
+
+    def test_state_store_rejects_directory_named_state_json_and_blank_command_stdout(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            # Directory named state.json in DirectoryStateStore
+            dstore = DirectoryStateStore(tmp_path / "dir_store", hub_id="hub-a")
+            (dstore.directory / "state.json").mkdir(parents=True)
+            with self.assertRaises(StateStoreError):
+                dstore.read()
+
+            # Blank stdout from CommandStateStore.read_command raises StateStoreError
+            blank_script = tmp_path / "blank.py"
+            blank_script.write_text("pass\n", encoding="utf-8")
+            cstore = CommandStateStore(
+                (sys.executable, str(blank_script)),
+                (sys.executable, str(blank_script)),
+                hub_id="hub-a",
+            )
+            with self.assertRaises(StateStoreError):
+                cstore.read()
+
+    def test_multi_step_work_counts_all_agent_steps_and_cas_reservation_is_atomic_and_idempotent(self) -> None:
+        # Multi-step agent flow (agent_steps_executed=2) consumes 2 run slots and charges cost once
+        st = empty_worker_state(hub_id="hub-a")
+        _record_work_usage_payload(
+            st,
+            {
+                "usage": {"input_tokens": 200, "output_tokens": 100, "cost_usd": 0.65, "cost_unknown": False},
+                "max_cost_usd": 2.0,
+                "agent_steps_executed": 2,
+                "skipped_duplicate": False,
+            },
+            date_str="2026-12-08",
+        )
+        entry = get_daily_ledger_entry(st, date_str="2026-12-08")
+        self.assertEqual(entry["runs"], 2)
+        self.assertAlmostEqual(entry["cost_usd"], 0.65)
+
+        # Atomic pre-launch CAS reservation prevents concurrent runners from exceeding daily_max_runs=1
+        with tempfile.TemporaryDirectory() as tmp:
+            store = DirectoryStateStore(Path(tmp) / "shared", hub_id="hub-a")
+            ok1, reason1, _ = reserve_state_store_run(
+                store,
+                daily_cost_usd=10.0,
+                daily_max_runs=1,
+                date_str="2026-12-08",
+                reservation_id="res-1",
+            )
+            self.assertTrue(ok1)
+            self.assertIsNone(reason1)
+            ok2, reason2, _ = reserve_state_store_run(
+                store,
+                daily_cost_usd=10.0,
+                daily_max_runs=1,
+                date_str="2026-12-08",
+                reservation_id="res-2",
+            )
+            self.assertFalse(ok2)
+            self.assertIn("daily_max_runs_reached", reason2 or "")
+
+            # Idempotent reconciliation with same exec_id never double-charges
+            entries = [
+                {
+                    "exec_id": "exec-abc",
+                    "date": "2026-12-08",
+                    "cost_usd": 0.55,
+                    "cost_unknown": False,
+                    "fallback_max_cost_usd": 1.0,
+                    "runs_delta": 0,
+                }
+            ]
+            reconcile_state_store_usage(store, entries)
+            reconcile_state_store_usage(store, entries)
+            snap = store.read()
+            final_entry = get_daily_ledger_entry(snap.data, date_str="2026-12-08")
+            self.assertEqual(final_entry["runs"], 1)
+            self.assertAlmostEqual(final_entry["cost_usd"], 0.55)
+
+    def test_watch_pr_live_budget_predicate_blocks_nested_fix_without_needs_human(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = _init_git_repo(
+                Path(tmp) / "target", remote_url="https://github.com/org/app.git"
+            )
+            snapshot = PrSnapshot(
+                number=19,
+                url="https://github.com/org/app/pull/19",
+                state="OPEN",
+                is_draft=False,
+                is_cross_repository=False,
+                mergeable="MERGEABLE",
+                merge_state_status="CLEAN",
+                head_ref_name="garden/fix-19",
+                base_ref_name="main",
+                head_ref_oid="b" * 40,
+                checks=(
+                    PrCheckItem(
+                        name="ci",
+                        status="failed",
+                        conclusion="FAILURE",
+                        details_url="",
+                    ),
+                ),
+                findings=(),
+                review_decision="",
+                review_pending=False,
+                review_threads_complete=True,
+                review_threads_error=None,
+            )
+            with (
+                mock.patch("garden.pr_watch._hydrate_pr_watch_round_state", return_value=(0, set(), None, True, None)),
+                mock.patch("garden.pr_watch._fetch_authenticated_pr_watch_login", return_value="garden-bot"),
+                mock.patch("garden.pr_watch.fetch_pr_snapshot", return_value=snapshot),
+                mock.patch("garden.pr_watch._set_pr_managed_label") as set_lbl,
+                mock.patch("garden.pr_watch._run_pr_fix_round") as run_round,
+            ):
+                res = watch_pr(
+                    repo,
+                    19,
+                    once=True,
+                    can_run_agent_fix=lambda: (False, "daily_max_runs_reached:1/1"),
+                )
+            self.assertEqual(res["status"], "waiting")
+            self.assertEqual(res["exit_code"], 0)
+            self.assertIn("daily_max_runs_reached:1/1", res["reasons"])
+            set_lbl.assert_not_called()
+            run_round.assert_not_called()
 
 
 if __name__ == "__main__":
