@@ -686,6 +686,10 @@ def read_intake_config(
             raise ValueError(
                 f"{source_desc}: [intake.handoff].bot_logins requires at least 1 login when adapter='github_issue'"
             )
+        if adapter == "github_issue" and explicit_hub_id is None:
+            raise ValueError(
+                f"{source_desc}: [intake.handoff] adapter='github_issue' requires an explicit [hub].id"
+            )
         handoff_cfg = IntakeHandoffConfig(adapter=adapter, bot_logins=bot_logins)
 
     return IntakeConfig(
@@ -701,6 +705,65 @@ def read_intake_config(
         senders=tuple(senders),
         handoff=handoff_cfg,
         repositories=repositories,
+    )
+
+
+def read_optional_intake_config(
+    catalog_path: Path,
+    approval_branch: str = "main",
+    *,
+    prefer_remote: bool = False,
+) -> IntakeConfig | None:
+    """Read `[intake]` from `approval_branch` if present; fail closed if declared but invalid.
+
+    Returns `None` ONLY when `[intake]` is absent from `approval_branch` (or when
+    `catalog_path` is not inside a committed Git Control Plane AND does not declare
+    `[intake]` in the working-tree file). Any malformed `[intake]` table or unreadable
+    approval branch when `[intake]` is declared raises `ValueError` / `GitError`.
+    """
+    resolved = catalog_path.resolve()
+    try:
+        cp_root = repo_root(resolved.parent)
+        catalog_rel = resolved.relative_to(cp_root).as_posix()
+        _, approval_commit = resolve_branch_commit(
+            cp_root, approval_branch, prefer_remote=prefer_remote
+        )
+        raw_bytes = read_file_at(cp_root, approval_commit, catalog_rel)
+    except (GitError, ValueError):
+        # Not in a Git repo or approval branch not initialized yet: only return None if
+        # working-tree catalog does NOT declare [intake]; otherwise fail closed.
+        if resolved.is_file():
+            try:
+                wt_data = tomllib.loads(resolved.read_text(encoding="utf-8"))
+            except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
+                raise ValueError(f"{resolved}: invalid TOML: {exc}") from exc
+            if wt_data.get("intake") is not None:
+                raise ValueError(
+                    f"{resolved}: [intake] is declared but approval branch '{approval_branch}' could not be read"
+                )
+        return None
+
+    if raw_bytes is None:
+        if resolved.is_file():
+            try:
+                wt_data = tomllib.loads(resolved.read_text(encoding="utf-8"))
+            except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
+                raise ValueError(f"{resolved}: invalid TOML: {exc}") from exc
+            if wt_data.get("intake") is not None:
+                raise ValueError(
+                    f"{catalog_rel} declares [intake] but does not exist on approval branch '{approval_branch}'"
+                )
+        return None
+
+    try:
+        data = tomllib.loads(raw_bytes.decode("utf-8"))
+    except (UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
+        raise ValueError(f"{approval_branch}:{catalog_rel}: invalid TOML: {exc}") from exc
+
+    if data.get("intake") is None:
+        return None
+    return read_intake_config(
+        catalog_path, approval_branch=approval_branch, prefer_remote=prefer_remote
     )
 
 
