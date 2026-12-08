@@ -108,6 +108,39 @@ class TestHubWatchOrchestrator(unittest.TestCase):
             self.assertIn("actions/upload-artifact@v4", wf)
             self.assertIn("path: gardens/*/runs/", wf)
 
+    def test_hub_watch_rejects_non_garden_toml_catalog_before_lock_and_clone(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            hub = tmp_path / "control-plane"
+            hub.mkdir()
+            init_hub(hub, hub_id="fleet-hub")
+            add_hub_target(hub, "https://github.com/example/app.git", repo_id="app")
+            catalog = hub / "my-hub.toml"
+            catalog.write_text((hub / "garden.toml").read_text(encoding="utf-8"), encoding="utf-8")
+            cache_dir = tmp_path / "clones"
+            lock_file = tmp_path / "hub-watch.lock"
+
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                rc = cli_main(
+                    [
+                        "--catalog",
+                        str(catalog),
+                        "hub",
+                        "watch",
+                        "--clean-clone-cache",
+                        str(cache_dir),
+                        "--lock-file",
+                        str(lock_file),
+                    ]
+                )
+
+            self.assertEqual(rc, 2)
+            self.assertIn(str(catalog), err.getvalue())
+            self.assertIn("--catalog <hub>/garden.toml", err.getvalue())
+            self.assertFalse(lock_file.exists())
+            self.assertFalse(cache_dir.exists())
+
     def test_hub_watch_dry_run_isolation_status_writeback_dedupe_and_locking(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)

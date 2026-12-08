@@ -712,7 +712,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--target",
         type=Path,
         default=None,
-        help="Control Plane root directory (defaults to top-level --catalog parent, or current directory; Control Plane catalogs are always named garden.toml)",
+        help="Control Plane root directory (defaults to top-level --catalog parent, or current directory; the catalog is always <hub>/garden.toml)",
     )
     hub_init.add_argument("--hub-id", default=None)
     hub_init.add_argument(
@@ -736,7 +736,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--hub",
         type=Path,
         default=None,
-        help="Control Plane root directory (defaults to top-level --catalog parent, or current directory; Control Plane catalogs are always named garden.toml)",
+        help="Control Plane root directory (defaults to top-level --catalog parent, or current directory; the catalog is always <hub>/garden.toml)",
     )
     hub_add.add_argument("--id", dest="repo_id", default=None)
     hub_add.add_argument("--type", dest="template_type", default="cli")
@@ -755,7 +755,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--hub",
         type=Path,
         default=None,
-        help="Control Plane root directory (uses <hub>/garden.toml; defaults to top-level --catalog)",
+        help="Control Plane root directory (defaults to top-level --catalog; the catalog is always <hub>/garden.toml)",
     )
     hub_watch.add_argument(
         "--repo",
@@ -871,8 +871,13 @@ def _resolve_hub_target(
     action: str,
     flag_name: str,
     fallback_to_cwd: bool,
-    require_garden_toml_name: bool,
 ) -> tuple[Path, Path]:
+    if explicit_catalog is not None and explicit_catalog.name != "garden.toml":
+        raise ValueError(
+            f"hub {action} requires --catalog to point to a garden.toml file "
+            f"(Control Plane catalogs are always named 'garden.toml' at the hub root), "
+            f"got {explicit_catalog}; pass {flag_name} <dir> or --catalog <hub>/garden.toml"
+        )
     if hub_arg is not None and explicit_catalog is not None:
         hub_root = hub_arg.resolve()
         cat_parent = explicit_catalog.parent.resolve()
@@ -890,12 +895,6 @@ def _resolve_hub_target(
         hub_root = hub_arg.resolve()
         return hub_root, hub_root / "garden.toml"
     if explicit_catalog is not None:
-        if require_garden_toml_name and explicit_catalog.name != "garden.toml":
-            raise ValueError(
-                f"hub {action} requires --catalog to point to a garden.toml file "
-                f"(Control Plane catalogs are always named 'garden.toml' at the hub root), "
-                f"got {explicit_catalog}; pass {flag_name} <dir> or --catalog <hub>/garden.toml"
-            )
         cat_parent = explicit_catalog.parent.resolve()
         return cat_parent, cat_parent / explicit_catalog.name
     if fallback_to_cwd:
@@ -1657,7 +1656,6 @@ def main(argv: list[str] | None = None) -> int:
                     action="init",
                     flag_name="--target",
                     fallback_to_cwd=True,
-                    require_garden_toml_name=True,
                 )
                 res = init_hub(
                     hub_root,
@@ -1674,7 +1672,6 @@ def main(argv: list[str] | None = None) -> int:
                     action="add",
                     flag_name="--hub",
                     fallback_to_cwd=True,
-                    require_garden_toml_name=True,
                 )
                 check_cmd = args.check_command
                 if check_cmd and check_cmd[0] == "--":
@@ -1699,7 +1696,6 @@ def main(argv: list[str] | None = None) -> int:
                     action="watch",
                     flag_name="--hub",
                     fallback_to_cwd=False,
-                    require_garden_toml_name=False,
                 )
                 watch_res = watch_hub(
                     watch_catalog,
