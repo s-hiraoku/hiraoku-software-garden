@@ -2261,3 +2261,80 @@ check = "smoke"
             self.assertIn("alpha-test", discovered_pair)
             self.assertIn("tdd", discovered_pair)
             self.assertNotIn("unlisted-misc", discovered_pair)
+
+
+class ClaudePluginSkillDiscoveryTests(unittest.TestCase):
+    """Claude Code installs harness plugins (e.g. `pstack@<marketplace>`) under a versioned cache path."""
+
+    def _install_plugin(self, fake_home: Path, key: str, version: str) -> Path:
+        install_path = fake_home / ".claude" / "plugins" / "cache" / "mkt" / key.split("@")[0] / version
+        for core in (
+            "poteto-mode",
+            "correct",
+            "create-verification-skill",
+            "maintain-verification-skill",
+        ):
+            _write_skill(install_path / "skills", core)
+        registry = fake_home / ".claude" / "plugins" / "installed_plugins.json"
+        registry.parent.mkdir(parents=True, exist_ok=True)
+        registry.write_text(
+            json.dumps(
+                {
+                    "version": 2,
+                    "plugins": {
+                        key: [{"scope": "user", "installPath": str(install_path), "version": version}]
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        return install_path
+
+    def _clean_home_env(self, fake_home: Path) -> dict[str, str]:
+        env = {
+            k: v
+            for k, v in os.environ.items()
+            if k not in ("GARDEN_SKILL_PATHS", "GARDEN_MCP_CONFIG_PATHS")
+        }
+        env["HOME"] = str(fake_home)
+        return env
+
+    def test_claude_adapter_finds_skills_in_installed_pstack_plugin(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            fake_home = base / "home"
+            repo = base / "repo"
+            repo.mkdir()
+            install_path = self._install_plugin(fake_home, "pstack@mkt", "0.15.51")
+            with patch.dict(os.environ, self._clean_home_env(fake_home), clear=True):
+                found = discover_installed_skills(repo, adapters=("claude",))
+            self.assertEqual(
+                Path(found["poteto-mode"]),
+                install_path / "skills" / "poteto-mode" / "SKILL.md",
+            )
+
+    def test_claude_adapter_ignores_plugins_not_named_after_a_harness(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            fake_home = base / "home"
+            repo = base / "repo"
+            repo.mkdir()
+            self._install_plugin(fake_home, "other-plugin@mkt", "1.0.0")
+            with patch.dict(os.environ, self._clean_home_env(fake_home), clear=True):
+                found = discover_installed_skills(repo, adapters=("claude",))
+            self.assertNotIn("poteto-mode", found)
+
+    def test_repo_claude_skills_take_precedence_over_plugin(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            fake_home = base / "home"
+            repo = base / "repo"
+            repo.mkdir()
+            self._install_plugin(fake_home, "pstack@mkt", "0.15.51")
+            _write_skill(repo / ".claude" / "skills", "poteto-mode")
+            with patch.dict(os.environ, self._clean_home_env(fake_home), clear=True):
+                found = discover_installed_skills(repo, adapters=("claude",))
+            self.assertEqual(
+                Path(found["poteto-mode"]),
+                repo / ".claude" / "skills" / "poteto-mode" / "SKILL.md",
+            )
