@@ -13,6 +13,8 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
+      - name: Run static repository invariant checks
+        run: python3 scripts/check_repo_invariants.py
       - name: Run catalog compatibility tests
         run: python3 -m unittest test_garden.py -v
       - name: Run full unit and integration test suite
