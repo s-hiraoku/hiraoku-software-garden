@@ -15,7 +15,7 @@ flowchart LR
         CLI["garden CLI / 再利用ワークフロー"]
     end
 
-    subgraph Target["対象リポジトリ (例: HAB)"]
+    subgraph Target["対象リポジトリ (例: example-app)"]
         subgraph Garden["ガーデン (育成環境)"]
             SPEC["承認済み仕様<br/>docs/specs/*.md"]
             DEF["ガーデン定義<br/>.garden/garden.toml"]
@@ -34,7 +34,7 @@ flowchart LR
 | 用語 | ひとことで言うと | 実体・具体例 |
 | --- | --- | --- |
 | **ナーサリー（Nursery）** | 育て方の知識と共通道具を置く拠点リポジトリ | このリポジトリ `hiraoku-software-garden` そのもの |
-| **対象リポジトリ** | 育てる個々のプロダクトのリポジトリ | 例: `s-hiraoku/hiraoku-agent-base`（HAB） |
+| **対象リポジトリ** | 育てる個々のプロダクトのリポジトリ | 例: `example-org/example-app` |
 | **ガーデン（Garden）** | 対象リポジトリの中に作る育成環境（1 リポジトリにつき 1 つ） | 対象リポジトリの `.garden/`・`docs/specs/`・対象固有のハーネス・CI の総体 |
 | **仕様** | 「何ができ、何が起きてはいけないか」を人が定めた原本 | `docs/specs/*.md`（受け入れ条件 `AC-xxx` と不変条件 `INV-xxx`） |
 | **ハーネス** | エージェントが制約を守り、実挙動を自分で確かめる仕組み | **共通の開発ハーネス**（pstack）と**対象固有のハーネス**の 2 層 |
