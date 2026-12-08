@@ -21,6 +21,7 @@ from garden.feedback import (
     update_intervention,
 )
 from garden.fleet import collect_fleet_status
+from garden.fs_utils import is_strict_int
 from garden.git_utils import GitError, repo_root
 from garden.harness_setup import (
     GUIDE_ADAPTERS,
@@ -1276,7 +1277,7 @@ def main(argv: list[str] | None = None) -> int:
                     lr_exit = last_run.get("exit_code")
                     w_result = (
                         f"{lr_status}(exit={lr_exit})"
-                        if isinstance(lr_exit, int) and lr_exit != 0
+                        if is_strict_int(lr_exit) and lr_exit != 0
                         else lr_status
                     )
                 else:

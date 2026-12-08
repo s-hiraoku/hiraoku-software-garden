@@ -44,7 +44,7 @@ except ImportError:  # pragma: no cover - non-POSIX fallback
 
 from garden.catalog import read_catalog
 from garden.definition import DefinitionError, ensure_flow_available
-from garden.fs_utils import atomic_write_private_bytes
+from garden.fs_utils import atomic_write_private_bytes, is_finite_number, is_strict_int
 from garden.git_utils import GitError, repo_root
 from garden.hub import (
     HUB_ID_RE,
@@ -591,7 +591,7 @@ def select_candidate_issues(
         work_marker = parse_work_marker(str(item.get("body") or ""))
         if work_marker is not None:
             ti = work_marker.get("tracking_issue")
-            if isinstance(ti, int) and ti in paused_tracking_issues:
+            if is_strict_int(ti) and ti in paused_tracking_issues:
                 skipped.append({"number": num, "reason": f"tracking_issue_paused:#{ti}"})
                 continue
             blocking_deps = [
@@ -1278,7 +1278,7 @@ def _inspect_work_issue_gates(
         if marker is None:
             continue
         ti = marker.get("tracking_issue")
-        if isinstance(ti, int):
+        if is_strict_int(ti):
             tracking_nums.add(ti)
         dep_nums.update(marker.get("depends_on", ()))
 
@@ -3107,7 +3107,7 @@ def run_worker(
                                     exec_id=p_entry.get("exec_id"),
                                 )
                     for k, v in (state_snapshot.data.get("pr_care") or {}).items():
-                        if isinstance(k, str) and isinstance(v, (int, float)):
+                        if isinstance(k, str) and is_finite_number(v):
                             pr_care_state[k] = max(pr_care_state.get(k, 0.0), float(v))
                 except (StateStoreError, OSError, ValueError, json.JSONDecodeError) as error:
                     state_read_err = str(error)
