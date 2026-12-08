@@ -26,6 +26,7 @@ from garden.fs_utils import atomic_write_private_bytes, ensure_no_symlink_subpat
 from garden.git_utils import (
     GitError,
     git_run,
+    list_remotes,
     read_file_at,
     resolve_branch_commit,
     try_git_output,
@@ -36,6 +37,7 @@ from garden.hub import (
     ensure_path_git_ignored,
     read_intake_config,
 )
+from garden.issues import parse_repo_identity
 from garden.proposal import (
     MAX_PROPOSAL_BYTES,
     VALID_ADOPT_VERBS,
@@ -100,6 +102,8 @@ def _validate_intake_git_safety(cfg: IntakeConfig) -> None:
             approval_commit=cfg.approval_commit,
             probe_children=(
                 "P-00000000-0000/proposal.md",
+                "P-00000000-0000/events.jsonl",
+                "P-00000000-0000/signals/probe.md",
                 "rejected_inputs/2000-01-01/probe.json",
                 "receipts.jsonl",
             ),
@@ -169,13 +173,36 @@ def _load_approved_definition_for_repo(
 
     raw_path = entry.get("path")
     if isinstance(raw_path, str) and raw_path.strip():
-        candidates = [
-            (cfg.control_plane_root / raw_path).resolve(),
-            ((workspace or cfg.control_plane_root.parent) / raw_path).resolve(),
-        ]
+        expected_remote = str(entry.get("remote") or "").strip()
+        expected_ident = parse_repo_identity(expected_remote) if expected_remote else None
+        candidates: list[Path] = []
+        if workspace is not None:
+            candidates.append((workspace / raw_path).resolve())
+        cp_cand = (cfg.control_plane_root / raw_path).resolve()
+        if cp_cand not in candidates:
+            candidates.append(cp_cand)
+        parent_cand = (cfg.control_plane_root.parent / raw_path).resolve()
+        if parent_cand not in candidates:
+            candidates.append(parent_cand)
         for cand in candidates:
             if not cand.is_dir():
                 continue
+            if expected_remote:
+                try:
+                    remotes = list_remotes(cand)
+                except GitError:
+                    continue
+                matched = False
+                for rurl in remotes.values():
+                    if expected_ident is not None:
+                        if parse_repo_identity(rurl) == expected_ident:
+                            matched = True
+                            break
+                    elif rurl.strip() == expected_remote:
+                        matched = True
+                        break
+                if not matched:
+                    continue
             try:
                 _, branch_sha = resolve_branch_commit(cand, cfg.approval_branch)
             except GitError:
@@ -279,16 +306,46 @@ def _write_status_file(
     return dest
 
 
+def _slot_belongs_to_proposal(
+    slot_owners: Mapping[tuple[str, str], tuple[str | None, str | None]],
+    *,
+    sender: str,
+    file_name: str,
+    proposal_id: str | None,
+    client_ref: str | None,
+) -> bool:
+    owner = slot_owners.get((sender, Path(file_name).stem))
+    if owner is None:
+        return True
+    owner_pid, owner_cref = owner
+    return owner_pid == proposal_id and owner_cref == client_ref
+
+
 def _sync_proposal_status_files(
     cfg: IntakeConfig,
     snap: ProposalSnapshot,
     *,
+    store: ProposalStore | None = None,
+    slot_owners: Mapping[tuple[str, str], tuple[str | None, str | None]] | None = None,
     updated_at: str | None = None,
 ) -> list[str]:
+    owners = (
+        slot_owners
+        if slot_owners is not None
+        else (store.latest_slot_owners() if store is not None else {})
+    )
     written: list[str] = []
     ts = updated_at or snap.updated_at or utc_now_iso()
     for fname, cref in snap.files:
         if not fname:
+            continue
+        if owners and not _slot_belongs_to_proposal(
+            owners,
+            sender=snap.sender,
+            file_name=fname,
+            proposal_id=snap.proposal_id,
+            client_ref=cref,
+        ):
             continue
         p = _write_status_file(
             cfg,
@@ -304,6 +361,76 @@ def _sync_proposal_status_files(
         )
         written.append(str(p))
     return written
+
+
+def _status_file_matches_snapshot(
+    cfg: IntakeConfig, snap: ProposalSnapshot, fname: str, cref: str | None
+) -> bool:
+    try:
+        path = _status_file_path(cfg, snap.sender, fname)
+    except ValueError:
+        return False
+    if not path.is_file():
+        return False
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return False
+    if not isinstance(data, dict):
+        return False
+    return (
+        data.get("proposal_id") == snap.proposal_id
+        and data.get("client_ref") == cref
+        and data.get("state") == snap.state
+        and data.get("reason") == snap.reason
+        and data.get("public_result") == snap.public_result
+        and list(data.get("links") or ()) == list(snap.links)
+    )
+
+
+def _needs_status_repair(
+    cfg: IntakeConfig,
+    snap: ProposalSnapshot,
+    slot_owners: Mapping[tuple[str, str], tuple[str | None, str | None]],
+) -> bool:
+    for fname, cref in snap.files:
+        if not fname:
+            continue
+        if slot_owners and not _slot_belongs_to_proposal(
+            slot_owners,
+            sender=snap.sender,
+            file_name=fname,
+            proposal_id=snap.proposal_id,
+            client_ref=cref,
+        ):
+            continue
+        if not _status_file_matches_snapshot(cfg, snap, fname, cref):
+            return True
+    return False
+
+
+def _reconcile_committed_statuses(
+    cfg: IntakeConfig,
+    store: ProposalStore,
+    *,
+    updated_at: str,
+) -> list[str]:
+    """Repair any missing or stale owned status files from committed proposal history."""
+    owners = store.latest_slot_owners()
+    repaired: list[str] = []
+    for snap in store.list_proposals():
+        if snap.state not in ("adopted", "rejected", "resolved", "reopened"):
+            continue
+        if _needs_status_repair(cfg, snap, owners):
+            try:
+                repaired.extend(
+                    _sync_proposal_status_files(
+                        cfg, snap, slot_owners=owners, updated_at=updated_at
+                    )
+                )
+            except (OSError, ValueError):
+                pass
+    return repaired
 
 
 def _write_context_files_if_changed(
@@ -354,21 +481,84 @@ def _write_context_files_if_changed(
 class _InboxCandidate:
     sender_dir: str
     file_name: str
-    raw_bytes: bytes | None  # None indicates pre-checked too_large (tracked blob)
+    raw_bytes: bytes | None  # None indicates pre-checked too_large (or read_error)
     local_path: Path | None = None
     tracked_rel_path: str | None = None
     tracked_blob_sha: str | None = None
+    read_error: str | None = None
+
+
+def _read_candidate_path(
+    sender_dir: str, file_name: str, path: Path
+) -> _InboxCandidate | None:
+    try:
+        st = path.stat()
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        return _InboxCandidate(
+            sender_dir=sender_dir,
+            file_name=file_name,
+            raw_bytes=None,
+            local_path=path,
+            read_error=str(exc),
+        )
+    if st.st_size > MAX_PROPOSAL_BYTES:
+        return _InboxCandidate(
+            sender_dir=sender_dir,
+            file_name=file_name,
+            raw_bytes=None,
+            local_path=path,
+        )
+    try:
+        raw = path.read_bytes()
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        return _InboxCandidate(
+            sender_dir=sender_dir,
+            file_name=file_name,
+            raw_bytes=None,
+            local_path=path,
+            read_error=str(exc),
+        )
+    return _InboxCandidate(
+        sender_dir=sender_dir,
+        file_name=file_name,
+        raw_bytes=raw,
+        local_path=path,
+    )
 
 
 def _discover_untracked_inbox_candidates(
     cfg: IntakeConfig,
     *,
+    store: ProposalStore,
+    dry_run: bool = False,
     min_age_sec: float = DEFAULT_MIN_FILE_AGE_SEC,
     now_epoch: float | None = None,
 ) -> tuple[list[_InboxCandidate], list[dict[str, str]]]:
-    inbox_root = cfg.box_path / "inbox"
     candidates: list[_InboxCandidate] = []
     skipped: list[dict[str, str]] = []
+    claimed_pairs: set[tuple[str, str]] = set()
+    claiming_root = store.root / ".claiming"
+
+    # 1. Discover any previously claimed submissions left over from an interrupted scan (retryable FIFO).
+    if claiming_root.is_dir() and not claiming_root.is_symlink():
+        for sdir in sorted(claiming_root.iterdir(), key=lambda p: p.name):
+            if sdir.is_symlink() or not sdir.is_dir():
+                continue
+            for entry in sorted(sdir.iterdir(), key=lambda p: p.name):
+                if entry.is_symlink() or not entry.is_file():
+                    continue
+                if not is_valid_proposal_filename(entry.name):
+                    continue
+                cand = _read_candidate_path(sdir.name, entry.name, entry)
+                if cand is not None:
+                    candidates.append(cand)
+                    claimed_pairs.add((sdir.name, entry.name))
+
+    inbox_root = cfg.box_path / "inbox"
     if not inbox_root.is_dir() or inbox_root.is_symlink():
         return candidates, skipped
 
@@ -381,9 +571,23 @@ def _discover_untracked_inbox_candidates(
                 continue
             if not is_valid_proposal_filename(entry.name):
                 continue
+            if (sdir.name, entry.name) in claimed_pairs:
+                # A previously claimed copy of this basename is already being retried first.
+                continue
             try:
                 st = entry.stat()
-            except OSError:
+            except FileNotFoundError:
+                continue
+            except OSError as exc:
+                candidates.append(
+                    _InboxCandidate(
+                        sender_dir=sdir.name,
+                        file_name=entry.name,
+                        raw_bytes=None,
+                        local_path=entry,
+                        read_error=str(exc),
+                    )
+                )
                 continue
             if min_age_sec > 0 and (ref_epoch - st.st_mtime) < min_age_sec:
                 skipped.append(
@@ -394,24 +598,37 @@ def _discover_untracked_inbox_candidates(
                     }
                 )
                 continue
-            if st.st_size > MAX_PROPOSAL_BYTES:
+            if dry_run:
+                cand = _read_candidate_path(sdir.name, entry.name, entry)
+                if cand is not None:
+                    candidates.append(cand)
+                continue
+
+            # Atomically claim the untracked submission into scanner-owned `.claiming/` before reading/recording,
+            # so a concurrent sender overwriting inbox/<sender>/<name>.md can never be lost on cleanup.
+            try:
+                claim_sender_dir = ensure_no_symlink_subpath(
+                    store.root, Path(".claiming") / sdir.name
+                )
+                claim_sender_dir.mkdir(parents=True, exist_ok=True)
+                claim_dest = ensure_no_symlink_subpath(claim_sender_dir, entry.name)
+                os.replace(entry, claim_dest)
+            except FileNotFoundError:
+                continue
+            except (OSError, ValueError) as exc:
                 candidates.append(
                     _InboxCandidate(
                         sender_dir=sdir.name,
                         file_name=entry.name,
                         raw_bytes=None,
                         local_path=entry,
+                        read_error=str(exc),
                     )
                 )
-            else:
-                candidates.append(
-                    _InboxCandidate(
-                        sender_dir=sdir.name,
-                        file_name=entry.name,
-                        raw_bytes=entry.read_bytes(),
-                        local_path=entry,
-                    )
-                )
+                continue
+            cand = _read_candidate_path(sdir.name, entry.name, claim_dest)
+            if cand is not None:
+                candidates.append(cand)
     return candidates, skipped
 
 
@@ -581,13 +798,27 @@ def scan_intake(
             skipped: list[dict[str, str]] = []
         else:
             candidates, skipped = _discover_untracked_inbox_candidates(
-                cfg, min_age_sec=min_age_sec, now_epoch=ref_now.timestamp()
+                cfg,
+                store=store,
+                dry_run=dry_run,
+                min_age_sec=min_age_sec,
+                now_epoch=ref_now.timestamp(),
             )
 
         results: list[dict[str, Any]] = []
         errors: list[dict[str, Any]] = []
+        sim_daily_counts: dict[str, int] = {}
 
         for cand in candidates:
+            if cand.read_error is not None:
+                errors.append(
+                    {
+                        "sender": cand.sender_dir,
+                        "file": cand.file_name,
+                        "error": cand.read_error,
+                    }
+                )
+                continue
             raw_bytes = cand.raw_bytes
             cref = extract_client_ref_best_effort(raw_bytes) if raw_bytes is not None else None
             rkey = (
@@ -601,22 +832,36 @@ def scan_intake(
                 if existing_receipt is not None:
                     st_info = _status_for_receipt(store, existing_receipt)
                     if not dry_run:
-                        _write_status_file(
-                            cfg,
-                            sender_id=cand.sender_dir,
+                        slot_owners = store.latest_slot_owners()
+                        if _slot_belongs_to_proposal(
+                            slot_owners,
+                            sender=cand.sender_dir,
                             file_name=cand.file_name,
-                            client_ref=existing_receipt.client_ref,
                             proposal_id=st_info["proposal_id"],
-                            state=st_info["state"],
-                            reason=st_info["reason"],
-                            public_result=st_info["public_result"],
-                            links=st_info["links"],
-                            updated_at=ts,
-                        )
+                            client_ref=existing_receipt.client_ref,
+                        ):
+                            _write_status_file(
+                                cfg,
+                                sender_id=cand.sender_dir,
+                                file_name=cand.file_name,
+                                client_ref=existing_receipt.client_ref,
+                                proposal_id=st_info["proposal_id"],
+                                state=st_info["state"],
+                                reason=st_info["reason"],
+                                public_result=st_info["public_result"],
+                                links=st_info["links"],
+                                updated_at=ts,
+                            )
                         reopened_parent = st_info.get("reopened_parent")
                         if reopened_parent is not None:
                             for orig_fname, orig_cref in reopened_parent.files:
-                                if orig_fname != cand.file_name:
+                                if orig_fname != cand.file_name and _slot_belongs_to_proposal(
+                                    slot_owners,
+                                    sender=reopened_parent.sender,
+                                    file_name=orig_fname,
+                                    proposal_id=reopened_parent.proposal_id,
+                                    client_ref=orig_cref,
+                                ):
                                     _write_status_file(
                                         cfg,
                                         sender_id=reopened_parent.sender,
@@ -757,8 +1002,15 @@ def scan_intake(
                         if reopened:
                             reloaded = store.load_proposal(dup_target.proposal_id)
                             if reloaded is not None:
+                                owners_after = store.latest_slot_owners()
                                 for orig_fname, orig_cref in reloaded.files:
-                                    if orig_fname != cand.file_name:
+                                    if orig_fname != cand.file_name and _slot_belongs_to_proposal(
+                                        owners_after,
+                                        sender=reloaded.sender,
+                                        file_name=orig_fname,
+                                        proposal_id=reloaded.proposal_id,
+                                        client_ref=orig_cref,
+                                    ):
                                         _write_status_file(
                                             cfg,
                                             sender_id=reloaded.sender,
@@ -787,8 +1039,12 @@ def scan_intake(
                     )
                     continue
 
-                # Check daily limit (OverLimit)
-                today_count = store.count_sender_proposals_on_date(sender_cfg.id, ymd)
+                # Check daily limit (OverLimit) using in-memory counter so --dry-run enforces quota across the batch
+                if sender_cfg.id not in sim_daily_counts:
+                    sim_daily_counts[sender_cfg.id] = store.count_sender_proposals_on_date(
+                        sender_cfg.id, ymd
+                    )
+                today_count = sim_daily_counts[sender_cfg.id]
                 if today_count >= sender_cfg.max_proposals_per_day:
                     digest_id: str | None = None
                     digest_reopened = False
@@ -817,8 +1073,15 @@ def scan_intake(
                         if digest_reopened:
                             reloaded_dig = store.load_proposal(digest_id)
                             if reloaded_dig is not None:
+                                owners_dig = store.latest_slot_owners()
                                 for orig_fname, orig_cref in reloaded_dig.files:
-                                    if orig_fname != cand.file_name:
+                                    if orig_fname != cand.file_name and _slot_belongs_to_proposal(
+                                        owners_dig,
+                                        sender=reloaded_dig.sender,
+                                        file_name=orig_fname,
+                                        proposal_id=reloaded_dig.proposal_id,
+                                        client_ref=orig_cref,
+                                    ):
                                         _write_status_file(
                                             cfg,
                                             sender_id=reloaded_dig.sender,
@@ -873,6 +1136,7 @@ def scan_intake(
                         store.record_tracked_blob(
                             cand.tracked_rel_path, cand.tracked_blob_sha, at=ts
                         )
+                sim_daily_counts[sender_cfg.id] = today_count + 1
                 results.append(
                     {
                         "sender": sender_cfg.id,
@@ -895,6 +1159,7 @@ def scan_intake(
 
         context_written: list[str] = []
         if not dry_run:
+            _reconcile_committed_statuses(cfg, store, updated_at=ts)
             context_written = _write_context_files_if_changed(
                 cfg, store, approved_specs, now=ref_now
             )
@@ -1187,12 +1452,38 @@ def adopt_proposal(
             )
 
         resuming_handoff = False
+        repaired_status = False
         decision_id: str
         handoff_mode: str
+        work_ref: str | None = None
+        slot_owners = store.latest_slot_owners()
 
-        # Step 0: resume pending handoff without creating a new decision
+        # Step 0a: repair missing/stale status file for an already-completed adoption without appending another event
+        latest = snap.latest_adoption
+        if (
+            snap.state == "adopted"
+            and not snap.pending_handoff
+            and latest is not None
+            and latest.verb == verb
+            and latest.summary_sha == current_sha
+            and _needs_status_repair(cfg, snap, slot_owners)
+        ):
+            _sync_proposal_status_files(cfg, snap, slot_owners=slot_owners, updated_at=ts)
+            return {
+                "proposal_id": proposal_id,
+                "decision_id": latest.decision_id,
+                "verb": verb,
+                "summary_sha": current_sha,
+                "handoff": latest.handoff,
+                "work_ref": latest.work_ref,
+                "resumed": True,
+                "repaired_status": True,
+                "state": "adopted",
+                "exit_code": 0,
+            }
+
+        # Step 0b: resume pending handoff without creating a new decision
         if snap.pending_handoff:
-            latest = snap.latest_adoption
             assert latest is not None
             if latest.verb != verb or latest.summary_sha != current_sha:
                 raise IntakeOperationError(
@@ -1238,7 +1529,6 @@ def adopt_proposal(
                 },
             )
 
-        work_ref: str | None = None
         if handoff_mode == "required":
             if handoff_adapter is None:
                 raise IntakeHandoffError(
@@ -1279,7 +1569,7 @@ def adopt_proposal(
 
         reloaded = store.load_proposal(proposal_id)
         assert reloaded is not None
-        _sync_proposal_status_files(cfg, reloaded, updated_at=ts)
+        _sync_proposal_status_files(cfg, reloaded, slot_owners=slot_owners, updated_at=ts)
 
     return {
         "proposal_id": proposal_id,
@@ -1289,6 +1579,7 @@ def adopt_proposal(
         "handoff": handoff_mode,
         "work_ref": work_ref,
         "resumed": resuming_handoff,
+        "repaired_status": repaired_status,
         "state": "adopted",
         "exit_code": 0,
     }
@@ -1320,6 +1611,20 @@ def reject_proposal(
             raise IntakeOperationError(str(exc)) from exc
         if snap is None:
             raise IntakeOperationError(f"proposal not found: {proposal_id}")
+        slot_owners = store.latest_slot_owners()
+        if (
+            snap.state == "rejected"
+            and snap.reason == reason
+            and _needs_status_repair(cfg, snap, slot_owners)
+        ):
+            _sync_proposal_status_files(cfg, snap, slot_owners=slot_owners, updated_at=ts)
+            return {
+                "proposal_id": proposal_id,
+                "state": "rejected",
+                "reason": reason,
+                "repaired_status": True,
+                "exit_code": 0,
+            }
         if snap.state not in ("open", "reopened"):
             raise IntakeOperationError(
                 f"proposal {proposal_id} cannot be rejected from state '{snap.state}'"
@@ -1335,7 +1640,7 @@ def reject_proposal(
         )
         reloaded = store.load_proposal(proposal_id)
         assert reloaded is not None
-        _sync_proposal_status_files(cfg, reloaded, updated_at=ts)
+        _sync_proposal_status_files(cfg, reloaded, slot_owners=slot_owners, updated_at=ts)
 
     return {
         "proposal_id": proposal_id,
@@ -1360,6 +1665,7 @@ def resolve_proposal(
     _validate_intake_git_safety(cfg)
     store = ProposalStore(cfg.store_path)
     ts = utc_now_iso()
+    outcome = "dropped" if dropped else "completed"
 
     with store.lock(blocking=True):
         try:
@@ -1368,12 +1674,39 @@ def resolve_proposal(
             raise IntakeOperationError(str(exc)) from exc
         if snap is None:
             raise IntakeOperationError(f"proposal not found: {proposal_id}")
+        slot_owners = store.latest_slot_owners()
+        if (
+            snap.state == "resolved"
+            and snap.outcome == outcome
+            and _needs_status_repair(cfg, snap, slot_owners)
+        ):
+            _sync_proposal_status_files(cfg, snap, slot_owners=slot_owners, updated_at=ts)
+            return {
+                "proposal_id": proposal_id,
+                "state": "resolved",
+                "outcome": outcome,
+                "public_result": snap.public_result,
+                "links": list(snap.links),
+                "repaired_status": True,
+                "exit_code": 0,
+            }
         if snap.state != "adopted":
             raise IntakeOperationError(
                 f"proposal {proposal_id} cannot be resolved from state '{snap.state}' (must be 'adopted')"
             )
-        outcome = "dropped" if dropped else "completed"
-        verb = snap.latest_adoption.verb if snap.latest_adoption else None
+        latest = snap.latest_adoption
+        if not dropped:
+            if snap.pending_handoff:
+                raise IntakeOperationError(
+                    f"proposal {proposal_id} has a pending required handoff; "
+                    "resume `garden proposal adopt` to hand it off or pass `--dropped` to cancel it"
+                )
+            if latest is not None and latest.handoff == "required" and latest.verb != "spec":
+                raise IntakeOperationError(
+                    f"proposal {proposal_id} (verb={latest.verb!r}, handoff=required) is completed via "
+                    "`garden proposal sync`; pass `--dropped` only to cancel it manually"
+                )
+        verb = latest.verb if latest else None
         public_result = format_public_result(
             title=snap.title,
             verb=verb,
@@ -1392,7 +1725,7 @@ def resolve_proposal(
         )
         reloaded = store.load_proposal(proposal_id)
         assert reloaded is not None
-        _sync_proposal_status_files(cfg, reloaded, updated_at=ts)
+        _sync_proposal_status_files(cfg, reloaded, slot_owners=slot_owners, updated_at=ts)
 
     return {
         "proposal_id": proposal_id,

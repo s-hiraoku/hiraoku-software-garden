@@ -2023,6 +2023,11 @@ def main(argv: list[str] | None = None) -> int:
                         f"{item['action']} state={item['state']} "
                         f"proposal={item.get('proposal_id') or '-'} reason={item.get('reason') or '-'}"
                     )
+                for err in res.get("errors") or ():
+                    print(
+                        f"error [{err.get('sender')}] {err.get('file')}: {err.get('error')}",
+                        file=sys.stderr,
+                    )
             elif act == "list":
                 for item in res["proposals"]:
                     pending = " (引き渡し待ち)" if item.get("pending_handoff") else ""

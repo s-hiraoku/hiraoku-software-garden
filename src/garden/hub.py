@@ -486,6 +486,14 @@ def ensure_path_git_ignored(
                 f"{label} ({rel_path}) contains committed files on approval commit {approval_commit[:12]}; "
                 "move or untrack it so private data cannot enter Git"
             )
+    # Require directory-level ignore so arbitrary files (e.g. events.jsonl, signals/*) cannot leak into Git.
+    dir_probe = f"{rel_path.rstrip('/')}/"
+    dir_res = git_run(cp_root, "check-ignore", "-q", "--", dir_probe)
+    if dir_res.returncode != 0:
+        raise ValueError(
+            f"{label} ({rel_path}) does not have a directory-level .gitignore rule "
+            f"(`git check-ignore {dir_probe}` failed); add '{dir_probe}' to .gitignore before running intake"
+        )
     for child in probe_children:
         probe_rel = f"{rel_path.rstrip('/')}/{child.lstrip('/')}"
         probe_res = git_run(cp_root, "check-ignore", "-q", "--", probe_rel)

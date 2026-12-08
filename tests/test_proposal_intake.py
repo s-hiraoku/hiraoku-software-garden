@@ -769,6 +769,197 @@ class IntakeScanAndLifecycleTests(unittest.TestCase):
         self.assertFalse(res_cross_repo.ok)
         self.assertEqual(res_cross_repo.reason, "unknown_duplicate_of")
 
+    def test_coderabbit_hardening_suite_all_13_findings(self) -> None:
+        from garden import proposal_store as ps_mod
+        from garden.proposal_store import _append_jsonl_line_atomic, _read_jsonl
+
+        # Thread [11]: raw receipt keys always encode namespace without shortcut collision
+        self.assertNotEqual(
+            receipt_key("signals", "round-1", kind="ref"),
+            receipt_key("signals", "ref:round-1", kind="ref"),
+        )
+        self.assertNotEqual(
+            receipt_key("signals", "file:a.md", kind="ref"),
+            receipt_key("signals", "a.md", kind="file"),
+        )
+
+        # Thread [10]: ProposalStore.lock fails closed when fcntl is unavailable
+        with tempfile.TemporaryDirectory() as tmp:
+            st = ProposalStore(Path(tmp) / "store")
+            with mock.patch.object(ps_mod, "fcntl", None):
+                with self.assertRaises(RuntimeError):
+                    with st.lock():
+                        pass
+
+        # Thread [12]: partial trailing JSONL line recovered without discarding committed history
+        with tempfile.TemporaryDirectory() as tmp:
+            ev_path = Path(tmp) / "events.jsonl"
+            _append_jsonl_line_atomic(ev_path, {"type": "received", "seq": 1})
+            # Simulate interrupted partial append at tail
+            with ev_path.open("ab") as fh:
+                fh.write(b'{"type":"signal","partial":')
+            rows = _read_jsonl(ev_path)
+            self.assertEqual(len(rows), 1)
+            self.assertEqual(rows[0]["seq"], 1)
+            # Next append truncates partial tail cleanly and appends valid line
+            _append_jsonl_line_atomic(ev_path, {"type": "signal", "seq": 2})
+            rows2 = _read_jsonl(ev_path)
+            self.assertEqual([r["seq"] for r in rows2], [1, 2])
+            # Mid-file corruption must still raise JSONDecodeError
+            ev_path.write_bytes(b'{"type":"received"}\n{corrupt_mid\n{"type":"signal"}\n')
+            with self.assertRaises(json.JSONDecodeError):
+                _read_jsonl(ev_path)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cp = Path(tmp) / "hub"
+            catalog = _init_control_plane(
+                cp,
+                max_per_day=1,
+                handoff_adapter="github_issue",
+                bot_logins=["example-garden-app[bot]"],
+            )
+
+            # Thread [2]: file-only gitignore without directory-level store exclusion fails
+            (cp / ".gitignore").write_text(
+                ".garden/intake/\n"
+                ".garden/proposals/P-*/proposal.md\n"
+                ".garden/proposals/rejected_inputs/*/*.json\n"
+                ".garden/proposals/receipts.jsonl\n",
+                encoding="utf-8",
+            )
+            with self.assertRaises(IntakeConfigError):
+                scan_intake(catalog, min_age_sec=0)
+            (cp / ".gitignore").write_text(".garden/proposals/\n.garden/intake/\n", encoding="utf-8")
+
+            # Thread [6]: --dry-run enforces daily quota across multiple candidates in one batch
+            inbox = cp / ".garden" / "intake" / "inbox" / "signals"
+            inbox.mkdir(parents=True)
+            (inbox / "a.md").write_bytes(_make_proposal_md(client_ref="q-1", source_keys="mail:q1"))
+            (inbox / "b.md").write_bytes(_make_proposal_md(client_ref="q-2", source_keys="mail:q2"))
+            dry = scan_intake(catalog, dry_run=True, min_age_sec=0)
+            self.assertEqual([r["action"] for r in dry["processed"]], ["accepted", "digested"])
+
+            # Thread [9] & [8]: pending handoff cannot be manually completed without --dropped;
+            # committed reject/resolve status is recoverable if status write fails
+            (inbox / "b.md").unlink()
+            res = scan_intake(catalog, min_age_sec=0)
+            pid = res["processed"][0]["proposal_id"]
+            shown = show_proposal(catalog, pid)
+            with mock.patch("sys.stdin.isatty", return_value=True):
+                with self.assertRaises(IntakeHandoffError):
+                    adopt_proposal(catalog, pid, "fix", summary_sha=shown["summary_sha"])
+            with self.assertRaises(IntakeOperationError):
+                resolve_proposal(catalog, pid)
+            dropped = resolve_proposal(catalog, pid, dropped=True)
+            self.assertEqual(dropped["outcome"], "dropped")
+
+            # Corrupt/remove status file after committed resolve, then verify scan & resolve repair it
+            st_a = cp / ".garden/intake/status/signals/a.json"
+            st_a.unlink()
+            scan_intake(catalog, min_age_sec=0)
+            self.assertTrue(st_a.is_file())
+            self.assertEqual(json.loads(st_a.read_text(encoding="utf-8"))["state"], "resolved")
+
+            # Thread [4]: reused filename keeps status slot owned by newer submission
+            (inbox / "a.md").write_bytes(_make_proposal_md(client_ref="q-new", source_keys="mail:qnew"))
+            # Use next day so daily quota allows a fresh proposal
+            next_day = datetime(2026, 12, 9, 6, 0, 0, tzinfo=timezone.utc)
+            res2 = scan_intake(catalog, min_age_sec=0, now=next_day)
+            pid2 = res2["processed"][0]["proposal_id"]
+            self.assertNotEqual(pid2, pid)
+            self.assertEqual(json.loads(st_a.read_text(encoding="utf-8"))["proposal_id"], pid2)
+            # Re-running scan must NOT overwrite slot `a.json` with old resolved `pid`
+            scan_intake(catalog, min_age_sec=0, now=next_day)
+            self.assertEqual(json.loads(st_a.read_text(encoding="utf-8"))["proposal_id"], pid2)
+
+            # Thread [13]: cache append failure still keeps receipt in memory within the same batch
+            (inbox / "c1.md").write_bytes(_make_proposal_md(client_ref="dup-batch", source_keys="mail:c1"))
+            (inbox / "c2.md").write_bytes(_make_proposal_md(client_ref="dup-batch", source_keys="mail:c1"))
+            day3 = datetime(2026, 12, 10, 6, 0, 0, tzinfo=timezone.utc)
+            orig_append = ps_mod._append_jsonl_line_atomic
+
+            def flaky_append(path: Path, event: dict) -> None:
+                if path.name == "receipts.jsonl":
+                    raise OSError("simulated cache failure")
+                return orig_append(path, event)
+
+            with mock.patch.object(ps_mod, "_append_jsonl_line_atomic", side_effect=flaky_append):
+                batch_res = scan_intake(catalog, min_age_sec=0, now=day3)
+            self.assertEqual(
+                [r["action"] for r in batch_res["processed"]],
+                ["accepted", "resumed_from_receipt"],
+            )
+            self.assertEqual(
+                batch_res["processed"][0]["proposal_id"],
+                batch_res["processed"][1]["proposal_id"],
+            )
+
+            # Thread [1]: CLI text mode prints per-file scan errors to stderr
+            bad_st_dir = cp / ".garden/intake/status/signals"
+            import shutil
+
+            shutil.rmtree(bad_st_dir)
+            bad_st_dir.symlink_to(cp / "gardens" / "example-app")
+            (inbox / "err1.md").write_bytes(_make_proposal_md(client_ref="e-1", source_keys="mail:e1"))
+            os.utime(inbox / "err1.md", (1700000000, 1700000000))
+            out_buf = io.StringIO()
+            err_buf = io.StringIO()
+            with mock.patch("sys.stdout", out_buf), mock.patch("sys.stderr", err_buf):
+                rc = cli_main(["proposal", "scan", "--catalog", str(catalog)])
+            self.assertEqual(rc, 1)
+            self.assertIn("err1.md", err_buf.getvalue())
+
+        # Thread [3]: in-repo target with mismatched remote is rejected
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ws = root / "ws"
+            cp = ws / "hub"
+            wrong_repo = ws / "app"
+            wrong_repo.mkdir(parents=True)
+            _git(wrong_repo, "-c", "init.templateDir=", "init", "--quiet", "-b", "main")
+            _git(wrong_repo, "config", "user.name", "T")
+            _git(wrong_repo, "config", "user.email", "t@example.invalid")
+            _git(wrong_repo, "config", "commit.gpgsign", "false")
+            _git(wrong_repo, "remote", "add", "origin", "https://github.com/wrong-org/other.git")
+            (wrong_repo / "docs" / "specs").mkdir(parents=True)
+            (wrong_repo / "docs" / "specs" / "notifications.md").write_text(
+                "---\nspec_id: notifications\nversion: 1\nstatus: approved\ntitle: T\n---\n- **AC-004**: ok\n",
+                encoding="utf-8",
+            )
+            (wrong_repo / ".garden").mkdir()
+            (wrong_repo / ".garden" / "garden.toml").write_text(
+                'schema_version = 1\n[template]\nname = "cli"\nversion = 2\n'
+                '[common_harness]\nname = "pstack"\nref = "7a583913eb1b8d1a0ee76753d1a2cf072e7b54f9"\n'
+                '[target_harness]\nname = "h"\nversion = 1\n'
+                '[spec]\npaths = ["docs/specs/notifications.md"]\napproval_branch = "main"\n'
+                '[delegation]\nmode = "observe_only"\nallowed_paths = []\nforbidden_paths = [".github/workflows/**"]\n'
+                'max_retries = 0\nmax_duration_sec = 60\nmax_cost_usd = 1.0\nrequire_checks = ["unit"]\n'
+                '[checks.unit]\nkind = "check"\ncommand = ["python3", "-c", "pass"]\ntimeout_sec = 10\ncovers = ["AC-004"]\n',
+                encoding="utf-8",
+            )
+            _commit_all(wrong_repo, "seed wrong repo")
+
+            cp.mkdir(parents=True)
+            _git(cp, "-c", "init.templateDir=", "init", "--quiet", "-b", "main")
+            _git(cp, "config", "user.name", "T")
+            _git(cp, "config", "user.email", "t@example.invalid")
+            _git(cp, "config", "commit.gpgsign", "false")
+            (cp / ".gitignore").write_text(".garden/proposals/\n.garden/intake/\n", encoding="utf-8")
+            cat = cp / "garden.toml"
+            cat.write_text(
+                '[hub]\nid = "hub1"\n'
+                '[repositories.app]\npath = "app"\nremote = "https://github.com/expected-org/app.git"\n'
+                '[intake]\nbox = ".garden/intake"\nstore = ".garden/proposals"\n'
+                '[[intake.senders]]\nid = "signals"\nrepos = ["app"]\n',
+                encoding="utf-8",
+            )
+            _commit_all(cp, "seed hub")
+            cfg = read_intake_config(cat)
+            from garden.intake import load_approved_specs_by_repo
+
+            specs_map = load_approved_specs_by_repo(cfg, workspace=ws)
+            self.assertEqual(specs_map["app"], {})
+
 
 if __name__ == "__main__":
     unittest.main()

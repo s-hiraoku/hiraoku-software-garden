@@ -9,7 +9,10 @@ from __future__ import annotations
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
-import fcntl
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - non-POSIX fallback
+    fcntl = None  # type: ignore[assignment]
 import hashlib
 import json
 import os
@@ -65,10 +68,8 @@ def parse_iso_utc(raw: str | None) -> datetime | None:
 
 
 def receipt_key(sender: str, key_id: str, *, kind: str = "ref") -> tuple[str, str]:
-    """Build a collision-free receipt key separating client_ref vs fallback file_name namespaces."""
+    """Always encode the namespace of a raw receipt key (separate from already-encoded stored keys)."""
     prefix = "ref:" if kind == "ref" else "file:"
-    if key_id.startswith(("ref:", "file:")):
-        return (sender, key_id)
     return (sender, f"{prefix}{key_id}")
 
 
@@ -155,8 +156,56 @@ def _fsync_dir(path: Path) -> None:
         os.close(fd)
 
 
+def _scan_jsonl_valid_prefix(raw_bytes: bytes) -> tuple[list[dict[str, Any]], int]:
+    """Parse JSONL bytes, preserving committed prefix if only the final trailing line is partial.
+
+    Raises `json.JSONDecodeError` / `UnicodeDecodeError` on corruption in any non-final line.
+    Returns `(records, valid_byte_end)` where `valid_byte_end` is the exact byte offset after the
+    last complete valid JSONL line (including its terminating LF).
+    """
+    records: list[dict[str, Any]] = []
+    if not raw_bytes:
+        return records, 0
+    lines = raw_bytes.splitlines(keepends=True)
+    # Re-split strictly on LF (`\n`) so Unicode line separators inside UTF-8 JSON strings never split lines.
+    lf_chunks: list[bytes] = []
+    start = 0
+    while start < len(raw_bytes):
+        nl = raw_bytes.find(b"\n", start)
+        if nl == -1:
+            lf_chunks.append(raw_bytes[start:])
+            break
+        lf_chunks.append(raw_bytes[start : nl + 1])
+        start = nl + 1
+
+    valid_end = 0
+    last_idx = len(lf_chunks) - 1
+    for idx, chunk in enumerate(lf_chunks):
+        has_lf = chunk.endswith(b"\n")
+        body = chunk[:-1] if has_lf else chunk
+        if not body.strip():
+            if has_lf:
+                valid_end += len(chunk)
+            continue
+        try:
+            obj = json.loads(body.decode("utf-8"))
+            if not isinstance(obj, dict):
+                raise ValueError("JSONL entry must be a JSON object")
+        except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
+            if idx == last_idx:
+                # Incomplete trailing append (crash/short write) — ignore tail without losing history.
+                break
+            raise
+        if not has_lf and idx == last_idx:
+            # Unterminated trailing record (partial publish) — treat as incomplete tail.
+            break
+        records.append(obj)
+        valid_end += len(chunk)
+    return records, valid_end
+
+
 def _append_jsonl_line_atomic(path: Path, event: dict[str, Any]) -> None:
-    """Append a single JSONL line via O_APPEND + fsync (atomic commit point for signals/events)."""
+    """Append a single JSONL line safely: recover any partial tail first and rollback on short write."""
     if path.is_symlink():
         raise ValueError(f"refusing to append to symlink: {path}")
     raw = (json.dumps(event, ensure_ascii=False, separators=(",", ":")) + "\n").encode(
@@ -167,13 +216,36 @@ def _append_jsonl_line_atomic(path: Path, event: dict[str, Any]) -> None:
             f"event line exceeds {MAX_SIGNAL_EVENT_BYTES} bytes ({len(raw)} bytes)"
         )
     path.parent.mkdir(parents=True, exist_ok=True)
-    fd = os.open(str(path), os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+    fd = os.open(str(path), os.O_RDWR | os.O_CREAT, 0o600)
     try:
         os.fchmod(fd, 0o600)
-        written = os.write(fd, raw)
-        if written != len(raw):
-            raise OSError(f"short append write to {path}: {written}/{len(raw)}")
-        os.fsync(fd)
+        existing_size = os.fstat(fd).st_size
+        if existing_size > 0:
+            os.lseek(fd, 0, os.SEEK_SET)
+            existing_bytes = b""
+            while len(existing_bytes) < existing_size:
+                chunk = os.read(fd, existing_size - len(existing_bytes))
+                if not chunk:
+                    break
+                existing_bytes += chunk
+            _, valid_end = _scan_jsonl_valid_prefix(existing_bytes)
+            if valid_end < len(existing_bytes):
+                os.ftruncate(fd, valid_end)
+                os.fsync(fd)
+                existing_size = valid_end
+        os.lseek(fd, existing_size, os.SEEK_SET)
+        try:
+            written = os.write(fd, raw)
+            if written != len(raw):
+                raise OSError(f"short append write to {path}: {written}/{len(raw)}")
+            os.fsync(fd)
+        except OSError:
+            try:
+                os.ftruncate(fd, existing_size)
+                os.fsync(fd)
+            except OSError:
+                pass
+            raise
     finally:
         os.close(fd)
 
@@ -181,15 +253,8 @@ def _append_jsonl_line_atomic(path: Path, event: dict[str, Any]) -> None:
 def _read_jsonl(path: Path) -> list[dict[str, Any]]:
     if not path.is_file():
         return []
-    records: list[dict[str, Any]] = []
-    # Split strictly on LF so Unicode line/paragraph separators inside JSON strings cannot break JSONL lines.
-    for line in path.read_text(encoding="utf-8").split("\n"):
-        stripped = line.strip()
-        if not stripped:
-            continue
-        obj = json.loads(stripped)
-        if isinstance(obj, dict):
-            records.append(obj)
+    raw_bytes = path.read_bytes()
+    records, _ = _scan_jsonl_valid_prefix(raw_bytes)
     return records
 
 
@@ -397,6 +462,10 @@ class ProposalStore:
     @contextmanager
     def lock(self, *, blocking: bool = True) -> Iterator[bool]:
         """Acquire exclusive plane-local lock (`state.lock`) via fcntl.flock."""
+        if fcntl is None:
+            raise RuntimeError(
+                "fcntl is unavailable on this platform; refusing unlocked ProposalStore access"
+            )
         self.root.mkdir(parents=True, exist_ok=True)
         if self.lock_path.is_symlink():
             raise ValueError(f"refusing to lock symlink: {self.lock_path}")
@@ -647,20 +716,74 @@ class ProposalStore:
         except (OSError, ValueError, json.JSONDecodeError):
             return self._rebuild_receipts_index(persist=persist_on_rebuild)
 
-    def _cache_receipt(self, rec: ReceiptRecord) -> None:
-        _append_jsonl_line_atomic(
-            self.receipts_path,
-            {
-                "key": [rec.sender, rec.key_id],
-                "file": rec.file_name,
-                "client_ref": rec.client_ref,
-                "proposal_id": rec.proposal_id,
-                "state": rec.state,
-                "reason": rec.reason,
-                "at": rec.at,
-                "reopen": rec.reopen,
-            },
-        )
+    def _cache_receipt_best_effort(self, rec: ReceiptRecord) -> None:
+        """Append to rebuildable receipts.jsonl cache without failing an already-committed operation."""
+        try:
+            _append_jsonl_line_atomic(
+                self.receipts_path,
+                {
+                    "key": [rec.sender, rec.key_id],
+                    "file": rec.file_name,
+                    "client_ref": rec.client_ref,
+                    "proposal_id": rec.proposal_id,
+                    "state": rec.state,
+                    "reason": rec.reason,
+                    "at": rec.at,
+                    "reopen": rec.reopen,
+                },
+            )
+        except (OSError, ValueError):
+            pass
+
+    def latest_slot_owners(self) -> dict[tuple[str, str], tuple[str | None, str | None]]:
+        """Compute authoritative latest owner `(proposal_id, client_ref)` per `(sender, file_stem)` status slot."""
+        best: dict[tuple[str, str], tuple[str, int, str | None, str | None]] = {}
+        order = 0
+        if self.root.is_dir():
+            for entry in sorted(self.root.iterdir(), key=lambda p: p.name):
+                if entry.is_symlink() or not entry.is_dir() or not PROPOSAL_ID_RE.match(entry.name):
+                    continue
+                events_path = entry / "events.jsonl"
+                if events_path.is_symlink() or not events_path.is_file():
+                    continue
+                try:
+                    events = _read_jsonl(events_path)
+                except (OSError, json.JSONDecodeError, UnicodeDecodeError):
+                    continue
+                for ev in events:
+                    if ev.get("type") not in ("received", "signal"):
+                        continue
+                    fname = str(ev.get("file") or "")
+                    if not fname:
+                        continue
+                    raw_key = ev.get("key")
+                    sender = (
+                        str(raw_key[0])
+                        if (isinstance(raw_key, list) and len(raw_key) == 2)
+                        else str(ev.get("sender") or "")
+                    )
+                    if not sender:
+                        continue
+                    cref = ev.get("client_ref") if isinstance(ev.get("client_ref"), str) else None
+                    at = str(ev.get("at") or "")
+                    slot = (sender, Path(fname).stem)
+                    order += 1
+                    prev = best.get(slot)
+                    if prev is None or (at, order) >= (prev[0], prev[1]):
+                        best[slot] = (at, order, entry.name, cref)
+        for rej in self.list_rejected_inputs():
+            fname = str(rej.get("file") or "")
+            sender = str(rej.get("sender") or "")
+            if not fname or not sender:
+                continue
+            cref = rej.get("client_ref") if isinstance(rej.get("client_ref"), str) else None
+            at = str(rej.get("at") or "")
+            slot = (sender, Path(fname).stem)
+            order += 1
+            prev = best.get(slot)
+            if prev is None or (at, order) >= (prev[0], prev[1]):
+                best[slot] = (at, order, None, cref)
+        return {slot: (pid, cref) for slot, (_, _, pid, cref) in best.items()}
 
     def find_receipt(
         self, key: tuple[str, str], *, persist_on_rebuild: bool = True
@@ -799,7 +922,7 @@ class ProposalStore:
             reason=None,
             at=ts,
         )
-        self._cache_receipt(rec)
+        self._cache_receipt_best_effort(rec)
         return proposal_id, rec
 
     def get_or_create_digest_proposal(
@@ -912,7 +1035,7 @@ class ProposalStore:
             at=ts,
             reopen=reopen,
         )
-        self._cache_receipt(rec)
+        self._cache_receipt_best_effort(rec)
         return reopen, rec
 
     def record_rejected_input(
@@ -956,7 +1079,7 @@ class ProposalStore:
             reason=reason,
             at=ts,
         )
-        self._cache_receipt(rec)
+        self._cache_receipt_best_effort(rec)
         return rec
 
     def append_event(self, proposal_id: str, event: dict[str, Any]) -> None:
