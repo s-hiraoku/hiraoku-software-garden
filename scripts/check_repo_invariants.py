@@ -70,8 +70,20 @@ def _is_explicit_rejection_body(body: list[ast.stmt]) -> bool:
     return False
 
 
+def _is_not_none_guard(expr: ast.AST, target_src: str) -> bool:
+    return (
+        isinstance(expr, ast.Compare)
+        and len(expr.ops) == 1
+        and isinstance(expr.ops[0], ast.IsNot)
+        and len(expr.comparators) == 1
+        and isinstance(expr.comparators[0], ast.Constant)
+        and expr.comparators[0].value is None
+        and ast.unparse(expr.left) == target_src
+    )
+
+
 def _is_rejection_if_context(
-    or_node: ast.AST, parents: dict[ast.AST, ast.AST]
+    or_node: ast.AST, parents: dict[ast.AST, ast.AST], target_src: str
 ) -> bool:
     """Return True only when an `isinstance(x, bool) or not isinstance(x, int)` test guards an explicit rejection `if`."""
     cur = or_node
@@ -79,9 +91,15 @@ def _is_rejection_if_context(
         anc = parents.get(cur)
         if anc is None:
             return False
-        if isinstance(anc, ast.BoolOp) and isinstance(anc.op, (ast.And, ast.Or)):
+        if isinstance(anc, ast.BoolOp) and isinstance(anc.op, ast.Or):
             cur = anc
             continue
+        if isinstance(anc, ast.BoolOp) and isinstance(anc.op, ast.And):
+            # Only allow optional-field `x is not None and (isinstance(x, bool) or not isinstance(x, int))`.
+            if all(v is cur or _is_not_none_guard(v, target_src) for v in anc.values):
+                cur = anc
+                continue
+            return False
         if isinstance(anc, ast.If) and anc.test is cur:
             return _is_explicit_rejection_body(anc.body)
         return False
@@ -102,7 +120,7 @@ def _has_bool_guard(
                     v is not cur and _is_bool_isinstance(v, target_src)
                     for v in anc.values
                 ):
-                    return _is_rejection_if_context(anc, parents)
+                    return _is_rejection_if_context(anc, parents, target_src)
                 cur = anc
                 continue
             return False
@@ -475,34 +493,66 @@ _YAML_PERSIST_CREDS_FALSE_RE = re.compile(r"^persist-credentials\s*:\s*(?:false|
 _YAML_BLOCK_SCALAR_HEADER_RE = re.compile(r":\s*[|>][+-]?\d*$")
 
 
-def _strip_yaml_comment_and_quote_state(
-    line: str, quote_state: str | None
-) -> tuple[str, str | None]:
-    """Strip unquoted YAML `#` comments while tracking multiline quoted string state."""
-    state = quote_state
-    idx = 0
-    length = len(line)
+def _scan_yaml_quoted_scalar(text: str, quote_char: str, start_idx: int) -> tuple[int, str | None]:
+    """Scan a YAML single/double-quoted scalar starting at `start_idx` (after opening quote)."""
+    idx = start_idx
+    length = len(text)
     while idx < length:
-        ch = line[idx]
-        if state == "'":
+        ch = text[idx]
+        if quote_char == "'":
             if ch == "'":
-                if idx + 1 < length and line[idx + 1] == "'":
+                if idx + 1 < length and text[idx + 1] == "'":
                     idx += 2
                     continue
-                state = None
-        elif state == '"':
+                return idx + 1, None
+        else:
             if ch == "\\" and idx + 1 < length:
                 idx += 2
                 continue
             if ch == '"':
-                state = None
-        else:
-            if ch in ("'", '"'):
-                state = ch
-            elif ch == "#" and (idx == 0 or line[idx - 1].isspace()):
-                return line[:idx], None
+                return idx + 1, None
         idx += 1
-    return line, state
+    return length, quote_char
+
+
+def _strip_yaml_comment_and_quote_state(
+    line: str, quote_state: str | None
+) -> tuple[str, str | None]:
+    """Strip unquoted YAML `#` comments while tracking multiline quoted values only (ignoring apostrophes in plain scalars)."""
+    if quote_state is not None:
+        end_idx, new_state = _scan_yaml_quoted_scalar(line, quote_state, 0)
+        if new_state is not None:
+            return line, new_state
+        rest = line[end_idx:]
+        comment_idx = rest.find("#")
+        if comment_idx != -1 and (comment_idx == 0 or rest[comment_idx - 1].isspace()):
+            return line[: end_idx + comment_idx], None
+        return line, None
+
+    # Outside a multiline quote: find an unquoted YAML value after `:` if present.
+    colon_idx = line.find(":")
+    if colon_idx != -1 and (
+        colon_idx + 1 == len(line) or line[colon_idx + 1].isspace()
+    ):
+        val_start = colon_idx + 1
+        while val_start < len(line) and line[val_start].isspace():
+            val_start += 1
+        if val_start < len(line) and line[val_start] in ("'", '"'):
+            q = line[val_start]
+            end_idx, new_state = _scan_yaml_quoted_scalar(line, q, val_start + 1)
+            if new_state is not None:
+                return line, new_state
+            rest = line[end_idx:]
+            comment_idx = rest.find("#")
+            if comment_idx != -1 and (comment_idx == 0 or rest[comment_idx - 1].isspace()):
+                return line[: end_idx + comment_idx], None
+            return line, None
+
+    # Plain scalar or mapping key: `#` preceded by whitespace (or at column 0) starts a comment.
+    for idx, ch in enumerate(line):
+        if ch == "#" and (idx == 0 or line[idx - 1].isspace()):
+            return line[:idx], None
+    return line, None
 
 
 def _strip_yaml_comment(line: str) -> str:

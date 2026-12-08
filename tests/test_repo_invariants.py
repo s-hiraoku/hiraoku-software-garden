@@ -61,6 +61,14 @@ class RepoInvariantsTests(unittest.TestCase):
                 "        result = True\n"
                 "        return result\n"
                 "    return False\n"
+                "def h_bad_enclosing_and(v):\n"
+                "    if (isinstance(v, bool) or not isinstance(v, int)) and v is None:\n"
+                "        return False\n"
+                "    return True\n"
+                "def ok_optional_and(v):\n"
+                "    if v is not None and (isinstance(v, bool) or not isinstance(v, int)):\n"
+                "        raise ValueError('bad')\n"
+                "    return v\n"
                 "def ok_and(v):\n"
                 "    return isinstance(v, int) and not isinstance(v, bool)\n"
                 "def ok_or(v):\n"
@@ -70,11 +78,12 @@ class RepoInvariantsTests(unittest.TestCase):
                 encoding="utf-8",
             )
             errs = self.chk.check_numeric_bool_guards(Path(tmp))
-            self.assertEqual(len(errs), 4, errs)
+            self.assertEqual(len(errs), 5, errs)
             self.assertIn("garden.fs_utils.is_finite_number", errs[0])
             self.assertIn("garden.fs_utils.is_strict_int", errs[1])
             self.assertIn(":8:", errs[2])
             self.assertIn(":10:", errs[3])
+            self.assertIn(":15:", errs[4])
 
     def test_cross_module_signature_check_fails_on_os_gated_bwrap_bug(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -144,6 +153,13 @@ class RepoInvariantsTests(unittest.TestCase):
             "          path: \"folder\n"
             "          persist-credentials: false\n"
             "          \"\n"
+            "      - uses: actions/checkout@v4\n"
+            "        with:\n"
+            "          path: don't\n"
+            "      - name: don't persist credentials\n"
+            "        uses: actions/checkout@v4\n"
+            "        with:\n"
+            "          persist-credentials: false\n"
             "      - name: Run\n"
             "        env:\n"
             "          GARDEN_STATE_TOKEN: ${{ secrets.GARDEN_STATE_TOKEN || github.token }}\n"
@@ -151,7 +167,7 @@ class RepoInvariantsTests(unittest.TestCase):
         errs = self.chk.check_control_plane_workflow_checkout_credentials(
             {"bad.yml": bad_wf}
         )
-        self.assertEqual(len(errs), 5, errs)
+        self.assertEqual(len(errs), 6, errs)
         joined = "\n".join(errs)
         self.assertIn("with.persist-credentials: false", joined)
         self.assertIn("secrets.GARDEN_STATE_TOKEN", joined)
