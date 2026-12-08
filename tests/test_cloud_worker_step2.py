@@ -1395,6 +1395,131 @@ class TestStep2AdversarialHardening(unittest.TestCase):
             self.assertFalse(step_gates[1][0])
             self.assertIn("daily_max_runs_reached", step_gates[1][1] or "")
 
+    def test_projected_cost_blocks_overlapping_reservations_and_step1_settles_cost_reservation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            store = DirectoryStateStore(tmp_path / "proj", hub_id="cloud-hub")
+            now_ts = 1796731200.0
+            # With $5 limit, Runner 1 reserves $4; Runner 2 requesting $4 ($4+$4=$8 > $5) MUST be blocked!
+            ok1, _, _ = reserve_state_store_run(
+                store,
+                daily_cost_usd=5.0,
+                daily_max_runs=5,
+                date_str="2026-12-08",
+                reservation_id="res-a",
+                reserved_cost_usd=4.0,
+                now_ts=now_ts,
+            )
+            self.assertTrue(ok1)
+            ok2, r2, _ = reserve_state_store_run(
+                store,
+                daily_cost_usd=5.0,
+                daily_max_runs=5,
+                date_str="2026-12-08",
+                reservation_id="res-b",
+                reserved_cost_usd=4.0,
+                now_ts=now_ts + 5,
+            )
+            self.assertFalse(ok2)
+            self.assertIn("daily_cost_limit_would_exceed", r2 or "")
+
+        # Issue launch (run slot) + Step 1 cost reservation -> Step 1 completion settles the cost reservation!
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            store = DirectoryStateStore(tmp_path / "settle", hub_id="cloud-hub")
+            repo = _init_git_repo(
+                tmp_path / "app", remote_url="https://github.com/org/app.git"
+            )
+            target = WorkerTarget(
+                repo_id="app",
+                root=repo,
+                repo_identity="github.com/org/app",
+                gh_repo="org/app",
+                hub_id="cloud-hub",
+            )
+            snap = store.read()
+            cycle_entries: list[dict] = []
+            seq = [0]
+
+            def reserve_fn(kind: str, *, reserved_cost_usd: float = 0.0, runs_delta: int = 1):
+                seq[0] += 1
+                rid = f"res-{kind}-{seq[0]}"
+                ok_r, reason_r, fresh = reserve_state_store_run(
+                    store,
+                    daily_cost_usd=5.0,
+                    daily_max_runs=5,
+                    date_str="2026-12-08",
+                    reservation_id=rid,
+                    reserved_cost_usd=reserved_cost_usd,
+                    runs_delta=runs_delta,
+                    pending_entries=cycle_entries,
+                )
+                snap.data.clear()
+                snap.data.update(fresh.data)
+                return ok_r, reason_r, False, (rid if ok_r else None)
+
+            def fake_work(*args, **kwargs):
+                g1 = kwargs["before_agent_step"]({"step_id": "impl", "max_cost_usd": 4.0})
+                self.assertEqual(g1, (True, None))
+                kwargs["on_usage"](
+                    {
+                        "usage": {"input_tokens": 50, "output_tokens": 20, "cost_usd": 0.5, "cost_unknown": False},
+                        "max_cost_usd": 4.0,
+                        "agent_steps_executed": 1,
+                        "skipped_duplicate": False,
+                    }
+                )
+                return {"verdict": "SATISFIED", "exit_code": 0}
+
+            ready_issue = {
+                "number": 91,
+                "title": "Settle cost reservation",
+                "body": "",
+                "url": "https://github.com/org/app/issues/91",
+                "createdAt": "2026-12-08T11:00:00Z",
+                "state": "OPEN",
+                "labels": [{"name": "garden:ready"}],
+            }
+            with (
+                mock.patch("garden.worker._fetch_open_prs_for_care", return_value=([], True, None)),
+                mock.patch("garden.worker._fetch_open_linked_issue_numbers", return_value=(set(), True, None)),
+                mock.patch("garden.worker._fetch_ready_issues", return_value=([ready_issue], True, None)),
+                mock.patch("garden.worker._verify_ready_label_authorized", return_value=(True, "authorized:owner", False)),
+                mock.patch("garden.worker._fetch_issue_claim_comments", return_value=[]),
+                mock.patch("garden.worker._admit_issue_for_launch", return_value=(True, "admitted", False)),
+                mock.patch("garden.worker.post_github_claim_marker", return_value=("url", 1796731200)),
+                mock.patch("garden.worker._run_gh", return_value=subprocess.CompletedProcess(["gh"], 0, '{"comments": []}', "")),
+                mock.patch("garden.worker._remove_ready_label", return_value=None),
+                mock.patch("garden.worker.work_issue", side_effect=fake_work),
+            ):
+                poll_worker_once(
+                    [target],
+                    runner_id="cloud-ci",
+                    own_pr_authors=frozenset({"garden-bot"}),
+                    own_pr_authors_by_host={"github.com": frozenset({"garden-bot"})},
+                    clock=lambda: 1796731200.0,
+                    state_data=snap.data,
+                    daily_cost_usd=5.0,
+                    daily_max_runs=5,
+                    reserve_agent_run=reserve_fn,
+                    cycle_usage_entries=cycle_entries,
+                )
+            reconciled = reconcile_state_store_usage(store, cycle_entries)
+            # The $4.00 in-flight cost reservation was settled cleanly; $4.50 remains available!
+            self.assertEqual(reconciled.data["in_flight_reservations"], {})
+            self.assertAlmostEqual(
+                get_daily_ledger_entry(reconciled.data, date_str="2026-12-08")["cost_usd"], 0.5
+            )
+            ok_next, _, _ = reserve_state_store_run(
+                store,
+                daily_cost_usd=5.0,
+                daily_max_runs=5,
+                date_str="2026-12-08",
+                reservation_id="res-next",
+                reserved_cost_usd=4.0,
+            )
+            self.assertTrue(ok_next)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -2014,7 +2014,7 @@ def _care_for_open_prs(
                     )
                     if ok_res:
                         pr_reserved_credit[0] += 1
-                        if res_id:
+                        if res_id and est_cost > 0.0:
                             pr_reserved_ids.append(res_id)
                         return True, None
                     if is_err and r_reason:
@@ -2639,8 +2639,6 @@ def poll_worker_once(
                         budget_exhausted_reason = res_reason
                     continue
                 issue_reserved_credit[0] = 1
-                if res_id:
-                    issue_reserved_ids.append(res_id)
 
             launched += 1
             work_extra: dict[str, Any] = {}
@@ -2679,7 +2677,7 @@ def poll_worker_once(
                         )
                         if ok_s:
                             issue_reserved_credit[0] += 1
-                            if res_id_s:
+                            if res_id_s and est_cost > 0.0:
                                 issue_reserved_ids.append(res_id_s)
                             return True, None
                         if is_err_s and r_s:
@@ -2713,7 +2711,7 @@ def poll_worker_once(
                         )
                         if ok_n:
                             nested_reserved_credit[0] += 1
-                            if res_id_n:
+                            if res_id_n and est_cost > 0.0:
                                 nested_reserved_ids.append(res_id_n)
                             return True, None
                         if is_err_n and r_n:

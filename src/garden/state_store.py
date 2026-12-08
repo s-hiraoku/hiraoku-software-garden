@@ -953,6 +953,15 @@ def reserve_state_store_run(
             date_str=date_str,
             now_ts=eff_now,
         )
+        if within and daily_cost_usd is not None and safe_reserved_cost > 0.0:
+            cur_entry = get_daily_ledger_entry(snap.data, date_str=date_str)
+            cur_in_flight = _active_in_flight_cost(snap.data, date_str=date_str, now_ts=eff_now)
+            projected_cost = round(cur_entry["cost_usd"] + cur_in_flight + safe_reserved_cost, 6)
+            if projected_cost > daily_cost_usd:
+                within = False
+                reason = (
+                    f"daily_cost_limit_would_exceed:{projected_cost:.4f}/{daily_cost_usd:.4f}"
+                )
         if not within:
             if reconciled:
                 try:
