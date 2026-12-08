@@ -16,6 +16,7 @@ from garden.adapters.providers import (
     prepare_provider_command,
 )
 from garden.definition import AgentConfig
+from garden.env_sanitize import FORBIDDEN_ENV_ALLOW_KEYS, build_allowed_env
 
 
 PROVIDER_ADAPTERS = ("codex", "claude", "gemini", "antigravity")
@@ -44,7 +45,20 @@ def run_command_adapter(
     prompt_text = build_agent_prompt(request)
     prompt_path.write_text(prompt_text, encoding="utf-8")
 
-    env = dict(env_override) if env_override is not None else os.environ.copy()
+    env = (
+        {
+            k: v
+            for k, v in env_override.items()
+            if k.upper() not in FORBIDDEN_ENV_ALLOW_KEYS
+        }
+        if env_override is not None
+        else build_allowed_env(
+            kind="agent",
+            adapter=agent.adapter,
+            env_allow=agent.env_allow,
+            env_allow_declared=agent.env_allow_declared,
+        )
+    )
     env["GARDEN_AGENT_REQUEST"] = str(req_path.resolve())
     env["GARDEN_AGENT_RESPONSE"] = str(res_path.resolve())
     env["GARDEN_AGENT_PROMPT"] = str(prompt_path.resolve())

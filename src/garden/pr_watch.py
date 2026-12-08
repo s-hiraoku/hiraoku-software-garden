@@ -27,6 +27,7 @@ import subprocess
 import tempfile
 import time
 from typing import Any
+from urllib.parse import quote as _url_quote, unquote as _url_unquote
 
 from garden.adapters import (
     AgentRequest,
@@ -48,6 +49,10 @@ from garden.engine import (
     _apply_effective_delegation,
     _referenced_active_checks,
 )
+from garden.env_sanitize import (
+    DEFAULT_ADAPTER_ALLOWED_ENV_KEYS as _ADAPTER_ALLOWED_ENV_KEYS,
+    build_allowed_env,
+)
 from garden.git_utils import git_run, head_commit, list_remotes, read_file_at, repo_root
 from garden.guard import snapshot_untracked_files, verify_post_agent_guard
 from garden.harness import (
@@ -56,10 +61,11 @@ from garden.harness import (
     evaluate_harness_requirements,
     resolve_flow_skill,
 )
-from garden.hub import resolve_garden_layout
+from garden.hub import HUB_ID_RE, resolve_garden_layout
 from garden.issues import _is_bot_author, parse_repo_identity
 from garden.report import (
     MANAGED_LABEL_SPECS,
+    filter_trusted_claim_comments,
     parse_garden_markers,
 )
 from garden.spec import verify_trust_anchor
@@ -101,52 +107,13 @@ _FAILED_CHECK_CONCLUSIONS = frozenset(
 )
 _MERGE_READY_STATES = frozenset({"CLEAN", "HAS_HOOKS"})
 _PR_URL_NUM_RE = re.compile(r"/pull/(\d+)(?:[/?#].*)?$")
+_PR_WATCH_ROUND_COMMIT_RE = re.compile(
+    r"^fix\(garden\): address PR #(\d+) CI/review feedback \(round (\d+)\)"
+)
 _ACTIONS_RUN_ID_RE = re.compile(r"/actions/runs/(\d+)")
 _CONFLICT_MARKER_RE = re.compile(r"^(?:<{7}\s|={7}$|>{7}\s)", re.MULTILINE)
 _GH_TIMEOUT_SEC = 30
 _MAX_LOG_EXCERPT_CHARS = 3500
-_SENSITIVE_ENV_SUBSTRINGS = (
-    "TOKEN",
-    "SECRET",
-    "PASSWORD",
-    "PASSWD",
-    "API_KEY",
-    "APIKEY",
-    "PRIVATE_KEY",
-    "CREDENTIAL",
-    "AUTH",
-)
-_SENSITIVE_ENV_EXACT = frozenset(
-    {
-        "GH_TOKEN",
-        "GITHUB_TOKEN",
-        "GITHUB_PAT",
-        "GIT_ASKPASS",
-        "SSH_ASKPASS",
-        "SSH_AUTH_SOCK",
-        "SSH_AGENT_PID",
-        "GOOGLE_APPLICATION_CREDENTIALS",
-        "NPM_TOKEN",
-        "NODE_AUTH_TOKEN",
-        "PYPI_API_TOKEN",
-        "TWINE_PASSWORD",
-    }
-)
-_SENSITIVE_ENV_PREFIXES = ("AWS_", "AZURE_", "DOCKER_", "GH_", "GITHUB_")
-_ADAPTER_ALLOWED_ENV_KEYS: dict[str, tuple[str, ...]] = {
-    "claude": ("ANTHROPIC_API_KEY", "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX"),
-    "gemini": (
-        "GEMINI_API_KEY",
-        "GOOGLE_API_KEY",
-        "GOOGLE_GENAI_USE_VERTEXAI",
-        "GOOGLE_CLOUD_PROJECT",
-        "GOOGLE_CLOUD_LOCATION",
-    ),
-    "codex": ("OPENAI_API_KEY", "OPENAI_BASE_URL"),
-    "antigravity": (),
-    "custom": (),
-    "mock": (),
-}
 _ADAPTER_HOME_WRITE_SUBDIRS: dict[str, tuple[str, ...]] = {
     "claude": (".claude", ".claude.json"),
     "gemini": (".gemini",),
@@ -1232,26 +1199,19 @@ def _list_diff_paths_z(worktree: Path, *diff_args: str) -> list[str]:
 
 
 def _build_scrubbed_env(
-    *, kind: str, adapter: str | None = None
+    *,
+    kind: str,
+    adapter: str | None = None,
+    env_allow: tuple[str, ...] = (),
+    env_allow_declared: bool = False,
 ) -> dict[str, str]:
-    """Strip host credentials and tokens before running untrusted PR-branch code."""
-    allowed_adapter_keys = set(
-        _ADAPTER_ALLOWED_ENV_KEYS.get(adapter or "", ()) if kind == "agent" else ()
+    """Build a strict allowlist-sanitized environment before running untrusted PR-branch code."""
+    return build_allowed_env(
+        kind=kind,
+        adapter=adapter,
+        env_allow=env_allow,
+        env_allow_declared=env_allow_declared,
     )
-    scrubbed: dict[str, str] = {}
-    for key, val in os.environ.items():
-        upper = key.upper()
-        if key in allowed_adapter_keys:
-            scrubbed[key] = val
-            continue
-        if upper in _SENSITIVE_ENV_EXACT:
-            continue
-        if any(upper.startswith(pref) for pref in _SENSITIVE_ENV_PREFIXES):
-            continue
-        if any(sub in upper for sub in _SENSITIVE_ENV_SUBSTRINGS):
-            continue
-        scrubbed[key] = val
-    return scrubbed
 
 
 def _seatbelt_escape(path: Path) -> str:
@@ -1761,7 +1721,10 @@ def _run_pr_fix_round(
                 },
             )
             scrubbed_agent_env = _build_scrubbed_env(
-                kind="agent", adapter=agent_cfg.adapter
+                kind="agent",
+                adapter=agent_cfg.adapter,
+                env_allow=agent_cfg.env_allow,
+                env_allow_declared=agent_cfg.env_allow_declared,
             )
             if agent_cfg.adapter == "mock":
                 agent_response, _ = run_mock_adapter(
@@ -1963,9 +1926,11 @@ def _run_pr_fix_round(
                     "cost_usd": step_cost_usd,
                 }
 
-        scrubbed_check_env = _build_scrubbed_env(kind="check")
         checks_to_run = _checks_to_verify_before_push(definition, flow_cfg, eff_delegation)
         for chk in checks_to_run:
+            scrubbed_check_env = _build_scrubbed_env(
+                kind="check", env_allow=chk.env_allow
+            )
             chk_dir = round_dir / "checks" / chk.name
             chk_dir.mkdir(parents=True, exist_ok=True)
             check_sandbox = _resolve_pr_sandbox_prefix(
@@ -2070,6 +2035,190 @@ def _run_pr_fix_round(
                 shutil.rmtree(path_to_clean, ignore_errors=True)
 
 
+def _fetch_authenticated_pr_watch_login(
+    cwd: Path, *, hostname: str = "github.com"
+) -> str | None:
+    """Query the currently authenticated `gh` identity for standalone `pr-watch --once`."""
+    for api_args in (
+        [
+            "api",
+            "graphql",
+            "--hostname",
+            hostname,
+            "-f",
+            "query=query { viewer { login } }",
+            "--jq",
+            ".data.viewer.login",
+        ],
+        [
+            "api",
+            "user",
+            "--hostname",
+            hostname,
+            "--jq",
+            ".login",
+        ],
+    ):
+        try:
+            proc = _run_gh(api_args, cwd=cwd, timeout=15)
+        except RuntimeError:
+            continue
+        if proc.returncode == 0 and proc.stdout.strip():
+            login = proc.stdout.strip().splitlines()[0].strip().lower()
+            if login and login != "null":
+                return login
+    return None
+
+
+def _filter_pr_watch_round_comments(
+    raw_comments: list[Any],
+    *,
+    claim_trusted_bots: frozenset[str],
+    trusted_reviewers: frozenset[str],
+) -> list[str]:
+    """Filter PR comments using the strict round-marker author policy.
+
+    When explicit marker authors (`claim_trusted_bots`, e.g. the worker's own
+    machine identity and `[worker].trusted_bots`) are known, ONLY those authors
+    may restore round state (repository members/collaborators cannot mutate
+    round counts). When no explicit marker authors are known, falls back to
+    `OWNER` or explicitly configured `trusted_reviewers`.
+    """
+    normalized_bots = {b.strip().lower() for b in claim_trusted_bots if b.strip()}
+    bot_app_entries = {b for b in normalized_bots if b.endswith("[bot]") and len(b) > 5}
+    bot_app_slugs = {b[:-5] for b in bot_app_entries}
+    machine_user_entries = normalized_bots - bot_app_entries
+    normalized_reviewers = {u.strip().lower() for u in trusted_reviewers if u.strip()}
+
+    bodies: list[str] = []
+    for entry in raw_comments:
+        if isinstance(entry, str):
+            bodies.append(entry)
+            continue
+        if not isinstance(entry, dict):
+            continue
+        author_obj = entry.get("author")
+        login = ""
+        if isinstance(author_obj, dict):
+            login = str(author_obj.get("login") or "").strip().lower()
+        elif isinstance(author_obj, str):
+            login = author_obj.strip().lower()
+        is_bot = _is_bot_author(author_obj)
+        if normalized_bots:
+            matched = bool(
+                login
+                and (
+                    (not is_bot and login in machine_user_entries)
+                    or (
+                        is_bot
+                        and (
+                            login in bot_app_entries
+                            or f"{login}[bot]" in bot_app_entries
+                            or login in bot_app_slugs
+                        )
+                    )
+                )
+            )
+            if matched:
+                bodies.append(str(entry.get("body") or ""))
+        else:
+            assoc = str(
+                entry.get("authorAssociation") or entry.get("author_association") or ""
+            ).strip().upper()
+            if assoc == "OWNER" or (login and not is_bot and login in normalized_reviewers):
+                bodies.append(str(entry.get("body") or ""))
+    return bodies
+
+
+def _hydrate_pr_watch_round_state(
+    pr_number: int,
+    *,
+    cwd: Path,
+    gh_repo: str | None,
+    hub_id: str | None,
+    claim_trusted_bots: frozenset[str],
+    trusted_reviewers: frozenset[str],
+) -> tuple[int, set[str], str | None, bool, str | None]:
+    """Restore `(rounds_used, addressed_finding_versions, stale_pre_push_head, ok, error)`.
+
+    Reads both trusted `pr_watch_round` PR comments AND pushed `fix(garden)` commits
+    on the PR branch so a worker killed after `git push` (before posting the comment)
+    still reconciles `rounds_used` accurately. Fails closed (`ok=False`) on lookup error.
+    """
+    try:
+        proc = _run_gh(
+            ["pr", "view", str(pr_number), "--json", "comments,commits"],
+            cwd=cwd,
+            gh_repo=gh_repo,
+            timeout=20,
+        )
+    except RuntimeError as error:
+        return 0, set(), None, False, f"pr_watch_round_hydration_failed: {error}"
+    if proc.returncode != 0:
+        detail = proc.stderr.strip() or proc.stdout.strip() or "gh pr view failed"
+        return 0, set(), None, False, f"pr_watch_round_hydration_failed: {detail}"
+    try:
+        data = json.loads(proc.stdout)
+    except json.JSONDecodeError as error:
+        return 0, set(), None, False, f"pr_watch_round_hydration_invalid_json: {error}"
+    if not isinstance(data, dict):
+        return 0, set(), None, False, "pr_watch_round_hydration_invalid_json: non-dict payload"
+    raw_comments = data.get("comments")
+    if not isinstance(raw_comments, list):
+        return 0, set(), None, False, "pr_watch_round_hydration_invalid_json: missing comments list"
+
+    trusted_bodies = _filter_pr_watch_round_comments(
+        raw_comments,
+        claim_trusted_bots=claim_trusted_bots,
+        trusted_reviewers=trusted_reviewers,
+    )
+    want_pr = str(pr_number)
+    rounds_used = 0
+    addressed: set[str] = set()
+    stale_pre_push_head: str | None = None
+    for body in trusted_bodies:
+        for marker in parse_garden_markers(body):
+            if marker.get("kind") != "pr_watch_round":
+                continue
+            if marker.get("pr") != want_pr:
+                continue
+            marker_hub = marker.get("hub")
+            if hub_id is not None and marker_hub != hub_id:
+                continue
+            if hub_id is None and marker_hub is not None:
+                continue
+            raw_round = marker.get("round", "").strip()
+            if raw_round.isdigit():
+                rounds_used = max(rounds_used, int(raw_round))
+            raw_addr = marker.get("addressed", "").strip()
+            if raw_addr:
+                for token in raw_addr.split(","):
+                    decoded = _url_unquote(token.strip())
+                    if decoded:
+                        addressed.add(decoded)
+            raw_prev_head = marker.get("prev_head", "").strip()
+            if raw_prev_head:
+                stale_pre_push_head = raw_prev_head
+
+    # Reconcile pushed fix commits on the PR branch so an interrupted worker that
+    # pushed a fix before posting its marker comment can never exceed `max_rounds`.
+    raw_commits = data.get("commits")
+    if isinstance(raw_commits, list):
+        commit_round_count = 0
+        max_commit_round = 0
+        for item in raw_commits:
+            if not isinstance(item, dict):
+                continue
+            headline = str(item.get("messageHeadline") or item.get("message") or "").splitlines()[0].strip() if (item.get("messageHeadline") or item.get("message")) else ""
+            match = _PR_WATCH_ROUND_COMMIT_RE.match(headline)
+            if match and match.group(1) == want_pr:
+                commit_round_count += 1
+                max_commit_round = max(max_commit_round, int(match.group(2)))
+        rounds_used = max(rounds_used, commit_round_count, max_commit_round)
+
+    return rounds_used, addressed, stale_pre_push_head, True, None
+
+
 def watch_pr(
     target_path: Path,
     pr_number: int,
@@ -2087,6 +2236,8 @@ def watch_pr(
     sandbox_cmd: tuple[str, ...] = (),
     trust_pr_code: bool = False,
     garden_dir: Path | None = None,
+    claim_trusted_bots: frozenset[str] = frozenset(),
+    hub_id: str | None = None,
 ) -> dict[str, Any]:
     """Watch an open PR until merge_ready (`garden:pr-ready`, never auto-merges) or bounded stop."""
     if isinstance(pr_number, bool) or not isinstance(pr_number, int) or pr_number <= 0:
@@ -2099,7 +2250,10 @@ def watch_pr(
 
     root = repo_root(target_path)
     layout = resolve_garden_layout(root, garden_dir=garden_dir)
-    hub_marker_attr = f" hub={layout.hub_id}" if layout.hub_id else ""
+    effective_hub_id = layout.hub_id or (
+        hub_id.strip() if isinstance(hub_id, str) and HUB_ID_RE.match(hub_id.strip()) else None
+    )
+    hub_marker_attr = f" hub={effective_hub_id}" if effective_hub_id else ""
     origin_repo_id, gh_repo = _resolve_origin_repo(root)
     started_mono = time.monotonic()
     deadline_mono = started_mono + max_wait_sec
@@ -2111,6 +2265,45 @@ def watch_pr(
     addressed_finding_versions: set[str] = set()
     previous_local_failure: dict[str, Any] | None = None
     perm_cache: dict[str, str | None] = {}
+
+    if once and not dry_run:
+        effective_claim_bots = claim_trusted_bots
+        if not effective_claim_bots:
+            host = (
+                origin_repo_id.split("/", 1)[0]
+                if origin_repo_id and "/" in origin_repo_id
+                else "github.com"
+            )
+            detected_login = _fetch_authenticated_pr_watch_login(root, hostname=host)
+            if detected_login:
+                effective_claim_bots = frozenset({detected_login})
+        (
+            rounds_used,
+            addressed_finding_versions,
+            stale_pre_push_head,
+            hydrated_ok,
+            hydration_err,
+        ) = _hydrate_pr_watch_round_state(
+            pr_number,
+            cwd=root,
+            gh_repo=gh_repo,
+            hub_id=effective_hub_id,
+            claim_trusted_bots=effective_claim_bots,
+            trusted_reviewers=trusted_reviewers,
+        )
+        if not hydrated_ok:
+            return {
+                "pr_number": pr_number,
+                "pr_url": "",
+                "status": "inconclusive",
+                "reasons": ["pr_watch_round_hydration_failed"],
+                "detail": hydration_err,
+                "rounds_used": 0,
+                "rounds": [],
+                "cost_usd": 0.0,
+                "cost_unknown": False,
+                "exit_code": VERDICT_EXIT_CODES["INCONCLUSIVE"],
+            }
 
     def _sleep_capped() -> None:
         remaining = deadline_mono - time.monotonic()
@@ -2399,15 +2592,42 @@ def watch_pr(
             for vkey in round_res.get("delivered_finding_versions") or []:
                 addressed_finding_versions.add(str(vkey))
             if once:
-                return {
+                encoded_addr = ",".join(
+                    _url_quote(v, safe=":") for v in sorted(addressed_finding_versions)
+                )
+                addr_attr = f" addressed={encoded_addr}" if encoded_addr else ""
+                prev_head_attr = (
+                    f" prev_head={snapshot.head_ref_oid}"
+                    if snapshot.head_ref_oid
+                    else ""
+                )
+                round_marker_warning: str | None = None
+                try:
+                    posted = _post_pr_comment(
+                        pr_number,
+                        f"<!-- garden:v1 kind=pr_watch_round pr={pr_number} round={rounds_used}{prev_head_attr}{addr_attr}{hub_marker_attr} -->\n"
+                        f"[Garden] PR #{pr_number} の自動修正ラウンド {rounds_used}/{max_rounds} を反映しました。\n",
+                        cwd=root,
+                        gh_repo=gh_repo,
+                    )
+                    if posted is None:
+                        round_marker_warning = "failed to post pr_watch_round marker comment"
+                except Exception as error:
+                    round_marker_warning = f"failed to post pr_watch_round marker comment: {error}"
+                push_payload: dict[str, Any] = {
                     "pr_number": pr_number,
                     "pr_url": snapshot.url,
                     "status": "fix_pushed",
                     "reasons": classification["reasons"],
                     "rounds_used": rounds_used,
                     "rounds": round_history,
+                    "cost_usd": None if cost_unknown else cumulative_cost_known,
+                    "cost_unknown": cost_unknown,
                     "exit_code": 0,
                 }
+                if round_marker_warning is not None:
+                    push_payload["round_marker_warning"] = round_marker_warning
+                return push_payload
             if time.monotonic() >= deadline_mono:
                 return {
                     "pr_number": pr_number,
@@ -2416,6 +2636,8 @@ def watch_pr(
                     "reasons": ["max_wait_sec_after_push"],
                     "rounds_used": rounds_used,
                     "rounds": round_history,
+                    "cost_usd": None if cost_unknown else cumulative_cost_known,
+                    "cost_unknown": cost_unknown,
                     "exit_code": 0,
                 }
             _sleep_capped()
@@ -2430,6 +2652,8 @@ def watch_pr(
                     "reasons": [str(round_res.get("reason") or "waiting")],
                     "rounds_used": rounds_used,
                     "rounds": round_history,
+                    "cost_usd": None if cost_unknown else cumulative_cost_known,
+                    "cost_unknown": cost_unknown,
                     "exit_code": 0,
                 }
             _sleep_capped()
@@ -2447,6 +2671,8 @@ def watch_pr(
                 "detail": round_res.get("detail"),
                 "rounds_used": rounds_used,
                 "rounds": round_history,
+                "cost_usd": None if cost_unknown else cumulative_cost_known,
+                "cost_unknown": cost_unknown,
                 "labels": label_res,
                 "exit_code": VERDICT_EXIT_CODES["INCONCLUSIVE"],
             }
@@ -2478,6 +2704,8 @@ def watch_pr(
                     "detail": round_res.get("detail"),
                     "rounds_used": rounds_used,
                     "rounds": round_history,
+                    "cost_usd": None if cost_unknown else cumulative_cost_known,
+                    "cost_unknown": cost_unknown,
                     "labels": label_res,
                     "exit_code": VERDICT_EXIT_CODES["NEEDS_HUMAN"],
                 }
@@ -2513,6 +2741,8 @@ def watch_pr(
             "detail": round_res.get("detail"),
             "rounds_used": rounds_used,
             "rounds": round_history,
+            "cost_usd": None if cost_unknown else cumulative_cost_known,
+            "cost_unknown": cost_unknown,
             "labels": label_res,
             "exit_code": VERDICT_EXIT_CODES["NEEDS_HUMAN"],
         }

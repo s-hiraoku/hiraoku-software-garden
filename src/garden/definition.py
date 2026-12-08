@@ -8,6 +8,12 @@ import re
 import tomllib
 from typing import Any
 
+from garden.env_sanitize import (
+    ENV_VAR_NAME_RE,
+    FORBIDDEN_CHECK_ENV_ALLOW_KEYS,
+    FORBIDDEN_ENV_ALLOW_KEYS,
+)
+
 
 class DefinitionError(ValueError):
     """Raised when .garden/garden.toml violates the schema or policy constraints."""
@@ -92,6 +98,7 @@ class CheckConfig:
     tool: str | None = None
     model_path: str | None = None
     invariants: tuple[str, ...] = ()
+    env_allow: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -102,6 +109,8 @@ class AgentConfig:
     timeout_sec: int = 600
     max_cost_usd: float | None = None
     allow_unknown_cost: bool = False
+    env_allow: tuple[str, ...] = ()
+    env_allow_declared: bool = False
 
 
 @dataclass(frozen=True)
@@ -257,6 +266,29 @@ def _validate_rel_path(path_str: str, ctx: str) -> str:
 
 def _dedupe_preserve(items: tuple[str, ...] | list[str]) -> tuple[str, ...]:
     return tuple(dict.fromkeys(items))
+
+
+def _validate_env_allow(
+    value: Any, ctx: str, *, kind: str = "agent"
+) -> tuple[str, ...]:
+    raw_items = _validate_str_list(value, ctx, allow_empty=True)
+    forbidden = (
+        FORBIDDEN_CHECK_ENV_ALLOW_KEYS if kind == "check" else FORBIDDEN_ENV_ALLOW_KEYS
+    )
+    cleaned: list[str] = []
+    for item in raw_items:
+        name = item.strip()
+        if not ENV_VAR_NAME_RE.match(name):
+            raise DefinitionError(
+                f"{ctx}: invalid environment variable name {item!r} (expected {ENV_VAR_NAME_RE.pattern})"
+            )
+        if name.upper() in forbidden:
+            raise DefinitionError(
+                f"{ctx}: environment variable {name!r} is forbidden in {kind} env_allow"
+            )
+        if name not in cleaned:
+            cleaned.append(name)
+    return tuple(cleaned)
 
 
 def _parse_delegation(
@@ -939,6 +971,12 @@ def load_definition_bytes(raw: bytes, source: str = GARDEN_DEF_REL_PATH) -> Gard
                         f"{ctx}.invariants: invalid invariant ID '{inv_id}' (expected INV-NNN)"
                     )
 
+        env_allow = (
+            _validate_env_allow(entry["env_allow"], f"{ctx}.env_allow", kind="check")
+            if "env_allow" in entry
+            else ()
+        )
+
         checks[check_name] = CheckConfig(
             name=check_name,
             kind=kind,
@@ -952,6 +990,7 @@ def load_definition_bytes(raw: bytes, source: str = GARDEN_DEF_REL_PATH) -> Gard
             tool=tool,
             model_path=model_path,
             invariants=invariants,
+            env_allow=env_allow,
         )
 
     valid_check_names = set(checks.keys())
@@ -988,6 +1027,12 @@ def load_definition_bytes(raw: bytes, source: str = GARDEN_DEF_REL_PATH) -> Gard
                 raise DefinitionError(
                     f"{ctx}: allow_unknown_cost = true cannot be combined with max_cost_usd"
                 )
+            env_allow_declared = "env_allow" in entry
+            agent_env_allow = (
+                _validate_env_allow(entry["env_allow"], f"{ctx}.env_allow", kind="agent")
+                if env_allow_declared
+                else ()
+            )
             agents[agent_name] = AgentConfig(
                 name=agent_name,
                 adapter=adapter,
@@ -995,6 +1040,8 @@ def load_definition_bytes(raw: bytes, source: str = GARDEN_DEF_REL_PATH) -> Gard
                 timeout_sec=timeout_sec,
                 max_cost_usd=max_cost_usd,
                 allow_unknown_cost=allow_unknown_cost_raw,
+                env_allow=agent_env_allow,
+                env_allow_declared=env_allow_declared,
             )
 
     forced_forbidden = (*FORBIDDEN_ALWAYS, *spec.paths)

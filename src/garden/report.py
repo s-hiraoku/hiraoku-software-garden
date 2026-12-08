@@ -152,9 +152,9 @@ def filter_trusted_claim_comments(
     """
     normalized_reviewers = {u.strip().lower() for u in trusted_reviewers if u.strip()}
     normalized_bots = {b.strip().lower() for b in trusted_bots if b.strip()}
-    bot_slugs = {
-        b[:-5] for b in normalized_bots if b.endswith("[bot]") and len(b) > 5
-    }
+    bot_app_entries = {b for b in normalized_bots if b.endswith("[bot]") and len(b) > 5}
+    bot_app_slugs = {b[:-5] for b in bot_app_entries}
+    machine_user_entries = normalized_bots - bot_app_entries
     bodies: list[str] = []
     for entry in raw_comments:
         if isinstance(entry, str):
@@ -169,17 +169,18 @@ def filter_trusted_claim_comments(
             login = str(author_obj.get("login") or "").strip().lower()
         elif isinstance(author_obj, str):
             login = author_obj.strip().lower()
+        is_bot = _comment_author_is_bot(author_obj, login)
         is_trusted_author = bool(
             login
             and (
-                login in normalized_reviewers
-                or login in normalized_bots
+                (not is_bot and login in normalized_reviewers)
+                or (not is_bot and login in machine_user_entries)
                 or (
-                    _comment_author_is_bot(author_obj, login)
+                    is_bot
                     and (
-                        f"{login}[bot]" in normalized_bots
-                        or login in bot_slugs
-                        or (login.endswith("[bot]") and login[:-5] in normalized_bots)
+                        login in bot_app_entries
+                        or f"{login}[bot]" in bot_app_entries
+                        or login in bot_app_slugs
                     )
                 )
             )
