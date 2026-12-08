@@ -39,6 +39,18 @@ from garden.hub import (
     resolve_garden_layout,
 )
 from garden.hub_watch import watch_hub
+from garden.intake import (
+    IntakeConfigError,
+    IntakeHandoffError,
+    IntakeOperationError,
+    adopt_proposal,
+    check_proposal_file,
+    list_proposals,
+    reject_proposal,
+    resolve_proposal,
+    scan_intake,
+    show_proposal,
+)
 from garden.issues import load_issue_context_file
 from garden.metrics import collect_garden_metrics
 from garden.planner import (
@@ -765,6 +777,88 @@ def build_parser() -> argparse.ArgumentParser:
     hub_watch.add_argument("--dry-run", action="store_true")
     hub_watch.add_argument("--force", action="store_true")
     hub_watch.add_argument("--json", action="store_true", dest="as_json")
+
+    # External agent proposal intake (MVP-10)
+    prop_cmd = commands.add_parser(
+        "proposal",
+        help="scan, inspect, adopt, reject, and resolve external-agent proposals (MVP-10)",
+    )
+    prop_sub = prop_cmd.add_subparsers(dest="proposal_action", required=True)
+
+    def _add_proposal_common_args(subparser: argparse.ArgumentParser) -> None:
+        subparser.add_argument(
+            "--catalog",
+            dest="proposal_catalog",
+            type=Path,
+            default=None,
+            help="Control Plane garden.toml path (defaults to top-level --catalog or ./garden.toml)",
+        )
+        subparser.add_argument(
+            "--approval-branch",
+            default="main",
+            help="approval branch to read [intake] and specs from (default: main)",
+        )
+        subparser.add_argument("--json", action="store_true", dest="as_json")
+
+    prop_scan = prop_sub.add_parser(
+        "scan",
+        help="validate inbox proposal files, record into Proposal Store, and write status/context files",
+    )
+    _add_proposal_common_args(prop_scan)
+    prop_scan.add_argument("--dry-run", action="store_true")
+
+    prop_list = prop_sub.add_parser("list", help="list proposals from the Proposal Store")
+    _add_proposal_common_args(prop_list)
+    prop_list.add_argument("--state", default=None)
+    prop_list.add_argument("--sender", default=None)
+    prop_list.add_argument(
+        "--rejected-inputs",
+        action="store_true",
+        dest="rejected_inputs",
+        help="also include rejected_inputs records",
+    )
+
+    prop_show = prop_sub.add_parser(
+        "show", help="show transcribed proposal body and summary_sha (records previewed)"
+    )
+    prop_show.add_argument("proposal_id", help="proposal ID (e.g. P-20261207-0001)")
+    _add_proposal_common_args(prop_show)
+    prop_show.add_argument(
+        "--private",
+        action="store_true",
+        dest="include_private",
+        help="also display private sections kept inside the Proposal Store",
+    )
+
+    prop_check = prop_sub.add_parser(
+        "check",
+        help="dry-validate a single proposal file against §5.2 checks 1..8 without writing anything",
+    )
+    prop_check.add_argument("file", type=Path, help="proposal Markdown file to check")
+    _add_proposal_common_args(prop_check)
+    prop_check.add_argument("--sender", default=None, help="override sender ID (defaults to parent directory name)")
+
+    prop_adopt = prop_sub.add_parser(
+        "adopt",
+        help="interactively adopt a proposal (requires TTY and matching --summary-sha)",
+    )
+    prop_adopt.add_argument("proposal_id", help="proposal ID")
+    prop_adopt.add_argument("verb", choices=("fix", "spec", "investigate"))
+    prop_adopt.add_argument("--summary-sha", required=True, dest="summary_sha")
+    _add_proposal_common_args(prop_adopt)
+
+    prop_reject = prop_sub.add_parser("reject", help="reject a proposal with a classification reason")
+    prop_reject.add_argument("proposal_id", help="proposal ID")
+    prop_reject.add_argument("reason", choices=("noise", "duplicate", "out_of_scope", "wont_fix"))
+    _add_proposal_common_args(prop_reject)
+
+    prop_resolve = prop_sub.add_parser(
+        "resolve", help="record completion or drop of an adopted proposal (e.g. spec)"
+    )
+    prop_resolve.add_argument("proposal_id", help="proposal ID")
+    prop_resolve.add_argument("--dropped", action="store_true")
+    prop_resolve.add_argument("--link", dest="links", action="append", default=[])
+    _add_proposal_common_args(prop_resolve)
 
     return parser
 
@@ -1829,6 +1923,147 @@ def main(argv: list[str] | None = None) -> int:
                         file=sys.stderr,
                     )
         return int(worker_res.get("exit_code", 0))
+
+    if args.action == "proposal":
+        sub_cat = getattr(args, "proposal_catalog", None)
+        if sub_cat is not None and explicit_catalog is not None and sub_cat.resolve() != explicit_catalog.resolve():
+            print(
+                f"error: conflicting --catalog paths ({explicit_catalog} vs {sub_cat})",
+                file=sys.stderr,
+            )
+            return 2
+        eff_catalog = sub_cat or explicit_catalog
+        if eff_catalog is None:
+            cwd_cat = (Path.cwd() / "garden.toml").resolve()
+            eff_catalog = cwd_cat if cwd_cat.is_file() else args.catalog
+
+        try:
+            if args.proposal_action == "scan":
+                res = scan_intake(
+                    eff_catalog,
+                    approval_branch=args.approval_branch,
+                    workspace=args.workspace,
+                    dry_run=args.dry_run,
+                )
+            elif args.proposal_action == "list":
+                res = list_proposals(
+                    eff_catalog,
+                    approval_branch=args.approval_branch,
+                    state=args.state,
+                    sender=args.sender,
+                    include_rejected_inputs=args.rejected_inputs,
+                )
+            elif args.proposal_action == "show":
+                res = show_proposal(
+                    eff_catalog,
+                    args.proposal_id,
+                    approval_branch=args.approval_branch,
+                    include_private=args.include_private,
+                )
+            elif args.proposal_action == "check":
+                res = check_proposal_file(
+                    args.file,
+                    catalog_path=eff_catalog,
+                    sender_id=args.sender,
+                    approval_branch=args.approval_branch,
+                    workspace=args.workspace,
+                )
+            elif args.proposal_action == "adopt":
+                res = adopt_proposal(
+                    eff_catalog,
+                    args.proposal_id,
+                    args.verb,
+                    summary_sha=args.summary_sha,
+                    approval_branch=args.approval_branch,
+                    workspace=args.workspace,
+                )
+            elif args.proposal_action == "reject":
+                res = reject_proposal(
+                    eff_catalog,
+                    args.proposal_id,
+                    args.reason,
+                    approval_branch=args.approval_branch,
+                )
+            elif args.proposal_action == "resolve":
+                res = resolve_proposal(
+                    eff_catalog,
+                    args.proposal_id,
+                    dropped=args.dropped,
+                    links=tuple(args.links or ()),
+                    approval_branch=args.approval_branch,
+                )
+            else:
+                parser.error(f"unknown proposal action: {args.proposal_action}")
+                return 2
+        except IntakeConfigError as error:
+            print(f"error: {error}", file=sys.stderr)
+            return 2
+        except IntakeHandoffError as error:
+            print(f"error: {error}", file=sys.stderr)
+            return 3
+        except IntakeOperationError as error:
+            print(f"error: {error}", file=sys.stderr)
+            return 1
+        except (DefinitionError, GitError, ValueError, OSError) as error:
+            print(f"error: {error}", file=sys.stderr)
+            return 2
+
+        if args.as_json:
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+        else:
+            act = args.proposal_action
+            if act == "scan":
+                print(
+                    f"hub={res['hub_id']} processed={len(res['processed'])} "
+                    f"skipped={len(res['skipped'])} errors={len(res['errors'])}"
+                )
+                for item in res["processed"]:
+                    print(
+                        f"  - [{item['sender']}] {item['file']}: "
+                        f"{item['action']} state={item['state']} "
+                        f"proposal={item.get('proposal_id') or '-'} reason={item.get('reason') or '-'}"
+                    )
+            elif act == "list":
+                for item in res["proposals"]:
+                    pending = " (引き渡し待ち)" if item.get("pending_handoff") else ""
+                    print(
+                        f"{item['proposal_id']} [{item['state']}{pending}] "
+                        f"sender={item['sender']} repo={item['repo']} kind={item['kind']} "
+                        f"sha={item['summary_sha']} {item['title']}"
+                    )
+                for rej in res.get("rejected_inputs") or ():
+                    print(
+                        f"rejected_input [{rej.get('sender')}] {rej.get('file')}: "
+                        f"reason={rej.get('reason')} at={rej.get('at')}"
+                    )
+            elif act == "show":
+                print(f"proposal_id: {res['proposal_id']}  state: {res['state']}  summary_sha: {res['summary_sha']}")
+                print(f"sender: {res['sender']}  repo: {res['repo']}  kind: {res['kind']}")
+                print()
+                print(res["transcribed_body"])
+                if res.get("related_proposals"):
+                    print("\n関連する提案（別送り手）:")
+                    for rel in res["related_proposals"]:
+                        print(f"  - {rel['proposal_id']} [{rel['state']}] sender={rel['sender']} {rel['title']}")
+                if res.get("private_sections"):
+                    print("\n--- 私的な節（ストア内のみ） ---")
+                    for sec in res["private_sections"]:
+                        print(f"\n## {sec['heading']}\n{sec['body']}")
+            elif act == "check":
+                if res["ok"]:
+                    print(f"OK: {res['file']} (repo={res['repo']} kind={res['kind']} summary_sha={res['summary_sha']})")
+                else:
+                    print(f"REJECTED: {res['file']} reason={res['reason']}")
+            elif act == "adopt":
+                print(
+                    f"adopted {res['proposal_id']} decision={res['decision_id']} "
+                    f"verb={res['verb']} handoff={res['handoff']} work_ref={res.get('work_ref') or '-'}"
+                )
+            elif act == "reject":
+                print(f"rejected {res['proposal_id']} reason={res['reason']}")
+            elif act == "resolve":
+                print(f"resolved {res['proposal_id']} outcome={res['outcome']} result={res['public_result']}")
+        return int(res.get("exit_code", 0))
 
     parser.error(f"unknown action: {args.action}")
     return 2
