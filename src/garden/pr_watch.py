@@ -1380,6 +1380,7 @@ def _run_pr_fix_round(
     sandbox_cmd: tuple[str, ...] = (),
     trust_pr_code: bool = False,
     garden_dir: Path | None = None,
+    before_agent_invoke: Callable[[float], bool | tuple[bool, str | None]] | None = None,
     on_agent_usage: Callable[[dict[str, Any]], None] | None = None,
 ) -> dict[str, Any]:
     """Execute one isolated, sandboxed, commit-before-verify fix round for a PR."""
@@ -1666,6 +1667,21 @@ def _run_pr_fix_round(
                 if agent_cfg.max_cost_usd is not None
                 else remaining_budget
             )
+            if before_agent_invoke is not None:
+                inv_gate = before_agent_invoke(effective_step_cap)
+                if isinstance(inv_gate, tuple):
+                    inv_ok, inv_reason = bool(inv_gate[0]), inv_gate[1]
+                else:
+                    inv_ok, inv_reason = bool(inv_gate), None
+                if not inv_ok:
+                    return {
+                        "outcome": "waiting",
+                        "reason": str(inv_reason or "agent_fixes_deferred_budget_or_state"),
+                        "detail": "PR fix agent blocked by live daily budget/reservation gate",
+                        "pushed": False,
+                        "cost_usd": 0.0,
+                        "agent_invoked": False,
+                    }
             specs_block: list[dict[str, Any]] = []
             approved_specs_dir: Path | None = None
             if layout.mode == "external" and anchor.approval_commit:
@@ -2315,7 +2331,7 @@ def watch_pr(
     claim_trusted_bots: frozenset[str] = frozenset(),
     hub_id: str | None = None,
     allow_agent_fixes: bool = True,
-    can_run_agent_fix: Callable[[], bool | tuple[bool, str | None]] | None = None,
+    can_run_agent_fix: Callable[..., bool | tuple[bool, str | None]] | None = None,
     on_agent_usage: Callable[[dict[str, Any]], None] | None = None,
     on_round_complete: Callable[[dict[str, Any]], None] | None = None,
 ) -> dict[str, Any]:

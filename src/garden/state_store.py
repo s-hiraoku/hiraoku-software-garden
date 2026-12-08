@@ -48,6 +48,7 @@ def empty_worker_state(*, hub_id: str | None = None) -> dict[str, Any]:
         "hub_id": hub_id,
         "ledger": {},
         "recorded_executions": {},
+        "in_flight_reservations": {},
         "pr_care": {},
         "last_run": None,
     }
@@ -121,6 +122,39 @@ def _normalize_state_payload(raw: Any, *, hub_id: str | None = None) -> dict[str
         recorded_executions[exec_id.strip()] = day_val
     base["recorded_executions"] = recorded_executions
 
+    raw_in_flight = raw.get("in_flight_reservations", {})
+    if not isinstance(raw_in_flight, dict):
+        raise StateStoreError("state store 'in_flight_reservations' must be a JSON object")
+    in_flight: dict[str, dict[str, Any]] = {}
+    for res_id, res_rec in raw_in_flight.items():
+        if not isinstance(res_id, str) or not res_id.strip() or not isinstance(res_rec, dict):
+            raise StateStoreError(
+                f"state store in_flight_reservations[{res_id!r}] invalid: {res_rec!r}"
+            )
+        r_date = res_rec.get("date")
+        r_cost = res_rec.get("cost_usd", 0.0)
+        r_exp = res_rec.get("expires_at", 0.0)
+        if (
+            not isinstance(r_date, str)
+            or not re.match(r"^\d{4}-\d{2}-\d{2}$", r_date)
+            or isinstance(r_cost, bool)
+            or not isinstance(r_cost, (int, float))
+            or not math.isfinite(float(r_cost))
+            or float(r_cost) < 0.0
+            or isinstance(r_exp, bool)
+            or not isinstance(r_exp, (int, float))
+            or not math.isfinite(float(r_exp))
+        ):
+            raise StateStoreError(
+                f"state store in_flight_reservations[{res_id!r}] malformed: {res_rec!r}"
+            )
+        in_flight[res_id.strip()] = {
+            "date": r_date,
+            "cost_usd": round(float(r_cost), 6),
+            "expires_at": float(r_exp),
+        }
+    base["in_flight_reservations"] = in_flight
+
     raw_pr_care = raw.get("pr_care", {})
     if not isinstance(raw_pr_care, dict):
         raise StateStoreError("state store 'pr_care' must be a JSON object")
@@ -176,24 +210,46 @@ def get_daily_ledger_entry(
     }
 
 
+def _active_in_flight_cost(
+    state_data: dict[str, Any], *, date_str: str, now_ts: float
+) -> float:
+    in_flight = state_data.get("in_flight_reservations")
+    if not isinstance(in_flight, dict):
+        return 0.0
+    total = 0.0
+    for rec in in_flight.values():
+        if (
+            isinstance(rec, dict)
+            and rec.get("date") == date_str
+            and float(rec.get("expires_at", 0.0)) > now_ts
+        ):
+            total += max(0.0, float(rec.get("cost_usd", 0.0)))
+    return round(total, 6)
+
+
 def check_daily_budget(
     state_data: dict[str, Any],
     *,
     daily_cost_usd: float | None,
     daily_max_runs: int | None,
     date_str: str | None = None,
+    now_ts: float | None = None,
 ) -> tuple[bool, str | None]:
     """Return `(within_budget, exceeded_reason)` against `daily_cost_usd` and `daily_max_runs`."""
-    entry = get_daily_ledger_entry(state_data, date_str=date_str)
+    day = date_str or _utc_date_str()
+    entry = get_daily_ledger_entry(state_data, date_str=day)
     if daily_cost_usd is not None and entry.get("unbounded_unknown_cost"):
         return (
             False,
             f"daily_cost_limit_unbounded_unknown_cost:{entry['unknown_cost_runs']}",
         )
-    if daily_cost_usd is not None and entry["cost_usd"] >= daily_cost_usd:
+    effective_now = now_ts if now_ts is not None else datetime.now(timezone.utc).timestamp()
+    in_flight_cost = _active_in_flight_cost(state_data, date_str=day, now_ts=effective_now)
+    effective_cost = round(entry["cost_usd"] + in_flight_cost, 6)
+    if daily_cost_usd is not None and effective_cost >= daily_cost_usd:
         return (
             False,
-            f"daily_cost_limit_reached:{entry['cost_usd']:.4f}/{daily_cost_usd:.4f}",
+            f"daily_cost_limit_reached:{effective_cost:.4f}/{daily_cost_usd:.4f}",
         )
     if daily_max_runs is not None and entry["runs"] >= daily_max_runs:
         return (
@@ -823,6 +879,32 @@ def open_state_store(
     raise StateStoreError(f"unsupported state store backend: {state_cfg.backend!r}")
 
 
+def _apply_usage_entries(state_data: dict[str, Any], entries: list[dict[str, Any]]) -> bool:
+    mutated = False
+    in_flight = state_data.setdefault("in_flight_reservations", {})
+    for item in entries:
+        exec_id = item.get("exec_id")
+        if not isinstance(exec_id, str) or not exec_id.strip():
+            continue
+        settle_id = item.get("settle_reservation_id")
+        if isinstance(settle_id, str) and settle_id in in_flight:
+            in_flight.pop(settle_id, None)
+            mutated = True
+        if exec_id in (state_data.get("recorded_executions") or {}):
+            continue
+        record_ledger_usage(
+            state_data,
+            cost_usd=item.get("cost_usd"),
+            cost_unknown=bool(item.get("cost_unknown", False)),
+            fallback_max_cost_usd=item.get("fallback_max_cost_usd"),
+            runs_delta=int(item.get("runs_delta", 0)),
+            date_str=str(item.get("date") or _utc_date_str()),
+            exec_id=exec_id,
+        )
+        mutated = True
+    return mutated
+
+
 def reserve_state_store_run(
     store: DirectoryStateStore | GitBranchStateStore | CommandStateStore,
     *,
@@ -830,34 +912,71 @@ def reserve_state_store_run(
     daily_max_runs: int | None,
     date_str: str,
     reservation_id: str,
+    reserved_cost_usd: float = 0.0,
+    runs_delta: int = 1,
+    lease_ttl_sec: int = 3600,
+    pending_entries: list[dict[str, Any]] | None = None,
+    now_ts: float | None = None,
     max_retries: int = 3,
 ) -> tuple[bool, str | None, StateSnapshot]:
-    """Atomically reserve one daily run slot via conditional CAS write before launching an agent.
+    """Atomically reconcile pending usage and reserve one run slot + in-flight cost via CAS.
 
-    Prevents concurrent runners on separate hosts from exceeding `daily_max_runs` /
-    `daily_cost_usd`. Returns `(reserved, blocked_reason, latest_snapshot)`. Raises
-    `StateStoreError` if the store cannot be read or written after `max_retries`.
+    Prevents concurrent runners on separate hosts (and multi-step or nested flows) from
+    exceeding `daily_max_runs` or `daily_cost_usd`. Returns `(reserved, blocked_reason,
+    latest_snapshot)`. Raises `StateStoreError` if the store cannot be read or written.
     """
     last_conflict: StateStoreConflictError | None = None
+    eff_now = now_ts if now_ts is not None else datetime.now(timezone.utc).timestamp()
+    safe_reserved_cost = (
+        round(float(reserved_cost_usd), 6)
+        if (
+            not isinstance(reserved_cost_usd, bool)
+            and isinstance(reserved_cost_usd, (int, float))
+            and math.isfinite(float(reserved_cost_usd))
+            and float(reserved_cost_usd) > 0.0
+        )
+        else 0.0
+    )
+    eff_runs_delta = max(int(runs_delta), 0)
     for _ in range(max(max_retries, 1)):
         snap = store.read()
+        in_flight = snap.data.setdefault("in_flight_reservations", {})
+        for old_id in [
+            k for k, v in in_flight.items() if float(v.get("expires_at", 0.0)) <= eff_now
+        ]:
+            in_flight.pop(old_id, None)
+        reconciled = bool(pending_entries and _apply_usage_entries(snap.data, pending_entries))
         within, reason = check_daily_budget(
             snap.data,
             daily_cost_usd=daily_cost_usd,
-            daily_max_runs=daily_max_runs,
+            daily_max_runs=daily_max_runs if eff_runs_delta > 0 else None,
             date_str=date_str,
+            now_ts=eff_now,
         )
         if not within:
+            if reconciled:
+                try:
+                    new_ver = store.write(snap.data, expected_version=snap.version)
+                    snap = StateSnapshot(data=snap.data, version=new_ver)
+                except StateStoreConflictError:
+                    continue
             return False, reason, snap
-        record_ledger_usage(
-            snap.data,
-            cost_usd=0.0,
-            cost_unknown=False,
-            fallback_max_cost_usd=None,
-            runs_delta=1,
-            date_str=date_str,
-            exec_id=reservation_id,
-        )
+        if eff_runs_delta > 0:
+            record_ledger_usage(
+                snap.data,
+                cost_usd=0.0,
+                cost_unknown=False,
+                fallback_max_cost_usd=None,
+                runs_delta=eff_runs_delta,
+                date_str=date_str,
+                exec_id=reservation_id,
+            )
+        if safe_reserved_cost > 0.0:
+            in_flight[reservation_id] = {
+                "date": date_str,
+                "cost_usd": safe_reserved_cost,
+                "expires_at": float(eff_now + max(int(lease_ttl_sec), 60)),
+            }
         try:
             new_ver = store.write(snap.data, expected_version=snap.version)
             return True, None, StateSnapshot(data=snap.data, version=new_ver)
@@ -876,26 +995,17 @@ def reconcile_state_store_usage(
     last_run: dict[str, Any] | None = None,
     max_retries: int = 3,
 ) -> StateSnapshot:
-    """Idempotently replay usage entries (keyed by `exec_id`) and metadata via CAS."""
+    """Idempotently replay usage entries (keyed by `exec_id`), settle reservations, and save metadata via CAS."""
     last_conflict: StateStoreConflictError | None = None
+    eff_now = datetime.now(timezone.utc).timestamp()
     for _ in range(max(max_retries, 1)):
         snap = store.read()
-        mutated = False
-        for item in entries:
-            exec_id = item.get("exec_id")
-            if not isinstance(exec_id, str) or not exec_id.strip():
-                continue
-            if exec_id in (snap.data.get("recorded_executions") or {}):
-                continue
-            record_ledger_usage(
-                snap.data,
-                cost_usd=item.get("cost_usd"),
-                cost_unknown=bool(item.get("cost_unknown", False)),
-                fallback_max_cost_usd=item.get("fallback_max_cost_usd"),
-                runs_delta=int(item.get("runs_delta", 0)),
-                date_str=str(item.get("date") or _utc_date_str()),
-                exec_id=exec_id,
-            )
+        mutated = _apply_usage_entries(snap.data, entries)
+        in_flight = snap.data.setdefault("in_flight_reservations", {})
+        for old_id in [
+            k for k, v in in_flight.items() if float(v.get("expires_at", 0.0)) <= eff_now
+        ]:
+            in_flight.pop(old_id, None)
             mutated = True
         if pr_care_updates:
             cur_care = snap.data.setdefault("pr_care", {})

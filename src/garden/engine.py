@@ -452,6 +452,7 @@ def run_flow(
     issue_context: dict[str, Any] | None = None,
     fetch_issue: bool = False,
     garden_dir: Path | None = None,
+    before_agent_step: Callable[[dict[str, Any]], bool | tuple[bool, str | None]] | None = None,
     on_agent_usage: Callable[[dict[str, Any]], None] | None = None,
 ) -> EngineRunResult:
     started_dt = datetime.now(timezone.utc)
@@ -954,6 +955,33 @@ def run_flow(
             },
             context=enriched_context,
         )
+
+        if before_agent_step is not None:
+            gate = before_agent_step(
+                {
+                    "step_id": agent_step.id,
+                    "agent": agent_cfg.name,
+                    "max_cost_usd": effective_step_cost_cap,
+                }
+            )
+            if isinstance(gate, tuple):
+                gate_ok, gate_reason = bool(gate[0]), gate[1]
+            else:
+                gate_ok, gate_reason = bool(gate), None
+            if not gate_ok:
+                needs_human = True
+                escalation = {
+                    "kind": "escalation",
+                    "reason": str(gate_reason or "daily_budget_exceeded"),
+                    "detail": f"agent step '{agent_step.id}' blocked by budget/reservation gate",
+                }
+                return (
+                    AgentResponse(
+                        outcome="failed",
+                        summary=str(gate_reason or "daily_budget_exceeded"),
+                    ),
+                    False,
+                )
 
         if agent_cfg.adapter == "mock":
             response, exit_code = run_mock_adapter(

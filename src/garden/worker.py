@@ -1635,8 +1635,13 @@ def _record_and_spool_usage(
     runs_delta: int,
     date_str: str,
     cycle_usage_entries: list[dict[str, Any]] | None = None,
+    settle_reservation_id: str | None = None,
 ) -> dict[str, Any]:
     exec_id = f"usage-{uuid.uuid4().hex}"
+    if settle_reservation_id:
+        in_flight = state_data.get("in_flight_reservations")
+        if isinstance(in_flight, dict):
+            in_flight.pop(settle_reservation_id, None)
     res = record_ledger_usage(
         state_data,
         cost_usd=cost_usd,
@@ -1647,16 +1652,17 @@ def _record_and_spool_usage(
         exec_id=exec_id,
     )
     if cycle_usage_entries is not None:
-        cycle_usage_entries.append(
-            {
-                "exec_id": exec_id,
-                "date": date_str,
-                "cost_usd": cost_usd,
-                "cost_unknown": cost_unknown,
-                "fallback_max_cost_usd": fallback_max_cost_usd,
-                "runs_delta": runs_delta,
-            }
-        )
+        entry: dict[str, Any] = {
+            "exec_id": exec_id,
+            "date": date_str,
+            "cost_usd": cost_usd,
+            "cost_unknown": cost_unknown,
+            "fallback_max_cost_usd": fallback_max_cost_usd,
+            "runs_delta": runs_delta,
+        }
+        if settle_reservation_id:
+            entry["settle_reservation_id"] = settle_reservation_id
+        cycle_usage_entries.append(entry)
     return res
 
 
@@ -1666,6 +1672,7 @@ def _record_watch_round_usage(
     *,
     date_str: str,
     reserved_credit: list[int] | None = None,
+    reserved_ids: list[str] | None = None,
     cycle_usage_entries: list[dict[str, Any]] | None = None,
 ) -> bool:
     """Record a single PR-watch fix round into the daily ledger if an agent was invoked."""
@@ -1686,6 +1693,7 @@ def _record_watch_round_usage(
         consume = min(runs_delta, reserved_credit[0])
         runs_delta -= consume
         reserved_credit[0] -= consume
+    settle_id = reserved_ids.pop(0) if reserved_ids else None
     _record_and_spool_usage(
         state_data,
         cost_usd=step_cost,
@@ -1694,6 +1702,7 @@ def _record_watch_round_usage(
         runs_delta=runs_delta,
         date_str=date_str,
         cycle_usage_entries=cycle_usage_entries,
+        settle_reservation_id=settle_id,
     )
     return True
 
@@ -1704,6 +1713,7 @@ def _record_watch_result_usage(
     *,
     date_str: str,
     reserved_credit: list[int] | None = None,
+    reserved_ids: list[str] | None = None,
     cycle_usage_entries: list[dict[str, Any]] | None = None,
 ) -> None:
     """Fallback ledger recording from a `watch_pr` return dict when callbacks did not fire."""
@@ -1716,6 +1726,7 @@ def _record_watch_result_usage(
                     r,
                     date_str=date_str,
                     reserved_credit=reserved_credit,
+                    reserved_ids=reserved_ids,
                     cycle_usage_entries=cycle_usage_entries,
                 )
         return
@@ -1729,6 +1740,7 @@ def _record_watch_result_usage(
             consume = min(runs_delta, reserved_credit[0])
             runs_delta -= consume
             reserved_credit[0] -= consume
+        settle_id = reserved_ids.pop(0) if reserved_ids else None
         _record_and_spool_usage(
             state_data,
             cost_usd=wres.get("cost_usd"),
@@ -1737,6 +1749,7 @@ def _record_watch_result_usage(
             runs_delta=runs_delta,
             date_str=date_str,
             cycle_usage_entries=cycle_usage_entries,
+            settle_reservation_id=settle_id,
         )
 
 
@@ -1746,6 +1759,7 @@ def _record_work_usage_payload(
     *,
     date_str: str,
     reserved_credit: list[int] | None = None,
+    reserved_ids: list[str] | None = None,
     cycle_usage_entries: list[dict[str, Any]] | None = None,
 ) -> bool:
     """Record a `work_issue` flow execution into the daily ledger (fail-closed on usage activity)."""
@@ -1776,6 +1790,7 @@ def _record_work_usage_payload(
         consume = min(runs_delta, reserved_credit[0])
         runs_delta -= consume
         reserved_credit[0] -= consume
+    settle_id = reserved_ids.pop(0) if reserved_ids else None
     _record_and_spool_usage(
         state_data,
         cost_usd=usage.get("cost_usd"),
@@ -1784,6 +1799,7 @@ def _record_work_usage_payload(
         runs_delta=runs_delta,
         date_str=date_str,
         cycle_usage_entries=cycle_usage_entries,
+        settle_reservation_id=settle_id,
     )
     return True
 
@@ -1814,7 +1830,7 @@ def _care_for_open_prs(
     daily_cost_usd: float | None = None,
     daily_max_runs: int | None = None,
     budget_blocked_reason: str | None = None,
-    reserve_agent_run: Callable[[str], tuple[bool, str | None, bool]] | None = None,
+    reserve_agent_run: Callable[..., tuple[bool, str | None, bool, str | None]] | None = None,
     cycle_usage_entries: list[dict[str, Any]] | None = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]], list[dict[str, str]], bool]:
     """Run one `watch_pr(..., once=True)` pass over this plane's open PRs before Issue pickup (§6.6).
@@ -1987,12 +2003,19 @@ def _care_for_open_prs(
             watch_extra["allow_agent_fixes"] = False
         round_cb_fired = False
         pr_reserved_credit = [0]
+        pr_reserved_ids: list[str] = []
         if state_data is not None:
-            def _can_run_care_fix(_day: str = today_utc) -> tuple[bool, str | None]:
+            def _can_run_care_fix(
+                est_cost: float = 0.0, _day: str = today_utc
+            ) -> tuple[bool, str | None]:
                 if reserve_agent_run is not None:
-                    ok_res, r_reason, is_err = reserve_agent_run("pr_fix")
+                    ok_res, r_reason, is_err, res_id = reserve_agent_run(
+                        "pr_fix", reserved_cost_usd=est_cost
+                    )
                     if ok_res:
                         pr_reserved_credit[0] += 1
+                        if res_id:
+                            pr_reserved_ids.append(res_id)
                         return True, None
                     if is_err and r_reason:
                         errors.append({"repo": target.repo_id, "error": f"pr #{pr_num} {r_reason}"})
@@ -2013,6 +2036,7 @@ def _care_for_open_prs(
                     u_info,
                     date_str=_day,
                     reserved_credit=pr_reserved_credit,
+                    reserved_ids=pr_reserved_ids,
                     cycle_usage_entries=cycle_usage_entries,
                 )
 
@@ -2024,6 +2048,7 @@ def _care_for_open_prs(
                     round_res,
                     date_str=_day,
                     reserved_credit=pr_reserved_credit,
+                    reserved_ids=pr_reserved_ids,
                     cycle_usage_entries=cycle_usage_entries,
                 )
 
@@ -2056,6 +2081,7 @@ def _care_for_open_prs(
                     wres,
                     date_str=today_utc,
                     reserved_credit=pr_reserved_credit,
+                    reserved_ids=pr_reserved_ids,
                     cycle_usage_entries=cycle_usage_entries,
                 )
             processed.append(
@@ -2126,7 +2152,7 @@ def poll_worker_once(
     daily_cost_usd: float | None = None,
     daily_max_runs: int | None = None,
     budget_blocked_reason: str | None = None,
-    reserve_agent_run: Callable[[str], tuple[bool, str | None, bool]] | None = None,
+    reserve_agent_run: Callable[..., tuple[bool, str | None, bool, str | None]] | None = None,
     cycle_usage_entries: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Execute a single poll cycle across resolved_targets, processing up to max_issues.
@@ -2591,8 +2617,9 @@ def poll_worker_once(
                         pass
 
             issue_reserved_credit = [0]
+            issue_reserved_ids: list[str] = []
             if reserve_agent_run is not None:
-                res_ok, res_reason, res_is_err = reserve_agent_run("issue")
+                res_ok, res_reason, res_is_err, res_id = reserve_agent_run("issue")
                 if not res_ok:
                     skipped_issues.append(
                         {
@@ -2612,6 +2639,8 @@ def poll_worker_once(
                         budget_exhausted_reason = res_reason
                     continue
                 issue_reserved_credit[0] = 1
+                if res_id:
+                    issue_reserved_ids.append(res_id)
 
             launched += 1
             work_extra: dict[str, Any] = {}
@@ -2622,7 +2651,49 @@ def poll_worker_once(
             work_usage_cb_fired = False
             nested_watch_cb_fired = False
             nested_reserved_credit = [0]
+            nested_reserved_ids: list[str] = []
+            step_invocations_seen = [0]
             if state_data is not None:
+                def _before_work_agent_step(step_info: dict[str, Any]) -> tuple[bool, str | None]:
+                    step_invocations_seen[0] += 1
+                    est_cost = float(step_info.get("max_cost_usd") or 0.0)
+                    # First step consumes the pre-launch run slot while still reserving in-flight cost;
+                    # subsequent retry/fix steps reserve BOTH a fresh run slot AND in-flight cost via CAS.
+                    if step_invocations_seen[0] == 1 and issue_reserved_credit[0] > 0:
+                        if reserve_agent_run is not None and est_cost > 0.0:
+                            ok_c, r_c, is_err_c, res_id_c = reserve_agent_run(
+                                "issue_cost", reserved_cost_usd=est_cost, runs_delta=0
+                            )
+                            if not ok_c:
+                                if is_err_c and r_c:
+                                    repo_errors.append(
+                                        {"repo": target.repo_id, "error": f"issue #{cand.number} {r_c}"}
+                                    )
+                                return False, r_c
+                            if res_id_c:
+                                issue_reserved_ids.append(res_id_c)
+                        return True, None
+                    if reserve_agent_run is not None:
+                        ok_s, r_s, is_err_s, res_id_s = reserve_agent_run(
+                            "issue_step", reserved_cost_usd=est_cost, runs_delta=1
+                        )
+                        if ok_s:
+                            issue_reserved_credit[0] += 1
+                            if res_id_s:
+                                issue_reserved_ids.append(res_id_s)
+                            return True, None
+                        if is_err_s and r_s:
+                            repo_errors.append(
+                                {"repo": target.repo_id, "error": f"issue #{cand.number} {r_s}"}
+                            )
+                        return False, r_s
+                    return check_daily_budget(
+                        state_data,
+                        daily_cost_usd=daily_cost_usd,
+                        daily_max_runs=daily_max_runs,
+                        date_str=datetime.fromtimestamp(clock(), tz=timezone.utc).strftime("%Y-%m-%d"),
+                    )
+
                 def _on_work_usage(info: dict[str, Any]) -> None:
                     nonlocal work_usage_cb_fired
                     work_usage_cb_fired = True
@@ -2631,14 +2702,19 @@ def poll_worker_once(
                         info,
                         date_str=datetime.fromtimestamp(clock(), tz=timezone.utc).strftime("%Y-%m-%d"),
                         reserved_credit=issue_reserved_credit,
+                        reserved_ids=issue_reserved_ids,
                         cycle_usage_entries=cycle_usage_entries,
                     )
 
-                def _can_run_nested_pr_fix() -> tuple[bool, str | None]:
+                def _can_run_nested_pr_fix(est_cost: float = 0.0) -> tuple[bool, str | None]:
                     if reserve_agent_run is not None:
-                        ok_n, r_n, is_err_n = reserve_agent_run("nested_pr_fix")
+                        ok_n, r_n, is_err_n, res_id_n = reserve_agent_run(
+                            "nested_pr_fix", reserved_cost_usd=est_cost
+                        )
                         if ok_n:
                             nested_reserved_credit[0] += 1
+                            if res_id_n:
+                                nested_reserved_ids.append(res_id_n)
                             return True, None
                         if is_err_n and r_n:
                             repo_errors.append(
@@ -2660,6 +2736,7 @@ def poll_worker_once(
                         u_info,
                         date_str=datetime.fromtimestamp(clock(), tz=timezone.utc).strftime("%Y-%m-%d"),
                         reserved_credit=nested_reserved_credit,
+                        reserved_ids=nested_reserved_ids,
                         cycle_usage_entries=cycle_usage_entries,
                     )
 
@@ -2671,9 +2748,11 @@ def poll_worker_once(
                         round_res,
                         date_str=datetime.fromtimestamp(clock(), tz=timezone.utc).strftime("%Y-%m-%d"),
                         reserved_credit=nested_reserved_credit,
+                        reserved_ids=nested_reserved_ids,
                         cycle_usage_entries=cycle_usage_entries,
                     )
 
+                work_extra["before_agent_step"] = _before_work_agent_step
                 work_extra["on_usage"] = _on_work_usage
                 if effective_work_watch:
                     work_extra["can_run_pr_agent_fix"] = _can_run_nested_pr_fix
@@ -2706,6 +2785,7 @@ def poll_worker_once(
                         work_res,
                         date_str=usage_day,
                         reserved_credit=issue_reserved_credit,
+                        reserved_ids=issue_reserved_ids,
                         cycle_usage_entries=cycle_usage_entries,
                     )
                 nested_watch = work_res.get("watch")
@@ -2715,6 +2795,7 @@ def poll_worker_once(
                         nested_watch,
                         date_str=usage_day,
                         reserved_credit=nested_reserved_credit,
+                        reserved_ids=nested_reserved_ids,
                         cycle_usage_entries=cycle_usage_entries,
                     )
             blocked = _reflect_blocked(work_res)
@@ -3128,7 +3209,7 @@ def run_worker(
                 except (StateStoreError, OSError, ValueError, json.JSONDecodeError) as error:
                     state_read_err = str(error)
 
-            reserve_cb: Callable[[str], tuple[bool, str | None, bool]] | None = None
+            reserve_cb: Callable[..., tuple[bool, str | None, bool, str | None]] | None = None
             if (
                 remote_state_store is not None
                 and not is_dry_run
@@ -3138,7 +3219,9 @@ def run_worker(
                     or worker_cfg.daily_max_runs is not None
                 )
             ):
-                def _reserve_remote_slot(kind: str) -> tuple[bool, str | None, bool]:
+                def _reserve_remote_slot(
+                    kind: str, *, reserved_cost_usd: float = 0.0, runs_delta: int = 1
+                ) -> tuple[bool, str | None, bool, str | None]:
                     nonlocal state_snapshot
                     assert remote_state_store is not None
                     assert state_snapshot is not None
@@ -3151,16 +3234,20 @@ def run_worker(
                             daily_max_runs=worker_cfg.daily_max_runs,
                             date_str=day_now,
                             reservation_id=res_id,
+                            reserved_cost_usd=reserved_cost_usd,
+                            runs_delta=runs_delta,
+                            lease_ttl_sec=effective_claim_ttl_sec or DEFAULT_CLAIM_TTL_SEC,
+                            pending_entries=cycle_usage_entries,
                         )
                     except StateStoreError as err:
-                        return False, f"state_store_reserve_failed: {err}", True
+                        return False, f"state_store_reserve_failed: {err}", True, None
                     # Keep in-memory state_snapshot.data synchronized with the fresh remote snapshot
                     state_snapshot.data.clear()
                     state_snapshot.data.update(fresh_snap.data)
                     state_snapshot = StateSnapshot(
                         data=state_snapshot.data, version=fresh_snap.version
                     )
-                    return ok_r, reason_r, False
+                    return ok_r, reason_r, False, (res_id if ok_r else None)
 
                 reserve_cb = _reserve_remote_slot
 

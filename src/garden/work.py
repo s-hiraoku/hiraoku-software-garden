@@ -239,10 +239,11 @@ def work_issue(
     trust_pr_code: bool = False,
     garden_dir: Path | None = None,
     hub_id: str | None = None,
+    before_agent_step: Callable[[dict[str, Any]], bool | tuple[bool, str | None]] | None = None,
     on_usage: Callable[[dict[str, Any]], None] | None = None,
     on_pr_watch_round: Callable[[dict[str, Any]], None] | None = None,
     on_pr_watch_agent_usage: Callable[[dict[str, Any]], None] | None = None,
-    can_run_pr_agent_fix: Callable[[], bool | tuple[bool, str | None]] | None = None,
+    can_run_pr_agent_fix: Callable[..., bool | tuple[bool, str | None]] | None = None,
 ) -> dict[str, Any]:
     """Execute the end-to-end Issue -> Verified PR -> PR Watch workflow for a single Issue."""
     if issue_number is None and issue_file is None:
@@ -308,6 +309,8 @@ def work_issue(
     try:
         reported_via_engine = False
         run_flow_extra: dict[str, Any] = {}
+        if before_agent_step is not None:
+            run_flow_extra["before_agent_step"] = before_agent_step
         if on_usage is not None:
             def _engine_usage_cb(step_info: dict[str, Any]) -> None:
                 nonlocal reported_via_engine

@@ -1245,6 +1245,156 @@ class TestStep2AdversarialHardening(unittest.TestCase):
             set_lbl.assert_not_called()
             run_round.assert_not_called()
 
+    def test_in_flight_cost_reservation_and_pending_usage_flush_before_nested_fix(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store = DirectoryStateStore(Path(tmp) / "shared_cost", hub_id="hub-a")
+            now_ts = 1796731200.0
+            # Runner 1 reserves 1 run + $5.00 in-flight cost against daily_cost_usd=5.0
+            ok1, r1, _ = reserve_state_store_run(
+                store,
+                daily_cost_usd=5.0,
+                daily_max_runs=5,
+                date_str="2026-12-08",
+                reservation_id="res-r1",
+                reserved_cost_usd=5.0,
+                now_ts=now_ts,
+            )
+            self.assertTrue(ok1)
+            self.assertIsNone(r1)
+
+            # Runner 2 tries to reserve concurrently while Runner 1's $5.00 is still in flight -> BLOCKED!
+            ok2, r2, _ = reserve_state_store_run(
+                store,
+                daily_cost_usd=5.0,
+                daily_max_runs=5,
+                date_str="2026-12-08",
+                reservation_id="res-r2",
+                reserved_cost_usd=1.0,
+                now_ts=now_ts + 10,
+            )
+            self.assertFalse(ok2)
+            self.assertIn("daily_cost_limit_reached", r2 or "")
+
+            # Runner 1 completes having actually spent $5.00 (pending in-cycle usage entry)
+            # and tries to reserve a nested PR fix -> pending usage is flushed BEFORE check and BLOCKS!
+            pending = [
+                {
+                    "exec_id": "issue-step-1",
+                    "date": "2026-12-08",
+                    "cost_usd": 5.0,
+                    "cost_unknown": False,
+                    "fallback_max_cost_usd": 5.0,
+                    "runs_delta": 0,
+                    "settle_reservation_id": "res-r1",
+                }
+            ]
+            ok_nested, r_nested, snap_after = reserve_state_store_run(
+                store,
+                daily_cost_usd=5.0,
+                daily_max_runs=5,
+                date_str="2026-12-08",
+                reservation_id="res-nested",
+                reserved_cost_usd=1.0,
+                pending_entries=pending,
+                now_ts=now_ts + 20,
+            )
+            self.assertFalse(ok_nested)
+            self.assertIn("daily_cost_limit_reached", r_nested or "")
+            # Pending usage was durably persisted and res-r1 settled
+            self.assertNotIn("res-r1", snap_after.data["in_flight_reservations"])
+            self.assertAlmostEqual(
+                get_daily_ledger_entry(snap_after.data, date_str="2026-12-08")["cost_usd"], 5.0
+            )
+
+    def test_multi_step_issue_flow_blocks_second_agent_step_when_daily_max_runs_is_one(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            store = DirectoryStateStore(tmp_path / "st", hub_id="cloud-hub")
+            repo = _init_git_repo(
+                tmp_path / "app", remote_url="https://github.com/org/app.git"
+            )
+            target = WorkerTarget(
+                repo_id="app",
+                root=repo,
+                repo_identity="github.com/org/app",
+                gh_repo="org/app",
+                hub_id="cloud-hub",
+            )
+            snap = store.read()
+            cycle_entries: list[dict] = []
+
+            def reserve_fn(kind: str, *, reserved_cost_usd: float = 0.0, runs_delta: int = 1):
+                ok_r, reason_r, fresh = reserve_state_store_run(
+                    store,
+                    daily_cost_usd=10.0,
+                    daily_max_runs=1,
+                    date_str="2026-12-08",
+                    reservation_id=f"res-{kind}-{len(cycle_entries)}",
+                    reserved_cost_usd=reserved_cost_usd,
+                    runs_delta=runs_delta,
+                    pending_entries=cycle_entries,
+                )
+                snap.data.clear()
+                snap.data.update(fresh.data)
+                return ok_r, reason_r, False, (f"res-{kind}" if ok_r else None)
+
+            step_gates: list[tuple[bool, str | None]] = []
+
+            def fake_multi_step_work(*args, **kwargs):
+                before_step = kwargs["before_agent_step"]
+                on_usage = kwargs["on_usage"]
+                # Step 1 allowed (consumes pre-launch reservation)
+                g1 = before_step({"step_id": "implement", "max_cost_usd": 1.0})
+                step_gates.append(g1)
+                on_usage(
+                    {
+                        "usage": {"input_tokens": 100, "output_tokens": 50, "cost_usd": 0.4, "cost_unknown": False},
+                        "max_cost_usd": 1.0,
+                        "agent_steps_executed": 1,
+                        "skipped_duplicate": False,
+                    }
+                )
+                # Step 2 (fix_and_retry) must be blocked by daily_max_runs=1!
+                g2 = before_step({"step_id": "fix_retry", "max_cost_usd": 1.0})
+                step_gates.append(g2)
+                return {"verdict": "NEEDS_HUMAN", "exit_code": 4}
+
+            ready_issue = {
+                "number": 88,
+                "title": "Multi-step issue",
+                "body": "",
+                "url": "https://github.com/org/app/issues/88",
+                "createdAt": "2026-12-08T11:00:00Z",
+                "state": "OPEN",
+                "labels": [{"name": "garden:ready"}],
+            }
+            with (
+                mock.patch("garden.worker._fetch_open_prs_for_care", return_value=([], True, None)),
+                mock.patch("garden.worker._fetch_open_linked_issue_numbers", return_value=(set(), True, None)),
+                mock.patch("garden.worker._fetch_ready_issues", return_value=([ready_issue], True, None)),
+                mock.patch("garden.worker._verify_ready_label_authorized", return_value=(True, "authorized:owner", False)),
+                mock.patch("garden.worker._fetch_issue_claim_comments", return_value=[]),
+                mock.patch("garden.worker._admit_issue_for_launch", return_value=(True, "admitted", False)),
+                mock.patch("garden.worker.post_github_claim_marker", return_value=("url", 1796731200)),
+                mock.patch("garden.worker._run_gh", return_value=subprocess.CompletedProcess(["gh"], 0, '{"comments": []}', "")),
+                mock.patch("garden.worker.work_issue", side_effect=fake_multi_step_work),
+            ):
+                poll_worker_once(
+                    [target],
+                    runner_id="cloud-ci",
+                    own_pr_authors=frozenset({"garden-bot"}),
+                    own_pr_authors_by_host={"github.com": frozenset({"garden-bot"})},
+                    clock=lambda: 1796731200.0,
+                    state_data=snap.data,
+                    daily_cost_usd=10.0,
+                    daily_max_runs=1,
+                    reserve_agent_run=reserve_fn,
+                    cycle_usage_entries=cycle_entries,
+                )
+            self.assertEqual(step_gates[0], (True, None))
+            self.assertFalse(step_gates[1][0])
+            self.assertIn("daily_max_runs_reached", step_gates[1][1] or "")
+
 
 if __name__ == "__main__":
     unittest.main()
