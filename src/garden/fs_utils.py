@@ -23,6 +23,30 @@ def is_finite_number(value: Any) -> bool:
     )
 
 
+def ensure_no_symlink_subpath(root: Path, rel_path: str | Path) -> Path:
+    """Resolve `root / rel_path` while refusing symlinks at every path component under `root`.
+
+    Prevents parent-directory symlink escapes when writing private state or inbox outputs.
+    """
+    resolved_root = root.resolve()
+    rel = Path(rel_path)
+    if rel.is_absolute():
+        raise ValueError(f"path must be relative to {resolved_root}: {rel_path}")
+    cur = resolved_root
+    for part in rel.parts:
+        if part in ("", "."):
+            continue
+        if part == "..":
+            raise ValueError(f"path escapes root {resolved_root}: {rel_path}")
+        cur = cur / part
+        if cur.is_symlink():
+            raise ValueError(f"refusing to traverse symlink path component: {cur}")
+    resolved_target = cur.resolve()
+    if not resolved_target.is_relative_to(resolved_root):
+        raise ValueError(f"path escapes root {resolved_root}: {resolved_target}")
+    return cur
+
+
 def atomic_write_private_bytes(path: Path, payload: bytes) -> None:
     """Atomically write `payload` to `path` with mode 0600, fsync, and symlink refusal.
 

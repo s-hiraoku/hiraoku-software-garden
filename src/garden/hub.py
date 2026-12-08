@@ -16,7 +16,16 @@ from urllib.parse import urlsplit
 from garden import __version__
 from garden.catalog import _REPO_ID_RE, _slugify_repo_id, read_catalog
 from garden.definition import GARDEN_DEF_REL_PATH, DefinitionError
-from garden.git_utils import GitError, git_output, git_run, is_valid_git_ref_name, repo_root
+from garden.fs_utils import is_strict_int
+from garden.git_utils import (
+    GitError,
+    git_output,
+    git_run,
+    is_valid_git_ref_name,
+    read_file_at,
+    repo_root,
+    resolve_branch_commit,
+)
 from garden.resources import nursery_root as _resolve_nursery_root
 from garden.templates import (
     _validate_nursery_ref,
@@ -25,12 +34,24 @@ from garden.templates import (
 )
 
 
-HUB_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,62}$")
+HUB_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,62}\Z")
 RUNNER_ID_RE = HUB_ID_RE
+INTAKE_SENDER_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}\Z")
 VALID_REPO_MODES = ("external", "in_repo")
 VALID_WORKER_STATE_BACKENDS = ("git_branch", "directory", "command")
+VALID_INTAKE_HANDOFF_ADAPTERS = ("none", "github_issue")
+DEFAULT_INTAKE_BOX = ".garden/intake"
+DEFAULT_INTAKE_STORE = ".garden/proposals"
+DEFAULT_MAX_PROPOSALS_PER_DAY = 20
+MAX_PROPOSALS_PER_DAY_CAP = 500
 DEFAULT_WORKER_CLAIM_TTL_SEC = 7200
 DEFAULT_CLAIM_TTL_MARGIN_SEC = 900
+
+_INTAKE_ALLOWED_KEYS = frozenset({"box", "box_tracked", "store", "senders", "handoff"})
+_INTAKE_SENDER_ALLOWED_KEYS = frozenset(
+    {"id", "repos", "max_proposals_per_day", "public_sources_only"}
+)
+_INTAKE_HANDOFF_ALLOWED_KEYS = frozenset({"adapter", "bot_logins"})
 
 _WORKER_ALLOWED_KEYS = frozenset(
     {
@@ -112,6 +133,58 @@ class GardenLayout:
     worktrees_root: Path
     interventions_root: Path
     hub_id: str | None = None
+
+
+@dataclass(frozen=True)
+class IntakeSenderConfig:
+    id: str
+    repos: tuple[str, ...]
+    max_proposals_per_day: int = DEFAULT_MAX_PROPOSALS_PER_DAY
+    public_sources_only: bool = False
+
+
+@dataclass(frozen=True)
+class IntakeHandoffConfig:
+    adapter: str = "none"
+    bot_logins: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class IntakeConfig:
+    hub_id: str | None
+    local_namespace: str
+    control_plane_root: Path
+    catalog_rel_path: str
+    approval_branch: str
+    approval_commit: str
+    box: str = DEFAULT_INTAKE_BOX
+    box_tracked: bool = False
+    store: str = DEFAULT_INTAKE_STORE
+    senders: tuple[IntakeSenderConfig, ...] = ()
+    handoff: IntakeHandoffConfig = IntakeHandoffConfig()
+    repositories: dict[str, dict[str, Any]] = None  # type: ignore[assignment]
+
+    def __post_init__(self) -> None:
+        if self.repositories is None:
+            object.__setattr__(self, "repositories", {})
+
+    @property
+    def box_path(self) -> Path:
+        return self.control_plane_root / self.box
+
+    @property
+    def store_path(self) -> Path:
+        return self.control_plane_root / self.store
+
+    @property
+    def effective_hub_id(self) -> str:
+        return self.hub_id or self.local_namespace
+
+    def sender(self, sender_id: str) -> IntakeSenderConfig | None:
+        for item in self.senders:
+            if item.id == sender_id:
+                return item
+        return None
 
 
 def _derive_local_namespace(catalog_path: Path) -> str:
@@ -371,6 +444,263 @@ def read_worker_config(catalog_path: Path) -> WorkerConfig:
         trusted_bots=trusted_bots,
         state=state_cfg,
         declared=True,
+    )
+
+
+def _validate_rel_subpath(raw: Any, *, field: str, source: str) -> str:
+    if not isinstance(raw, str) or not raw.strip():
+        raise ValueError(f"{source}: {field} must be a non-empty relative path")
+    cleaned = raw.strip().replace("\\", "/")
+    if cleaned.startswith("/") or (len(cleaned) >= 2 and cleaned[1] == ":"):
+        raise ValueError(f"{source}: {field} must be a relative path inside the Control Plane, got {raw!r}")
+    parts = [p for p in PurePosixPath(cleaned).parts if p not in ("", ".")]
+    if not parts or any(p in ("..", ".git") for p in parts):
+        raise ValueError(f"{source}: {field} must not contain '..', '.git', or be empty, got {raw!r}")
+    return "/".join(parts)
+
+
+def ensure_path_git_ignored(
+    cp_root: Path,
+    rel_path: str,
+    *,
+    label: str,
+    approval_commit: str | None = None,
+    probe_children: tuple[str, ...] = ("probe/probe.md",),
+) -> None:
+    """Verify `rel_path` has no Git-tracked files (index or approval branch) and ignores realistic non-dotfile children."""
+    tracked = git_run(cp_root, "ls-files", "--", rel_path)
+    if tracked.returncode != 0:
+        raise ValueError(f"git ls-files failed for {label} ({rel_path}): {tracked.stderr.strip()}")
+    if tracked.stdout.strip():
+        raise ValueError(
+            f"{label} ({rel_path}) contains Git-tracked files; move or untrack it so private data cannot enter Git"
+        )
+    if approval_commit:
+        committed = git_run(cp_root, "ls-tree", "-r", "--name-only", approval_commit, "--", rel_path)
+        if committed.returncode != 0:
+            raise ValueError(
+                f"git ls-tree failed for {label} ({rel_path}) at {approval_commit[:12]}: {committed.stderr.strip()}"
+            )
+        if committed.stdout.strip():
+            raise ValueError(
+                f"{label} ({rel_path}) contains committed files on approval commit {approval_commit[:12]}; "
+                "move or untrack it so private data cannot enter Git"
+            )
+    # Require directory-level ignore so arbitrary files (e.g. events.jsonl, signals/*) cannot leak into Git.
+    dir_probe = f"{rel_path.rstrip('/')}/"
+    dir_res = git_run(cp_root, "check-ignore", "-q", "--", dir_probe)
+    if dir_res.returncode != 0:
+        raise ValueError(
+            f"{label} ({rel_path}) does not have a directory-level .gitignore rule "
+            f"(`git check-ignore {dir_probe}` failed); add '{dir_probe}' to .gitignore before running intake"
+        )
+    for child in probe_children:
+        probe_rel = f"{rel_path.rstrip('/')}/{child.lstrip('/')}"
+        probe_res = git_run(cp_root, "check-ignore", "-q", "--", probe_rel)
+        if probe_res.returncode != 0:
+            raise ValueError(
+                f"{label} ({rel_path}) is not fully ignored by .gitignore (`git check-ignore {probe_rel}` failed); "
+                f"add '{rel_path}/' to .gitignore before running intake"
+            )
+
+
+def read_intake_config(
+    catalog_path: Path,
+    approval_branch: str = "main",
+    *,
+    prefer_remote: bool = False,
+) -> IntakeConfig:
+    """Read and strictly validate `[intake]` ONLY from the approval branch (`git show`, MVP-10 §3)."""
+    resolved = catalog_path.resolve()
+    cp_root = repo_root(resolved.parent)
+    try:
+        catalog_rel = resolved.relative_to(cp_root).as_posix()
+    except ValueError as exc:
+        raise ValueError(
+            f"catalog {resolved} must live inside a Git Control Plane repository ({cp_root})"
+        ) from exc
+
+    _, approval_commit = resolve_branch_commit(
+        cp_root, approval_branch, prefer_remote=prefer_remote
+    )
+    raw_bytes = read_file_at(cp_root, approval_commit, catalog_rel)
+    if raw_bytes is None:
+        raise ValueError(
+            f"{catalog_rel} does not exist on approval branch '{approval_branch}' ({approval_commit[:12]})"
+        )
+    source_desc = f"{approval_branch}:{catalog_rel}"
+    try:
+        data = tomllib.loads(raw_bytes.decode("utf-8"))
+    except (UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
+        raise ValueError(f"{source_desc}: invalid TOML: {exc}") from exc
+
+    explicit_hub_id: str | None = None
+    hub_tbl = data.get("hub")
+    if hub_tbl is not None:
+        if not isinstance(hub_tbl, dict):
+            raise ValueError(f"{source_desc}: [hub] must be a table")
+        raw_id = hub_tbl.get("id")
+        if raw_id is not None:
+            if not isinstance(raw_id, str) or not HUB_ID_RE.match(raw_id.strip()):
+                raise ValueError(
+                    f"{source_desc}: [hub].id ({raw_id!r}) must match {HUB_ID_RE.pattern}"
+                )
+            explicit_hub_id = raw_id.strip()
+
+    repos_tbl = data.get("repositories")
+    repositories: dict[str, dict[str, Any]] = {}
+    if isinstance(repos_tbl, dict):
+        for rid, entry in repos_tbl.items():
+            if isinstance(rid, str) and isinstance(entry, dict):
+                repositories[rid] = dict(entry)
+
+    intake_tbl = data.get("intake")
+    if intake_tbl is None:
+        raise ValueError(f"{source_desc}: missing [intake] configuration")
+    if not isinstance(intake_tbl, dict):
+        raise ValueError(f"{source_desc}: [intake] must be a table")
+
+    unknown = sorted(set(intake_tbl.keys()) - _INTAKE_ALLOWED_KEYS)
+    if unknown:
+        raise ValueError(f"{source_desc}: unknown [intake] key(s): {', '.join(unknown)}")
+
+    box = (
+        _validate_rel_subpath(intake_tbl["box"], field="[intake].box", source=source_desc)
+        if intake_tbl.get("box") is not None
+        else DEFAULT_INTAKE_BOX
+    )
+    raw_tracked = intake_tbl.get("box_tracked", False)
+    if not isinstance(raw_tracked, bool):
+        raise ValueError(
+            f"{source_desc}: [intake].box_tracked must be a boolean, got {raw_tracked!r}"
+        )
+    store = (
+        _validate_rel_subpath(intake_tbl["store"], field="[intake].store", source=source_desc)
+        if intake_tbl.get("store") is not None
+        else DEFAULT_INTAKE_STORE
+    )
+    box_parts = PurePosixPath(box).parts
+    store_parts = PurePosixPath(store).parts
+    if (
+        box_parts == store_parts
+        or store_parts[: len(box_parts)] == box_parts
+        or box_parts[: len(store_parts)] == store_parts
+    ):
+        raise ValueError(
+            f"{source_desc}: [intake].box ({box!r}) and [intake].store ({store!r}) must be disjoint directories"
+        )
+
+    raw_senders = intake_tbl.get("senders")
+    senders: list[IntakeSenderConfig] = []
+    seen_sender_ids: set[str] = set()
+    if raw_senders is not None:
+        if not isinstance(raw_senders, list):
+            raise ValueError(f"{source_desc}: [[intake.senders]] must be a list of tables")
+        for idx, entry in enumerate(raw_senders):
+            if not isinstance(entry, dict):
+                raise ValueError(f"{source_desc}: [[intake.senders]][{idx}] must be a table")
+            unk_s = sorted(set(entry.keys()) - _INTAKE_SENDER_ALLOWED_KEYS)
+            if unk_s:
+                raise ValueError(
+                    f"{source_desc}: unknown [[intake.senders]][{idx}] key(s): {', '.join(unk_s)}"
+                )
+            raw_sid = entry.get("id")
+            if not isinstance(raw_sid, str) or not INTAKE_SENDER_ID_RE.match(raw_sid.strip()):
+                raise ValueError(
+                    f"{source_desc}: [[intake.senders]][{idx}].id ({raw_sid!r}) "
+                    f"must match {INTAKE_SENDER_ID_RE.pattern}"
+                )
+            sid = raw_sid.strip()
+            if sid in seen_sender_ids:
+                raise ValueError(f"{source_desc}: duplicate [[intake.senders]] id '{sid}'")
+            seen_sender_ids.add(sid)
+
+            raw_repos = entry.get("repos")
+            if not isinstance(raw_repos, list) or not raw_repos:
+                raise ValueError(
+                    f"{source_desc}: [[intake.senders]] '{sid}'.repos must be a non-empty list"
+                )
+            sender_repos: list[str] = []
+            for r_entry in raw_repos:
+                if not isinstance(r_entry, str) or not r_entry.strip():
+                    raise ValueError(
+                        f"{source_desc}: [[intake.senders]] '{sid}'.repos entries must be non-empty strings"
+                    )
+                rid = r_entry.strip()
+                if rid not in repositories:
+                    raise ValueError(
+                        f"{source_desc}: [[intake.senders]] '{sid}'.repos references unregistered repo '{rid}'"
+                    )
+                if rid not in sender_repos:
+                    sender_repos.append(rid)
+
+            raw_max = entry.get("max_proposals_per_day", DEFAULT_MAX_PROPOSALS_PER_DAY)
+            if not is_strict_int(raw_max) or not (1 <= raw_max <= MAX_PROPOSALS_PER_DAY_CAP):
+                raise ValueError(
+                    f"{source_desc}: [[intake.senders]] '{sid}'.max_proposals_per_day "
+                    f"must be an integer in 1..{MAX_PROPOSALS_PER_DAY_CAP}, got {raw_max!r}"
+                )
+
+            raw_pub = entry.get("public_sources_only", False)
+            if not isinstance(raw_pub, bool):
+                raise ValueError(
+                    f"{source_desc}: [[intake.senders]] '{sid}'.public_sources_only must be a boolean"
+                )
+
+            senders.append(
+                IntakeSenderConfig(
+                    id=sid,
+                    repos=tuple(sender_repos),
+                    max_proposals_per_day=raw_max,
+                    public_sources_only=raw_pub,
+                )
+            )
+
+    handoff_tbl = intake_tbl.get("handoff")
+    handoff_cfg = IntakeHandoffConfig()
+    if handoff_tbl is not None:
+        if not isinstance(handoff_tbl, dict):
+            raise ValueError(f"{source_desc}: [intake.handoff] must be a table")
+        unk_h = sorted(set(handoff_tbl.keys()) - _INTAKE_HANDOFF_ALLOWED_KEYS)
+        if unk_h:
+            raise ValueError(
+                f"{source_desc}: unknown [intake.handoff] key(s): {', '.join(unk_h)}"
+            )
+        raw_adapter = handoff_tbl.get("adapter", "none")
+        if not isinstance(raw_adapter, str) or raw_adapter.strip() not in VALID_INTAKE_HANDOFF_ADAPTERS:
+            raise ValueError(
+                f"{source_desc}: [intake.handoff].adapter must be one of "
+                f"{', '.join(VALID_INTAKE_HANDOFF_ADAPTERS)}, got {raw_adapter!r}"
+            )
+        adapter = raw_adapter.strip()
+        raw_bots = handoff_tbl.get("bot_logins")
+        bot_logins: tuple[str, ...] = ()
+        if raw_bots is not None:
+            bot_logins = _require_string_list(
+                raw_bots,
+                field="[intake.handoff].bot_logins",
+                source=resolved,
+                normalize_lower=True,
+            )
+        if adapter == "github_issue" and not bot_logins:
+            raise ValueError(
+                f"{source_desc}: [intake.handoff].bot_logins requires at least 1 login when adapter='github_issue'"
+            )
+        handoff_cfg = IntakeHandoffConfig(adapter=adapter, bot_logins=bot_logins)
+
+    return IntakeConfig(
+        hub_id=explicit_hub_id,
+        local_namespace=_derive_local_namespace(resolved),
+        control_plane_root=cp_root,
+        catalog_rel_path=catalog_rel,
+        approval_branch=approval_branch,
+        approval_commit=approval_commit,
+        box=box,
+        box_tracked=raw_tracked,
+        store=store,
+        senders=tuple(senders),
+        handoff=handoff_cfg,
+        repositories=repositories,
     )
 
 
