@@ -16,7 +16,7 @@ from urllib.parse import urlsplit
 from garden import __version__
 from garden.catalog import _REPO_ID_RE, _slugify_repo_id, read_catalog
 from garden.definition import GARDEN_DEF_REL_PATH, DefinitionError
-from garden.git_utils import GitError, git_output, git_run, repo_root
+from garden.git_utils import GitError, git_output, git_run, is_valid_git_ref_name, repo_root
 from garden.resources import nursery_root as _resolve_nursery_root
 from garden.templates import (
     _validate_nursery_ref,
@@ -179,20 +179,8 @@ def _require_string_list(raw: Any, *, field: str, source: Path, normalize_lower:
 
 
 def _is_valid_git_branch_name(name: str) -> bool:
-    """Validate a branch name against git check-ref-format rules without spawning git."""
-    if not name or name.startswith("-") or name.startswith("/") or name.endswith("/"):
-        return False
-    if name in ("@", ".") or name.endswith(".") or name.endswith(".lock"):
-        return False
-    if ".." in name or "@{" in name or "//" in name:
-        return False
-    forbidden_chars = set(" ~^:?*[]\\")
-    if any(ch in forbidden_chars or ord(ch) < 32 or ord(ch) == 127 for ch in name):
-        return False
-    for component in name.split("/"):
-        if not component or component.startswith(".") or component.endswith(".lock"):
-            return False
-    return True
+    """Validate a branch name using the canonical `is_valid_git_ref_name` helper."""
+    return is_valid_git_ref_name(name)
 
 
 def _parse_worker_state_config(raw_state: Any, *, source: Path) -> WorkerStateConfig:
@@ -507,13 +495,15 @@ def _render_hub_watch_workflow(nursery_ref: str) -> str:
         "      - name: Checkout control plane\n"
         "        uses: actions/checkout@v4\n"
         "        with:\n"
-        "          fetch-depth: 0\n\n"
+        "          fetch-depth: 0\n"
+        "          persist-credentials: false\n\n"
         "      - name: Checkout Nursery CLI\n"
         "        uses: actions/checkout@v4\n"
         "        with:\n"
         "          repository: s-hiraoku/hiraoku-software-garden\n"
         f"          ref: {nursery_ref}\n"
-        "          path: .garden/nursery-cli\n\n"
+        "          path: .garden/nursery-cli\n"
+        "          persist-credentials: false\n\n"
         "      - name: Set up Python\n"
         "        uses: actions/setup-python@v5\n"
         "        with:\n"

@@ -199,6 +199,29 @@ def _seed_fresh_cli(repo: Path) -> None:
     _commit_all(repo, "seed uninitialized cli repo")
 
 
+def _isolated_env(verify_dir: Path) -> dict[str, str]:
+    isolated_home = verify_dir / "home"
+    xdg_config = isolated_home / ".config"
+    gh_config = xdg_config / "gh"
+    gh_config.mkdir(parents=True, exist_ok=True)
+    env = dict(os.environ)
+    env["HOME"] = str(isolated_home)
+    env["XDG_CONFIG_HOME"] = str(xdg_config)
+    env["GH_CONFIG_DIR"] = str(gh_config)
+    env["GIT_CONFIG_NOSYSTEM"] = "1"
+    env["GIT_CONFIG_GLOBAL"] = str(isolated_home / ".gitconfig")
+    env.pop("GH_TOKEN", None)
+    env.pop("GITHUB_TOKEN", None)
+    env.pop("GARDEN_SKILL_PATHS", None)
+    env.pop("GARDEN_MCP_CONFIG_PATHS", None)
+    env.pop("GIT_CONFIG_COUNT", None)
+    env.pop("GIT_CONFIG_PARAMETERS", None)
+    for key in list(env):
+        if key.startswith(("GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_")):
+            env.pop(key, None)
+    return env
+
+
 def cmd_launch(_args: argparse.Namespace) -> int:
     verify_dir = _require_env("GARDEN_VERIFY_DIR")
     proof_dir = _require_env("GARDEN_PROOF_DIR")
@@ -209,6 +232,7 @@ def cmd_launch(_args: argparse.Namespace) -> int:
         shutil.rmtree(verify_dir)
     verify_dir.mkdir(parents=True, exist_ok=True)
     proof_dir.mkdir(parents=True, exist_ok=True)
+    isolated_home = Path(_isolated_env(verify_dir)["HOME"])
 
     sample_repo = verify_dir / "sample-cli"
     fresh_repo = verify_dir / "fresh-cli"
@@ -230,6 +254,7 @@ def cmd_launch(_args: argparse.Namespace) -> int:
         "nursery_root": str(REPO_ROOT),
         "nursery_commit": _git(REPO_ROOT, "rev-parse", "HEAD"),
         "verify_dir": str(verify_dir),
+        "isolated_home": str(isolated_home),
         "proof_dir": str(proof_dir),
         "sample_repo": str(sample_repo),
         "fresh_repo": str(fresh_repo),
@@ -249,6 +274,7 @@ def cmd_doctor(_args: argparse.Namespace) -> int:
         "garden_cli_exists": GARDEN_CLI.is_file(),
         "nursery_commit": _git(REPO_ROOT, "rev-parse", "HEAD"),
         "verify_dir_exists": verify_dir.is_dir(),
+        "isolated_home_ready": (verify_dir / "home").is_dir(),
         "sample_repo_ready": (verify_dir / "sample-cli" / ".garden" / "garden.toml").is_file(),
         "fresh_repo_ready": (verify_dir / "fresh-cli" / "pyproject.toml").is_file(),
         "catalog_ready": (verify_dir / "catalog.toml").is_file(),
@@ -261,6 +287,7 @@ def cmd_doctor(_args: argparse.Namespace) -> int:
             "git_available",
             "garden_cli_exists",
             "verify_dir_exists",
+            "isolated_home_ready",
             "sample_repo_ready",
             "fresh_repo_ready",
             "catalog_ready",
@@ -272,6 +299,7 @@ def cmd_doctor(_args: argparse.Namespace) -> int:
 
 
 def cmd_cli(args: argparse.Namespace) -> int:
+    verify_dir = _require_env("GARDEN_VERIFY_DIR")
     proof_dir = _require_env("GARDEN_PROOF_DIR")
     proof_dir.mkdir(parents=True, exist_ok=True)
     cli_args = list(args.cli_args)
@@ -280,8 +308,9 @@ def cmd_cli(args: argparse.Namespace) -> int:
     if not cli_args:
         raise SystemExit("error: provide arguments to pass to garden.py after --")
 
+    env = _isolated_env(verify_dir)
     cmd = [sys.executable, str(GARDEN_CLI), *cli_args]
-    proc = subprocess.run(cmd, cwd=REPO_ROOT, capture_output=True, text=True, check=False)
+    proc = subprocess.run(cmd, cwd=REPO_ROOT, env=env, capture_output=True, text=True, check=False)
 
     label = args.label or "cli"
     record = {
@@ -289,6 +318,7 @@ def cmd_cli(args: argparse.Namespace) -> int:
         "feature": args.feature or "",
         "label": label,
         "command": cmd,
+        "isolated_home": env["HOME"],
         "exit_code": proc.returncode,
         "stdout": proc.stdout,
         "stderr": proc.stderr,

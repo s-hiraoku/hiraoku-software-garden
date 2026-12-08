@@ -25,6 +25,7 @@ from typing import Any
 from garden.artifacts import _extract_explicit_hub_id
 from garden.definition import DefinitionError, ensure_flow_available
 from garden.engine import VERDICT_EXIT_CODES, run_flow
+from garden.fs_utils import is_strict_int
 from garden.git_utils import repo_root
 from garden.hub import HUB_ID_RE, resolve_garden_layout
 from garden.issues import fetch_github_issue, load_issue_context_file
@@ -144,7 +145,7 @@ def _find_existing_open_pr(
         if (
             item.get("headRefName") == head_branch
             and item.get("baseRefName") == base_branch
-            and isinstance(item.get("number"), int)
+            and is_strict_int(item.get("number"))
             and item["number"] > 0
             and isinstance(item.get("url"), str)
             and item["url"].strip()

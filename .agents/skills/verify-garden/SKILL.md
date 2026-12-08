@@ -11,7 +11,7 @@ Read [`features/README.md`](features/README.md) first, then follow the matching 
 
 ## Launch
 
-`garden.py` is a short-lived Python 3.11+ CLI with zero third-party dependencies (no server daemon or build step). Launch creates an isolated disposable workspace (`GARDEN_VERIFY_DIR`) containing seeded Git target repositories (`sample-cli` and `fresh-cli`) plus a disposable `catalog.toml`, and prepares a separate proof directory (`GARDEN_PROOF_DIR`) that survives cleanup.
+`garden.py` is a short-lived Python 3.11+ CLI with zero third-party dependencies (no server daemon or build step). Launch creates an isolated disposable workspace (`GARDEN_VERIFY_DIR`) containing seeded Git target repositories (`sample-cli` and `fresh-cli`), a disposable `catalog.toml`, and an empty isolated `HOME` (`$GARDEN_VERIFY_DIR/home`), and prepares a separate proof directory (`GARDEN_PROOF_DIR`) that survives cleanup.
 
 ```sh
 export RUN_ID="verify-$(date -u +%Y%m%dT%H%M%SZ)-$$"
@@ -20,7 +20,7 @@ export GARDEN_PROOF_DIR="/tmp/garden-proof-${RUN_ID}"
 .agents/skills/verify-garden/scripts/verify-garden-harness.py launch
 ```
 
-Ready condition: `launch` exits `0` and prints JSON containing `sample_repo`, `fresh_repo`, `catalog`, and `nursery_commit`.
+Ready condition: `launch` exits `0` and prints JSON containing `sample_repo`, `fresh_repo`, `catalog`, `isolated_home`, and `nursery_commit`.
 
 Parallel isolation: because every run uses distinct `GARDEN_VERIFY_DIR` and `GARDEN_PROOF_DIR` paths, multiple verification runs can execute concurrently without sharing state or touching the Nursery working tree.
 
@@ -68,7 +68,8 @@ All proof artifacts live under `$GARDEN_PROOF_DIR` (outside `$GARDEN_VERIFY_DIR`
 
 Proof standards:
 - Exercise the real `python3 garden.py` entrypoint; never bypass it with internal Python imports for end-to-end verification.
-- Capture both the action and the resulting state: every `cli` invocation records the exact command array, exit code, stdout, stderr, and UTC timestamp in `$GARDEN_PROOF_DIR/<label>.json`.
+- Run under the isolated empty `HOME` provisioned by `verify-garden-harness.py` (`HOME`, `XDG_CONFIG_HOME`, `GH_CONFIG_DIR`, `GIT_CONFIG_NOSYSTEM=1`, `GIT_CONFIG_GLOBAL`, with ambient `GH_TOKEN`/`GITHUB_TOKEN`, `GARDEN_SKILL_PATHS`/`GARDEN_MCP_CONFIG_PATHS`, and inherited `GIT_CONFIG_COUNT`/`GIT_CONFIG_PARAMETERS`/`GIT_CONFIG_KEY_*`/`GIT_CONFIG_VALUE_*` unset) so host `~/.gitconfig`, `~/.config/gh`, Git env overrides, or host skill/MCP directories never mask clean-CI failures.
+- Capture both the action and the resulting state: every `cli` invocation records the exact command array, `isolated_home`, exit code, stdout, stderr, and UTC timestamp in `$GARDEN_PROOF_DIR/<label>.json`.
 - Verify filesystem side effects alongside stdout by snapshotting generated artifacts (`run.json`, `summary.md`, `steps/`, `interventions/`, generated `.garden/garden.toml`) into `$GARDEN_PROOF_DIR` and inspecting them with a second read-only check.
 - When a change wires shared behavior across multiple CLI entry points (for example, both `garden run` and `garden pr-watch`), verify each entry point's persisted artifacts (`request.json`, `prompt.md`, `run.json`) independently rather than treating one entry point as proof for the others.
 - Use `mock` agent scripts only at the production `Agent Adapter Protocol` boundary (`GARDEN_AGENT_REQUEST` / `GARDEN_AGENT_RESPONSE` / `GARDEN_WORKTREE`); never mock `guard.py` or `git`.

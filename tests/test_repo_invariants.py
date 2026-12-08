@@ -1,0 +1,301 @@
+"""Regression and self-proof tests for `scripts/check_repo_invariants.py` and canonical helpers."""
+
+from __future__ import annotations
+
+import importlib.util
+import math
+import os
+from pathlib import Path
+import stat
+import subprocess
+import tempfile
+import unittest
+from unittest import mock
+
+from garden.doctor import _check_branch_protection
+from garden.fs_utils import (
+    atomic_write_private_bytes,
+    is_finite_number,
+    is_strict_int,
+)
+from garden.git_utils import is_valid_git_ref_name
+from garden.issues import fetch_authenticated_gh_login, parse_github_owner_repo
+
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+
+
+def _load_invariants_module():
+    path = REPO_ROOT / "scripts" / "check_repo_invariants.py"
+    spec = importlib.util.spec_from_file_location("check_repo_invariants", path)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"cannot load {path}")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+class RepoInvariantsTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.chk = _load_invariants_module()
+
+    def test_repo_passes_all_static_invariants(self) -> None:
+        errors = self.chk.run_all_checks(REPO_ROOT)
+        self.assertEqual(errors, [], "\n".join(errors))
+
+    def test_numeric_bool_guard_check_fails_on_unguarded_isinstance(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "bad_num.py"
+            p.write_text(
+                "def f(v):\n"
+                "    if isinstance(v, (int, float)):\n"
+                "        return float(v)\n"
+                "    return 0.0\n"
+                "def g(v):\n"
+                "    return isinstance(v, int) or isinstance(v, bool)\n"
+                "def h_bad_return(v):\n"
+                "    return isinstance(v, bool) or not isinstance(v, int)\n"
+                "def h_bad_two_stmt(v):\n"
+                "    if isinstance(v, bool) or not isinstance(v, int):\n"
+                "        result = True\n"
+                "        return result\n"
+                "    return False\n"
+                "def h_bad_enclosing_and(v):\n"
+                "    if (isinstance(v, bool) or not isinstance(v, int)) and v is None:\n"
+                "        return False\n"
+                "    return True\n"
+                "def ok_optional_and(v):\n"
+                "    if v is not None and (isinstance(v, bool) or not isinstance(v, int)):\n"
+                "        raise ValueError('bad')\n"
+                "    return v\n"
+                "def ok_and(v):\n"
+                "    return isinstance(v, int) and not isinstance(v, bool)\n"
+                "def ok_or(v):\n"
+                "    if isinstance(v, bool) or not isinstance(v, int):\n"
+                "        return False\n"
+                "    return True\n",
+                encoding="utf-8",
+            )
+            errs = self.chk.check_numeric_bool_guards(Path(tmp))
+            self.assertEqual(len(errs), 5, errs)
+            self.assertIn("garden.fs_utils.is_finite_number", errs[0])
+            self.assertIn("garden.fs_utils.is_strict_int", errs[1])
+            self.assertIn(":8:", errs[2])
+            self.assertIn(":10:", errs[3])
+            self.assertIn(":15:", errs[4])
+
+    def test_cross_module_signature_check_fails_on_os_gated_bwrap_bug(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "bad_linux.py"
+            p.write_text(
+                "import sys\n"
+                "from garden.pr_watch import _bwrap_usable\n"
+                "def probe_shadowed(_bwrap_usable):\n"
+                "    return _bwrap_usable()\n"
+                "class Probe:\n"
+                "    before_shadow = _bwrap_usable()\n"
+                "    _bwrap_usable = None\n"
+                "    def run(self):\n"
+                "        return _bwrap_usable()\n"
+                "def probe_real():\n"
+                "    if sys.platform.startswith('linux'):\n"
+                "        return _bwrap_usable()\n"
+                "    return False\n",
+                encoding="utf-8",
+            )
+            errs = self.chk.check_cross_module_call_signatures(Path(tmp))
+            self.assertEqual(len(errs), 3, errs)
+            self.assertIn(":6:", errs[0])
+            self.assertIn(":9:", errs[1])
+            self.assertIn(":12:", errs[2])
+            self.assertIn("allow_network", errs[2])
+
+    def test_single_source_helper_check_fails_on_duplicates(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "other.py"
+            p.write_text(
+                'import os, re\n'
+                'R = re.compile(r"https://github\\.com/([^/]+)/([^/]+)")\n'
+                'Q = "query { viewer { login } }"\n'
+                'TMP = f".x.{os.getpid()}.tmp"\n',
+                encoding="utf-8",
+            )
+            errs = self.chk.check_single_source_helpers(Path(tmp))
+            self.assertEqual(len(errs), 3, errs)
+            joined = "\n".join(errs)
+            self.assertIn("parse_github_owner_repo", joined)
+            self.assertIn("fetch_authenticated_gh_login", joined)
+            self.assertIn("atomic_write_private_bytes", joined)
+
+    def test_control_plane_workflow_check_fails_on_persisted_creds_and_token_fallback(self) -> None:
+        bad_wf = (
+            "jobs:\n"
+            "  w:\n"
+            "    steps:\n"
+            "      - name: Checkout\n"
+            "        uses: actions/checkout@v4\n"
+            "        with:\n"
+            "          fetch-depth: 0\n"
+            "          # persist-credentials: false\n"
+            "      - name: CheckoutWrongScope\n"
+            "        uses: actions/checkout@v4\n"
+            "        env:\n"
+            "          persist-credentials: false\n"
+            "      - name: CheckoutBlockScalar\n"
+            "        uses: actions/checkout@v4\n"
+            "        with:\n"
+            "          path: |\n"
+            "            persist-credentials: false\n"
+            "      - name: CheckoutMultilineQuote\n"
+            "        uses: actions/checkout@v4\n"
+            "        with:\n"
+            "          path: \"folder\n"
+            "          persist-credentials: false\n"
+            "          \"\n"
+            "      - uses: actions/checkout@v4\n"
+            "        with:\n"
+            "          path: don't\n"
+            "      - uses: actions/checkout@v4\n"
+            "        with:\n"
+            "          path: |\n"
+            "            example: \"\n"
+            "      - name: 'name with \" character'\n"
+            "        uses: actions/checkout@v4\n"
+            "        with:\n"
+            "          persist-credentials: false\n"
+            "      - name: Run\n"
+            "        env:\n"
+            "          GARDEN_STATE_TOKEN: ${{ secrets.GARDEN_STATE_TOKEN || github.token }}\n"
+        )
+        errs = self.chk.check_control_plane_workflow_checkout_credentials(
+            {"bad.yml": bad_wf}
+        )
+        self.assertEqual(len(errs), 7, errs)
+        joined = "\n".join(errs)
+        self.assertIn("with.persist-credentials: false", joined)
+        self.assertIn("secrets.GARDEN_STATE_TOKEN", joined)
+
+
+class CanonicalHelperUnitTests(unittest.TestCase):
+    def test_strict_numeric_helpers_reject_bool_and_non_finite(self) -> None:
+        self.assertTrue(is_strict_int(42))
+        self.assertFalse(is_strict_int(True))
+        self.assertFalse(is_strict_int(1.0))
+        self.assertTrue(is_finite_number(3.5))
+        self.assertTrue(is_finite_number(0))
+        self.assertFalse(is_finite_number(False))
+        self.assertFalse(is_finite_number(float("nan")))
+        self.assertFalse(is_finite_number(float("inf")))
+
+    def test_atomic_write_private_bytes_sets_0600_and_refuses_symlinks(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "state.json"
+            atomic_write_private_bytes(target, b'{"ok": true}\n')
+            self.assertEqual(target.read_bytes(), b'{"ok": true}\n')
+            self.assertEqual(stat.S_IMODE(target.stat().st_mode), 0o600)
+
+            link = Path(tmp) / "link.json"
+            link.symlink_to(target)
+            with self.assertRaises(ValueError):
+                atomic_write_private_bytes(link, b"{}")
+
+    def test_canonical_git_ref_and_github_owner_repo_helpers(self) -> None:
+        self.assertTrue(is_valid_git_ref_name("garden-state"))
+        self.assertTrue(is_valid_git_ref_name("feat/v1.0"))
+        self.assertTrue(is_valid_git_ref_name("archive./garden-state"))
+        self.assertFalse(is_valid_git_ref_name("garden-state."))
+        self.assertFalse(is_valid_git_ref_name("bad..branch"))
+        self.assertFalse(is_valid_git_ref_name("-flag"))
+        self.assertFalse(is_valid_git_ref_name("ref.lock"))
+
+        self.assertEqual(
+            parse_github_owner_repo("https://github.com/org/garden.state.git"),
+            ("org", "garden.state"),
+        )
+        self.assertEqual(
+            parse_github_owner_repo("ssh://git@github.com/org/garden.state.git"),
+            ("org", "garden.state"),
+        )
+        self.assertEqual(parse_github_owner_repo("owner/repo"), ("owner", "repo"))
+        self.assertIsNone(parse_github_owner_repo("/tmp/local.git"))
+
+    def test_fetch_authenticated_gh_login_omits_hostname_unless_supplied(self) -> None:
+        seen_calls: list[list[str]] = []
+
+        def fake_runner(args: list[str], *, cwd: Path, timeout: int) -> subprocess.CompletedProcess[str]:
+            seen_calls.append(list(args))
+            return subprocess.CompletedProcess(args, 0, stdout="garden-bot\n", stderr="")
+
+        login, err = fetch_authenticated_gh_login(REPO_ROOT, gh_runner=fake_runner)
+        self.assertEqual(login, "garden-bot")
+        self.assertIsNone(err)
+        self.assertNotIn("--hostname", seen_calls[-1])
+
+        login2, err2 = fetch_authenticated_gh_login(
+            REPO_ROOT, hostname="ghe.example.com", gh_runner=fake_runner
+        )
+        self.assertEqual(login2, "garden-bot")
+        self.assertIsNone(err2)
+        self.assertIn("--hostname", seen_calls[-1])
+        self.assertIn("ghe.example.com", seen_calls[-1])
+
+    def test_doctor_branch_protection_skips_local_remote_before_github_remote(self) -> None:
+        captured: list[list[str]] = []
+
+        def fake_run(cmd: list[str], **_kwargs) -> subprocess.CompletedProcess[str]:
+            captured.append(cmd)
+            return subprocess.CompletedProcess(cmd, 0, stdout="{}", stderr="")
+
+        with (
+            mock.patch("garden.doctor.shutil.which", return_value="/usr/bin/gh"),
+            mock.patch("garden.doctor.subprocess.run", side_effect=fake_run),
+        ):
+            item = _check_branch_protection(
+                {"local": "../target.git", "origin": "https://github.com/org/app.git"},
+                "main",
+            )
+        self.assertEqual(item.status, "ok")
+        self.assertEqual(len(captured), 1)
+        self.assertIn("repos/org/app/branches/main/protection", captured[0])
+
+    def test_verify_garden_harness_strips_git_config_env_overrides(self) -> None:
+        harness_path = (
+            REPO_ROOT / ".agents" / "skills" / "verify-garden" / "scripts" / "verify-garden-harness.py"
+        )
+        spec = importlib.util.spec_from_file_location("verify_garden_harness", harness_path)
+        assert spec is not None and spec.loader is not None
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.dict(
+                os.environ,
+                {
+                    "GIT_CONFIG_COUNT": "1",
+                    "GIT_CONFIG_KEY_0": "core.excludesFile",
+                    "GIT_CONFIG_VALUE_0": "/tmp/evil",
+                    "GIT_CONFIG_PARAMETERS": "'core.excludesFile=/tmp/evil'",
+                    "GARDEN_SKILL_PATHS": "/tmp/host-skills",
+                    "GARDEN_MCP_CONFIG_PATHS": "/tmp/host-mcp.json",
+                    "GH_TOKEN": "tok",
+                    "GITHUB_TOKEN": "tok2",
+                },
+                clear=False,
+            ):
+                iso = mod._isolated_env(Path(tmp))
+            for forbidden in (
+                "GIT_CONFIG_COUNT",
+                "GIT_CONFIG_KEY_0",
+                "GIT_CONFIG_VALUE_0",
+                "GIT_CONFIG_PARAMETERS",
+                "GARDEN_SKILL_PATHS",
+                "GARDEN_MCP_CONFIG_PATHS",
+                "GH_TOKEN",
+                "GITHUB_TOKEN",
+            ):
+                self.assertNotIn(forbidden, iso)
+            self.assertEqual(iso["GIT_CONFIG_NOSYSTEM"], "1")
+
+
+if __name__ == "__main__":
+    unittest.main()
