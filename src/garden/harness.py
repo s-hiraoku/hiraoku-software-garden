@@ -440,7 +440,36 @@ def _adapter_skill_dirs(
     if adapter == "cursor":
         plugin_dirs = [f"~/.cursor/plugins/{n}" for n in names]
         return _dedupe([".cursor/skills", ".agents/skills", *plugin_dirs, "~/.cursor/skills"])
+    if adapter == "claude":
+        return _dedupe([".claude/skills", *_claude_plugin_dirs(names), "~/.claude/skills"])
     return ADAPTER_SKILL_DIRS.get(adapter, ())
+
+
+CLAUDE_INSTALLED_PLUGINS_PATH = "~/.claude/plugins/installed_plugins.json"
+
+
+def _claude_plugin_dirs(names: tuple[str, ...]) -> list[str]:
+    """Return install paths of Claude Code plugins named after a harness (e.g. `pstack@<marketplace>`).
+
+    Claude Code installs plugins under a versioned cache directory recorded in
+    `~/.claude/plugins/installed_plugins.json`, so the path cannot be a fixed
+    search root. A plugin's skills live in `<installPath>/skills/<skill>/SKILL.md`,
+    which `_scan_skill_roots` already covers through its nested `skills/` lookup.
+    """
+    data = _read_json_dict(Path(CLAUDE_INSTALLED_PLUGINS_PATH).expanduser())
+    plugins = data.get("plugins") if isinstance(data, dict) else None
+    if not isinstance(plugins, dict):
+        return []
+    wanted = set(names)
+    dirs: list[str] = []
+    for key, entries in plugins.items():
+        if not isinstance(key, str) or key.split("@", 1)[0] not in wanted:
+            continue
+        for entry in entries if isinstance(entries, list) else [entries]:
+            install_path = entry.get("installPath") if isinstance(entry, dict) else None
+            if isinstance(install_path, str) and Path(install_path).is_absolute():
+                dirs.append(install_path)
+    return dirs
 
 
 def _skill_search_roots(

@@ -84,7 +84,7 @@ garden harness sync-pstack --adapter antigravity --apply
 | --- | --- | --- |
 | **Antigravity** | `~/.gemini/config/plugins/<ハーネス名>`, `~/.gemini/config/skills`, `.agents/skills` | `~/.gemini/antigravity/mcp` → `~/.gemini/config/mcp_config.json` → `~/.gemini/antigravity/mcp_config.json` → `.mcp.json` |
 | **Cursor** | `~/.cursor/plugins/<ハーネス名>`, `~/.cursor/skills`, `.cursor/skills`, `.agents/skills` | `~/.cursor/mcp.json` → `.cursor/mcp.json` |
-| **Claude Code** | `~/.claude/skills`, `.claude/skills`, `.agents/skills` | `~/.claude.json`（全体） → `.mcp.json` → `~/.claude.json`（対象プロジェクトの `mcpServers` / `disabledMcpjsonServers`） |
+| **Claude Code** | `.claude/skills`, ハーネス名のプラグイン（`~/.claude/plugins/installed_plugins.json` に記録された `<ハーネス名>@<マーケットプレイス>` のインストール先）, `~/.claude/skills` | `~/.claude.json`（全体） → `.mcp.json` → `~/.claude.json`（対象プロジェクトの `mcpServers` / `disabledMcpjsonServers`） |
 | **Gemini CLI** | `.agents/skills`, `.gemini/skills`, `~/.agents/skills`, `~/.gemini/skills`（同名スキルは `.agents/skills` 優先、`skills.enabled` / `skills.disabled` を反映） | `~/.gemini/settings.json` → `.gemini/settings.json`（`httpUrl`・`mcp.allowed`・`mcp.excluded` を反映） |
 | **Codex** | `~/.agents/skills`, `.agents/skills` | `~/.codex/config.toml` → `.codex/config.toml` |
 
