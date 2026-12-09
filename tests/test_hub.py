@@ -424,7 +424,16 @@ class TestHubCatalogSelectorConsistency(unittest.TestCase):
             for sub_argv in (
                 ["init", "--target", str(hub_dir)],
                 ["add", "https://github.com/example/app.git", "--hub", str(hub_dir)],
-                ["watch", "--hub", str(hub_dir), "--dry-run"],
+                [
+                    "watch",
+                    "--hub",
+                    str(hub_dir),
+                    "--dry-run",
+                    "--lock-file",
+                    str(Path(tmp) / "watch.lock"),
+                    "--clean-clone-cache",
+                    str(Path(tmp) / "clones"),
+                ],
             ):
                 err = io.StringIO()
                 with redirect_stdout(io.StringIO()), redirect_stderr(err):
@@ -544,6 +553,10 @@ class TestHubCatalogSelectorConsistency(unittest.TestCase):
                         "watch",
                         "--dry-run",
                         "--json",
+                        "--lock-file",
+                        str(tmp_path / "watch.lock"),
+                        "--clean-clone-cache",
+                        str(tmp_path / "clones"),
                     ]
                 )
             self.assertEqual(rc_watch, 0, err_watch.getvalue())
