@@ -37,7 +37,7 @@ Python 3.11 以上・標準ライブラリのみで動作する。モジュー�
 
 - **テンプレート（4 型 × `v1` / `v2`）**: `templates/{cli,web-frontend,http-api,library}/{v1,v2}/`（既定の `v2` は `[flows.*]` / `[[triggers]]` 省略の極薄 `.garden/garden.toml` ＋ Flow スキル対応、`v1` は後方互換と `garden upgrade` 用に不変維持。各版に `template.toml`、`garden.toml.tmpl`、`spec.md.tmpl`、`workflow.yml.tmpl`、`release-evidence.json` を同梱）
 - **標準 Flow スキル（`skills/garden-flow/SKILL.md`）**: ナーサリー同梱の確率論的開発手順（Trust Anchor による対象リポジトリ上書き対応）
-- **外部エージェント向けスキル（`skills/garden-proposal/SKILL.md`）**: ソフトウェアガーデンの外側の外部エージェントが、文脈ファイルを読み、提案ファイルを受付箱に置き、状態ファイルを読むための手順。ワーカーの道具箱には入らない
+- **外部エージェント向けスキル（`skills/garden-proposal/SKILL.md`）**: ソフトウェアガーデンの外側の外部エージェントが、文脈ファイルを読み、提案ファイルを受付箱に置き、状態ファイルを読むための手順。既定の設定ではワーカーの道具箱に入らない（`GARDEN_SKILL_PATHS` にナーサリーの `skills` を明示した場合は、ほかのスキルと同じく道具箱に並ぶ）
 - **共通の開発ハーネスマニフェスト（`harnesses/*.toml`）**: `harnesses/pstack.toml`・`harnesses/mattpocock-skills.toml`（`pinned_ref` 管理、`[skills].core` の必須検証、`skill_subpaths` による階層探索、`garden harness list` / `sync`、および `[[common_harnesses]]` 複数併用に対応）
 - **GitHub Actions ワークフロー（4 本）**:
   - `.github/workflows/garden-reusable.yml`（対象リポジトリから呼ぶ汎用検証・報告ワークフロー）

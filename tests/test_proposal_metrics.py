@@ -168,6 +168,34 @@ class ProposalMetricsTests(unittest.TestCase):
         )
         self.assertEqual(sig["reject_reasons"]["noise"], 1)
 
+    def test_repeated_rejections_of_one_client_ref_are_each_counted(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cp = Path(tmp) / "hub"
+            catalog = _init_control_plane(cp)
+            inbox = cp / ".garden" / "intake" / "inbox" / "signals"
+            inbox.mkdir(parents=True)
+
+            def place(body: bytes) -> dict:
+                (inbox / "retry.md").write_bytes(body)
+                return scan_intake(catalog, min_age_sec=0)["processed"][0]
+
+            self.assertEqual(
+                place(_make_proposal_md(client_ref="c-1", extra_fm_lines=["oops: 1"]))["state"],
+                "rejected_input",
+            )
+            self.assertEqual(
+                place(_make_proposal_md(client_ref="c-1", include_public_heading=False))["state"],
+                "rejected_input",
+            )
+            self.assertEqual(place(_make_proposal_md(client_ref="c-1"))["state"], "open")
+
+            out = collect_proposal_metrics(cp / ".garden" / "proposals")
+
+        errors = out["senders"]["signals"]["input_errors"]
+        self.assertEqual((errors["placed_files"], errors["rejected_inputs"]), (3, 2))
+        self.assertEqual(sum(errors["by_reason"].values()), 2)
+        self.assertEqual(len(errors["by_reason"]), 2, errors["by_reason"])
+
     def test_cli_without_intake_config_fails_cleanly(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             proc = run_cli("metrics", "--proposals", "--catalog", str(Path(tmp) / "garden.toml"))

@@ -946,7 +946,7 @@ class IntakeScanAndLifecycleTests(unittest.TestCase):
             # Thread [4]: reused filename keeps status slot owned by newer submission
             (inbox / "a.md").write_bytes(_make_proposal_md(client_ref="q-new", source_keys="mail:qnew"))
             # Use next day so daily quota allows a fresh proposal
-            next_day = datetime(2026, 12, 9, 6, 0, 0, tzinfo=timezone.utc)
+            next_day = datetime.now(timezone.utc) + timedelta(days=1)
             res2 = scan_intake(catalog, min_age_sec=0, now=next_day)
             pid2 = res2["processed"][0]["proposal_id"]
             self.assertNotEqual(pid2, pid)
@@ -958,7 +958,7 @@ class IntakeScanAndLifecycleTests(unittest.TestCase):
             # Thread [13]: cache append failure still keeps receipt in memory within the same batch
             (inbox / "c1.md").write_bytes(_make_proposal_md(client_ref="dup-batch", source_keys="mail:c1"))
             (inbox / "c2.md").write_bytes(_make_proposal_md(client_ref="dup-batch", source_keys="mail:c1"))
-            day3 = datetime(2026, 12, 10, 6, 0, 0, tzinfo=timezone.utc)
+            day3 = next_day + timedelta(days=1)
             orig_append = ps_mod._append_jsonl_line_atomic
 
             def flaky_append(path: Path, event: dict) -> None:

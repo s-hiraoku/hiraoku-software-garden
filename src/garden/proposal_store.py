@@ -19,6 +19,7 @@ import os
 from pathlib import Path
 import shutil
 import tempfile
+import time
 from typing import Any, Iterator, Sequence
 
 from garden.fs_utils import (
@@ -656,10 +657,11 @@ class ProposalStore:
             s_id, k_id = str(raw_key[0]), str(raw_key[1])
             prior = index.get((s_id, k_id))
             if prior is not None and (
-                prior.state != "rejected_input" or prior.at >= str(rej.get("at") or "")
+                prior.state != "rejected_input" or prior.at > str(rej.get("at") or "")
             ):
                 # An accepted/merged record outranks a rejection of the same key, and among
-                # rejections of a resubmitted key only the latest one is kept.
+                # rejections of a resubmitted key only the latest one is kept (records are
+                # listed in write order, so a tie on the second goes to the later one).
                 continue
             index[(s_id, k_id)] = ReceiptRecord(
                 sender=s_id,
@@ -1068,7 +1070,12 @@ class ProposalStore:
         day_dir = self.rejected_inputs_dir / day
         day_dir.mkdir(parents=True, exist_ok=True)
         rec_hash = hashlib.sha256(f"{key[0]}\0{key[1]}".encode("utf-8")).hexdigest()[:16]
-        rec_path = day_dir / f"{rec_hash}.json"
+        # One file per rejected placement: a key rejected twice on the same day keeps both
+        # records (and both reasons) for the input-error rate. The nanosecond suffix makes
+        # name order follow write order, so the newest rejection of a key sorts last.
+        rec_path = day_dir / f"{rec_hash}-{time.time_ns():020d}.json"
+        while rec_path.exists():
+            rec_path = day_dir / f"{rec_hash}-{time.time_ns():020d}.json"
         record = {
             "at": ts,
             "key": [key[0], key[1]],
