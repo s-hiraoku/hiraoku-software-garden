@@ -391,6 +391,54 @@ class TestHubCatalogSelectorConsistency(unittest.TestCase):
             self.assertEqual(rc, 2)
             self.assertIn("garden.toml", err.getvalue())
             self.assertIn("always named 'garden.toml'", err.getvalue())
+            self.assertFalse((hub_dir / "gardens" / "app").exists())
+
+    def test_hub_commands_reject_alias_catalog_even_with_matching_hub_flag(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            hub_dir = Path(tmp) / "hub"
+            hub_dir.mkdir()
+            init_hub(hub_dir, hub_id="ops-hub")
+            alias = hub_dir / "my-hub.toml"
+            alias.symlink_to(hub_dir / "garden.toml")
+            before = (hub_dir / "garden.toml").read_text(encoding="utf-8")
+
+            for sub_argv in (
+                ["init", "--target", str(hub_dir), "--force"],
+                ["add", "https://github.com/example/app.git", "--hub", str(hub_dir)],
+                ["watch", "--hub", str(hub_dir), "--dry-run"],
+            ):
+                err = io.StringIO()
+                with redirect_stdout(io.StringIO()), redirect_stderr(err):
+                    rc = cli.main(["--catalog", str(alias), "hub", *sub_argv])
+                self.assertEqual(rc, 2, sub_argv)
+                self.assertIn(str(alias), err.getvalue())
+                self.assertIn("always named 'garden.toml'", err.getvalue())
+
+            self.assertEqual((hub_dir / "garden.toml").read_text(encoding="utf-8"), before)
+            self.assertFalse((hub_dir / "gardens" / "app").exists())
+
+    def test_hub_commands_accept_hub_directory_flag(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            hub_dir = Path(tmp) / "hub"
+            hub_dir.mkdir()
+            for sub_argv in (
+                ["init", "--target", str(hub_dir)],
+                ["add", "https://github.com/example/app.git", "--hub", str(hub_dir)],
+                [
+                    "watch",
+                    "--hub",
+                    str(hub_dir),
+                    "--dry-run",
+                    "--lock-file",
+                    str(Path(tmp) / "watch.lock"),
+                    "--clean-clone-cache",
+                    str(Path(tmp) / "clones"),
+                ],
+            ):
+                err = io.StringIO()
+                with redirect_stdout(io.StringIO()), redirect_stderr(err):
+                    rc = cli.main(["hub", *sub_argv])
+                self.assertEqual(rc, 0, err.getvalue())
 
     def test_hub_init_honors_catalog_rejects_conflict_and_pins_default_version_ref(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -460,6 +508,7 @@ class TestHubCatalogSelectorConsistency(unittest.TestCase):
                 )
             self.assertEqual(rc_name, 2)
             self.assertIn("always named 'garden.toml'", err_name.getvalue())
+            self.assertEqual(list(other_dir.iterdir()), [])
 
     def test_symlinked_garden_toml_keeps_consistent_hub_root_and_accepts_name(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -504,6 +553,10 @@ class TestHubCatalogSelectorConsistency(unittest.TestCase):
                         "watch",
                         "--dry-run",
                         "--json",
+                        "--lock-file",
+                        str(tmp_path / "watch.lock"),
+                        "--clean-clone-cache",
+                        str(tmp_path / "clones"),
                     ]
                 )
             self.assertEqual(rc_watch, 0, err_watch.getvalue())
