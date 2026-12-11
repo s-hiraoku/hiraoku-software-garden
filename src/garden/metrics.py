@@ -1,13 +1,17 @@
-"""Operational health metrics across .garden/runs/ and .garden/interventions/ (Design §5)."""
+"""Operational health metrics across .garden/runs/ and .garden/interventions/ (Design §5),
+and intake metrics from the Proposal Store (external-agent-detailed §10)."""
 
 from __future__ import annotations
 
 from collections import Counter
+from datetime import datetime, timedelta, timezone
 import json
 from pathlib import Path
 from typing import Any
 
 from garden.feedback import summarize_interventions
+from garden.hub import read_intake_config
+from garden.proposal_store import REJECTED_INPUT_RETENTION_DAYS, ProposalStore, parse_iso_utc
 
 
 def _load_runs(
@@ -138,3 +142,187 @@ def collect_garden_metrics(
     if garden_dir is not None:
         result["garden_dir"] = str(garden_dir.resolve())
     return result
+
+
+_REJECT_REASONS = ("noise", "duplicate", "out_of_scope", "wont_fix")
+
+
+def _ratio(num: int, den: int) -> float | None:
+    return round(num / den, 4) if den else None
+
+
+def _median_seconds(values: list[float]) -> float | None:
+    if not values:
+        return None
+    ordered = sorted(values)
+    mid = len(ordered) // 2
+    if len(ordered) % 2:
+        return round(ordered[mid], 3)
+    return round((ordered[mid - 1] + ordered[mid]) / 2, 3)
+
+
+def _new_sender_counts() -> dict[str, Any]:
+    return {
+        "receipts": 0,
+        "new_proposals": 0,
+        "appends": 0,
+        "digested": 0,
+        "adopted": 0,
+        "rejected": 0,
+        "reject_reasons": Counter(),
+        "reopened": 0,
+        "resolved_completed": 0,
+        "resolved_dropped": 0,
+        "decision_seconds": [],
+        "window_receipts": 0,
+        "window_rejected_inputs": 0,
+        "window_input_reasons": Counter(),
+    }
+
+
+def _finish_sender_counts(c: dict[str, Any]) -> dict[str, Any]:
+    decided = c["adopted"] + c["rejected"]
+    window_placed = c["window_receipts"] + c["window_rejected_inputs"]
+    return {
+        "receipts": c["receipts"],
+        "new_proposals": c["new_proposals"],
+        "appends": c["appends"],
+        "digested": c["digested"],
+        "duplicate_rate": _ratio(c["appends"], c["receipts"]),
+        "adopted": c["adopted"],
+        "rejected": c["rejected"],
+        "adoption_rate": _ratio(c["adopted"], decided),
+        "reject_reasons": {r: int(c["reject_reasons"].get(r, 0)) for r in _REJECT_REASONS},
+        "reopened": c["reopened"],
+        "median_decision_seconds": _median_seconds(c["decision_seconds"]),
+        "resolved_completed": c["resolved_completed"],
+        "resolved_dropped": c["resolved_dropped"],
+        "completion_rate": _ratio(c["resolved_completed"], c["adopted"]),
+        "input_errors": {
+            "placed_files": window_placed,
+            "rejected_inputs": c["window_rejected_inputs"],
+            "rate": _ratio(c["window_rejected_inputs"], window_placed),
+            "by_reason": dict(sorted(c["window_input_reasons"].items())),
+        },
+    }
+
+
+def collect_proposal_metrics(
+    store_root: Path,
+    *,
+    sender: str | None = None,
+    now: datetime | None = None,
+) -> dict[str, Any]:
+    """Aggregate intake metrics per sender from the Proposal Store (external-agent-detailed §10).
+
+    Everything except the input-error rate is computed from each proposal's
+    ``events.jsonl`` over its whole history. Rejected inputs are kept only for
+    ``REJECTED_INPUT_RETENTION_DAYS``, so the input-error rate compares them with
+    the files received in that same window.
+    """
+    store = ProposalStore(store_root)
+    ref_now = now or datetime.now(timezone.utc)
+    window_start = ref_now - timedelta(days=REJECTED_INPUT_RETENTION_DAYS)
+
+    with store.lock(blocking=True, shared=True) as locked:
+        if locked:
+            snapshots = store.list_proposals(sender=sender)
+            rejected_inputs = store.list_rejected_inputs(sender=sender)
+        else:
+            snapshots, rejected_inputs = [], []
+
+    per_sender: dict[str, dict[str, Any]] = {}
+
+    def counts_for(sid: str) -> dict[str, Any]:
+        return per_sender.setdefault(sid, _new_sender_counts())
+
+    def in_window(raw: Any) -> bool:
+        at = parse_iso_utc(raw if isinstance(raw, str) else None)
+        return at is not None and window_start <= at <= ref_now
+
+    for snap in snapshots:
+        c = counts_for(snap.sender)
+        opened_at: datetime | None = None
+        for ev in snap.events:
+            ev_type = ev.get("type")
+            ev_at = ev.get("at")
+            if ev_type == "received":
+                opened_at = parse_iso_utc(ev_at)
+                if ev.get("file"):
+                    # A digest proposal is created without a file; its files arrive as signals.
+                    c["receipts"] += 1
+                    c["new_proposals"] += 1
+                    if in_window(ev_at):
+                        c["window_receipts"] += 1
+            elif ev_type == "signal":
+                c["receipts"] += 1
+                if ev.get("receipt_state") == "digested":
+                    c["digested"] += 1
+                else:
+                    c["appends"] += 1
+                if in_window(ev_at):
+                    c["window_receipts"] += 1
+                if bool(ev.get("reopen")):
+                    c["reopened"] += 1
+                    opened_at = parse_iso_utc(ev_at)
+            elif ev_type == "reopened":
+                c["reopened"] += 1
+                opened_at = parse_iso_utc(ev_at)
+            elif ev_type in ("adopted", "rejected"):
+                if ev_type == "adopted":
+                    c["adopted"] += 1
+                else:
+                    c["rejected"] += 1
+                    c["reject_reasons"][str(ev.get("reason") or "")] += 1
+                decided_at = parse_iso_utc(ev_at)
+                if opened_at is not None and decided_at is not None:
+                    c["decision_seconds"].append(
+                        max(0.0, (decided_at - opened_at).total_seconds())
+                    )
+                    # Measure only the first decision after each opening.
+                    opened_at = None
+            elif ev_type == "resolved":
+                if str(ev.get("outcome") or "completed") == "dropped":
+                    c["resolved_dropped"] += 1
+                else:
+                    c["resolved_completed"] += 1
+
+    for rec in rejected_inputs:
+        if not in_window(rec.get("at")):
+            continue
+        c = counts_for(str(rec.get("sender") or ""))
+        c["window_rejected_inputs"] += 1
+        c["window_input_reasons"][str(rec.get("reason") or "")] += 1
+
+    total = _new_sender_counts()
+    for c in per_sender.values():
+        for key, value in c.items():
+            if isinstance(value, Counter):
+                total[key].update(value)
+            elif isinstance(value, list):
+                total[key].extend(value)
+            else:
+                total[key] += value
+
+    return {
+        "schema_version": 1,
+        "store": str(store_root.resolve()),
+        "input_error_window_days": REJECTED_INPUT_RETENTION_DAYS,
+        "total": _finish_sender_counts(total),
+        "senders": {
+            sid: _finish_sender_counts(per_sender[sid]) for sid in sorted(per_sender)
+        },
+    }
+
+
+def collect_hub_proposal_metrics(
+    catalog_path: Path,
+    *,
+    approval_branch: str = "main",
+    sender: str | None = None,
+) -> dict[str, Any]:
+    """`garden metrics --proposals`: read `[intake]` from the approval branch, then aggregate its store."""
+    cfg = read_intake_config(catalog_path, approval_branch=approval_branch)
+    out = collect_proposal_metrics(cfg.store_path, sender=sender)
+    out["hub_id"] = cfg.effective_hub_id
+    return out
