@@ -970,6 +970,42 @@ class WorkerReviewFixTests(unittest.TestCase):
             )
         self.assertTrue(ok, reason)
 
+    def test_worker_distinguishes_empty_poll_from_scan_failure_and_blocked_work(self):
+        (self.repo / "README.md").write_text("app", encoding="utf-8")
+        commit_all(self.repo)
+        paused = _issue(12, created="2026-11-01T00:00:00Z")
+        paused["labels"].append({"name": "garden:paused"})
+        for issues, ok, outcome in [([], True, "idle"), ([], False, "error"), ([paused], True, "skipped")]:
+            with (
+                self.subTest(outcome=outcome),
+                patch("garden.worker._fetch_open_linked_issue_numbers", return_value=(set(), True, None)),
+                patch("garden.worker._fetch_ready_issues", return_value=(issues, ok, None if ok else "timeout")),
+            ):
+                result = run_worker(targets=[self.repo], once=True, lock_file=self.repo.parent / "lock")
+                self.assertEqual(result["exit_code"], 0 if ok else 1)
+                self.assertEqual(result["poll_counts"], {outcome: 1})
+                self.assertGreaterEqual(result["startup_sec"], 0)
+
+    def test_continuous_worker_retains_counts_across_cycles(self):
+        (self.repo / "README.md").write_text("app", encoding="utf-8")
+        commit_all(self.repo)
+        polls = [
+            {"status": "processed", "exit_code": 0},
+            {"status": "idle", "exit_code": 1, "repo_errors": [{"error": "timeout"}]},
+            {"status": "idle", "exit_code": 0},
+        ]
+        with (
+            patch("garden.worker.poll_worker_once", side_effect=polls),
+            patch("garden.worker._sleep_until_stop") as sleep,
+        ):
+            def end_after_third(stop, seconds):
+                if sleep.call_count == 3:
+                    stop.handle(15, None)
+            sleep.side_effect = end_after_third
+            result = run_worker(targets=[self.repo], once=False, lock_file=self.repo.parent / "lock")
+        self.assertEqual(result["cycles"], 3)
+        self.assertEqual(result["poll_counts"], {"processed": 1, "error": 1, "idle": 1})
+
     def test_once_mode_installs_graceful_signal_handlers(self):
         import signal as _signal
 
