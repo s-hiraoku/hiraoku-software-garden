@@ -3,7 +3,7 @@ and intake metrics from the Proposal Store (external-agent-detailed §10)."""
 
 from __future__ import annotations
 
-from collections import Counter
+from collections import Counter, defaultdict
 from datetime import datetime, timedelta, timezone
 import json
 from pathlib import Path
@@ -11,6 +11,7 @@ from typing import Any
 
 from garden.feedback import summarize_interventions
 from garden.hub import read_intake_config
+from garden.work_metrics import collect_work_metrics
 from garden.proposal_store_sync import synced_proposal_store
 from garden.proposal_store import REJECTED_INPUT_RETENTION_DAYS, ProposalStore, parse_iso_utc
 
@@ -38,10 +39,49 @@ def _load_runs(
     return runs
 
 
+def _scheduled_rechecks(runs: list[dict[str, Any]]) -> dict[str, Any]:
+    previous = {}
+    same_commit = previously_satisfied = 0
+    duration = 0.0
+    regressions = []
+    for run in runs:
+        trigger = run.get("trigger") or {}
+        if trigger.get("event") != "schedule":
+            continue
+        target = run.get("target") or {}
+        key = (target.get("remote"), run.get("flow"), trigger.get("id"))
+        if not key[0] or not key[1]:
+            continue
+        prior = previous.get(key)
+        previous[key] = run
+        if not prior or not target.get("commit") or target["commit"] != prior["target"].get("commit"):
+            continue
+        same_commit += 1
+        if prior.get("verdict") != "SATISFIED":
+            continue
+        previously_satisfied += 1
+        if run.get("verdict") == "SATISFIED":
+            duration += float(run.get("duration_sec") or 0)
+        else:
+            regressions.append({
+                "previous_run_id": prior.get("run_id"),
+                "run_id": run.get("run_id"),
+                "verdict": run.get("verdict"),
+                "versions_changed": prior.get("versions") != run.get("versions"),
+            })
+    return {
+        "same_commit": same_commit,
+        "previously_satisfied": previously_satisfied,
+        "still_satisfied_duration_sec": round(duration, 3),
+        "regressions": regressions,
+    }
+
+
 def collect_garden_metrics(
     target_root: Path,
     *,
     limit: int | None = None,
+    work_items: Path | None = None,
     garden_dir: Path | None = None,
 ) -> dict[str, Any]:
     """Aggregate run verdicts, retries, recurring failures, and intervention closure metrics."""
@@ -54,6 +94,12 @@ def collect_garden_metrics(
     verdict_counts: Counter[str] = Counter()
     escalation_reasons: Counter[str] = Counter()
     criteria_non_satisfied: Counter[str] = Counter()
+    criterion_verdicts: dict[str, Counter[str]] = defaultdict(Counter)
+    unevaluated = {reason: Counter() for reason in ("outside_scope", "halted", "unknown")}
+    legacy_reasons = {
+        "outside flow scope (flow_checks)": "outside_scope",
+        "not executed because an earlier step halted the flow": "halted",
+    }
     total_retries = 0
     total_duration = 0.0
     total_cost = 0.0
@@ -79,7 +125,14 @@ def collect_garden_metrics(
         criteria = run.get("criteria_results") or {}
         if isinstance(criteria, dict):
             for cid, info in criteria.items():
-                if isinstance(info, dict) and info.get("verdict") != "satisfied":
+                if not isinstance(info, dict):
+                    continue
+                outcome = str(info.get("verdict") or "unknown")
+                criterion_verdicts[cid][outcome] += 1
+                if outcome == "not_evaluated":
+                    reason = info.get("reason") or legacy_reasons.get(info.get("note"))
+                    unevaluated.get(reason, unevaluated["unknown"])[cid] += 1
+                elif outcome in ("unsatisfied", "inconclusive"):
                     criteria_non_satisfied[str(cid)] += 1
 
     n = len(window_runs)
@@ -87,7 +140,10 @@ def collect_garden_metrics(
     def _rate(count: int) -> float:
         return round(count / n, 4) if n else 0.0
 
-    interventions_raw = summarize_interventions(target_root, garden_dir=garden_dir)
+    window_ids = {r["run_id"] for r in window_runs if r.get("run_id")}
+    interventions_raw = summarize_interventions(
+        target_root, garden_dir=garden_dir, run_ids=window_ids if limit is not None else None
+    )
     int_total = int(interventions_raw["total"])
     by_status = interventions_raw["by_status"]
     verified_count = int(by_status.get("verified", 0))
@@ -125,11 +181,15 @@ def collect_garden_metrics(
         "total_cost_usd": round(total_cost, 4),
         "unknown_cost_runs": unknown_cost_runs,
         "escalation_reasons": dict(escalation_reasons),
+        "scheduled_rechecks": _scheduled_rechecks(window_runs),
+        "criteria_verdict_counts": dict(criterion_verdicts),
+        "criteria_not_evaluated_counts": unevaluated,
         "criteria_non_satisfied_counts": dict(criteria_non_satisfied),
         "recurring_failure_criteria": sorted(
             cid for cid, cnt in criteria_non_satisfied.items() if cnt >= 2
         ),
         "interventions": {
+            "scope": "window_runs" if limit is not None else "all",
             "total": int_total,
             "by_category": interventions_raw["by_category"],
             "by_status": by_status,
@@ -140,6 +200,8 @@ def collect_garden_metrics(
         },
         "recent_runs": recent_runs,
     }
+    if work_items is not None:
+        result["work_items"] = collect_work_metrics(work_items, all_runs, interventions_raw["records"])
     if garden_dir is not None:
         result["garden_dir"] = str(garden_dir.resolve())
     return result

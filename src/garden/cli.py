@@ -631,6 +631,9 @@ def build_parser() -> argparse.ArgumentParser:
     )
     met_cmd.add_argument("--limit", type=int, default=None)
     met_cmd.add_argument(
+        "--work-items", type=Path, help="join approved work items from a JSON snapshot to all runs"
+    )
+    met_cmd.add_argument(
         "--proposals",
         action="store_true",
         help="aggregate intake metrics per sender from the Proposal Store instead of runs",
@@ -1395,6 +1398,9 @@ def main(argv: list[str] | None = None) -> int:
             return 2
 
     if args.action == "metrics":
+        if args.work_items is not None and (args.proposals or args.limit is not None):
+            print("error: --work-items cannot be combined with --limit or --proposals", file=sys.stderr)
+            return 2
         if not args.proposals and (
             args.sender is not None or args.proposal_catalog is not None
         ):
@@ -1417,7 +1423,7 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         try:
             metrics = collect_garden_metrics(
-                args.target, limit=args.limit, garden_dir=args.garden_dir
+                args.target, limit=args.limit, garden_dir=args.garden_dir, work_items=args.work_items
             )
         except (OSError, ValueError) as error:
             print(f"error: {error}", file=sys.stderr)

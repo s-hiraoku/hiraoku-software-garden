@@ -87,7 +87,7 @@ def add_intervention(
 
 
 def summarize_interventions(
-    target_root: Path, *, garden_dir: Path | None = None
+    target_root: Path, *, garden_dir: Path | None = None, run_ids: set[str] | None = None
 ) -> dict[str, Any]:
     out_dir = interventions_dir(target_root, garden_dir=garden_dir)
     records: list[dict[str, Any]] = []
@@ -98,7 +98,8 @@ def summarize_interventions(
             except (OSError, json.JSONDecodeError):
                 continue
             if isinstance(data, dict) and data.get("schema_version") == 1:
-                records.append(data)
+                if run_ids is None or str(data.get("run_id") or "") in run_ids:
+                    records.append(data)
 
     by_category = Counter(r.get("category", "unknown") for r in records)
     by_status = Counter(r.get("status", "unknown") for r in records)

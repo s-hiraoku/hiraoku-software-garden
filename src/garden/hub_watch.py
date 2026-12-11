@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from typing import Any
 
 from garden.catalog import read_catalog
 from garden.definition import DefinitionError
-from garden.engine import run_flow
+from garden.engine import EngineRunResult, run_flow
 from garden.git_utils import GitError
 from garden.hub import (
     default_plane_hub_watch_clone_cache,
@@ -17,6 +18,44 @@ from garden.hub import (
 )
 from garden.report import post_github_commit_status
 from garden.worker import _acquire_worker_lock
+
+
+def _failure_diagnostic(run: EngineRunResult) -> dict[str, Any]:
+    data = run.run_data
+    reason = (data.get("escalation") or {}).get("reason")
+    diagnostic = {
+        "reason": reason or run.verdict,
+        "artifacts_url": data.get("artifacts_url"),
+    }
+    steps = data.get("steps")
+    if not steps or run.run_dir is None or not isinstance(steps[-1], str):
+        return diagnostic
+
+    try:
+        root = run.run_dir.resolve()
+        path = (root / steps[-1]).resolve()
+        relative = path.relative_to(root)
+        if path.name != "step.json" or not path.is_file():
+            return diagnostic
+        step = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, RuntimeError):
+        return diagnostic
+    if not isinstance(step, dict):
+        return diagnostic
+
+    diagnostic.update(step_id=step.get("step_id"), step_path=str(relative))
+    if step.get("type") == "check" and step.get("status") in ("failed", "inconclusive"):
+        diagnostic.update(check=step.get("check"), exit_code=step.get("exit_code"))
+    elif step.get("type") == "gate" and isinstance(step.get("checks"), dict):
+        for name, result in step["checks"].items():
+            if (
+                isinstance(result, dict)
+                and result.get("status") in ("failed", "inconclusive")
+                and result.get("reason") == reason
+            ):
+                diagnostic["check"] = name
+                break
+    return diagnostic
 
 
 def watch_hub(
@@ -173,6 +212,8 @@ def watch_hub(
                         "commit_status": None,
                         "commit_status_error": None,
                     }
+                    if run_res.verdict != "SATISFIED":
+                        item["diagnostic"] = _failure_diagnostic(run_res)
                     if post_commit_status and run_res.run_dir is not None and (
                         force or not run_res.skipped_duplicate
                     ):
@@ -251,6 +292,8 @@ def watch_hub(
                     "commit_status": None,
                     "commit_status_error": None,
                 }
+                if run_res.verdict != "SATISFIED":
+                    item["diagnostic"] = _failure_diagnostic(run_res)
                 if post_commit_status and run_res.run_dir is not None and (
                     force or not run_res.skipped_duplicate
                 ):
