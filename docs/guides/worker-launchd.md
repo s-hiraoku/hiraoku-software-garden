@@ -4,7 +4,7 @@
 
 最終マージは常に人が行います（`garden worker` / `garden work` / `garden pr-watch` は自動マージを実行しません）。
 
-手元の機械に依存せずクラウドで動かす構想は [ワーカーのクラウド実行設計書](../design/cloud-worker.md)（設計中・未実装）にあります。
+手元の機械に依存せずクラウドで動かす手順は [クラウドワーカー運用ガイド](worker-cloud.md)、設計は [ワーカーのクラウド実行設計書](../design/cloud-worker.md) にあります。
 
 ---
 

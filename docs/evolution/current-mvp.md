@@ -1,6 +1,6 @@
-# 現在の MVP 設計（MVP-10 実装時点）
+# 現在の MVP 設計（MVP-11 実装時点）
 
-この文書は、[概要設計書](../design/overview.md) と [詳細設計書](../design/detailed-design.md) に定義した**最終形**に対して、**現在（MVP-10 実装時点）でどこまで実装されており、何を意図的に割り切っているか**を記録する設計スナップショットである。
+この文書は、[概要設計書](../design/overview.md) と [詳細設計書](../design/detailed-design.md) に定義した**最終形**に対して、**現在（MVP-11 実装時点）でどこまで実装されており、何を意図的に割り切っているか**を記録する設計スナップショットである。
 
 今後の段階的な進化計画は [MVP 成長プラン](roadmap.md) を参照する。
 
@@ -8,9 +8,9 @@
 
 ## 1. 現在地サマリー
 
-- **現在の到達段階**: **MVP-9 コア機能実装済み（外部コントロールプレーン `garden hub init|add`、対象リポジトリ無汚染の External モード全 CLI 統合、複数プレーン並走安全・`garden:claim`・クリーン隔離クローンキャッシュ・Commit Status 書き戻し。次は実コントロールプレーンリポジトリでの運用実証とテンプレート還元）**。さらに **MVP-10 の外部エージェント連携（受付箱・`garden proposal`・提案ストア・引き渡しアダプター `github_issue`・採用元マーカーを照合するワーカー・連携スキル `garden-proposal`・`garden metrics --proposals`）を実装済み。実際の外部エージェントと対象リポジトリでの運用実証はこれから**
+- **現在の到達段階**: **MVP-9 コア機能実装済み（外部コントロールプレーン `garden hub init|add`、対象リポジトリ無汚染の External モード全 CLI 統合、複数プレーン並走安全・`garden:claim`・クリーン隔離クローンキャッシュ・Commit Status 書き戻し。次は実コントロールプレーンリポジトリでの運用実証とテンプレート還元）**。さらに **MVP-10 の外部エージェント連携（受付箱・`garden proposal`・提案ストア・引き渡しアダプター `github_issue`・採用元マーカーを照合するワーカー・連携スキル `garden-proposal`・`garden metrics --proposals`）を実装済み。実際の外部エージェントと対象リポジトリでの運用実証はこれから**。**MVP-11 のワーカーのクラウド実行（着手マーカーの拡張・許可リスト方式の環境変数・状態ストアと一日の上限・提案ストアの写し・`worker.yml` と起床通知 `garden hub wake`）も実装済みで、実際の対象リポジトリでのクラウド完走は [クラウドワーカー運用ガイド](../guides/worker-cloud.md) §5 のチェックリストで確かめる**
 - **稼働実績**
-  - **ナーサリー自身（自己ドッグフーディング）**: `.garden/garden.toml` と `docs/specs/nursery-cli.md` により、[Garden Self-Dogfood](../../.github/workflows/garden-dogfood.yml)（本体検証と `reusable-smoke`）が `main` push、手動実行、および `.garden/**`・`docs/specs/**`・対象ワークフロー・形式検証スキルを変更する PR で `SATISFIED` として稼働している。さらに `.garden/garden.toml` の `implement` フロー（委譲 `propose_pr`・PR 作成まで、マージは人）により、`garden:ready` を付けたナーサリー自身の Issue を `garden work` / `garden worker --target <ナーサリーのチェックアウト>` で自律修正できる（PR の自己ドッグフーディング `verify_all` は引き続き `observe_only`）。最新リリースは `v0.5.0`。
+  - **ナーサリー自身（自己ドッグフーディング）**: `.garden/garden.toml` と `docs/specs/nursery-cli.md` により、[Garden Self-Dogfood](../../.github/workflows/garden-dogfood.yml)（本体検証と `reusable-smoke`）が `main` push、手動実行、および `.garden/**`・`docs/specs/**`・対象ワークフロー・形式検証スキルを変更する PR で `SATISFIED` として稼働している。さらに `.garden/garden.toml` の `implement` フロー（委譲 `propose_pr`・PR 作成まで、マージは人）により、`garden:ready` を付けたナーサリー自身の Issue を `garden work` / `garden worker --target <ナーサリーのチェックアウト>` で自律修正できる（PR の自己ドッグフーディング `verify_all` は引き続き `observe_only`）。最新リリースは `v0.6.0`。
   - **1 号目の実対象リポジトリ（CLI 型）**: MVP-4 完了判定 3 条件（[1 号目の対象リポジトリの実証記録](evidence/mvp4-hab/README.md)）、MVP-7 の実 GitHub 自律ループ完走（Issue #314 → PR #316 `garden:pr-ready`）、さらに `v0.3.0` 極薄 TOML（`cli/v2`・185 行 → 70 行、PR #321）への移行と実 Actions（Run `47360570653`・PR #322 `auto` → 合成 `verify`）および隔離クローンでの実 `agy` 合成 `implement`（道具箱 22 スキル自動注入・`SATISFIED`）を実証済み。
   - **2 号目・3 号目の対象リポジトリ（MVP-5 展開中）**: 2 号目（`web-frontend/v1`・`@v0.1.0`・実 Actions Run `45772548303` `SATISFIED`）と 3 号目（`http-api/v1`・`@v0.1.0`・PR #140 で実 Actions `SATISFIED`）をカタログ登録し、実 GitHub Actions での稼働を確認済み。
   - **形式検証**: `python3 .agents/skills/formal-verify-garden-engine/scripts/verify_invariants.py` で、決定論的ステートマシン・結実ゲート・仕様単位結実ゲート・External モード結実/仕様リンク整合・委譲厳格化・反映ゲート・極薄 TOML 合成フロー・仕事分割計画（`validate_work_plan`）・提案からの着手許可（`INV-INTAKE-NO-DIRECT-WORK`）の 9 不変条件を有界全状態探索で検証している。
@@ -55,7 +55,7 @@ Python 3.11 以上・標準ライブラリのみで動作する。モジュー�
 
 ## 4. 現在の割り切りと既知の制約
 
-MVP-10 実装時点で意図的に割り切っている点と既知の制約をまとめる。各制約の解消手順と完了条件は [MVP 成長プラン](roadmap.md#4-今後の成長フェーズmvp-5mvp-10-と最終形) に記載している。
+MVP-11 実装時点で意図的に割り切っている点と既知の制約をまとめる。各制約の解消手順と完了条件は [MVP 成長プラン](roadmap.md#4-今後の成長フェーズmvp-5mvp-11-と最終形) に記載している。
 
 1. **実対象リポジトリでの必須スキル・必須 MCP の手元＋CI 横断実証（対応予定: MVP-6 完了確認）**
    `.garden/garden.toml` の `required_skills`・`required_mcp` 宣言、`garden doctor --strict-harness --probe-mcp`、Preflight `INCONCLUSIVE` 停止、`garden harness guide` / `sync-pstack`、`garden-reusable.yml` の `sync_pstack` 入力、および 4 テンプレートの `[standard_harness]` 標準パターンはナーサリー側で実装済みである。残作業は 2 つ以上の実対象リポジトリで手元と CI の両方で同じ必須要件を診断する実運用確認である。

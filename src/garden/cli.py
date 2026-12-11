@@ -37,8 +37,11 @@ from garden.hub import (
     add_hub_target,
     init_hub,
     resolve_garden_layout,
+    read_intake_config,
+    write_worker_workflow,
 )
 from garden.hub_watch import watch_hub
+from garden.wake import send_wake
 from garden.intake import (
     IntakeConfigError,
     IntakeHandoffError,
@@ -54,6 +57,7 @@ from garden.intake import (
 )
 from garden.issues import load_issue_context_file
 from garden.metrics import collect_garden_metrics, collect_hub_proposal_metrics
+from garden.proposal_store_sync import ProposalStoreSyncError, migrate_local_store
 from garden.planner import (
     PlanApplyError,
     PlanValidationError,
@@ -171,6 +175,13 @@ def build_parser() -> argparse.ArgumentParser:
         "--cloud-worker",
         action="store_true",
         help="run cloud worker preflight diagnostics against --catalog (Control Plane garden.toml)",
+    )
+    doc_cmd.add_argument(
+        "--repo",
+        dest="repo_ids",
+        action="append",
+        default=[],
+        help="with --cloud-worker: only check these repository ID(s) from garden.toml (repeatable)",
     )
 
     har_cmd = commands.add_parser(
@@ -804,6 +815,40 @@ def build_parser() -> argparse.ArgumentParser:
     hub_watch.add_argument("--force", action="store_true")
     hub_watch.add_argument("--json", action="store_true", dest="as_json")
 
+    hub_wwf = hub_sub.add_parser(
+        "worker-workflow",
+        help="add the CI cloud worker workflow (.github/workflows/worker.yml) to an existing Control Plane",
+    )
+    hub_wwf.add_argument(
+        "--hub",
+        type=Path,
+        default=None,
+        help="Control Plane root directory (defaults to top-level --catalog parent, or current directory; the catalog is always <hub>/garden.toml)",
+    )
+    hub_wwf.add_argument(
+        "--nursery-ref",
+        default=None,
+        help="Nursery Git ref pinned in worker.yml (defaults to [hub].nursery_ref, then v<__version__>)",
+    )
+    hub_wwf.add_argument("--force", action="store_true")
+
+    hub_wake = hub_sub.add_parser(
+        "wake",
+        help="send a wake-up signal (repository_dispatch 'garden-wake') to the Control Plane's cloud worker",
+    )
+    hub_wake.add_argument(
+        "--hub",
+        type=Path,
+        default=None,
+        help="Control Plane root directory (defaults to top-level --catalog parent, or current directory; the catalog is always <hub>/garden.toml)",
+    )
+    hub_wake.add_argument(
+        "--repository",
+        default=None,
+        help="Control Plane GitHub owner/repo (defaults to the Control Plane's origin remote)",
+    )
+    hub_wake.add_argument("--dry-run", action="store_true")
+
     # External agent proposal intake (MVP-10)
     prop_cmd = commands.add_parser(
         "proposal",
@@ -892,6 +937,16 @@ def build_parser() -> argparse.ArgumentParser:
     prop_resolve.add_argument("--dropped", action="store_true")
     prop_resolve.add_argument("--link", dest="links", action="append", default=[])
     _add_proposal_common_args(prop_resolve)
+
+    prop_migrate = prop_sub.add_parser(
+        "migrate-store",
+        help=(
+            "upload the local Proposal Store into the private state store once "
+            "([intake].store_backend = \"state_store\", MVP-11 Step 3)"
+        ),
+    )
+    _add_proposal_common_args(prop_migrate)
+    prop_migrate.add_argument("--dry-run", action="store_true")
 
     return parser
 
@@ -1015,6 +1070,8 @@ def main(argv: list[str] | None = None) -> int:
                 args.catalog,
                 skip_network=args.skip_network,
                 workspace=args.workspace,
+                repo_ids=tuple(args.repo_ids or ()),
+                approval_branch=args.approval_branch,
             )
         else:
             code, items = run_doctor(
@@ -1353,7 +1410,7 @@ def main(argv: list[str] | None = None) -> int:
                     approval_branch=args.approval_branch,
                     sender=args.sender,
                 )
-            except (GitError, OSError, ValueError) as error:
+            except (GitError, OSError, ValueError, ProposalStoreSyncError) as error:
                 print(f"error: {error}", file=sys.stderr)
                 return 2
             print(json.dumps(metrics, ensure_ascii=False, indent=2))
@@ -1760,10 +1817,16 @@ def main(argv: list[str] | None = None) -> int:
                     if watch_res.get("status") in ("locked", "no_targets"):
                         print(f"hub watch: {watch_res['status']}")
                 return int(watch_res.get("exit_code", 0))
+            elif args.hub_action == "worker-workflow":
+                res = write_worker_workflow(
+                    hub_root, nursery_ref=args.nursery_ref, force=args.force
+                )
+            elif args.hub_action == "wake":
+                res = send_wake(hub_root, repository=args.repository, dry_run=args.dry_run)
             else:
                 parser.error(f"unknown hub action: {args.hub_action}")
                 return 2
-        except (OSError, ValueError, DefinitionError, GitError) as error:
+        except (OSError, ValueError, DefinitionError, GitError, RuntimeError) as error:
             print(f"error: {error}", file=sys.stderr)
             return 2
         print(json.dumps(res, ensure_ascii=False, indent=2))
@@ -2021,9 +2084,18 @@ def main(argv: list[str] | None = None) -> int:
                     links=tuple(args.links or ()),
                     approval_branch=args.approval_branch,
                 )
+            elif args.proposal_action == "migrate-store":
+                migrate_cfg = read_intake_config(
+                    eff_catalog, approval_branch=args.approval_branch
+                )
+                res = migrate_local_store(migrate_cfg, dry_run=args.dry_run)
+                res["hub_id"] = migrate_cfg.effective_hub_id
             else:
                 parser.error(f"unknown proposal action: {args.proposal_action}")
                 return 2
+        except ProposalStoreSyncError as error:
+            print(f"error: {error}", file=sys.stderr)
+            return 2
         except IntakeConfigError as error:
             print(f"error: {error}", file=sys.stderr)
             return 2
@@ -2097,6 +2169,12 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"rejected {res['proposal_id']} reason={res['reason']}")
             elif act == "resolve":
                 print(f"resolved {res['proposal_id']} outcome={res['outcome']} result={res['public_result']}")
+            elif act == "migrate-store":
+                verb = "would upload" if res.get("dry_run") else ("uploaded" if res["pushed"] else "nothing to upload")
+                print(
+                    f"hub={res['hub_id']} {verb}: local_files={res['local_files']} "
+                    f"remote_files={res['remote_files']}"
+                )
             elif act == "sync":
                 preview = "(dry-run, nothing recorded) " if res.get("dry_run") else ""
                 recovered_word = "would recover" if res.get("dry_run") else "recovered"

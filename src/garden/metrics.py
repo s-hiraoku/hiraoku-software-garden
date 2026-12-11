@@ -11,6 +11,7 @@ from typing import Any
 
 from garden.feedback import summarize_interventions
 from garden.hub import read_intake_config
+from garden.proposal_store_sync import synced_proposal_store
 from garden.proposal_store import REJECTED_INPUT_RETENTION_DAYS, ProposalStore, parse_iso_utc
 
 
@@ -323,6 +324,7 @@ def collect_hub_proposal_metrics(
 ) -> dict[str, Any]:
     """`garden metrics --proposals`: read `[intake]` from the approval branch, then aggregate its store."""
     cfg = read_intake_config(catalog_path, approval_branch=approval_branch)
-    out = collect_proposal_metrics(cfg.store_path, sender=sender)
+    with synced_proposal_store(cfg, write=False):
+        out = collect_proposal_metrics(cfg.store_path, sender=sender)
     out["hub_id"] = cfg.effective_hub_id
     return out

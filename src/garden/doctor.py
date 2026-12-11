@@ -20,6 +20,7 @@ from garden.git_utils import GitError, list_remotes, repo_root
 from garden.hub import (
     RUNNER_ID_RE,
     read_hub_config,
+    read_optional_intake_config,
     read_worker_config,
     resolve_garden_layout,
 )
@@ -38,6 +39,7 @@ from garden.issues import (
 from garden.pr_watch import _bwrap_usable
 from garden.spec import verify_trust_anchor
 from garden.state_store import (
+    check_git_branch_repo_private as _check_git_branch_repo_private,
     StateStoreError,
     open_state_store,
     resolve_git_branch_local_path,
@@ -47,7 +49,7 @@ from garden.state_store import (
 _GH_VERSION_RE = re.compile(r"gh version (\d+)\.(\d+)\.(\d+)")
 MIN_GH_VERSION = (2, 48, 0)
 _REQUIRED_ADAPTER_AUTH_ENV_ANY: dict[str, tuple[str, ...]] = {
-    "claude": ("ANTHROPIC_API_KEY",),
+    "claude": ("ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN"),
     "codex": ("OPENAI_API_KEY",),
     "gemini": ("GEMINI_API_KEY", "GOOGLE_API_KEY"),
     "antigravity": ("GEMINI_API_KEY", "GOOGLE_API_KEY"),
@@ -642,55 +644,18 @@ def _check_cloud_machine_identity(cwd: Path) -> tuple[str | None, str | None]:
     return fetch_authenticated_gh_login(cwd)
 
 
-def _check_git_branch_repo_private(owner: str, repo: str, *, cwd: Path) -> tuple[bool | None, str]:
-    gh_path = shutil.which("gh")
-    if not gh_path:
-        return None, "gh CLI not installed; cannot verify state repository visibility"
-    env = os.environ.copy()
-    state_token = (env.get("GARDEN_STATE_TOKEN") or "").strip()
-    if state_token:
-        env["GH_TOKEN"] = state_token
-    try:
-        proc = subprocess.run(
-            [gh_path, "api", f"repos/{owner}/{repo}"],
-            cwd=str(cwd),
-            env=env,
-            capture_output=True,
-            text=True,
-            timeout=15,
-            check=False,
-        )
-    except (OSError, subprocess.TimeoutExpired) as error:
-        return None, f"failed to query repos/{owner}/{repo}: {error}"
-    if proc.returncode != 0:
-        return None, proc.stderr.strip() or proc.stdout.strip() or f"gh api repos/{owner}/{repo} failed"
-    try:
-        payload = json.loads(proc.stdout)
-    except json.JSONDecodeError as error:
-        return None, f"invalid JSON from repos/{owner}/{repo}: {error}"
-    if not isinstance(payload, dict):
-        return None, f"unexpected response for repos/{owner}/{repo}"
-    is_private = payload.get("private")
-    if is_private is False:
-        return False, f"{owner}/{repo} is PUBLIC; git_branch state store must use a private repository (§7.3)"
-    if is_private is not True:
-        return None, f"unexpected .private value for {owner}/{repo}: {is_private!r}"
-    perms = payload.get("permissions")
-    if isinstance(perms, dict) and perms.get("push") is False:
-        return (
-            False,
-            f"state token lacks push permission on private state repository {owner}/{repo}",
-        )
-    return True, f"{owner}/{repo} is private and writable"
-
-
 def run_cloud_worker_doctor(
     catalog_path: Path,
     *,
     skip_network: bool = False,
     workspace: Path | None = None,
+    repo_ids: tuple[str, ...] = (),
+    approval_branch: str = "main",
 ) -> tuple[int, list[DiagnosticItem]]:
-    """Run cloud worker preflight diagnostics against a Control Plane catalog (§11.2)."""
+    """Run cloud worker preflight diagnostics against a Control Plane catalog (§11.2).
+
+    `repo_ids` limits the per-target agent checks to the targets this run will process.
+    """
     items: list[DiagnosticItem] = []
     resolved_catalog = catalog_path.expanduser().resolve()
     catalog_dir = resolved_catalog.parent
@@ -892,6 +857,39 @@ def run_cloud_worker_doctor(
                 )
             )
 
+    # 3b. External-agent Proposal Store must survive disposable runners (§7.3, MVP-11 Step 3)
+    try:
+        intake_cfg = read_optional_intake_config(
+            resolved_catalog, approval_branch=approval_branch
+        )
+    except (OSError, ValueError, GitError) as error:
+        items.append(
+            DiagnosticItem(id="proposal_store", status="error", detail=str(error))
+        )
+    else:
+        if intake_cfg is None:
+            pass
+        elif intake_cfg.store_backend != "state_store":
+            items.append(
+                DiagnosticItem(
+                    id="proposal_store",
+                    status="error",
+                    detail=(
+                        "[intake] is configured but the Proposal Store is local; a disposable cloud "
+                        "runner loses it. Set [intake].store_backend = \"state_store\" (with a private "
+                        "[worker.state]) or remove [intake] from the cloud worker's Control Plane"
+                    ),
+                )
+            )
+        else:
+            items.append(
+                DiagnosticItem(
+                    id="proposal_store",
+                    status="ok",
+                    detail=f"mirrored in the [worker.state] store (backend={intake_cfg.store_state.backend if intake_cfg.store_state else '-'})",
+                )
+            )
+
     # 4. Machine identity authentication
     if skip_network:
         items.append(
@@ -973,7 +971,12 @@ def run_cloud_worker_doctor(
     missing_cli_notes: list[str] = []
     def_error_notes: list[str] = []
     checked_agents = 0
+    unknown_repo_ids = sorted(set(repo_ids) - set(repositories))
+    if unknown_repo_ids:
+        def_error_notes.append(f"unknown repository ID(s): {', '.join(unknown_repo_ids)}")
     for repo_id, entry in repositories.items():
+        if repo_ids and repo_id not in repo_ids:
+            continue
         def_path: Path | None = None
         if entry.get("mode") == "external" and entry.get("garden_dir"):
             def_path = (catalog_dir / entry["garden_dir"]).resolve() / "garden.toml"
@@ -988,8 +991,24 @@ def run_cloud_worker_doctor(
         except (DefinitionError, OSError) as error:
             def_error_notes.append(f"{repo_id}: {error}")
             continue
+        # Only agents that a flow actually runs need a CLI and credentials on the
+        # runner; spare `[agents.*]` entries (kept for switching) must not block preflight.
+        used_agents = {
+            step.agent
+            for flow in definition.flows.values()
+            for step in flow.steps
+            if step.type == "agent" and step.agent
+        }
+        # `pr-watch` (PR care) falls back, for a flow without an agent step, to the
+        # default agent and then to the first agent by name (same rule as pr_watch).
+        if definition.workflow.default_agent in definition.agents:
+            used_agents.add(definition.workflow.default_agent)
+        elif definition.agents:
+            used_agents.add(sorted(definition.agents)[0])
         for agent_name, agent_cfg in definition.agents.items():
             if agent_cfg.adapter == "mock":
+                continue
+            if used_agents and agent_name not in used_agents:
                 continue
             checked_agents += 1
             if agent_cfg.command and shutil.which(agent_cfg.command[0]) is None:
