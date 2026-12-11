@@ -20,6 +20,7 @@ from garden.git_utils import GitError, list_remotes, repo_root
 from garden.hub import (
     RUNNER_ID_RE,
     read_hub_config,
+    read_optional_intake_config,
     read_worker_config,
     resolve_garden_layout,
 )
@@ -689,8 +690,12 @@ def run_cloud_worker_doctor(
     *,
     skip_network: bool = False,
     workspace: Path | None = None,
+    repo_ids: tuple[str, ...] = (),
 ) -> tuple[int, list[DiagnosticItem]]:
-    """Run cloud worker preflight diagnostics against a Control Plane catalog (§11.2)."""
+    """Run cloud worker preflight diagnostics against a Control Plane catalog (§11.2).
+
+    `repo_ids` limits the per-target agent checks to the targets this run will process.
+    """
     items: list[DiagnosticItem] = []
     resolved_catalog = catalog_path.expanduser().resolve()
     catalog_dir = resolved_catalog.parent
@@ -892,6 +897,37 @@ def run_cloud_worker_doctor(
                 )
             )
 
+    # 3b. External-agent Proposal Store must survive disposable runners (§7.3, MVP-11 Step 3)
+    try:
+        intake_cfg = read_optional_intake_config(resolved_catalog)
+    except (OSError, ValueError, GitError) as error:
+        items.append(
+            DiagnosticItem(id="proposal_store", status="error", detail=str(error))
+        )
+    else:
+        if intake_cfg is None:
+            pass
+        elif intake_cfg.store_backend != "state_store":
+            items.append(
+                DiagnosticItem(
+                    id="proposal_store",
+                    status="error",
+                    detail=(
+                        "[intake] is configured but the Proposal Store is local; a disposable cloud "
+                        "runner loses it. Set [intake].store_backend = \"state_store\" (with a private "
+                        "[worker.state]) or remove [intake] from the cloud worker's Control Plane"
+                    ),
+                )
+            )
+        else:
+            items.append(
+                DiagnosticItem(
+                    id="proposal_store",
+                    status="ok",
+                    detail=f"mirrored in the [worker.state] store (backend={intake_cfg.store_state.backend if intake_cfg.store_state else '-'})",
+                )
+            )
+
     # 4. Machine identity authentication
     if skip_network:
         items.append(
@@ -973,7 +1009,12 @@ def run_cloud_worker_doctor(
     missing_cli_notes: list[str] = []
     def_error_notes: list[str] = []
     checked_agents = 0
+    unknown_repo_ids = sorted(set(repo_ids) - set(repositories))
+    if unknown_repo_ids:
+        def_error_notes.append(f"unknown repository ID(s): {', '.join(unknown_repo_ids)}")
     for repo_id, entry in repositories.items():
+        if repo_ids and repo_id not in repo_ids:
+            continue
         def_path: Path | None = None
         if entry.get("mode") == "external" and entry.get("garden_dir"):
             def_path = (catalog_dir / entry["garden_dir"]).resolve() / "garden.toml"
@@ -988,8 +1029,18 @@ def run_cloud_worker_doctor(
         except (DefinitionError, OSError) as error:
             def_error_notes.append(f"{repo_id}: {error}")
             continue
+        # Only agents that a flow actually runs need a CLI and credentials on the
+        # runner; spare `[agents.*]` entries (kept for switching) must not block preflight.
+        used_agents = {
+            step.agent
+            for flow in definition.flows.values()
+            for step in flow.steps
+            if step.type == "agent" and step.agent
+        }
         for agent_name, agent_cfg in definition.agents.items():
             if agent_cfg.adapter == "mock":
+                continue
+            if used_agents and agent_name not in used_agents:
                 continue
             checked_agents += 1
             if agent_cfg.command and shutil.which(agent_cfg.command[0]) is None:

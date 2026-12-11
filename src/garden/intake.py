@@ -6,6 +6,8 @@ and completion polling are delegated strictly through HandoffAdapter (`garden.ha
 
 from __future__ import annotations
 
+import functools
+
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import getpass
@@ -61,6 +63,7 @@ from garden.proposal_store import (
     utc_today_iso_date,
     utc_today_ymd,
 )
+from garden.proposal_store_sync import ProposalStoreSyncError, synced_proposal_store
 from garden.spec import SpecError, parse_spec_markdown
 
 
@@ -77,6 +80,39 @@ class IntakeOperationError(RuntimeError):
 
 class IntakeHandoffError(RuntimeError):
     """Raised when external handoff fails after adoption is recorded (exit code 3)."""
+
+
+def _store_synced(write: bool | str):
+    """Pull (and for writes, push) the Proposal Store mirrored in the state store (MVP-11 Step 3).
+
+    `write` is a bool, or the name of a `dry_run` keyword: writes happen only when it is false.
+    For `[intake].store_backend = "local"` this adds nothing. A state store that cannot be
+    read raises `IntakeConfigError`, so callers fail closed (no proposal-origin work starts).
+    """
+
+    def deco(fn):
+        @functools.wraps(fn)
+        def wrapper(*args, **kwargs):
+            catalog_path = kwargs.get("catalog_path")
+            if catalog_path is None:
+                catalog_path = args[0]
+            approval_branch = kwargs.get("approval_branch", "main")
+            try:
+                cfg = read_intake_config(Path(catalog_path), approval_branch=approval_branch)
+            except (ValueError, GitError):
+                return fn(*args, **kwargs)  # the function reports the config error itself
+            if cfg.store_backend != "state_store":
+                return fn(*args, **kwargs)
+            does_write = (not kwargs.get(write, False)) if isinstance(write, str) else write
+            try:
+                with synced_proposal_store(cfg, write=does_write):
+                    return fn(*args, **kwargs)
+            except ProposalStoreSyncError as exc:
+                raise IntakeConfigError(f"Proposal Store unavailable: {exc}") from exc
+
+        return wrapper
+
+    return deco
 
 
 def _default_handoff_adapter(cfg: IntakeConfig) -> HandoffAdapter | None:
@@ -790,6 +826,7 @@ def _existing_non_digest_ids_by_repo(
     return {rid: frozenset(ids) for rid, ids in grouped.items()}
 
 
+@_store_synced("dry_run")
 def scan_intake(
     catalog_path: Path,
     *,
@@ -1299,6 +1336,7 @@ def scan_intake(
         return _run_scan_body(store_locked=True)
 
 
+@_store_synced(False)
 def check_proposal_file(
     file_path: Path,
     *,
@@ -1391,6 +1429,7 @@ def check_proposal_file(
     }
 
 
+@_store_synced(False)
 def list_proposals(
     catalog_path: Path,
     *,
@@ -1440,6 +1479,7 @@ def list_proposals(
     return out
 
 
+@_store_synced(False)
 def show_proposal(
     catalog_path: Path,
     proposal_id: str,
@@ -1539,6 +1579,7 @@ def _require_observe_only_investigate_flow(
         )
 
 
+@_store_synced(True)
 def adopt_proposal(
     catalog_path: Path,
     proposal_id: str,
@@ -1728,6 +1769,7 @@ def adopt_proposal(
     }
 
 
+@_store_synced(True)
 def reject_proposal(
     catalog_path: Path,
     proposal_id: str,
@@ -1793,6 +1835,7 @@ def reject_proposal(
     }
 
 
+@_store_synced(True)
 def resolve_proposal(
     catalog_path: Path,
     proposal_id: str,
@@ -1880,6 +1923,7 @@ def resolve_proposal(
     }
 
 
+@_store_synced("dry_run")
 def sync_intake(
     catalog_path: Path,
     *,
@@ -2103,6 +2147,7 @@ def sync_intake(
     }
 
 
+@_store_synced(False)
 def verify_adoption(
     catalog_path: Path,
     *,

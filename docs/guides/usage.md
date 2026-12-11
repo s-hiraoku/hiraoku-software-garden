@@ -186,7 +186,7 @@ python3 garden.py --workspace "$PWD/../projects" --catalog my-garden.toml check 
 
 ```sh
 # 1. 空のコントロールプレーンリポジトリを初期化（[hub].id・gardens/・hub-watch.yml を生成）
-garden hub init --target . --hub-id personal-hub --nursery-ref v0.5.0
+garden hub init --target . --hub-id personal-hub --nursery-ref v0.6.0
 
 # 2. 対象リポジトリを External（無汚染）モードで登録
 garden hub add https://github.com/you/my-cli.git --type cli
@@ -216,6 +216,7 @@ garden --catalog garden.toml hub watch --flow verify --post-commit-status --json
 | `garden spec-diff --target <path> [--garden-dir <path>] [--base main] [--head REF] [--format json\|md]` | 承認済み仕様との条件単位差分と影響チェック・フローを解析する |
 | `garden plan validate\|apply\|replan --target <path> [--garden-dir <path>] ...` | 承認済み仕様の仕事分割計画（`plan.json`）を決定論的に検証（`validate`）、`garden:work` Issue 生成・要約投稿（`apply`、既定ドライラン）、仕様改定時の部分再計画スコープ算出（`replan`）を行う |
 | `garden hub init\|add\|watch ...` | 外部コントロールプレーンリポジトリの初期化（`init`）、対象リポジトリの External（無汚染）モード登録（`add`）、および登録済み対象の一括クリーン隔離同期・検証・Commit Status 書き戻し（`watch`）を行う |
+| `garden hub worker-workflow\|wake ...` | 既存のコントロールプレーンへクラウドワーカーの `worker.yml` を足す（`worker-workflow`）、クラウドワーカーへ起床通知を送る（`wake`）。手順は [クラウドワーカー運用ガイド](worker-cloud.md) |
 | `garden template-gate (--type TYPE \| --all) [--version N] [--output PATH]` | テンプレート公開ゲートを実行し `release-evidence.json` を生成する（`--type` または `--all` のどちらか必須） |
 | `garden report <run-dir> [--post-github-issue N \| --post-commit-status \| --notify-tracking-issues] [--repo OWNER/REPO]` | 要約生成、Issue/PR 報告、Commit Status 書き戻し（`garden/<hub_id>/<flow>`）、仕様ごとの `tracking_issue` 結実通知・取り下げを行う |
 | `garden reflect <run-dir> [--base main] [--execute]` | 工程⑥の反映ゲートを評価する（既定はドライラン） |
@@ -251,7 +252,7 @@ CI ワークフローの発火条件は次のとおりです。
 
 - [Nursery CI](../../.github/workflows/ci.yml) は、すべての PR と `main` への push で実行されます。
 - [Garden Self-Dogfood](../../.github/workflows/garden-dogfood.yml) は、`main` への push、手動実行（`workflow_dispatch`）、および `.garden/**`、`docs/specs/**`、対象ワークフロー、形式検証スキルを変更する PR で実行されます。
-- [Release tag version](../../.github/workflows/version-tag.yml) は、`v*` タグの push 後に、タグ名から先頭の `v` を除いた文字列と `src/garden/__init__.py` の `__version__` を比べます。タグを打つ前に、その値へ合わせたコミットを `main` へマージします。いまの `__version__` は `0.5.0` なので、合わせる前に別バージョンのタグを push すると失敗します。失敗したタグは動かさず、同じ名前では打ち直さず、`--nursery-ref` にも使いません。`__version__` を次の版に合わせたコミットをマージしてから、その版の新しいタグを push します。
+- [Release tag version](../../.github/workflows/version-tag.yml) は、`v*` タグの push 後に、タグ名から先頭の `v` を除いた文字列と `src/garden/__init__.py` の `__version__` を比べます。タグを打つ前に、その値へ合わせたコミットを `main` へマージします。いまの `__version__` は `0.6.0` なので、合わせる前に別バージョンのタグを push すると失敗します。失敗したタグは動かさず、同じ名前では打ち直さず、`--nursery-ref` にも使いません。`__version__` を次の版に合わせたコミットをマージしてから、その版の新しいタグを push します。
 
 ---
 

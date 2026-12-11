@@ -26,6 +26,8 @@ from garden.hub import WorkerStateConfig
 
 STATE_SCHEMA_VERSION = 1
 STATE_FILENAME = "state.json"
+# Mirrored Proposal Store bundle (MVP-11 Step 3); validated by garden.proposal_store_sync.
+PROPOSAL_STORE_STATE_KEY = "proposal_store"
 _GH_SLUG_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 
 
@@ -176,6 +178,14 @@ def _normalize_state_payload(raw: Any, *, hub_id: str | None = None) -> dict[str
         if not isinstance(raw_last_run, dict):
             raise StateStoreError("state store 'last_run' must be an object or null")
         base["last_run"] = dict(raw_last_run)
+
+    raw_proposal_store = raw.get(PROPOSAL_STORE_STATE_KEY)
+    if raw_proposal_store is not None:
+        if not isinstance(raw_proposal_store, dict):
+            raise StateStoreError(
+                f"state store '{PROPOSAL_STORE_STATE_KEY}' must be an object or absent"
+            )
+        base[PROPOSAL_STORE_STATE_KEY] = dict(raw_proposal_store)
     return base
 
 

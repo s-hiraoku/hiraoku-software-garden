@@ -40,6 +40,7 @@ INTAKE_SENDER_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}\Z")
 VALID_REPO_MODES = ("external", "in_repo")
 VALID_WORKER_STATE_BACKENDS = ("git_branch", "directory", "command")
 VALID_INTAKE_HANDOFF_ADAPTERS = ("none", "github_issue")
+VALID_INTAKE_STORE_BACKENDS = ("local", "state_store")
 DEFAULT_INTAKE_BOX = ".garden/intake"
 DEFAULT_INTAKE_STORE = ".garden/proposals"
 DEFAULT_MAX_PROPOSALS_PER_DAY = 20
@@ -47,7 +48,9 @@ MAX_PROPOSALS_PER_DAY_CAP = 500
 DEFAULT_WORKER_CLAIM_TTL_SEC = 7200
 DEFAULT_CLAIM_TTL_MARGIN_SEC = 900
 
-_INTAKE_ALLOWED_KEYS = frozenset({"box", "box_tracked", "store", "senders", "handoff"})
+_INTAKE_ALLOWED_KEYS = frozenset(
+    {"box", "box_tracked", "store", "store_backend", "senders", "handoff"}
+)
 _INTAKE_SENDER_ALLOWED_KEYS = frozenset(
     {"id", "repos", "max_proposals_per_day", "public_sources_only"}
 )
@@ -163,6 +166,10 @@ class IntakeConfig:
     senders: tuple[IntakeSenderConfig, ...] = ()
     handoff: IntakeHandoffConfig = IntakeHandoffConfig()
     repositories: dict[str, dict[str, Any]] = None  # type: ignore[assignment]
+    # MVP-11 Step 3: "state_store" mirrors the Proposal Store into the private
+    # `[worker.state]` store so disposable cloud workers can verify adoptions.
+    store_backend: str = "local"
+    store_state: WorkerStateConfig | None = None
 
     def __post_init__(self) -> None:
         if self.repositories is None:
@@ -590,6 +597,27 @@ def read_intake_config(
             f"{source_desc}: [intake].box ({box!r}) and [intake].store ({store!r}) must be disjoint directories"
         )
 
+    raw_backend = intake_tbl.get("store_backend", "local")
+    if not isinstance(raw_backend, str) or raw_backend.strip() not in VALID_INTAKE_STORE_BACKENDS:
+        raise ValueError(
+            f"{source_desc}: [intake].store_backend must be one of "
+            f"{', '.join(VALID_INTAKE_STORE_BACKENDS)}, got {raw_backend!r}"
+        )
+    store_backend = raw_backend.strip()
+    store_state: WorkerStateConfig | None = None
+    if store_backend == "state_store":
+        if explicit_hub_id is None:
+            raise ValueError(
+                f"{source_desc}: [intake].store_backend='state_store' requires an explicit [hub].id"
+            )
+        worker_tbl = data.get("worker")
+        raw_state = worker_tbl.get("state") if isinstance(worker_tbl, dict) else None
+        if raw_state is None:
+            raise ValueError(
+                f"{source_desc}: [intake].store_backend='state_store' requires [worker.state]"
+            )
+        store_state = _parse_worker_state_config(raw_state, source=Path(source_desc))
+
     raw_senders = intake_tbl.get("senders")
     senders: list[IntakeSenderConfig] = []
     seen_sender_ids: set[str] = set()
@@ -705,6 +733,8 @@ def read_intake_config(
         senders=tuple(senders),
         handoff=handoff_cfg,
         repositories=repositories,
+        store_backend=store_backend,
+        store_state=store_state,
     )
 
 
@@ -939,10 +969,15 @@ def _render_hub_worker_workflow(*, hub_id: str, nursery_ref: str) -> str:
         "on:\n"
         "  schedule:\n"
         "    - cron: '*/30 * * * *'\n"
+        "  # Wake-up signal (cloud-worker design §6.2): `garden hub wake` or any sender\n"
+        "  # with dispatch rights only wakes the worker. The event payload is never read;\n"
+        "  # the worker re-selects work from the targets' current state.\n"
+        "  repository_dispatch:\n"
+        "    types: [garden-wake]\n"
         "  workflow_dispatch:\n"
         "    inputs:\n"
         "      repo:\n"
-        "        description: 'Optional repository ID to process (empty = all registered targets)'\n"
+        "        description: 'Optional repository ID(s) to process, space-separated (empty = GARDEN_WORKER_REPOS or all targets)'\n"
         "        required: false\n"
         "        default: ''\n"
         "      flow:\n"
@@ -980,6 +1015,28 @@ def _render_hub_worker_workflow(*, hub_id: str, nursery_ref: str) -> str:
         "        uses: actions/setup-python@v5\n"
         "        with:\n"
         "          python-version: '3.12'\n\n"
+        "      # Agent CLIs: set repository variable GARDEN_AGENT_NPM_PACKAGES\n"
+        "      # (e.g. '@anthropic-ai/claude-code') to install them on the runner.\n"
+        "      - name: Set up Node.js for agent CLIs\n"
+        "        if: ${{ vars.GARDEN_AGENT_NPM_PACKAGES != '' }}\n"
+        "        uses: actions/setup-node@v4\n"
+        "        with:\n"
+        "          node-version: '22'\n\n"
+        "      - name: Install agent CLIs\n"
+        "        if: ${{ vars.GARDEN_AGENT_NPM_PACKAGES != '' }}\n"
+        "        env:\n"
+        "          AGENT_NPM_PACKAGES: ${{ vars.GARDEN_AGENT_NPM_PACKAGES }}\n"
+        "        run: |\n"
+        "          read -r -a PKGS <<< \"$AGENT_NPM_PACKAGES\"\n"
+        "          npm install --global --no-fund --no-audit -- \"${PKGS[@]}\"\n\n"
+        "      # Common harness skills: set repository variable GARDEN_PSTACK_ADAPTER\n"
+        "      # (e.g. 'claude') to install the pinned pstack skills for that agent.\n"
+        "      - name: Sync pinned pstack skills\n"
+        "        if: ${{ vars.GARDEN_PSTACK_ADAPTER != '' }}\n"
+        "        env:\n"
+        "          PSTACK_ADAPTER: ${{ vars.GARDEN_PSTACK_ADAPTER }}\n"
+        "        run: |\n"
+        "          python3 .garden/nursery-cli/garden.py harness sync-pstack --adapter \"$PSTACK_ADAPTER\" --apply\n\n"
         "      - name: Preflight cloud worker diagnostics\n"
         "        env:\n"
         "          GH_TOKEN: ${{ secrets.GARDEN_TARGET_TOKEN }}\n"
@@ -988,8 +1045,14 @@ def _render_hub_worker_workflow(*, hub_id: str, nursery_ref: str) -> str:
         "          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}\n"
         "          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}\n"
         "          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}\n"
+        "          # Targets for this run: the dispatch input, else repository variable\n"
+        "          # GARDEN_WORKER_REPOS (space-separated IDs), else every registered target.\n"
+        "          WORKER_REPOS: ${{ inputs.repo || vars.GARDEN_WORKER_REPOS }}\n"
         "        run: |\n"
-        "          python3 .garden/nursery-cli/garden.py --catalog garden.toml doctor --cloud-worker --json\n\n"
+        "          ARGS=(--catalog garden.toml doctor --cloud-worker --json)\n"
+        "          read -r -a REPOS <<< \"$WORKER_REPOS\"\n"
+        "          for r in \"${REPOS[@]}\"; do ARGS+=(\"--repo=$r\"); done\n"
+        "          python3 .garden/nursery-cli/garden.py \"${ARGS[@]}\"\n\n"
         "      - name: Run Garden cloud worker (--once)\n"
         "        env:\n"
         "          GH_TOKEN: ${{ secrets.GARDEN_TARGET_TOKEN }}\n"
@@ -998,7 +1061,7 @@ def _render_hub_worker_workflow(*, hub_id: str, nursery_ref: str) -> str:
         "          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}\n"
         "          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}\n"
         "          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}\n"
-        "          WORKER_REPO: ${{ inputs.repo }}\n"
+        "          WORKER_REPOS: ${{ inputs.repo || vars.GARDEN_WORKER_REPOS }}\n"
         "          WORKER_FLOW: ${{ inputs.flow }}\n"
         "          WORKER_DRY_RUN: ${{ inputs.dry_run || 'false' }}\n"
         "          # Disposable VM opt-in (§9.4): set repository variable GARDEN_TRUST_PR_CODE=true\n"
@@ -1009,9 +1072,8 @@ def _render_hub_worker_workflow(*, hub_id: str, nursery_ref: str) -> str:
         "            gh auth setup-git || true\n"
         "          fi\n"
         "          ARGS=(--catalog garden.toml worker --once --runner-id cloud-ci --json)\n"
-        "          if [ -n \"$WORKER_REPO\" ]; then\n"
-        "            ARGS+=(\"--repo=$WORKER_REPO\")\n"
-        "          fi\n"
+        "          read -r -a REPOS <<< \"$WORKER_REPOS\"\n"
+        "          for r in \"${REPOS[@]}\"; do ARGS+=(\"--repo=$r\"); done\n"
         "          if [ -n \"$WORKER_FLOW\" ]; then\n"
         "            ARGS+=(\"--flow=$WORKER_FLOW\")\n"
         "          fi\n"
@@ -1125,6 +1187,46 @@ def init_hub(
         "hub_id": resolved_hub_id,
         "nursery_ref": safe_ref,
         "created_files": written,
+    }
+
+
+def write_worker_workflow(
+    root: Path,
+    *,
+    nursery_ref: str | None = None,
+    force: bool = False,
+) -> dict[str, Any]:
+    """Add the CI cloud worker workflow to an existing Control Plane (MVP-11).
+
+    `hub init --with-worker-workflow` only covers new Control Planes; this writes just
+    `.github/workflows/worker.yml` and leaves `garden.toml` untouched.
+    """
+    root = root.resolve()
+    catalog = root / "garden.toml"
+    if not catalog.is_file():
+        raise ValueError(f"Control Plane catalog not found: {catalog}")
+    hub_cfg = read_hub_config(catalog)
+    if hub_cfg.hub_id is None:
+        raise ValueError(f"{catalog}: the cloud worker requires an explicit [hub].id")
+    ref = nursery_ref
+    if ref is None:
+        with catalog.open("rb") as fh:
+            raw_ref = (tomllib.load(fh).get("hub") or {}).get("nursery_ref")
+        ref = raw_ref if isinstance(raw_ref, str) and raw_ref.strip() else f"v{__version__}"
+    safe_ref = ref.strip()
+    _validate_nursery_ref(safe_ref)
+    path = root / ".github" / "workflows" / "worker.yml"
+    if path.exists() and not force:
+        raise ValueError(f"{path.relative_to(root).as_posix()} already exists; pass --force to overwrite")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        _render_hub_worker_workflow(hub_id=hub_cfg.hub_id, nursery_ref=safe_ref),
+        encoding="utf-8",
+    )
+    return {
+        "hub_id": hub_cfg.hub_id,
+        "nursery_ref": safe_ref,
+        "created_files": [path.relative_to(root).as_posix()],
     }
 
 

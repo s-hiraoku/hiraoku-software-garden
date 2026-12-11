@@ -1,0 +1,169 @@
+# クラウドワーカー運用ガイド（`garden worker` を手元の機械なしで動かす）
+
+このガイドでは、コントロールプレーンの CI（GitHub Actions）で `garden worker` を定期的に動かし、`garden:ready` の Issue から修正 PR、`garden:pr-ready` までを手元の機械なしで進める手順をまとめます。後半では、常駐ホストで動かす手順と、実運用で確かめる項目のチェックリストを示します。
+
+設計の背景と安全規則は [ワーカーのクラウド実行設計書](../design/cloud-worker.md) にあります。手元の Mac で動かす手順は [ローカル常駐ワーカー運用ガイド](worker-launchd.md) を参照してください。用語は [用語集](../../GLOSSARY.md) に従います。
+
+最終マージは常に人が行います。クラウドでも `garden worker` / `garden work` / `garden pr-watch` は自動マージをしません。
+
+---
+
+## 1. 全体像
+
+| 部品 | 置き場所 | 役割 |
+| --- | --- | --- |
+| `worker.yml` | コントロールプレーンの `.github/workflows/` | 30 分ごとの定期起動、手動起動、起床通知で `garden worker --once` を一回動かす |
+| 機械用の身元 | 運用担当者とは別の GitHub アカウント（またはアプリ） | 対象リポジトリの Issue・ラベル・着手マーカー・ブランチ・PR を書く |
+| 状態ストア | 非公開リポジトリの専用ブランチ（`git_branch`） | 一日の費用・回数の台帳、PR の世話の記録、外部エージェント連携の提案ストア |
+| エージェントの認証 | Actions の秘密（`ANTHROPIC_API_KEY` など） | エージェント CLI がモデルを呼ぶ |
+
+一回の実行は「PR の世話（作成済み PR への `pr-watch --once`）→ 候補の選定 → 着手 → PR 作成（`--no-watch`）」です。CI やレビューを待つ間はランナーを使いません。次の実行が PR の世話で続きを拾います。
+
+## 2. 準備
+
+### 2.1 機械用の身元を用意する
+
+1. 運用担当者とは別の GitHub アカウントを作ります。**運用担当者本人のトークンは使いません。** クラウドのワーカーは自分の身元が付けた `garden:ready` を拒否するため、同じアカウントだと人が付けた `garden:ready` も拒否されます。
+2. そのアカウントを、ワーカーに任せる対象リポジトリの協力者（Write）にします。状態ストアの非公開リポジトリにも協力者（Write）として加えます。
+3. そのアカウントでトークンを作ります。個人のリポジトリに協力者として入る場合、細かい権限のトークンは使えないため、従来型のトークン（`repo` スコープ）を使い、有効期限を設けます。
+4. 承認ブランチ（既定 `main`）のブランチ保護で、機械用の身元からの直接 push を拒否しておきます。
+
+### 2.2 状態ストアの非公開リポジトリを作る
+
+空の非公開リポジトリ（例: `owner/garden-state`）を作ります。ブランチは最初の書き込みでワーカーが作ります。コントロールプレーン自身の承認ブランチは使えません（`garden doctor --cloud-worker` が拒否します）。
+
+### 2.3 コントロールプレーンの `garden.toml` に `[worker]` を足す
+
+```toml
+[hub]
+id = "personal-hub"
+nursery_ref = "v0.6.0"
+
+[worker]
+runner_id = "cloud-ci"
+max_runtime_sec = 3600          # worker.yml の timeout-minutes と合わせる
+max_issues_per_run = 1
+max_prs_per_run = 5
+daily_cost_usd = 10.0           # 一日の費用上限（費用不明の実行は max_cost_usd で数える）
+daily_max_runs = 20             # 一日にエージェントを動かす回数の上限
+trusted_reviewers = []          # クラウドでは引数ではなくここから読む
+
+[worker.state]
+backend = "git_branch"
+repository = "owner/garden-state"
+branch = "garden-state"
+```
+
+承認ブランチへマージしてから使います。ワーカーは承認ブランチ上の設定だけを信頼します。
+
+### 2.4 外部エージェント連携を使う場合（任意）
+
+提案ストアは手元のディレクトリにあるため、使い捨てのランナーでは消えます。クラウドのワーカーで提案由来の Issue を扱うには、提案ストアを状態ストアへ移します。
+
+```toml
+[intake]
+store_backend = "state_store"   # 提案ストアを [worker.state] に写す
+```
+
+承認ブランチへマージした後、手元にある提案ストアを一度だけ送ります。
+
+```sh
+garden proposal migrate-store --dry-run   # 件数だけ確認する
+garden proposal migrate-store
+```
+
+以後、`garden proposal scan|adopt|reject|resolve|sync` は実行の前に状態ストアから提案ストアを取り込み、書き込んだら状態ストアへ戻します。状態ストアが読めないとき、ワーカーは提案由来の Issue に着手しません。ほかの操作と同時に書き込んで食い違った場合は、変更を保存せずに失敗するので、同じ操作をやり直します。
+
+受付箱は引き続き手元に置き、`garden proposal scan` と採否は手元で行います。
+
+### 2.5 `worker.yml` を置く
+
+新しいコントロールプレーンなら `garden hub init --with-worker-workflow`、既存のコントロールプレーンなら次のコマンドで `worker.yml` だけを作ります（`garden.toml` は変えません）。
+
+```sh
+garden hub worker-workflow --hub .                       # [hub].nursery_ref の版で固定する
+garden hub worker-workflow --hub . --nursery-ref v0.6.0  # 版を明示する
+```
+
+### 2.6 秘密と変数を登録する
+
+コントロールプレーンの Settings → Secrets and variables → Actions に登録します。
+
+| 種類 | 名前 | 内容 |
+| --- | --- | --- |
+| 秘密 | `GARDEN_TARGET_TOKEN` | 機械用の身元のトークン（§2.1） |
+| 秘密 | `GARDEN_STATE_TOKEN` | 状態ストアへ push できるトークン。`github.token` には切り替わりません |
+| 秘密 | `ANTHROPIC_API_KEY` など | 使うエージェントの API キー。エージェントのプロセスには `[agents.<名前>].env_allow`（省略時はアダプターの既定）の値だけが渡ります |
+| 変数 | `GARDEN_AGENT_NPM_PACKAGES` | ランナーに入れるエージェント CLI（例: `@anthropic-ai/claude-code`）。空白区切り |
+| 変数 | `GARDEN_PSTACK_ADAPTER` | 共通の開発ハーネスのスキルを入れる先のエージェント（例: `claude`）。空なら同期しない |
+| 変数 | `GARDEN_WORKER_REPOS` | 定期起動で扱う対象リポジトリ ID（空白区切り）。空なら登録済みの全対象。ランナーに用意できないエージェントを使う対象を外すときに使う |
+| 変数 | `GARDEN_TRUST_PR_CODE` | `true` にすると、OS のサンドボックスが使えないときに使い捨て VM を境界として PR のコードを動かす。GitHub ホストのランナー（実行ごとに作り直す VM）でだけ使う |
+
+## 3. 起動と停止
+
+- **定期起動**: 30 分ごと。`worker.yml` の `cron` で変えられます。
+- **手動起動**: Actions → Garden Cloud Worker → Run workflow。`repo` に対象リポジトリ ID、`dry_run` で書き込みなしの確認ができます。
+- **起床通知**: `garden hub wake`（コントロールプレーンの `origin` へ `repository_dispatch` の `garden-wake` を送る）で一回早く起こします。中身は運ばないので、偽の起床通知が届いても余分に一回動くだけです。届かなかった分は定期起動が拾います。送る側には、コントロールプレーンへのワークフロー起動権限（Contents の書き込み）が要ります。
+- **止める**: Actions の画面で `worker.yml` を Disable にします。実行中の一回は最後まで進みます。着手マーカーは期限（`max_runtime_sec` ＋余裕）で切れます。
+
+同じコントロールプレーンの実行は `garden-worker-<hub_id>` の同時実行グループで一本になります。手元のワーカーと同じ対象・同じ受付ラベルを定常的に両方で動かす構成は採りません。手元から移すときは、クラウドを `dry_run` で動かして候補が手元と一致することを確かめ、手元の定期起動を止めてから、クラウドの書き込みを有効にします。
+
+## 4. 常駐ホストで動かす（任意）
+
+CI の実行時間や起動間隔が合わない場合は、同じ契約の上で常駐ホスト（VPS など）でも動かせます。違うのは起動・秘密の注入・同時実行の制御のつなぎ方だけです。
+
+1. ホストに Python 3.11 以上、`git`、`gh` 2.48.0 以上、エージェント CLI を入れ、ナーサリーを `nursery_ref` の版でチェックアウトします。
+2. `[worker]` の `runner_id` をホスト用の名前（例: `vps`）にします。状態ストアは `git_branch` のままでも、ホストの永続ディスク上の `directory` でもかまいません。
+3. 一回ごとに使い捨てのコンテナで動かします。例（systemd のタイマーから毎回呼ぶ）:
+
+   ```sh
+   docker run --rm --env-file /etc/garden/worker.env \
+     -v /srv/garden/control-plane:/cp -w /cp garden-worker:latest \
+     python3 /opt/nursery/garden.py --catalog garden.toml worker --once --runner-id vps --json
+   ```
+
+   `worker.env` には `GH_TOKEN`（機械用の身元）、`GARDEN_STATE_TOKEN`、エージェントの API キーだけを書き、権限を `0600` にします。
+4. タイマーは前回の実行が終わってから次を起こす設定（systemd の `OnUnitInactiveSec` など）にして、同じコントロールプレーンの実行を一本に保ちます。
+5. 実行前に `garden --catalog garden.toml doctor --cloud-worker` を流し、`error` があれば着手させません。
+
+## 5. 実運用の確認チェックリスト
+
+上から順に確かめます。各項目の結果（Actions の実行 URL、Issue・PR の番号）を残しておくと、後でロードマップの完了条件に使えます。
+
+### 5.1 準備
+
+- [ ] 機械用の身元が、対象リポジトリと状態ストアの協力者（Write）になっている
+- [ ] 承認ブランチで、機械用の身元の直接 push が拒否される
+- [ ] `garden.toml` の `[hub].nursery_ref` と `worker.yml` の版が、クラウドワーカーを含む版（`v0.6.0` 以降）になっている
+- [ ] 秘密 `GARDEN_TARGET_TOKEN`・`GARDEN_STATE_TOKEN`・エージェントの API キーと、変数 `GARDEN_AGENT_NPM_PACKAGES`・`GARDEN_PSTACK_ADAPTER`・`GARDEN_WORKER_REPOS`・`GARDEN_TRUST_PR_CODE` を登録した
+
+### 5.2 書き込みなしの確認
+
+- [ ] Run workflow（`dry_run` = true、`repo` = 対象 1 件）で、Preflight の `garden doctor --cloud-worker` に `error` がない（`state_store` が private と表示される）
+- [ ] 同じ実行のログで、候補の Issue が手元の `garden worker --dry-run` と一致する
+
+### 5.3 1 件を通す（MVP-11 の完了条件）
+
+- [ ] 人（書き込み権限者）が対象の Issue に `garden:ready` を付ける
+- [ ] Run workflow（`dry_run` = false）で、Issue に `runner=cloud-ci` 付きの着手マーカーが付き、機械用の身元が作った修正 PR ができる
+- [ ] 次の実行（定期起動または Run workflow）の「PR の世話」で、PR に `garden:pr-ready` が付く（CI 失敗やレビュー指摘があれば一回分直して push する）
+- [ ] 状態ストアのブランチに `state.json` ができ、その日の `runs` と費用が増えている
+- [ ] PR は自動でマージされず、人がマージする
+
+### 5.4 安全側に止まることの確認
+
+- [ ] 機械用の身元で `garden:ready` を付けた Issue には着手しない
+- [ ] 手元のワーカー（`runner` が違う）が同じ Issue に有効な着手マーカーを付けている間、クラウドは手を引く
+- [ ] 失敗した Issue は、解放マーカーの `retry_after` まで次の実行で選ばれない。`garden:ready` を付け直すと保留が解ける
+- [ ] `daily_max_runs` を 1 にすると、その日の 2 回目の着手をしない
+- [ ] `garden hub wake` で Garden Cloud Worker が一回起動し、定期起動と同じ規則で候補を選ぶ
+
+### 5.5 外部エージェント連携を使う場合
+
+- [ ] `garden proposal migrate-store` の後、状態ストアの `state.json` に `proposal_store` が入っている
+- [ ] 手元で採用した提案の Issue に、クラウドのワーカーが着手する（採用の照合が状態ストアの提案ストアで通る）
+- [ ] 状態ストアの読み取りを壊した状態（例: `GARDEN_STATE_TOKEN` を一時的に外す）では、提案由来の Issue に着手しない
+
+---
+
+[ドキュメント案内](../README.md) · [ワーカーのクラウド実行設計書](../design/cloud-worker.md) · [ローカル常駐ワーカー運用ガイド](worker-launchd.md) · [使い方](usage.md) · [用語集](../../GLOSSARY.md)
