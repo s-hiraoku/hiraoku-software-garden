@@ -566,6 +566,21 @@ class TestHubCatalogSelectorConsistency(unittest.TestCase):
                 (hub_dir / "gardens" / "sym-app").resolve(),
             )
 
+    def test_hub_watch_without_flags_uses_cwd_catalog(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cwd = Path(tmp) / "empty"
+            cwd.mkdir()
+            prev = Path.cwd()
+            err = io.StringIO()
+            try:
+                os.chdir(cwd)
+                with redirect_stderr(err):
+                    rc = cli.main(["hub", "watch", "--dry-run"])
+            finally:
+                os.chdir(prev)
+            self.assertEqual(rc, 2)
+            self.assertIn(str((cwd / "garden.toml").resolve()), err.getvalue())
+
 
 if __name__ == "__main__":
     unittest.main()

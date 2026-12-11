@@ -703,6 +703,27 @@ class IntakeScanAndLifecycleTests(unittest.TestCase):
             # Must not create Proposal Store on `check`
             self.assertFalse((cp / ".garden" / "proposals").exists())
 
+    def test_cli_proposal_catalog_uses_shared_resolver(self) -> None:
+        err = io.StringIO()
+        with mock.patch("sys.stderr", err):
+            rc = cli_main(["proposal", "list", "--catalog", "custom.toml"])
+        self.assertEqual(rc, 2)
+        self.assertIn("always named 'garden.toml'", err.getvalue())
+        self.assertIn("custom.toml", err.getvalue())
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cwd = Path(tmp)
+            prev = os.getcwd()
+            err_cwd = io.StringIO()
+            try:
+                os.chdir(cwd)
+                with mock.patch("sys.stderr", err_cwd):
+                    rc_cwd = cli_main(["proposal", "list"])
+            finally:
+                os.chdir(prev)
+            self.assertEqual(rc_cwd, 2)
+            self.assertIn("not a git repository", err_cwd.getvalue())
+
     def test_unicode_line_separators_dry_run_symlink_and_security_hardening(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             cp = Path(tmp) / "hub"
@@ -872,6 +893,7 @@ class IntakeScanAndLifecycleTests(unittest.TestCase):
                 handoff_adapter="github_issue",
                 bot_logins=["example-garden-app[bot]"],
             )
+            day = datetime(2026, 12, 8, 6, 0, tzinfo=timezone.utc)
 
             # Thread [2]: file-only gitignore without directory-level store exclusion fails
             (cp / ".gitignore").write_text(
@@ -892,7 +914,7 @@ class IntakeScanAndLifecycleTests(unittest.TestCase):
             (inbox / "a_replay.md").write_bytes(_make_proposal_md(client_ref="q-1", source_keys="mail:q1"))
             (inbox / "a_same_sk.md").write_bytes(_make_proposal_md(client_ref="q-1b", source_keys="mail:q1"))
             (inbox / "b.md").write_bytes(_make_proposal_md(client_ref="q-2", source_keys="mail:q2"))
-            dry = scan_intake(catalog, dry_run=True, min_age_sec=0)
+            dry = scan_intake(catalog, dry_run=True, min_age_sec=0, now=day)
             self.assertEqual(
                 [r["action"] for r in dry["processed"]],
                 ["accepted", "resumed_from_receipt", "merged", "digested"],
@@ -903,7 +925,7 @@ class IntakeScanAndLifecycleTests(unittest.TestCase):
             # Thread [9] & [8]: pending handoff cannot be manually completed without --dropped;
             # committed reject/resolve status is recoverable if status write fails
             (inbox / "b.md").unlink()
-            res = scan_intake(catalog, min_age_sec=0)
+            res = scan_intake(catalog, min_age_sec=0, now=day)
             pid = res["processed"][0]["proposal_id"]
             shown = show_proposal(catalog, pid)
 
@@ -939,7 +961,7 @@ class IntakeScanAndLifecycleTests(unittest.TestCase):
             # Corrupt/remove status file after committed resolve, then verify scan & resolve repair it
             st_a = cp / ".garden/intake/status/signals/a.json"
             st_a.unlink()
-            scan_intake(catalog, min_age_sec=0)
+            scan_intake(catalog, min_age_sec=0, now=day)
             self.assertTrue(st_a.is_file())
             self.assertEqual(json.loads(st_a.read_text(encoding="utf-8"))["state"], "resolved")
 

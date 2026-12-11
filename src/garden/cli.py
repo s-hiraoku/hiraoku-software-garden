@@ -781,7 +781,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--hub",
         type=Path,
         default=None,
-        help="Control Plane root directory (defaults to top-level --catalog; the catalog is always <hub>/garden.toml)",
+        help="Control Plane root directory (defaults to top-level --catalog parent, or current directory; the catalog is always <hub>/garden.toml)",
     )
     hub_watch.add_argument(
         "--repo",
@@ -817,7 +817,7 @@ def build_parser() -> argparse.ArgumentParser:
             dest="proposal_catalog",
             type=Path,
             default=None,
-            help="Control Plane garden.toml path (defaults to top-level --catalog or ./garden.toml)",
+            help="Control Plane garden.toml path (top-level --catalog, this flag, or ./garden.toml)",
         )
         subparser.add_argument(
             "--approval-branch",
@@ -899,42 +899,45 @@ def build_parser() -> argparse.ArgumentParser:
 def _resolve_hub_target(
     hub_arg: Path | None,
     explicit_catalog: Path | None,
-    default_catalog: Path,
-    *,
-    action: str,
-    flag_name: str,
-    fallback_to_cwd: bool,
+    subcommand_catalog: Path | None,
 ) -> tuple[Path, Path]:
-    if explicit_catalog is not None and explicit_catalog.name != "garden.toml":
-        raise ValueError(
-            f"hub {action} requires --catalog to point to a garden.toml file "
-            f"(Control Plane catalogs are always named 'garden.toml' at the hub root), "
-            f"got {explicit_catalog}; pass {flag_name} <dir> or --catalog <hub>/garden.toml"
-        )
-    if hub_arg is not None and explicit_catalog is not None:
-        hub_root = hub_arg.resolve()
-        cat_parent = explicit_catalog.parent.resolve()
-        cat_path = cat_parent / explicit_catalog.name
-        if (
-            hub_root != cat_parent
-            or (hub_root / "garden.toml").resolve() != explicit_catalog.resolve()
-        ):
+    """Resolve the Control Plane root and its garden.toml.
+
+    Callers pass the raw ``--hub`` / ``--target`` value, the top-level ``--catalog``,
+    and a subcommand ``--catalog`` (or None). Filename, conflict, and cwd fallback
+    policy lives only here.
+    """
+    catalogs = [path for path in (explicit_catalog, subcommand_catalog) if path is not None]
+    for catalog in catalogs:
+        if catalog.name != "garden.toml":
             raise ValueError(
-                f"conflicting {flag_name} ({hub_arg}) and --catalog ({explicit_catalog}); "
-                "pass only one or point both to the same Control Plane"
+                "Control Plane commands require --catalog to point to a garden.toml file "
+                "(Control Plane catalogs are always named 'garden.toml' at the hub root), "
+                f"got {catalog}; pass --hub <dir> or --target <dir> or --catalog <hub>/garden.toml"
             )
-        return hub_root, cat_path
     if hub_arg is not None:
         hub_root = hub_arg.resolve()
+        expected = (hub_root / "garden.toml").resolve()
+        for catalog in catalogs:
+            if hub_root != catalog.parent.resolve() or expected != catalog.resolve():
+                raise ValueError(
+                    f"conflicting --hub ({hub_arg}) and --catalog ({catalog}); "
+                    f"conflicting --target ({hub_arg}) and --catalog ({catalog}); "
+                    "pass only one or point both to the same Control Plane"
+                )
         return hub_root, hub_root / "garden.toml"
-    if explicit_catalog is not None:
-        cat_parent = explicit_catalog.parent.resolve()
-        return cat_parent, cat_parent / explicit_catalog.name
-    if fallback_to_cwd:
-        cwd = Path.cwd().resolve()
-        return cwd, cwd / "garden.toml"
-    cat_parent = default_catalog.parent.resolve()
-    return cat_parent, cat_parent / default_catalog.name
+    if catalogs:
+        resolved = [catalog.parent.resolve() / catalog.name for catalog in catalogs]
+        first = resolved[0].resolve()
+        for catalog, path in zip(catalogs, resolved):
+            if path.resolve() != first:
+                raise ValueError(
+                    f"conflicting --catalog paths ({catalogs[0]} vs {catalog}); "
+                    "pass only one or point both to the same Control Plane"
+                )
+        return resolved[0].parent, resolved[0]
+    cwd = Path.cwd().resolve()
+    return cwd, cwd / "garden.toml"
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -1334,29 +1337,27 @@ def main(argv: list[str] | None = None) -> int:
             print(f"error: {error}", file=sys.stderr)
             return 2
 
-    if args.action == "metrics" and not args.proposals and (
-        args.sender is not None or args.proposal_catalog is not None
-    ):
-        print("error: --sender and --catalog require --proposals", file=sys.stderr)
-        return 2
-
-    if args.action == "metrics" and args.proposals:
-        eff_catalog = args.proposal_catalog or explicit_catalog
-        if eff_catalog is None:
-            eff_catalog = (Path.cwd() / "garden.toml").resolve()
-        try:
-            metrics = collect_hub_proposal_metrics(
-                eff_catalog,
-                approval_branch=args.approval_branch,
-                sender=args.sender,
-            )
-        except (GitError, OSError, ValueError) as error:
-            print(f"error: {error}", file=sys.stderr)
-            return 2
-        print(json.dumps(metrics, ensure_ascii=False, indent=2))
-        return 0
-
     if args.action == "metrics":
+        if not args.proposals and (
+            args.sender is not None or args.proposal_catalog is not None
+        ):
+            print("error: --sender and --catalog require --proposals", file=sys.stderr)
+            return 2
+        if args.proposals:
+            try:
+                _, eff_catalog = _resolve_hub_target(
+                    None, explicit_catalog, args.proposal_catalog
+                )
+                metrics = collect_hub_proposal_metrics(
+                    eff_catalog,
+                    approval_branch=args.approval_branch,
+                    sender=args.sender,
+                )
+            except (GitError, OSError, ValueError) as error:
+                print(f"error: {error}", file=sys.stderr)
+                return 2
+            print(json.dumps(metrics, ensure_ascii=False, indent=2))
+            return 0
         try:
             metrics = collect_garden_metrics(
                 args.target, limit=args.limit, garden_dir=args.garden_dir
@@ -1703,15 +1704,9 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.action == "hub":
         try:
+            hub_arg = args.target if args.hub_action == "init" else args.hub
+            hub_root, hub_catalog = _resolve_hub_target(hub_arg, explicit_catalog, None)
             if args.hub_action == "init":
-                hub_root, _ = _resolve_hub_target(
-                    args.target,
-                    explicit_catalog,
-                    args.catalog,
-                    action="init",
-                    flag_name="--target",
-                    fallback_to_cwd=True,
-                )
                 res = init_hub(
                     hub_root,
                     hub_id=args.hub_id,
@@ -1720,14 +1715,6 @@ def main(argv: list[str] | None = None) -> int:
                     with_worker_workflow=args.with_worker_workflow,
                 )
             elif args.hub_action == "add":
-                hub_root, _ = _resolve_hub_target(
-                    args.hub,
-                    explicit_catalog,
-                    args.catalog,
-                    action="add",
-                    flag_name="--hub",
-                    fallback_to_cwd=True,
-                )
                 check_cmd = args.check_command
                 if check_cmd and check_cmd[0] == "--":
                     check_cmd = check_cmd[1:]
@@ -1744,16 +1731,8 @@ def main(argv: list[str] | None = None) -> int:
                     force=args.force,
                 )
             elif args.hub_action == "watch":
-                _, watch_catalog = _resolve_hub_target(
-                    args.hub,
-                    explicit_catalog,
-                    args.catalog,
-                    action="watch",
-                    flag_name="--hub",
-                    fallback_to_cwd=False,
-                )
                 watch_res = watch_hub(
-                    watch_catalog,
+                    hub_catalog,
                     workspace=args.workspace,
                     repo_ids=args.repo_ids or None,
                     flow_name=args.flow,
@@ -1977,19 +1956,10 @@ def main(argv: list[str] | None = None) -> int:
         return int(worker_res.get("exit_code", 0))
 
     if args.action == "proposal":
-        sub_cat = getattr(args, "proposal_catalog", None)
-        if sub_cat is not None and explicit_catalog is not None and sub_cat.resolve() != explicit_catalog.resolve():
-            print(
-                f"error: conflicting --catalog paths ({explicit_catalog} vs {sub_cat})",
-                file=sys.stderr,
-            )
-            return 2
-        eff_catalog = sub_cat or explicit_catalog
-        if eff_catalog is None:
-            cwd_cat = (Path.cwd() / "garden.toml").resolve()
-            eff_catalog = cwd_cat if cwd_cat.is_file() else args.catalog
-
         try:
+            _, eff_catalog = _resolve_hub_target(
+                None, explicit_catalog, getattr(args, "proposal_catalog", None)
+            )
             if args.proposal_action == "scan":
                 res = scan_intake(
                     eff_catalog,
