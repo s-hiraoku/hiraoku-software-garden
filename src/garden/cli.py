@@ -53,7 +53,7 @@ from garden.intake import (
     sync_intake,
 )
 from garden.issues import load_issue_context_file
-from garden.metrics import collect_garden_metrics
+from garden.metrics import collect_garden_metrics, collect_hub_proposal_metrics
 from garden.planner import (
     PlanApplyError,
     PlanValidationError,
@@ -619,6 +619,26 @@ def build_parser() -> argparse.ArgumentParser:
         help="external Control Plane garden directory (reads runs & interventions from <garden-dir>/)",
     )
     met_cmd.add_argument("--limit", type=int, default=None)
+    met_cmd.add_argument(
+        "--proposals",
+        action="store_true",
+        help="aggregate intake metrics per sender from the Proposal Store instead of runs",
+    )
+    met_cmd.add_argument(
+        "--sender", default=None, help="with --proposals: only this sender ID"
+    )
+    met_cmd.add_argument(
+        "--catalog",
+        dest="proposal_catalog",
+        type=Path,
+        default=None,
+        help="with --proposals: Control Plane garden.toml (defaults to --catalog or ./garden.toml)",
+    )
+    met_cmd.add_argument(
+        "--approval-branch",
+        default="main",
+        help="with --proposals: approval branch to read [intake] from (default: main)",
+    )
 
     gate_cmd = commands.add_parser(
         "template-gate",
@@ -1313,6 +1333,28 @@ def main(argv: list[str] | None = None) -> int:
         except (OSError, ValueError) as error:
             print(f"error: {error}", file=sys.stderr)
             return 2
+
+    if args.action == "metrics" and not args.proposals and (
+        args.sender is not None or args.proposal_catalog is not None
+    ):
+        print("error: --sender and --catalog require --proposals", file=sys.stderr)
+        return 2
+
+    if args.action == "metrics" and args.proposals:
+        eff_catalog = args.proposal_catalog or explicit_catalog
+        if eff_catalog is None:
+            eff_catalog = (Path.cwd() / "garden.toml").resolve()
+        try:
+            metrics = collect_hub_proposal_metrics(
+                eff_catalog,
+                approval_branch=args.approval_branch,
+                sender=args.sender,
+            )
+        except (GitError, OSError, ValueError) as error:
+            print(f"error: {error}", file=sys.stderr)
+            return 2
+        print(json.dumps(metrics, ensure_ascii=False, indent=2))
+        return 0
 
     if args.action == "metrics":
         try:
