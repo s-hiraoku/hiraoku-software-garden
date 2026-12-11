@@ -15,7 +15,7 @@
 | `worker.yml` | コントロールプレーンの `.github/workflows/` | 30 分ごとの定期起動、手動起動、起床通知で `garden worker --once` を一回動かす |
 | 機械用の身元 | 運用担当者とは別の GitHub アカウント（またはアプリ） | 対象リポジトリの Issue・ラベル・着手マーカー・ブランチ・PR を書く |
 | 状態ストア | 非公開リポジトリの専用ブランチ（`git_branch`） | 一日の費用・回数の台帳、PR の世話の記録、外部エージェント連携の提案ストア |
-| エージェントの認証 | Actions の秘密（`ANTHROPIC_API_KEY` など） | エージェント CLI がモデルを呼ぶ |
+| エージェントの認証 | Actions の秘密（`CLAUDE_CODE_OAUTH_TOKEN` か `ANTHROPIC_API_KEY` など） | エージェント CLI がモデルを呼ぶ |
 
 一回の実行は「PR の世話（作成済み PR への `pr-watch --once`）→ 候補の選定 → 着手 → PR 作成（`--no-watch`）」です。CI やレビューを待つ間はランナーを使いません。次の実行が PR の世話で続きを拾います。
 
@@ -93,11 +93,20 @@ garden hub worker-workflow --hub . --nursery-ref v0.6.0  # 版を明示する
 | --- | --- | --- |
 | 秘密 | `GARDEN_TARGET_TOKEN` | 機械用の身元のトークン（§2.1） |
 | 秘密 | `GARDEN_STATE_TOKEN` | 状態ストアへ push できるトークン。`github.token` には切り替わりません |
-| 秘密 | `ANTHROPIC_API_KEY` など | 使うエージェントの API キー。エージェントのプロセスには `[agents.<名前>].env_allow`（省略時はアダプターの既定）の値だけが渡ります |
+| 秘密 | `CLAUDE_CODE_OAUTH_TOKEN` または `ANTHROPIC_API_KEY` | Claude Code の認証。どちらか一方を登録する（§2.7）。ほかのエージェントは `OPENAI_API_KEY`・`GEMINI_API_KEY`。エージェントのプロセスには `[agents.<名前>].env_allow`（省略時はアダプターの既定）の値だけが渡り、チェックのプロセスには渡りません |
 | 変数 | `GARDEN_AGENT_NPM_PACKAGES` | ランナーに入れるエージェント CLI（例: `@anthropic-ai/claude-code`）。空白区切り |
 | 変数 | `GARDEN_PSTACK_ADAPTER` | 共通の開発ハーネスのスキルを入れる先のエージェント（例: `claude`）。空なら同期しない |
 | 変数 | `GARDEN_WORKER_REPOS` | 定期起動で扱う対象リポジトリ ID（空白区切り）。空なら登録済みの全対象。ランナーに用意できないエージェントを使う対象を外すときに使う |
 | 変数 | `GARDEN_TRUST_PR_CODE` | `true` にすると、OS のサンドボックスが使えないときに使い捨て VM を境界として PR のコードを動かす。GitHub ホストのランナー（実行ごとに作り直す VM）でだけ使う |
+
+### 2.7 Claude Code の認証を選ぶ
+
+| 方式 | 作り方 | 費用 |
+| --- | --- | --- |
+| 契約の枠（`CLAUDE_CODE_OAUTH_TOKEN`） | Pro / Max の契約でログインした手元で `claude setup-token` を実行し、表示された長期トークンを秘密に登録する | 契約の利用枠から使う。追加の従量課金はない。枠を使い切るとその間は実行が失敗し、手元の Claude Code と枠を分け合う |
+| API キー（`ANTHROPIC_API_KEY`） | Claude Console で発行する | 使った分だけ従量課金。`daily_cost_usd` で上限を設ける |
+
+両方を登録した場合にどちらが使われるかは Claude Code の認証の優先順位で決まるため、使わない方は登録しないでください。契約の枠を自動実行で使ってよいかは、提供元の利用規約と案内を確かめてから決めます。契約の枠を使う場合、エージェントは費用を返さないことがあるので、`daily_max_runs` で一日の回数を抑えます。
 
 ## 3. 起動と停止
 
@@ -122,7 +131,7 @@ CI の実行時間や起動間隔が合わない場合は、同じ契約の上�
      python3 /opt/nursery/garden.py --catalog garden.toml worker --once --runner-id vps --json
    ```
 
-   `worker.env` には `GH_TOKEN`（機械用の身元）、`GARDEN_STATE_TOKEN`、エージェントの API キーだけを書き、権限を `0600` にします。
+   `worker.env` には `GH_TOKEN`（機械用の身元）、`GARDEN_STATE_TOKEN`、エージェントの認証（`CLAUDE_CODE_OAUTH_TOKEN` など）だけを書き、権限を `0600` にします。
 4. タイマーは前回の実行が終わってから次を起こす設定（systemd の `OnUnitInactiveSec` など）にして、同じコントロールプレーンの実行を一本に保ちます。
 5. 実行前に `garden --catalog garden.toml doctor --cloud-worker` を流し、`error` があれば着手させません。
 
@@ -135,7 +144,7 @@ CI の実行時間や起動間隔が合わない場合は、同じ契約の上�
 - [ ] 機械用の身元が、対象リポジトリと状態ストアの協力者（Write）になっている
 - [ ] 承認ブランチで、機械用の身元の直接 push が拒否される
 - [ ] `garden.toml` の `[hub].nursery_ref` と `worker.yml` の版が、クラウドワーカーを含む版（`v0.6.0` 以降）になっている
-- [ ] 秘密 `GARDEN_TARGET_TOKEN`・`GARDEN_STATE_TOKEN`・エージェントの API キーと、変数 `GARDEN_AGENT_NPM_PACKAGES`・`GARDEN_PSTACK_ADAPTER`・`GARDEN_WORKER_REPOS`・`GARDEN_TRUST_PR_CODE` を登録した
+- [ ] 秘密 `GARDEN_TARGET_TOKEN`・`GARDEN_STATE_TOKEN`・Claude Code の認証（`CLAUDE_CODE_OAUTH_TOKEN` か `ANTHROPIC_API_KEY` の一方）と、変数 `GARDEN_AGENT_NPM_PACKAGES`・`GARDEN_PSTACK_ADAPTER`・`GARDEN_WORKER_REPOS`・`GARDEN_TRUST_PR_CODE` を登録した
 
 ### 5.2 書き込みなしの確認
 

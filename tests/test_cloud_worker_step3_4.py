@@ -209,6 +209,19 @@ class WakeAndWorkflowTests(unittest.TestCase):
         self.assertIn("schedule:", wf)  # wake never replaces the periodic run
         self.assertIn("GARDEN_AGENT_NPM_PACKAGES", wf)
         self.assertIn("GARDEN_PSTACK_ADAPTER", wf)
+        self.assertEqual(wf.count("CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}"), 2)
+
+    def test_claude_subscription_token_reaches_agent_but_not_checks(self) -> None:
+        from garden.env_sanitize import build_allowed_env
+
+        src = {"PATH": "/usr/bin", "CLAUDE_CODE_OAUTH_TOKEN": "sk-ant-oat-x", "GH_TOKEN": "ghp_x"}
+        agent_env = build_allowed_env(kind="agent", adapter="claude", source_env=src)
+        self.assertEqual(agent_env.get("CLAUDE_CODE_OAUTH_TOKEN"), "sk-ant-oat-x")
+        self.assertNotIn("GH_TOKEN", agent_env)
+        check_env = build_allowed_env(
+            kind="check", env_allow=("CLAUDE_CODE_OAUTH_TOKEN",), source_env=src
+        )
+        self.assertNotIn("CLAUDE_CODE_OAUTH_TOKEN", check_env)
 
     def test_worker_workflow_for_existing_control_plane(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

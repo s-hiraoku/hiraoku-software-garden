@@ -48,7 +48,7 @@ from garden.state_store import (
 _GH_VERSION_RE = re.compile(r"gh version (\d+)\.(\d+)\.(\d+)")
 MIN_GH_VERSION = (2, 48, 0)
 _REQUIRED_ADAPTER_AUTH_ENV_ANY: dict[str, tuple[str, ...]] = {
-    "claude": ("ANTHROPIC_API_KEY",),
+    "claude": ("ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN"),
     "codex": ("OPENAI_API_KEY",),
     "gemini": ("GEMINI_API_KEY", "GOOGLE_API_KEY"),
     "antigravity": ("GEMINI_API_KEY", "GOOGLE_API_KEY"),

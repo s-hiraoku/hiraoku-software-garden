@@ -102,6 +102,8 @@ FORBIDDEN_ENV_ALLOW_KEYS: frozenset[str] = frozenset(
 DEFAULT_ADAPTER_ALLOWED_ENV_KEYS: dict[str, tuple[str, ...]] = {
     "claude": (
         "ANTHROPIC_API_KEY",
+        # Long-lived subscription token from `claude setup-token` (Pro/Max plans).
+        "CLAUDE_CODE_OAUTH_TOKEN",
         "CLAUDE_CODE_USE_BEDROCK",
         "CLAUDE_CODE_USE_VERTEX",
     ),
