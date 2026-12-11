@@ -52,7 +52,7 @@ SOURCE_FINGERPRINTS: dict[str, str] = {
     "src/garden/definition.py": "39b8cd21f4e88302fc3828e60e562ae0134767fc38f4a7b933397c729310d2b0",
     "src/garden/guard.py": "c57f5e1d28d497ba88054bf6702bf5d38ac6a1c74deb08815083b6dbcf83654b",
     "src/garden/publish.py": "fb8b7c70dbd7b6417e09d789fd4bda33718edee084f1a3efaaf4871f32998368",
-    "src/garden/intake.py": "55e1616d43fb9977f1f51d950f27651b4d7dfe072c48878d516d85f4630076b9",
+    "src/garden/intake.py": "9a7dd6e090ba47d865a145c338a246b142c2303535e593d7da3318651d7acf1b",
     "src/garden/worker.py": "0f2cd941d00840aa8e2fd3a07cfb19fb67bc7017e9ba5ca65c73f02dd1b2a608",
     "src/garden/handoff/__init__.py": "6775ac6c4bad944dfffed9009e84e8d4332a567bf2e0744db80b17458b3c56c8",
 }
@@ -1749,9 +1749,6 @@ def check_intake_no_direct_work_invariants() -> dict[str, Any]:
          `origin.summary_sha`, and
       5. When `origin.flow == "investigate"`, the target's approved `investigate` flow has
          effective delegation mode `observe_only`.
-    A human labeler with write access authorizes ordinary work, but when the Issue's leading
-    marker for this hub claims `flow=investigate`, the same conditions must hold and the
-    verified flow is used.
     """
     from garden.definition import load_definition_bytes
     from garden.handoff import Origin, format_proposal_origin_marker
@@ -1990,7 +1987,6 @@ def check_intake_no_direct_work_invariants() -> dict[str, Any]:
             "app_bot_in_list": {"login": "garden-app[bot]", "type": "Bot"},
             "machine_user_in_list": {"login": "garden-machine-user", "type": "User"},
             "unlisted_bot": {"login": "other-app[bot]", "type": "Bot"},
-            "human_writer": {"login": "repo-maintainer", "type": "User"},
         }
         # Deliberately include the machine user in trusted_reviewers to prove it STILL
         # cannot bypass proposal-origin + Proposal Store verification (§8).
@@ -2008,7 +2004,7 @@ def check_intake_no_direct_work_invariants() -> dict[str, Any]:
             patch("garden.intake._validate_intake_git_safety", return_value=None),
         ):
             for actor_kind, marker_state, st_kind, ref_mode, body_tamper, flow_kind in itertools.product(
-                ("app_bot_in_list", "machine_user_in_list", "unlisted_bot", "human_writer"),
+                ("app_bot_in_list", "machine_user_in_list", "unlisted_bot"),
                 (
                     "valid",
                     "missing",
@@ -2096,7 +2092,6 @@ def check_intake_no_direct_work_invariants() -> dict[str, Any]:
                         "garden.intake._load_approved_definition_for_repo",
                         return_value=(chosen_def, cp_root, "a" * 40, ""),
                     ),
-                    patch("garden.worker._fetch_user_repo_permission", return_value="write"),
                 ):
                     ok, reason, is_err = _verify_ready_label_authorized(
                         eff_target,
@@ -2109,35 +2104,18 @@ def check_intake_no_direct_work_invariants() -> dict[str, Any]:
                         verified_proposal_out=verified_out,
                     )
 
-                proposal_verified = (
-                    marker_state == "valid"
+                expected_ok = (
+                    actor_kind in ("app_bot_in_list", "machine_user_in_list")
+                    and marker_state == "valid"
                     and st_kind == "adopted_handed_off"
                     and ref_mode == "match"
                     and body_tamper == "none"
                     and flow_kind in ("fix", "investigate_observe_only")
                 )
-                if actor_kind == "human_writer":
-                    # A human with write access authorizes plain work, but an Issue whose marker
-                    # for this hub claims an investigation runs only through §8 verification.
-                    claims_investigation = (
-                        marker_state not in ("missing", "not_leading", "wrong_hub")
-                        and m_flow == "investigate"
-                    )
-                    expected_ok = proposal_verified or not claims_investigation
-                    expect_verified_flow = proposal_verified
-                else:
-                    expected_ok = (
-                        actor_kind in ("app_bot_in_list", "machine_user_in_list")
-                        and proposal_verified
-                    )
-                    expect_verified_flow = expected_ok
-                if expect_verified_flow:
-                    flow_ok = (not ok) or (
-                        verified_out.get("flow") == stored_verb
-                        and verified_out.get("issue", {}).get("comments") == []
-                    )
-                else:
-                    flow_ok = "flow" not in verified_out
+                flow_ok = (not ok) or (
+                    verified_out.get("flow") == stored_verb
+                    and verified_out.get("issue", {}).get("comments") == []
+                )
                 if (ok != expected_ok or is_err or not flow_ok) and len(violations) < 5:
                     violations.append(
                         {

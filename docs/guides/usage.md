@@ -182,7 +182,7 @@ python3 garden.py --workspace "$PWD/../projects" --catalog my-garden.toml check 
 
 ## 5.5 外部コントロールプレーンで複数リポジトリを無汚染監視する（External モード）
 
-対象リポジトリに `.garden/` やワークフローを置かずに複数リポジトリを横断監視したい場合は、ユーザー自身の管理リポジトリ（コントロールプレーン）を作成して External モードで運用します（詳細は [外部コントロールプレーン設計書](../design/external-control-plane.md)）。
+対象リポジトリに `.garden/` やワークフローを置かずに複数リポジトリを横断監視したい場合は、ユーザー自身の管理リポジトリ（コントロールプレーン）を作成して External モードで運用します（詳細は [外部コントロールプレーン設計書](../design/external-control-plane.md)）。コントロールプレーンのカタログ名はルート直下の `garden.toml` 固定で、`garden hub init|add|watch` は別名の `--catalog` を終了コード `2` で拒否します。
 
 ```sh
 # 1. 空のコントロールプレーンリポジトリを初期化（[hub].id・gardens/・hub-watch.yml を生成）
@@ -221,6 +221,7 @@ garden --catalog garden.toml hub watch --flow verify --post-commit-status --json
 | `garden reflect <run-dir> [--base main] [--execute]` | 工程⑥の反映ゲートを評価する（既定はドライラン） |
 | `garden feedback add\|from-comment\|update\|summary --target <path> [--garden-dir <path>]` | 人の介入レコードの記録、状態更新、集計を行う |
 | `garden metrics --target <path> [--garden-dir <path>] [--limit N]` | 実行記録と介入レコードから判定率、再発条件、介入解消率を集計する |
+| `garden metrics --proposals [--catalog <garden.toml>] [--sender ID]` | 提案ストアから送り手ごとの受付数・入力の不備率・採用率・却下理由・重複率・再発数・判断までの時間・完了率を集計する（外部エージェント連携） |
 
 全サブコマンドの仕様と終了コードは [詳細設計書 §8 CLI リファレンス](../design/detailed-design.md#8-cli-リファレンスgarden-サブコマンド一覧) を参照してください。
 

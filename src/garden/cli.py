@@ -53,7 +53,7 @@ from garden.intake import (
     sync_intake,
 )
 from garden.issues import load_issue_context_file
-from garden.metrics import collect_garden_metrics
+from garden.metrics import collect_garden_metrics, collect_hub_proposal_metrics
 from garden.planner import (
     PlanApplyError,
     PlanValidationError,
@@ -619,6 +619,26 @@ def build_parser() -> argparse.ArgumentParser:
         help="external Control Plane garden directory (reads runs & interventions from <garden-dir>/)",
     )
     met_cmd.add_argument("--limit", type=int, default=None)
+    met_cmd.add_argument(
+        "--proposals",
+        action="store_true",
+        help="aggregate intake metrics per sender from the Proposal Store instead of runs",
+    )
+    met_cmd.add_argument(
+        "--sender", default=None, help="with --proposals: only this sender ID"
+    )
+    met_cmd.add_argument(
+        "--catalog",
+        dest="proposal_catalog",
+        type=Path,
+        default=None,
+        help="with --proposals: Control Plane garden.toml (defaults to --catalog or ./garden.toml)",
+    )
+    met_cmd.add_argument(
+        "--approval-branch",
+        default="main",
+        help="with --proposals: approval branch to read [intake] from (default: main)",
+    )
 
     gate_cmd = commands.add_parser(
         "template-gate",
@@ -718,7 +738,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--target",
         type=Path,
         default=None,
-        help="Control Plane root directory (defaults to top-level --catalog parent, or current directory; Control Plane catalogs are always named garden.toml)",
+        help="Control Plane root directory (defaults to top-level --catalog parent, or current directory; the catalog is always <hub>/garden.toml)",
     )
     hub_init.add_argument("--hub-id", default=None)
     hub_init.add_argument(
@@ -742,7 +762,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--hub",
         type=Path,
         default=None,
-        help="Control Plane root directory (defaults to top-level --catalog parent, or current directory; Control Plane catalogs are always named garden.toml)",
+        help="Control Plane root directory (defaults to top-level --catalog parent, or current directory; the catalog is always <hub>/garden.toml)",
     )
     hub_add.add_argument("--id", dest="repo_id", default=None)
     hub_add.add_argument("--type", dest="template_type", default="cli")
@@ -761,7 +781,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--hub",
         type=Path,
         default=None,
-        help="Control Plane root directory (uses <hub>/garden.toml; defaults to top-level --catalog)",
+        help="Control Plane root directory (defaults to top-level --catalog; the catalog is always <hub>/garden.toml)",
     )
     hub_watch.add_argument(
         "--repo",
@@ -884,8 +904,13 @@ def _resolve_hub_target(
     action: str,
     flag_name: str,
     fallback_to_cwd: bool,
-    require_garden_toml_name: bool,
 ) -> tuple[Path, Path]:
+    if explicit_catalog is not None and explicit_catalog.name != "garden.toml":
+        raise ValueError(
+            f"hub {action} requires --catalog to point to a garden.toml file "
+            f"(Control Plane catalogs are always named 'garden.toml' at the hub root), "
+            f"got {explicit_catalog}; pass {flag_name} <dir> or --catalog <hub>/garden.toml"
+        )
     if hub_arg is not None and explicit_catalog is not None:
         hub_root = hub_arg.resolve()
         cat_parent = explicit_catalog.parent.resolve()
@@ -903,12 +928,6 @@ def _resolve_hub_target(
         hub_root = hub_arg.resolve()
         return hub_root, hub_root / "garden.toml"
     if explicit_catalog is not None:
-        if require_garden_toml_name and explicit_catalog.name != "garden.toml":
-            raise ValueError(
-                f"hub {action} requires --catalog to point to a garden.toml file "
-                f"(Control Plane catalogs are always named 'garden.toml' at the hub root), "
-                f"got {explicit_catalog}; pass {flag_name} <dir> or --catalog <hub>/garden.toml"
-            )
         cat_parent = explicit_catalog.parent.resolve()
         return cat_parent, cat_parent / explicit_catalog.name
     if fallback_to_cwd:
@@ -1315,6 +1334,28 @@ def main(argv: list[str] | None = None) -> int:
             print(f"error: {error}", file=sys.stderr)
             return 2
 
+    if args.action == "metrics" and not args.proposals and (
+        args.sender is not None or args.proposal_catalog is not None
+    ):
+        print("error: --sender and --catalog require --proposals", file=sys.stderr)
+        return 2
+
+    if args.action == "metrics" and args.proposals:
+        eff_catalog = args.proposal_catalog or explicit_catalog
+        if eff_catalog is None:
+            eff_catalog = (Path.cwd() / "garden.toml").resolve()
+        try:
+            metrics = collect_hub_proposal_metrics(
+                eff_catalog,
+                approval_branch=args.approval_branch,
+                sender=args.sender,
+            )
+        except (GitError, OSError, ValueError) as error:
+            print(f"error: {error}", file=sys.stderr)
+            return 2
+        print(json.dumps(metrics, ensure_ascii=False, indent=2))
+        return 0
+
     if args.action == "metrics":
         try:
             metrics = collect_garden_metrics(
@@ -1670,7 +1711,6 @@ def main(argv: list[str] | None = None) -> int:
                     action="init",
                     flag_name="--target",
                     fallback_to_cwd=True,
-                    require_garden_toml_name=True,
                 )
                 res = init_hub(
                     hub_root,
@@ -1687,7 +1727,6 @@ def main(argv: list[str] | None = None) -> int:
                     action="add",
                     flag_name="--hub",
                     fallback_to_cwd=True,
-                    require_garden_toml_name=True,
                 )
                 check_cmd = args.check_command
                 if check_cmd and check_cmd[0] == "--":
@@ -1712,7 +1751,6 @@ def main(argv: list[str] | None = None) -> int:
                     action="watch",
                     flag_name="--hub",
                     fallback_to_cwd=False,
-                    require_garden_toml_name=False,
                 )
                 watch_res = watch_hub(
                     watch_catalog,
