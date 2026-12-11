@@ -20,4 +20,5 @@
 | 数値型チェック（`int` / `(int, float)`）で `bool` を通さない（`garden.fs_utils.is_strict_int` / `is_finite_number` を使う） | `scripts/check_repo_invariants.py`（AST 検証・CI） |
 | OS 分岐（Linux 専用など）を含むモジュール間呼び出しの引数をシグネチャと一致させる | `scripts/check_repo_invariants.py`（静的 `inspect.signature` 検証・CI） |
 | コントロールプレーン生成ワークフロー（`hub-watch.yml` / `worker.yml`）の `actions/checkout` は `persist-credentials: false` とし、`GARDEN_STATE_TOKEN` を `github.token` へフォールバックしない | `scripts/check_repo_invariants.py` + `tests/test_workflows.py`（CI） |
+| `--catalog` / `--hub`（hub init の `--target` を含む）のコントロールプレーン解決は `_resolve_hub_target` だけが行い、サブコマンドは生のオプション値だけを渡す | `scripts/check_repo_invariants.py`（CI） |
 | ローカル検証は空の `HOME` で実行し、`~/.gitconfig` や `gh` ログイン状態への暗黙依存を残さない | ローカル実行時の判断（CI はクリーンな `ubuntu-latest` で自動検証） |

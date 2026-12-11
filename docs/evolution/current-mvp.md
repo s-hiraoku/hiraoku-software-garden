@@ -1,6 +1,6 @@
-# 現在の MVP 設計（MVP-9 コア実装時点）
+# 現在の MVP 設計（MVP-10 実装時点）
 
-この文書は、[概要設計書](../design/overview.md) と [詳細設計書](../design/detailed-design.md) に定義した**最終形**に対して、**現在（MVP-9 コア実装時点）でどこまで実装されており、何を意図的に割り切っているか**を記録する設計スナップショットである。
+この文書は、[概要設計書](../design/overview.md) と [詳細設計書](../design/detailed-design.md) に定義した**最終形**に対して、**現在（MVP-10 実装時点）でどこまで実装されており、何を意図的に割り切っているか**を記録する設計スナップショットである。
 
 今後の段階的な進化計画は [MVP 成長プラン](roadmap.md) を参照する。
 
@@ -8,12 +8,12 @@
 
 ## 1. 現在地サマリー
 
-- **現在の到達段階**: **MVP-9 コア機能実装済み（外部コントロールプレーン `garden hub init|add`、対象リポジトリ無汚染の External モード全 CLI 統合、複数プレーン並走安全・`garden:claim`・クリーン隔離クローンキャッシュ・Commit Status 書き戻し。次は実コントロールプレーンリポジトリでの運用実証とテンプレート還元）**
+- **現在の到達段階**: **MVP-9 コア機能実装済み（外部コントロールプレーン `garden hub init|add`、対象リポジトリ無汚染の External モード全 CLI 統合、複数プレーン並走安全・`garden:claim`・クリーン隔離クローンキャッシュ・Commit Status 書き戻し。次は実コントロールプレーンリポジトリでの運用実証とテンプレート還元）**。さらに **MVP-10 の外部エージェント連携（受付箱・`garden proposal`・提案ストア・引き渡しアダプター `github_issue`・採用元マーカーを照合するワーカー・連携スキル `garden-proposal`・`garden metrics --proposals`）を実装済み。実際の外部エージェントと対象リポジトリでの運用実証はこれから**
 - **稼働実績**
   - **ナーサリー自身（自己ドッグフーディング）**: `.garden/garden.toml` と `docs/specs/nursery-cli.md` により、[Garden Self-Dogfood](../../.github/workflows/garden-dogfood.yml)（本体検証と `reusable-smoke`）が `main` push、手動実行、および `.garden/**`・`docs/specs/**`・対象ワークフロー・形式検証スキルを変更する PR で `SATISFIED` として稼働している。さらに `.garden/garden.toml` の `implement` フロー（委譲 `propose_pr`・PR 作成まで、マージは人）により、`garden:ready` を付けたナーサリー自身の Issue を `garden work` / `garden worker --target <ナーサリーのチェックアウト>` で自律修正できる（PR の自己ドッグフーディング `verify_all` は引き続き `observe_only`）。最新リリースは `v0.5.0`。
   - **1 号目の実対象リポジトリ（CLI 型）**: MVP-4 完了判定 3 条件（[1 号目の対象リポジトリの実証記録](evidence/mvp4-hab/README.md)）、MVP-7 の実 GitHub 自律ループ完走（Issue #314 → PR #316 `garden:pr-ready`）、さらに `v0.3.0` 極薄 TOML（`cli/v2`・185 行 → 70 行、PR #321）への移行と実 Actions（Run `47360570653`・PR #322 `auto` → 合成 `verify`）および隔離クローンでの実 `agy` 合成 `implement`（道具箱 22 スキル自動注入・`SATISFIED`）を実証済み。
   - **2 号目・3 号目の対象リポジトリ（MVP-5 展開中）**: 2 号目（`web-frontend/v1`・`@v0.1.0`・実 Actions Run `45772548303` `SATISFIED`）と 3 号目（`http-api/v1`・`@v0.1.0`・PR #140 で実 Actions `SATISFIED`）をカタログ登録し、実 GitHub Actions での稼働を確認済み。
-  - **形式検証**: `python3 .agents/skills/formal-verify-garden-engine/scripts/verify_invariants.py` で、決定論的ステートマシン・結実ゲート・仕様単位結実ゲート・External モード結実/仕様リンク整合・委譲厳格化・反映ゲート・極薄 TOML 合成フロー・仕事分割計画（`validate_work_plan`）の 8 不変条件（60,746 状態）を検証している。
+  - **形式検証**: `python3 .agents/skills/formal-verify-garden-engine/scripts/verify_invariants.py` で、決定論的ステートマシン・結実ゲート・仕様単位結実ゲート・External モード結実/仕様リンク整合・委譲厳格化・反映ゲート・極薄 TOML 合成フロー・仕事分割計画（`validate_work_plan`）・提案からの着手許可（`INV-INTAKE-NO-DIRECT-WORK`）の 9 不変条件を有界全状態探索で検証している。
 
 ---
 
@@ -37,6 +37,7 @@ Python 3.11 以上・標準ライブラリのみで動作する。モジュー�
 
 - **テンプレート（4 型 × `v1` / `v2`）**: `templates/{cli,web-frontend,http-api,library}/{v1,v2}/`（既定の `v2` は `[flows.*]` / `[[triggers]]` 省略の極薄 `.garden/garden.toml` ＋ Flow スキル対応、`v1` は後方互換と `garden upgrade` 用に不変維持。各版に `template.toml`、`garden.toml.tmpl`、`spec.md.tmpl`、`workflow.yml.tmpl`、`release-evidence.json` を同梱）
 - **標準 Flow スキル（`skills/garden-flow/SKILL.md`）**: ナーサリー同梱の確率論的開発手順（Trust Anchor による対象リポジトリ上書き対応）
+- **外部エージェント向けスキル（`skills/garden-proposal/SKILL.md`）**: ソフトウェアガーデンの外側の外部エージェントが、文脈ファイルを読み、提案ファイルを受付箱に置き、状態ファイルを読むための手順。既定の設定ではワーカーの道具箱に入らない（`GARDEN_SKILL_PATHS` にナーサリーの `skills` を明示した場合は、ほかのスキルと同じく道具箱に並ぶ）
 - **共通の開発ハーネスマニフェスト（`harnesses/*.toml`）**: `harnesses/pstack.toml`・`harnesses/mattpocock-skills.toml`（`pinned_ref` 管理、`[skills].core` の必須検証、`skill_subpaths` による階層探索、`garden harness list` / `sync`、および `[[common_harnesses]]` 複数併用に対応）
 - **GitHub Actions ワークフロー（4 本）**:
   - `.github/workflows/garden-reusable.yml`（対象リポジトリから呼ぶ汎用検証・報告ワークフロー）
@@ -54,7 +55,7 @@ Python 3.11 以上・標準ライブラリのみで動作する。モジュー�
 
 ## 4. 現在の割り切りと既知の制約
 
-MVP-9（`v0.4.1`）コア実装時点で意図的に割り切っている点と既知の制約をまとめる。各制約の解消手順と完了条件は [MVP 成長プラン](roadmap.md#4-今後の成長フェーズmvp-5mvp-10-と最終形) に記載している。
+MVP-10 実装時点で意図的に割り切っている点と既知の制約をまとめる。各制約の解消手順と完了条件は [MVP 成長プラン](roadmap.md#4-今後の成長フェーズmvp-5mvp-10-と最終形) に記載している。
 
 1. **実対象リポジトリでの必須スキル・必須 MCP の手元＋CI 横断実証（対応予定: MVP-6 完了確認）**
    `.garden/garden.toml` の `required_skills`・`required_mcp` 宣言、`garden doctor --strict-harness --probe-mcp`、Preflight `INCONCLUSIVE` 停止、`garden harness guide` / `sync-pstack`、`garden-reusable.yml` の `sync_pstack` 入力、および 4 テンプレートの `[standard_harness]` 標準パターンはナーサリー側で実装済みである。残作業は 2 つ以上の実対象リポジトリで手元と CI の両方で同じ必須要件を診断する実運用確認である。

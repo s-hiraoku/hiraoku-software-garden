@@ -504,6 +504,20 @@ class _InboxCandidate:
     tracked_rel_path: str | None = None
     tracked_blob_sha: str | None = None
     read_error: str | None = None
+    file_identity: str | None = None  # stat identity of a local file; survives the claim rename
+
+    @property
+    def placement_id(self) -> str | None:
+        """Identify this placement across scan retries (a leftover claim, an unrecorded blob).
+
+        A sender re-placing the file creates a new file (or a new blob), so a genuine
+        re-placement gets a new identity even when it reuses the client_ref.
+        """
+        if self.tracked_rel_path and self.tracked_blob_sha:
+            return f"blob:{self.tracked_rel_path}:{self.tracked_blob_sha}"
+        if self.file_identity:
+            return f"file:{self.sender_dir}/{self.file_name}:{self.file_identity}"
+        return None
 
 
 def _read_candidate_path(
@@ -521,12 +535,14 @@ def _read_candidate_path(
             local_path=path,
             read_error=str(exc),
         )
+    identity = f"{st.st_dev}:{st.st_ino}:{st.st_mtime_ns}:{st.st_size}"
     if st.st_size > MAX_PROPOSAL_BYTES:
         return _InboxCandidate(
             sender_dir=sender_dir,
             file_name=file_name,
             raw_bytes=None,
             local_path=path,
+            file_identity=identity,
         )
     try:
         raw = path.read_bytes()
@@ -545,6 +561,7 @@ def _read_candidate_path(
         file_name=file_name,
         raw_bytes=raw,
         local_path=path,
+        file_identity=identity,
     )
 
 
@@ -960,6 +977,7 @@ def scan_intake(
                             raw_bytes=raw_bytes or b"",
                             at=ts,
                             iso_date=iso_date,
+                            placement_id=cand.placement_id,
                         )
                         receipt_index[rkey] = rej_rec
                         _write_status_file(

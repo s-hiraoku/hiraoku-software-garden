@@ -646,6 +646,276 @@ def check_control_plane_workflow_checkout_credentials(
     return errors
 
 
+_CATALOG_HUB_OPTIONS = frozenset({"--catalog", "--hub"})
+_RESOLVER_NAME = "_resolve_hub_target"
+
+
+def _call_attr(node: ast.Call) -> str | None:
+    func = node.func
+    if isinstance(func, ast.Attribute):
+        return func.attr
+    if isinstance(func, ast.Name):
+        return func.id
+    return None
+
+
+def _call_receiver(node: ast.Call) -> str | None:
+    func = node.func
+    if isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name):
+        return func.value.id
+    return None
+
+
+def _const_strings(node: ast.Call) -> list[str]:
+    return [arg.value for arg in node.args if isinstance(arg, ast.Constant) and isinstance(arg.value, str)]
+
+
+def _kw_str(node: ast.Call, name: str) -> str | None:
+    for kw in node.keywords:
+        if kw.arg == name and isinstance(kw.value, ast.Constant) and isinstance(kw.value.value, str):
+            return kw.value.value
+    return None
+
+
+def _is_path_cwd(node: ast.AST) -> bool:
+    return (
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and node.func.attr == "cwd"
+        and isinstance(node.func.value, ast.Name)
+        and node.func.value.id == "Path"
+    )
+
+
+def _option_names(node: ast.Call) -> set[str]:
+    return _CATALOG_HUB_OPTIONS.intersection(_const_strings(node))
+
+
+def _eq_constraints(test: ast.AST) -> list[tuple[str, str]]:
+    if not (
+        isinstance(test, ast.Compare)
+        and len(test.ops) == 1
+        and isinstance(test.ops[0], ast.Eq)
+        and len(test.comparators) == 1
+    ):
+        return []
+    left = test.left
+    right = test.comparators[0]
+    if not (
+        isinstance(left, ast.Attribute)
+        and isinstance(left.value, ast.Name)
+        and left.value.id == "args"
+        and isinstance(right, ast.Constant)
+        and isinstance(right.value, str)
+    ):
+        return []
+    return [(left.attr, right.value)]
+
+
+def _stack_covers(call_stack: list[tuple[str, str]], command_path: list[tuple[str, str]]) -> bool:
+    if not call_stack or not command_path:
+        return False
+    limit = min(len(call_stack), len(command_path))
+    return call_stack[:limit] == command_path[:limit]
+
+
+def _in_option_command(
+    stack: list[tuple[str, str]], paths: list[list[tuple[str, str]]]
+) -> bool:
+    return any(_stack_covers(stack, path) or _stack_covers(path, stack) for path in paths)
+
+
+class _CatalogResolutionVisitor(ast.NodeVisitor):
+    def __init__(self, paths: list[list[tuple[str, str]]]) -> None:
+        self.paths = paths
+        self.stack: list[tuple[str, str]] = []
+        self.calls: list[tuple[ast.Call, list[tuple[str, str]]]] = []
+        self.own_resolution: list[tuple[int, str]] = []
+
+    def visit_If(self, node: ast.If) -> None:
+        extra = _eq_constraints(node.test)
+        self.stack.extend(extra)
+        for stmt in node.body:
+            self.visit(stmt)
+        if extra:
+            del self.stack[-len(extra) :]
+        for stmt in node.orelse:
+            self.visit(stmt)
+
+    def visit_Call(self, node: ast.Call) -> None:
+        if isinstance(node.func, ast.Name) and node.func.id == _RESOLVER_NAME:
+            self.calls.append((node, list(self.stack)))
+        if _is_path_cwd(node) and _in_option_command(self.stack, self.paths):
+            self.own_resolution.append((node.lineno, "Path.cwd()"))
+        self.generic_visit(node)
+
+    def visit_BinOp(self, node: ast.BinOp) -> None:
+        if (
+            isinstance(node.op, ast.Div)
+            and _in_option_command(self.stack, self.paths)
+            and (
+                (isinstance(node.right, ast.Constant) and node.right.value == "garden.toml")
+                or (isinstance(node.left, ast.Constant) and node.left.value == "garden.toml")
+            )
+        ):
+            self.own_resolution.append((node.lineno, "'garden.toml' path join"))
+        self.generic_visit(node)
+
+    def visit_Compare(self, node: ast.Compare) -> None:
+        if _in_option_command(self.stack, self.paths) and any(
+            isinstance(item, ast.Constant) and item.value == "garden.toml" for item in node.comparators
+        ):
+            left = node.left
+            if isinstance(left, ast.Attribute) and left.attr == "name":
+                self.own_resolution.append((node.lineno, "catalog filename check"))
+        self.generic_visit(node)
+
+
+def check_catalog_hub_resolution_source(source: str, filename: str = "src/garden/cli.py") -> list[str]:
+    """Fail when a --catalog/--hub subcommand resolves those options itself or callers diverge.
+
+    Every such subcommand must call `_resolve_hub_target` with the raw option values only.
+    The policy (catalog filename, conflicting paths, cwd fallback) stays inside that function.
+    """
+    tree = ast.parse(source, filename=filename)
+    errors: list[str] = []
+
+    parser_cmd: dict[str, str] = {}
+    parser_subparsers: dict[str, str] = {}
+    sub_dest: dict[str, str] = {}
+    sub_owner: dict[str, str] = {}
+    option_line: dict[str, int] = {}
+    helpers: dict[str, str] = {}
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.FunctionDef):
+            params = {arg.arg for arg in node.args.args}
+            for inner in ast.walk(node):
+                if not isinstance(inner, ast.Call) or _call_attr(inner) != "add_argument":
+                    continue
+                recv = _call_receiver(inner)
+                if recv in params and _option_names(inner):
+                    helpers[node.name] = recv
+        if not isinstance(node, ast.Assign) or len(node.targets) != 1:
+            continue
+        target = node.targets[0]
+        if not isinstance(target, ast.Name) or not isinstance(node.value, ast.Call):
+            continue
+        call = node.value
+        attr = _call_attr(call)
+        recv = _call_receiver(call)
+        if attr == "add_subparsers" and recv is not None:
+            dest = _kw_str(call, "dest")
+            if dest is not None:
+                sub_dest[target.id] = dest
+                sub_owner[target.id] = recv
+        elif attr == "add_parser" and recv is not None:
+            names = _const_strings(call)
+            if names:
+                parser_cmd[target.id] = names[0]
+                parser_subparsers[target.id] = recv
+
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        if _call_attr(node) == "add_argument":
+            recv = _call_receiver(node)
+            opts = _option_names(node)
+            if recv in parser_cmd and opts:
+                option_line.setdefault(recv, node.lineno)
+                for kw in node.keywords:
+                    if kw.arg == "default" and _is_path_cwd(kw.value):
+                        errors.append(
+                            f"{filename}:{node.lineno}: subcommand {parser_cmd[recv]} "
+                            f"defaults {'/'.join(sorted(opts))} to Path.cwd(); "
+                            f"resolve --catalog/--hub only in {_RESOLVER_NAME}"
+                        )
+        elif isinstance(node.func, ast.Name) and node.func.id in helpers and node.args:
+            arg0 = node.args[0]
+            if isinstance(arg0, ast.Name) and arg0.id in parser_cmd:
+                option_line.setdefault(arg0.id, node.lineno)
+
+    def command_path(parser_name: str) -> list[tuple[str, str]]:
+        path: list[tuple[str, str]] = []
+        current: str | None = parser_name
+        seen: set[str] = set()
+        while current is not None and current not in seen and current in parser_subparsers:
+            seen.add(current)
+            path.append((sub_dest.get(parser_subparsers[current], ""), parser_cmd[current]))
+            current = sub_owner.get(parser_subparsers[current])
+        path.reverse()
+        return [(dest, cmd) for dest, cmd in path if dest]
+
+    paths = [command_path(name) for name in sorted(option_line)]
+    labeled = list(zip(sorted(option_line), paths))
+
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.FunctionDef) or node.name != _RESOLVER_NAME:
+            continue
+        for arg in node.args.kwonlyargs:
+            errors.append(
+                f"{filename}:{arg.lineno}: {_RESOLVER_NAME} accepts per-command policy "
+                f"parameter {arg.arg}; move that policy inside {_RESOLVER_NAME} so callers cannot diverge"
+            )
+
+    main_fn = next(
+        (node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "main"),
+        None,
+    )
+    visitor = _CatalogResolutionVisitor([path for _, path in labeled])
+    if main_fn is not None:
+        for stmt in main_fn.body:
+            visitor.visit(stmt)
+
+    for parser_name, path in labeled:
+        label = " ".join(cmd for _, cmd in path) or parser_cmd.get(parser_name, parser_name)
+        if not any(_stack_covers(stack, path) for _, stack in visitor.calls):
+            errors.append(
+                f"{filename}:{option_line[parser_name]}: subcommand {label} declares "
+                f"--catalog/--hub but does not call {_RESOLVER_NAME}; "
+                f"resolve --catalog/--hub only in {_RESOLVER_NAME}"
+            )
+
+    shapes: list[tuple[int, tuple[tuple[str | None, str], ...]]] = []
+    for call, _stack in visitor.calls:
+        shape = (
+            len(call.args),
+            tuple((kw.arg, ast.unparse(kw.value)) for kw in call.keywords),
+        )
+        shapes.append(shape)
+        if call.keywords:
+            rendered = ", ".join(f"{name}={value}" for name, value in shape[1])
+            errors.append(
+                f"{filename}:{call.lineno}: call to {_RESOLVER_NAME} passes per-command flags "
+                f"({rendered}); call {_RESOLVER_NAME} with the raw option values only"
+            )
+    if len(set(shapes)) > 1:
+        rendered = " vs ".join(
+            f"{count} args [{', '.join(f'{name}={value}' for name, value in kws)}]"
+            for count, kws in sorted(set(shapes))
+        )
+        first = visitor.calls[0][0].lineno
+        errors.append(
+            f"{filename}:{first}: callers of {_RESOLVER_NAME} disagree ({rendered}); "
+            f"keep fallback_to_cwd and require_garden_toml_name inside {_RESOLVER_NAME}"
+        )
+
+    for lineno, kind in visitor.own_resolution:
+        errors.append(
+            f"{filename}:{lineno}: subcommand resolves --catalog/--hub on its own ({kind}); "
+            f"call {_RESOLVER_NAME}"
+        )
+    return errors
+
+
+def check_catalog_hub_resolution(repo_root: Path = REPO_ROOT) -> list[str]:
+    path = repo_root / "src" / "garden" / "cli.py"
+    return check_catalog_hub_resolution_source(
+        path.read_text(encoding="utf-8"),
+        filename="src/garden/cli.py",
+    )
+
+
 def run_all_checks(repo_root: Path = REPO_ROOT) -> list[str]:
     src_root = repo_root / "src" / "garden"
     return [
@@ -653,6 +923,7 @@ def run_all_checks(repo_root: Path = REPO_ROOT) -> list[str]:
         *check_cross_module_call_signatures(src_root),
         *check_single_source_helpers(src_root),
         *check_control_plane_workflow_checkout_credentials(),
+        *check_catalog_hub_resolution(repo_root),
     ]
 
 
