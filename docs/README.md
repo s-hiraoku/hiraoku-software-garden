@@ -13,7 +13,7 @@
 5. [ソフトウェアガーデン詳細設計書](design/detailed-design.md)。最終形に向けた技術仕様（アーキテクチャ、`.garden/garden.toml` スキーマ、ステートマシン、プロトコル、CLI 仕様）を確認する。
 6. [Flow スキルと極薄 TOML 設計書](design/flow-skill-and-thin-toml.md)。開発の進め方・例外判断を Flow スキルと道具箱（スキルカタログ）へ委ね、`.garden/garden.toml` を決定論的な境界と合否条件だけに薄くするアーキテクチャ（`v0.3.0` 完了）を確認する。
 7. [外部コントロールプレーン設計書](design/external-control-plane.md) と [MVP-9 ハブの運用設計案](design/hub-factory-operation.md)。対象リポジトリの外に置くハブ（`v0.4.0` コア実装済み）の構成、起動と観測、開発・検証の反復と知見の還元を確認する。
-8. [外部エージェント連携設計書](design/external-agent.md)。ソフトウェアガーデンの外側にある自律型 AI エージェント（外部エージェント）が、メールやチャットなどの出来事から作った仕事の提案を受付箱に置き、人の採用を経て仕事にし、状態を返す受け口の構想（MVP-10・未実装）を確認する。実装できる粒度の仕様は [外部エージェント連携 詳細設計書](design/external-agent-detailed.md) にある。
+8. [外部エージェント連携設計書](design/external-agent.md)。ソフトウェアガーデンの外側にある自律型 AI エージェント（外部エージェント）が、メールやチャットなどの出来事から作った仕事の提案を受付箱に置き、人の採用を経て仕事にし、状態を返す受け口（MVP-10・実装済み・運用実証前）を確認する。実装できる粒度の仕様は [外部エージェント連携 詳細設計書](design/external-agent-detailed.md) にある。
 9. [ワーカーのクラウド実行設計書](design/cloud-worker.md)。手元の機械で動かしている `garden worker` を、使い捨てのクラウドの実行基盤で動かすための実行基盤の契約、起動のきっかけと排他、状態ストア、認証情報の扱いを確認する（Step 1〜4 実装済み・運用実証前）。導入と実運用の確認は [クラウドワーカー運用ガイド](guides/worker-cloud.md) で行う。
 10. [ナーサリーとガーデンの使い方](guides/usage.md)・[ハーネス導入ガイド](guides/harness-setup.md)・[ローカル常駐ワーカー運用ガイド](guides/worker-launchd.md)。対象リポジトリへの導入、必須スキル・必須 MCP・共通の開発ハーネス（`harnesses/*.toml`）の準備、Issue 起点の自律運用、カタログ管理、ナーサリー自身の開発手順を実行する。
 11. [現在の MVP 設計](evolution/current-mvp.md) と [MVP 成長プラン](evolution/roadmap.md)。現在の実装範囲、最終形との差分、今後の段階的な育成計画を確認する。

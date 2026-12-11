@@ -30,7 +30,7 @@ hiraoku-software-garden/
 ├── garden.toml           # 対象リポジトリのカタログ
 ├── templates/            # 種類別テンプレート（cli / web-frontend / http-api / library）
 ├── harnesses/            # 共通の開発ハーネス定義（pstack.toml / mattpocock-skills.toml）
-├── skills/               # 標準 Flow スキル（garden-flow）
+├── skills/               # 標準 Flow スキル（garden-flow）と外部エージェント向けスキル（garden-proposal）
 ├── .github/workflows/    # 再利用可能ワークフロー・自リポジトリ CI・自己ドッグフーディング
 ├── tests/                # 単体・結合・ワークフロー検証テスト
 ├── GLOSSARY.md           # 用語集（ユビキタス言語）
@@ -47,9 +47,16 @@ hiraoku-software-garden/
 | 思想・用語 | [用語集（ユビキタス言語）](GLOSSARY.md) | 人とエージェントで意味をそろえるための用語定義 |
 | 最終形の設計 | [ソフトウェアガーデン概要設計書](docs/design/overview.md) | 最終目的、7 工程の流れ、委譲、結実と収穫、テンプレートと改善の全体設計 |
 | 最終形の設計 | [ソフトウェアガーデン詳細設計書](docs/design/detailed-design.md) | アーキテクチャ、`.garden/garden.toml` スキーマ、Trust Anchor、ステートマシン、エージェント契約、CLI 仕様 |
+| 設計 | [Flow スキルと極薄 TOML 設計書](docs/design/flow-skill-and-thin-toml.md) | 開発の進め方を Flow スキルと道具箱へ委ね、`.garden/garden.toml` を決定論的な境界と合否条件に絞る構成 |
+| 設計 | [外部コントロールプレーン設計書](docs/design/external-control-plane.md) | 対象リポジトリを汚さずに、外に置いたハブから複数の対象リポジトリを監視・検証・育成する構成 |
+| 設計 | [外部エージェント連携設計書](docs/design/external-agent.md) | ソフトウェアガーデンの外側にある外部エージェントから仕事の提案を受け付ける受け口 |
+| 設計 | [ワーカーのクラウド実行設計書](docs/design/cloud-worker.md) | `garden worker` を手元の機械に依存しないクラウドの実行基盤で動かすための契約 |
 | 使い方 | [ナーサリーとガーデンの使い方](docs/guides/usage.md) | 対象リポジトリへの導入、実行、GitHub Actions 連携、カタログ管理、ナーサリー開発手順 |
-| 現在の MVP と成長 | [MVP 成長プラン（ロードマップ）](docs/evolution/roadmap.md) | MVP-1〜MVP-9 の実績と、最終形へ育てる今後の成長段階 |
+| 使い方 | [ハーネス導入ガイド](docs/guides/harness-setup.md) | 必須スキル・必須 MCP・共通の開発ハーネスの準備と診断 |
+| 運用 | [ローカル常駐ワーカー運用ガイド](docs/guides/worker-launchd.md)・[クラウドワーカー運用ガイド](docs/guides/worker-cloud.md) | `garden worker` を手元の機械またはクラウドの実行基盤で動かす手順と、実運用の確認チェックリスト |
+| 現在の MVP と成長 | [MVP 成長プラン（ロードマップ）](docs/evolution/roadmap.md) | MVP-1〜MVP-11 の実績と、最終形へ育てる今後の成長段階 |
 | 現在の MVP と成長 | [現在の MVP 設計](docs/evolution/current-mvp.md) | 最終形との差分、現在の実装範囲、割り切り、既知の制約 |
+| 現在の MVP と成長 | [設計評価と自律運用の改善提案（2026年12月12日）](docs/evolution/2026-12-12-design-review.md) | MVP-11 実装時点の定期検証の結果と、人の介入を仕事単位で測るための実証案 |
 | 現在の MVP と成長 | [1 号目の対象リポジトリでの MVP-4 実証記録](docs/evolution/evidence/mvp4-hab/README.md) | 1 号目の対象リポジトリでのローカル実行と GitHub Actions 実証結果 |
 
 ### ドキュメント一覧と参考資料
