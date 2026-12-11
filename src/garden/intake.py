@@ -103,6 +103,8 @@ def _store_synced(write: bool | str):
                 return fn(*args, **kwargs)  # the function reports the config error itself
             if cfg.store_backend != "state_store":
                 return fn(*args, **kwargs)
+            # Check the configured paths before any state store access (fail closed).
+            _validate_intake_git_safety(cfg)
             does_write = (not kwargs.get(write, False)) if isinstance(write, str) else write
             try:
                 with synced_proposal_store(cfg, write=does_write):
@@ -1336,7 +1338,6 @@ def scan_intake(
         return _run_scan_body(store_locked=True)
 
 
-@_store_synced(False)
 def check_proposal_file(
     file_path: Path,
     *,
@@ -1391,11 +1392,17 @@ def check_proposal_file(
 
     raw_bytes = resolved_file.read_bytes()
     approved_specs = load_approved_specs_by_repo(cfg, workspace=workspace)
-    store = ProposalStore(cfg.store_path)
-    with store.lock(blocking=True, shared=True) as locked:
-        sender_existing_by_repo = (
-            _existing_non_digest_ids_by_repo(store, sender_cfg.id) if locked else {}
-        )
+    # With a mirrored store (MVP-11 Step 3) the sender may not read the private state
+    # store, so the pre-check stays within the sender's own rights: `duplicate_of`
+    # references are verified by `garden proposal scan` on the receiving side.
+    defer_duplicate_check = cfg.store_backend == "state_store"
+    sender_existing_by_repo: dict[str, frozenset[str]] | None = None
+    if not defer_duplicate_check:
+        store = ProposalStore(cfg.store_path)
+        with store.lock(blocking=True, shared=True) as locked:
+            sender_existing_by_repo = (
+                _existing_non_digest_ids_by_repo(store, sender_cfg.id) if locked else {}
+            )
     res = check_proposal_bytes(
         raw_bytes,
         sender_id=sender_cfg.id,
@@ -1405,6 +1412,7 @@ def check_proposal_file(
         box_tracked=cfg.box_tracked,
         sender_public_sources_only=sender_cfg.public_sources_only,
         existing_proposal_ids_by_repo=sender_existing_by_repo,
+        skip_duplicate_reference_check=defer_duplicate_check,
     )
     if not res.ok or res.proposal is None:
         return {
@@ -1425,6 +1433,7 @@ def check_proposal_file(
         "criteria": list(res.proposal.criteria),
         "summary_sha": res.proposal.summary_sha,
         "reason": None,
+        "deferred_checks": ["duplicate_of"] if defer_duplicate_check else [],
         "exit_code": 0,
     }
 
@@ -1479,7 +1488,7 @@ def list_proposals(
     return out
 
 
-@_store_synced(False)
+@_store_synced(True)  # records the `previewed` event
 def show_proposal(
     catalog_path: Path,
     proposal_id: str,

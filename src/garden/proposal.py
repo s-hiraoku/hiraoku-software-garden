@@ -297,6 +297,7 @@ def check_proposal_bytes(
     sender_public_sources_only: bool = False,
     existing_proposal_ids: frozenset[str] = frozenset(),
     existing_proposal_ids_by_repo: Mapping[str, frozenset[str]] | None = None,
+    skip_duplicate_reference_check: bool = False,
 ) -> ProposalCheckResult:
     """Validate proposal bytes strictly in §5.2 order without any I/O."""
     # Step 1: size, UTF-8 encoding, frontmatter syntax
@@ -503,7 +504,7 @@ def check_proposal_bytes(
             )
 
     # Step 8: duplicate_of refers to an existing non-digest proposal in the same sender + same repo
-    if duplicate_of is not None:
+    if duplicate_of is not None and not skip_duplicate_reference_check:
         valid_dup_ids = (
             existing_proposal_ids_by_repo.get(repo, frozenset())
             if existing_proposal_ids_by_repo is not None

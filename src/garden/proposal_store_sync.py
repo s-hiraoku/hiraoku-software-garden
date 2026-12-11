@@ -15,20 +15,25 @@ from __future__ import annotations
 
 import base64
 from contextlib import contextmanager
+from datetime import datetime, timezone
 import hashlib
 import json
 from pathlib import Path, PurePosixPath
 import shutil
+import tempfile
+import time
 from typing import Any, Iterator
+import uuid
 
-from garden.fs_utils import atomic_write_private_bytes, ensure_no_symlink_subpath
-from garden.hub import IntakeConfig
+from garden.fs_utils import atomic_write_private_bytes, ensure_no_symlink_subpath, is_finite_number
+from garden.hub import PROPOSAL_STORE_PATH_OVERRIDE, IntakeConfig
 from garden.proposal_store import ProposalStore
 from garden.state_store import (
     PROPOSAL_STORE_STATE_KEY,
     StateSnapshot,
     StateStoreConflictError,
     StateStoreError,
+    ensure_state_store_private,
     open_state_store,
 )
 
@@ -37,6 +42,8 @@ BUNDLE_SCHEMA_VERSION = 1
 _LOCAL_ONLY_NAMES = frozenset({"state.lock"})
 MAX_BUNDLE_BYTES = 16 * 1024 * 1024
 _PUSH_ATTEMPTS = 3
+# A write operation (scan, adopt with hand-off, ...) must finish within this time.
+LEASE_TTL_SEC = 900
 
 
 class ProposalStoreSyncError(RuntimeError):
@@ -174,60 +181,129 @@ def _read(store: Any) -> StateSnapshot:
         raise ProposalStoreSyncError(f"state store unreadable: {exc}") from exc
 
 
-def _push(store: Any, snapshot: StateSnapshot, pulled_digest: str, files: dict[str, bytes]) -> None:
-    bundle = encode_bundle(files)
+def _section(snapshot: StateSnapshot) -> dict[str, Any]:
+    raw = snapshot.data.get(PROPOSAL_STORE_STATE_KEY)
+    return dict(raw) if isinstance(raw, dict) else {}
+
+
+def _lease_of(section: dict[str, Any]) -> dict[str, Any] | None:
+    lease = section.get("lease")
+    return lease if isinstance(lease, dict) else None
+
+
+def _write_section(store: Any, snapshot: StateSnapshot, section: dict[str, Any]) -> StateSnapshot:
+    data = dict(snapshot.data)
+    data[PROPOSAL_STORE_STATE_KEY] = section
+    try:
+        version = store.write(data, expected_version=snapshot.version)
+    except StateStoreConflictError:
+        raise
+    except StateStoreError as exc:
+        raise ProposalStoreSyncError(f"state store write failed: {exc}") from exc
+    return StateSnapshot(data=data, version=version)
+
+
+def _ensure_private(cfg: IntakeConfig) -> None:
+    assert cfg.store_state is not None
+    try:
+        ensure_state_store_private(cfg.store_state, base_dir=cfg.control_plane_root)
+    except StateStoreError as exc:
+        raise ProposalStoreSyncError(str(exc)) from exc
+
+
+def _acquire_lease(store: Any, *, now: float) -> tuple[StateSnapshot, str]:
+    """Take the Proposal Store write lease with a compare-and-swap write.
+
+    Only one write operation may hold the lease, so a second writer fails before it
+    changes anything (inbox files, status files, Issues). An expired lease (crashed
+    holder) can be taken over.
+    """
+    lease_id = uuid.uuid4().hex
+    for _ in range(_PUSH_ATTEMPTS):
+        snapshot = _read(store)
+        section = _section(snapshot)
+        lease = _lease_of(section)
+        if lease is not None and is_finite_number(lease.get("expires_at")) and float(lease["expires_at"]) > now:
+            raise ProposalStoreSyncError(
+                "another Proposal Store write operation is in progress "
+                f"(lease held until {datetime.fromtimestamp(float(lease['expires_at']), timezone.utc).isoformat()}); run it again later"
+            )
+        if "schema_version" not in section:
+            section.update(encode_bundle(parse_bundle(None)))
+        section["lease"] = {"id": lease_id, "expires_at": now + LEASE_TTL_SEC}
+        try:
+            return _write_section(store, snapshot, section), lease_id
+        except StateStoreConflictError:
+            continue
+    raise ProposalStoreSyncError("state store kept changing; could not take the Proposal Store lease")
+
+
+def _commit_and_release(
+    store: Any, snapshot: StateSnapshot, lease_id: str, files: dict[str, bytes]
+) -> None:
     current = snapshot
     for _ in range(_PUSH_ATTEMPTS):
-        data = dict(current.data)
-        data[PROPOSAL_STORE_STATE_KEY] = bundle
+        section = _section(current)
+        lease = _lease_of(section)
+        if lease is None or lease.get("id") != lease_id:
+            raise ProposalStoreSyncError(
+                "the Proposal Store lease expired and was taken by another operation; "
+                "this operation's changes were not saved"
+            )
+        new_section = encode_bundle(files)
         try:
-            store.write(data, expected_version=current.version)
+            _write_section(store, current, new_section)
             return
         except StateStoreConflictError:
+            # Other worker state (ledger etc.) moved; the lease check above protects the bundle.
             current = _read(store)
-            remote_files = parse_bundle(current.data.get(PROPOSAL_STORE_STATE_KEY))
-            if files_digest(remote_files) != pulled_digest:
-                raise ProposalStoreSyncError(
-                    "the Proposal Store in the state store changed during this operation; "
-                    "this operation's changes were not saved — run it again"
-                ) from None
-            # Only other worker state (ledger etc.) moved: retry on the fresh version.
-        except StateStoreError as exc:
-            raise ProposalStoreSyncError(f"state store write failed: {exc}") from exc
-    raise ProposalStoreSyncError("state store kept changing; Proposal Store was not saved — run it again")
+    raise ProposalStoreSyncError("state store kept changing; Proposal Store was not saved")
 
 
 @contextmanager
-def synced_proposal_store(cfg: IntakeConfig, *, write: bool) -> Iterator[None]:
-    """Pull the mirrored Proposal Store into `cfg.store_path`; push it back after writes.
+def synced_proposal_store(cfg: IntakeConfig, *, write: bool, now: float | None = None) -> Iterator[None]:
+    """Run an intake operation on a scratch copy of the mirrored Proposal Store.
 
-    No-op for `store_backend = "local"`.
+    No-op for `store_backend = "local"`. For `state_store`, the operation sees the
+    bundle in a fresh private directory (never the configured local store, which stays
+    untouched as e.g. a migration source). Writes first take the store's lease, so they
+    are serialized, and commit the bundle back when the operation ends. If the commit
+    fails, the scratch copy is kept and its path is reported for recovery.
     """
     if cfg.store_backend != "state_store":
         yield
         return
     store = _open_store(cfg)
-    snapshot = _read(store)
+    lease_id: str | None = None
+    if write:
+        _ensure_private(cfg)
+        snapshot, lease_id = _acquire_lease(store, now=time.time() if now is None else now)
+    else:
+        snapshot = _read(store)
     files = parse_bundle(snapshot.data.get(PROPOSAL_STORE_STATE_KEY))
-    pulled_digest = files_digest(files)
-    materialize(cfg.store_path, files)
+    scratch = Path(tempfile.mkdtemp(prefix="garden-proposals-"))
+    token = PROPOSAL_STORE_PATH_OVERRIDE.set(scratch)
     try:
+        materialize(scratch, files)
         yield
     finally:
-        if write:
-            local_files = pack_store_dir(cfg.store_path)
-            if files_digest(local_files) != pulled_digest:
-                _push(store, snapshot, pulled_digest, local_files)
+        PROPOSAL_STORE_PATH_OVERRIDE.reset(token)
+        try:
+            if lease_id is not None:
+                _commit_and_release(store, snapshot, lease_id, pack_store_dir(scratch))
+        except ProposalStoreSyncError as exc:
+            raise ProposalStoreSyncError(f"{exc}; the unsaved Proposal Store is kept at {scratch}") from exc
+        shutil.rmtree(scratch, ignore_errors=True)
 
 
-def migrate_local_store(cfg: IntakeConfig, *, dry_run: bool = False) -> dict[str, Any]:
-    """Upload an existing local Proposal Store into an empty state store bundle (one-time move)."""
+def migrate_local_store(cfg: IntakeConfig, *, dry_run: bool = False, now: float | None = None) -> dict[str, Any]:
+    """Upload the local Proposal Store (`[intake].store`) into an empty state store bundle once."""
     if cfg.store_backend != "state_store":
         raise ProposalStoreSyncError("[intake].store_backend is not 'state_store'")
     store = _open_store(cfg)
     snapshot = _read(store)
     remote_files = parse_bundle(snapshot.data.get(PROPOSAL_STORE_STATE_KEY))
-    local_files = pack_store_dir(cfg.store_path)
+    local_files = pack_store_dir(cfg.control_plane_root / cfg.store)
     result = {
         "local_files": len(local_files),
         "remote_files": len(remote_files),
@@ -240,6 +316,11 @@ def migrate_local_store(cfg: IntakeConfig, *, dry_run: bool = False) -> dict[str
         )
     if dry_run or not local_files or files_digest(remote_files) == files_digest(local_files):
         return result
-    _push(store, snapshot, files_digest(remote_files), local_files)
+    _ensure_private(cfg)
+    snapshot, lease_id = _acquire_lease(store, now=time.time() if now is None else now)
+    if parse_bundle(snapshot.data.get(PROPOSAL_STORE_STATE_KEY)) != remote_files:
+        _commit_and_release(store, snapshot, lease_id, parse_bundle(snapshot.data.get(PROPOSAL_STORE_STATE_KEY)))
+        raise ProposalStoreSyncError("the Proposal Store changed during migration; run it again")
+    _commit_and_release(store, snapshot, lease_id, local_files)
     result["pushed"] = True
     return result

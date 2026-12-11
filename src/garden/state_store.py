@@ -10,6 +10,7 @@ import math
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import tempfile
 from typing import Any
@@ -22,6 +23,7 @@ except ImportError:  # pragma: no cover - non-POSIX fallback
 
 from garden.fs_utils import atomic_write_private_bytes
 from garden.hub import WorkerStateConfig
+from garden.issues import parse_github_owner_repo
 
 
 STATE_SCHEMA_VERSION = 1
@@ -1024,3 +1026,67 @@ def reconcile_state_store_usage(
             continue
     assert last_conflict is not None
     raise last_conflict
+
+
+def check_git_branch_repo_private(owner: str, repo: str, *, cwd: Path) -> tuple[bool | None, str]:
+    gh_path = shutil.which("gh")
+    if not gh_path:
+        return None, "gh CLI not installed; cannot verify state repository visibility"
+    env = os.environ.copy()
+    state_token = (env.get("GARDEN_STATE_TOKEN") or "").strip()
+    if state_token:
+        env["GH_TOKEN"] = state_token
+    try:
+        proc = subprocess.run(
+            [gh_path, "api", f"repos/{owner}/{repo}"],
+            cwd=str(cwd),
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as error:
+        return None, f"failed to query repos/{owner}/{repo}: {error}"
+    if proc.returncode != 0:
+        return None, proc.stderr.strip() or proc.stdout.strip() or f"gh api repos/{owner}/{repo} failed"
+    try:
+        payload = json.loads(proc.stdout)
+    except json.JSONDecodeError as error:
+        return None, f"invalid JSON from repos/{owner}/{repo}: {error}"
+    if not isinstance(payload, dict):
+        return None, f"unexpected response for repos/{owner}/{repo}"
+    is_private = payload.get("private")
+    if is_private is False:
+        return False, f"{owner}/{repo} is PUBLIC; git_branch state store must use a private repository (§7.3)"
+    if is_private is not True:
+        return None, f"unexpected .private value for {owner}/{repo}: {is_private!r}"
+    perms = payload.get("permissions")
+    if isinstance(perms, dict) and perms.get("push") is False:
+        return (
+            False,
+            f"state token lacks push permission on private state repository {owner}/{repo}",
+        )
+    return True, f"{owner}/{repo} is private and writable"
+
+
+def ensure_state_store_private(state_cfg: WorkerStateConfig, *, base_dir: Path | None = None) -> None:
+    """Refuse to write private data unless the state store is known to be private (§7.3).
+
+    `directory` and `command` stores and a local Git path are the operator's own; a
+    GitHub `git_branch` repository must report `private: true`; any other remote is refused.
+    """
+    if state_cfg.backend != "git_branch" or not state_cfg.repository:
+        return
+    if resolve_git_branch_local_path(state_cfg.repository, base_dir=base_dir) is not None:
+        return
+    owner_repo = parse_github_owner_repo(state_cfg.repository)
+    if owner_repo is None:
+        raise StateStoreError(
+            f"cannot verify that git_branch state repository {state_cfg.repository!r} is private"
+        )
+    is_private, detail = check_git_branch_repo_private(
+        owner_repo[0], owner_repo[1], cwd=base_dir or Path.cwd()
+    )
+    if is_private is not True:
+        raise StateStoreError(f"refusing to write private data: {detail}")

@@ -624,7 +624,7 @@ class TestHubInitWorkerWorkflowAndCloudDoctor(unittest.TestCase):
             res = init_hub(
                 hub_dir,
                 hub_id="my-cloud-hub",
-                nursery_ref="v0.1.0",
+                nursery_ref="v0.6.0",
                 with_worker_workflow=True,
             )
             wf_path = hub_dir / ".github" / "workflows" / "worker.yml"
@@ -636,7 +636,7 @@ class TestHubInitWorkerWorkflowAndCloudDoctor(unittest.TestCase):
             self.assertIn("group: garden-worker-my-cloud-hub", wf_text)
             self.assertIn("timeout-minutes: 60", wf_text)
             self.assertIn("doctor --cloud-worker --json", wf_text)
-            self.assertIn("worker --once --runner-id cloud-ci --json", wf_text)
+            self.assertIn("worker --once --runner-id cloud-ci --clean-clone-cache .garden/clones --json", wf_text)
             self.assertIn("GARDEN_TARGET_TOKEN", wf_text)
             self.assertIn("GARDEN_STATE_TOKEN", wf_text)
             self.assertIn("gardens/*/runs/", wf_text)
@@ -927,7 +927,7 @@ class TestStep2AdversarialHardening(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             hub_dir = Path(tmp) / "hub"
             hub_dir.mkdir()
-            init_hub(hub_dir, hub_id="secure-hub", nursery_ref="v0.1.0", with_worker_workflow=True)
+            init_hub(hub_dir, hub_id="secure-hub", nursery_ref="v0.6.0", with_worker_workflow=True)
             wf = (hub_dir / ".github" / "workflows" / "worker.yml").read_text(encoding="utf-8")
             self.assertEqual(wf.count("persist-credentials: false"), 2)
             self.assertNotIn("|| github.token", wf)

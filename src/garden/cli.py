@@ -1071,6 +1071,7 @@ def main(argv: list[str] | None = None) -> int:
                 skip_network=args.skip_network,
                 workspace=args.workspace,
                 repo_ids=tuple(args.repo_ids or ()),
+                approval_branch=args.approval_branch,
             )
         else:
             code, items = run_doctor(

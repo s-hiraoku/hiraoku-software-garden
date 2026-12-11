@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextvars import ContextVar
 from dataclasses import dataclass
 import hashlib
 import json
@@ -41,6 +42,9 @@ VALID_REPO_MODES = ("external", "in_repo")
 VALID_WORKER_STATE_BACKENDS = ("git_branch", "directory", "command")
 VALID_INTAKE_HANDOFF_ADAPTERS = ("none", "github_issue")
 VALID_INTAKE_STORE_BACKENDS = ("local", "state_store")
+PROPOSAL_STORE_PATH_OVERRIDE: ContextVar[Path | None] = ContextVar(
+    "garden_proposal_store_path_override", default=None
+)
 DEFAULT_INTAKE_BOX = ".garden/intake"
 DEFAULT_INTAKE_STORE = ".garden/proposals"
 DEFAULT_MAX_PROPOSALS_PER_DAY = 20
@@ -181,6 +185,11 @@ class IntakeConfig:
 
     @property
     def store_path(self) -> Path:
+        # A mirrored Proposal Store (store_backend = "state_store") is worked on in a
+        # per-operation scratch directory; see garden.proposal_store_sync.
+        override = PROPOSAL_STORE_PATH_OVERRIDE.get()
+        if override is not None:
+            return override
         return self.control_plane_root / self.store
 
     @property
@@ -1073,7 +1082,8 @@ def _render_hub_worker_workflow(*, hub_id: str, nursery_ref: str) -> str:
         "          if [ -n \"$GH_TOKEN\" ]; then\n"
         "            gh auth setup-git || true\n"
         "          fi\n"
-        "          ARGS=(--catalog garden.toml worker --once --runner-id cloud-ci --json)\n"
+        "          # External targets are cloned fresh on this disposable runner.\n"
+        "          ARGS=(--catalog garden.toml worker --once --runner-id cloud-ci --clean-clone-cache .garden/clones --json)\n"
         "          read -r -a REPOS <<< \"$WORKER_REPOS\"\n"
         "          for r in \"${REPOS[@]}\"; do ARGS+=(\"--repo=$r\"); done\n"
         "          if [ -n \"$WORKER_FLOW\" ]; then\n"
@@ -1121,6 +1131,8 @@ def init_hub(
 
     safe_ref = nursery_ref.strip()
     _validate_nursery_ref(safe_ref)
+    if with_worker_workflow:
+        _require_worker_capable_ref(safe_ref)
 
     worker_toml_block = (
         "\n[worker]\n"
@@ -1192,6 +1204,26 @@ def init_hub(
     }
 
 
+# The generated worker.yml uses CLI options added in this version (doctor --repo,
+# CLAUDE_CODE_OAUTH_TOKEN, mirrored Proposal Store).
+MIN_WORKER_WORKFLOW_VERSION = (0, 6, 0)
+_SEMVER_TAG_RE = re.compile(r"^v(\d+)\.(\d+)\.(\d+)$")
+
+
+def _require_worker_capable_ref(ref: str) -> None:
+    """Reject a release tag older than the CLI the generated worker.yml needs.
+
+    Branches and commit SHAs are accepted as given (the operator vouches for them).
+    """
+    match = _SEMVER_TAG_RE.match(ref)
+    if match and tuple(int(x) for x in match.groups()) < MIN_WORKER_WORKFLOW_VERSION:
+        need = "v" + ".".join(str(x) for x in MIN_WORKER_WORKFLOW_VERSION)
+        raise ValueError(
+            f"nursery_ref {ref} is older than {need}, which the cloud worker workflow needs; "
+            f"pass --nursery-ref {need} (or later) and update [hub].nursery_ref"
+        )
+
+
 def write_worker_workflow(
     root: Path,
     *,
@@ -1217,6 +1249,7 @@ def write_worker_workflow(
         ref = raw_ref if isinstance(raw_ref, str) and raw_ref.strip() else f"v{__version__}"
     safe_ref = ref.strip()
     _validate_nursery_ref(safe_ref)
+    _require_worker_capable_ref(safe_ref)
     path = root / ".github" / "workflows" / "worker.yml"
     if path.exists() and not force:
         raise ValueError(f"{path.relative_to(root).as_posix()} already exists; pass --force to overwrite")
