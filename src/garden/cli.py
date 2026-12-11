@@ -1337,29 +1337,27 @@ def main(argv: list[str] | None = None) -> int:
             print(f"error: {error}", file=sys.stderr)
             return 2
 
-    if args.action == "metrics" and not args.proposals and (
-        args.sender is not None or args.proposal_catalog is not None
-    ):
-        print("error: --sender and --catalog require --proposals", file=sys.stderr)
-        return 2
-
-    if args.action == "metrics" and args.proposals:
-        eff_catalog = args.proposal_catalog or explicit_catalog
-        if eff_catalog is None:
-            eff_catalog = (Path.cwd() / "garden.toml").resolve()
-        try:
-            metrics = collect_hub_proposal_metrics(
-                eff_catalog,
-                approval_branch=args.approval_branch,
-                sender=args.sender,
-            )
-        except (GitError, OSError, ValueError) as error:
-            print(f"error: {error}", file=sys.stderr)
-            return 2
-        print(json.dumps(metrics, ensure_ascii=False, indent=2))
-        return 0
-
     if args.action == "metrics":
+        if not args.proposals and (
+            args.sender is not None or args.proposal_catalog is not None
+        ):
+            print("error: --sender and --catalog require --proposals", file=sys.stderr)
+            return 2
+        if args.proposals:
+            try:
+                _, eff_catalog = _resolve_hub_target(
+                    None, explicit_catalog, args.proposal_catalog
+                )
+                metrics = collect_hub_proposal_metrics(
+                    eff_catalog,
+                    approval_branch=args.approval_branch,
+                    sender=args.sender,
+                )
+            except (GitError, OSError, ValueError) as error:
+                print(f"error: {error}", file=sys.stderr)
+                return 2
+            print(json.dumps(metrics, ensure_ascii=False, indent=2))
+            return 0
         try:
             metrics = collect_garden_metrics(
                 args.target, limit=args.limit, garden_dir=args.garden_dir
