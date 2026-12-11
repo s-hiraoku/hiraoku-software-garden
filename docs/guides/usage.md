@@ -221,7 +221,7 @@ garden --catalog garden.toml hub watch --flow verify --post-commit-status --json
 | `garden report <run-dir> [--post-github-issue N \| --post-commit-status \| --notify-tracking-issues] [--repo OWNER/REPO]` | 要約生成、Issue/PR 報告、Commit Status 書き戻し（`garden/<hub_id>/<flow>`）、仕様ごとの `tracking_issue` 結実通知・取り下げを行う |
 | `garden reflect <run-dir> [--base main] [--execute]` | 工程⑥の反映ゲートを評価する（既定はドライラン） |
 | `garden feedback add\|from-comment\|update\|summary --target <path> [--garden-dir <path>]` | 人の介入レコードの記録、状態更新、集計を行う |
-| `garden metrics --target <path> [--garden-dir <path>] [--limit N]` | 実行記録と介入レコードから判定率、再発条件、介入解消率を集計する |
+| `garden metrics --target <path> [--garden-dir <path>] [--limit N \| --work-items <JSON>]` | [実行・仕事単位の集計](operational-metrics.md)で再検証の判定変化、介入、費用を確認する |
 | `garden metrics --proposals [--catalog <garden.toml>] [--sender ID]` | 提案ストアから送り手ごとの受付数・入力の不備率・採用率・却下理由・重複率・再発数・判断までの時間・完了率を集計する（外部エージェント連携） |
 
 全サブコマンドの仕様と終了コードは [詳細設計書 §8 CLI リファレンス](../design/detailed-design.md#8-cli-リファレンスgarden-サブコマンド一覧) を参照してください。

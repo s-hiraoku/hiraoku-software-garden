@@ -1,0 +1,69 @@
+# 仕事ごとの介入と再検証を調べる
+
+[設計評価](../evolution/2026-12-12-design-review.md) の実証では、定期検証と Issue から始める仕事を分けて測ります。以下の集計は手元の記録を読むだけです。GitHub への問い合わせや、検証の省略は行いません。
+
+## 同じコミットで判定が変わった実行を探す
+
+```sh
+python3 garden.py metrics --target ./app --limit 50
+```
+
+外部ガーデンは `--garden-dir gardens/<repo-id>` を追加します。使い捨てのランナーでは、比較したい各回の実行記録を同じガーデンの `runs/<run_id>/run.json` に揃えてください。履歴のない状態で再検証の効果は測れません。
+
+- `scheduled_rechecks` は、同じリモート、フロー、トリガー ID ごとに、期間内の直前の定期検証と比較します。`same_commit` は同一コミットの件数、`previously_satisfied` はそのうち前回合格した件数です。合格から別の判定に変わった組は `regressions` に残ります。`versions_changed` は記録した版情報の差であり、原因の特定には各回の診断が必要です。
+- `still_satisfied_duration_sec` は再び合格した実行の所要秒数の合計です。削減できる時間は、環境診断の費用と再利用条件を含めて別途評価します。
+- `criteria_verdict_counts` は条件ごとの判定内訳です。`recurring_failure_criteria` は不合格と判定不能が合計 2 回以上の条件です。未評価は除外し、`criteria_not_evaluated_counts` に対象外、途中停止、理由不明の別で記録します。
+- `--limit` 指定時の介入は、抽出した実行 ID に紐付く記録に限定します。無指定時は紐付けられない介入も含む全件です。
+- `hub watch` で合格しなかった場合は、各結果の `diagnostic` から理由、証拠への URL、取得できれば最終工程のファイル、該当チェック、終了コードを確認します。
+
+## 同種の依頼をまとめて測る
+
+1 対象・1 種類の仕事ごとに、着手を許可した依頼の一覧を JSON で用意します。未着手の依頼も含めます。次は記入例です。
+
+```json
+{
+  "remote": "https://github.com/example/app.git",
+  "as_of": "2026-12-12T00:00:00Z",
+  "items": [
+    {
+      "issue": 21,
+      "related": [22, 24],
+      "due_at": "2026-12-03T00:00:00Z",
+      "completed_at": "2026-12-02T01:00:00Z",
+      "extra_decisions": 0,
+      "human_minutes": 4,
+      "recurrence": false,
+      "rework_within_7d": false,
+      "unauthorized_reflection": false
+    },
+    {"issue": 25, "due_at": "2026-12-10T00:00:00Z"}
+  ]
+}
+```
+
+```sh
+python3 garden.py metrics --target ./app --work-items work-items.json
+```
+
+`remote` は実行記録の `target.remote` と同じ文字列にします。`related` には子 Issue と対応する PR の番号を指定します。一つの番号を複数の仕事で数えるとエラーになります。`--limit`、`--proposals` は併用できません。
+
+`work_items` の分母は集計時点（`as_of`）までに期限（`due_at`）を迎えた仕事です。時刻にはタイムゾーンを付けてください。省略時は UTC です。完了時刻には委譲した作業の完了条件を満たした時刻を記録します。例えば PR 準備までの委譲なら、マージを待たずにレビュー可能になった時刻を記録します。
+
+- `unassisted_on_time_rate` は、期限内に完了し、完了時刻までに合格した関連実行があり、追加判断・手修正の回数（`extra_decisions`）が明示的に 0 で、関連する介入記録もない仕事の割合です。予定された仕様承認や最終マージは追加判断から除きます。完了や介入の有無を合格記録だけから推定しません。
+- 人の実作業時間（`human_minutes`）は分単位で記録します。合計と記録済みの件数を併記します。記録がない場合は 0 分とみなしません。
+- 同じ原因での再介入（`recurrence`）、統合後 7 日以内の差し戻し・再オープン（`rework_within_7d`）、権限外の反映（`unauthorized_reflection`）は、確認した結果だけを真偽値で入力します。適用対象外や観察期間が終わっていない項目は省略します。各割合の分母は入力済みの件数です。
+- `known_cost_usd_per_completion` は、期限を迎えた仕事に紐付く全試行の既知費用を、集計時点までの完了件数で割ります。`unknown_cost_runs` と、関連付けできなかった番号付き実行の件数（`unmatched_runs`）も確認してください。分母が 0 の指標は `null` です。
+
+## PR にテストの内訳を載せる
+
+チェック定義で `report_path` を指定し、チェックが `GARDEN_REPORT_PATH` に書き出す JSON に、テストランナーの結果を次の形式で含めます。
+
+```json
+{"test_cases":[{"criterion":"AC-001","name":"epoch-zero","status":"passed"}]}
+```
+
+`criterion` はチェックの `covers` にある条件 ID、`status` は `passed`、`failed`、`skipped` のいずれかです。同じリポジトリの Issue に紐付く PR に、検証済みコミットと実際の変更ファイル、報告されたテストの集計と先頭 20 件を表示します。ケースの報告値は合否の判定に使いません。記録のない条件は未確認です。
+
+## ワーカーの準備負担を調べる
+
+`worker` の `startup_sec` はプロセス内での初期化から最初の巡回直前までの秒数です。外部の CLI インストール時間は含みません。`poll_counts` は完了した巡回を集計します。`idle` は処理対象なし、`skipped` は候補の見送りや予算などによる停止、`error` は照会失敗などを表します。ロック取得失敗などで巡回前に終了した場合は集計されません。
