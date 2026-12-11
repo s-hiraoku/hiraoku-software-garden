@@ -176,6 +176,67 @@ class RepoInvariantsTests(unittest.TestCase):
         self.assertIn("with.persist-credentials: false", joined)
         self.assertIn("secrets.GARDEN_STATE_TOKEN", joined)
 
+    def test_catalog_resolution_check_fails_on_past_trees(self) -> None:
+        cases = (
+            (
+                "42eb54fd6490e26b8029a3ad8c432f7ca8b1d58b",
+                ("hub add", "does not call _resolve_hub_target", "hub watch"),
+            ),
+            (
+                "6c44834efea5d6a87f09019ad365305a0ea2894e",
+                ("require_garden_toml_name=False", "fallback_to_cwd=False", "_resolve_hub_target"),
+            ),
+        )
+        missing: list[str] = []
+        for rev, needles in cases:
+            probe = subprocess.run(
+                ["git", "cat-file", "-e", rev],
+                cwd=REPO_ROOT,
+                capture_output=True,
+                text=True,
+            )
+            if probe.returncode != 0:
+                missing.append(rev)
+                continue
+            source = subprocess.check_output(
+                ["git", "show", f"{rev}:src/garden/cli.py"],
+                cwd=REPO_ROOT,
+                text=True,
+            )
+            errors = self.chk.check_catalog_hub_resolution_source(
+                source, filename=f"{rev}:src/garden/cli.py"
+            )
+            blob = "\n".join(errors)
+            self.assertTrue(errors, rev)
+            for needle in needles:
+                self.assertIn(needle, blob, rev)
+        if len(missing) == len(cases):
+            self.skipTest("historical commits are not in this clone")
+        self.assertEqual(missing, [])
+
+    def test_catalog_resolution_check_fails_when_a_subcommand_resolves_itself(self) -> None:
+        source = (
+            "def build_parser():\n"
+            "    commands = parser.add_subparsers(dest='action')\n"
+            "    hub = commands.add_parser('hub')\n"
+            "    hub_sub = hub.add_subparsers(dest='hub_action')\n"
+            "    watch = hub_sub.add_parser('watch')\n"
+            "    watch.add_argument('--hub', default=Path.cwd())\n"
+            "def _resolve_hub_target(hub_arg, explicit_catalog, subcommand_catalog):\n"
+            "    return hub_arg, explicit_catalog\n"
+            "def main():\n"
+            "    if args.action == 'hub':\n"
+            "        if args.hub_action == 'watch':\n"
+            "            catalog = args.hub / 'garden.toml'\n"
+            "            return catalog\n"
+        )
+        errors = self.chk.check_catalog_hub_resolution_source(source, filename="synthetic.py")
+        blob = "\n".join(errors)
+        self.assertIn("_resolve_hub_target", blob)
+        self.assertIn("hub watch", blob)
+        self.assertIn("Path.cwd()", blob)
+        self.assertIn("garden.toml", blob)
+
 
 class CanonicalHelperUnitTests(unittest.TestCase):
     def test_strict_numeric_helpers_reject_bool_and_non_finite(self) -> None:

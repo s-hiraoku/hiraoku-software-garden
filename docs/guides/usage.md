@@ -182,7 +182,7 @@ python3 garden.py --workspace "$PWD/../projects" --catalog my-garden.toml check 
 
 ## 5.5 外部コントロールプレーンで複数リポジトリを無汚染監視する（External モード）
 
-対象リポジトリに `.garden/` やワークフローを置かずに複数リポジトリを横断監視したい場合は、ユーザー自身の管理リポジトリ（コントロールプレーン）を作成して External モードで運用します（詳細は [外部コントロールプレーン設計書](../design/external-control-plane.md)）。コントロールプレーンのカタログ名はルート直下の `garden.toml` 固定で、`garden hub init|add|watch` は別名の `--catalog` を終了コード `2` で拒否します。
+対象リポジトリに `.garden/` やワークフローを置かずに複数リポジトリを横断監視したい場合は、ユーザー自身の管理リポジトリ（コントロールプレーン）を作成して External モードで運用します（詳細は [外部コントロールプレーン設計書](../design/external-control-plane.md)）。コントロールプレーンのカタログ名はルート直下の `garden.toml` 固定です。`garden hub init|add|watch` と `garden proposal` は同じ解決を使い、別名の `--catalog` を終了コード `2` で拒否します。`--hub` / `--target` / `--catalog` を省略したときはカレントディレクトリの `garden.toml` を使います。
 
 ```sh
 # 1. 空のコントロールプレーンリポジトリを初期化（[hub].id・gardens/・hub-watch.yml を生成）
