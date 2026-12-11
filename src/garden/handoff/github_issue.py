@@ -325,8 +325,9 @@ class GitHubIssueHandoffAdapter:
     ) -> tuple[str, ...]:
         """Find merged same-repository PRs that closed the Issue.
 
-        Only closing relationships count: `connected` (linked as closing) and the commit on the
-        `closed` event. A plain `cross-referenced` mention is not closing evidence. A failed lookup
+        Only the commit on the `closed` event counts, resolved to its merged pull request. A
+        plain `cross-referenced` mention is not closing evidence, and `connected` events carry
+        no pull request in the REST timeline, so neither is read. A failed lookup
         raises so `sync` leaves the proposal open for retry; the Issue URL is used only after
         every lookup succeeded and found no qualifying PR.
         """
@@ -363,24 +364,7 @@ class GitHubIssueHandoffAdapter:
                 if not isinstance(ev, dict):
                     continue
                 ev_type = str(ev.get("event") or "").lower()
-                if ev_type == "connected":
-                    src = ev.get("source")
-                    if not isinstance(src, dict):
-                        continue
-                    src_issue = src.get("issue")
-                    if not isinstance(src_issue, dict):
-                        continue
-                    pr_meta = src_issue.get("pull_request")
-                    if not isinstance(pr_meta, dict) or not pr_meta.get("merged_at"):
-                        continue
-                    pr_url = str(src_issue.get("html_url") or "").strip()
-                    if (
-                        pr_url
-                        and parse_repo_identity(pr_url) == expected_ident
-                        and pr_url not in links
-                    ):
-                        links.append(pr_url)
-                elif ev_type == "closed":
+                if ev_type == "closed":
                     commit_id = str(ev.get("commit_id") or "").strip()
                     if commit_id and commit_id not in closing_commits:
                         closing_commits.append(commit_id)
