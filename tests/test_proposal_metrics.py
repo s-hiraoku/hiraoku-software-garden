@@ -196,6 +196,37 @@ class ProposalMetricsTests(unittest.TestCase):
         self.assertEqual(sum(errors["by_reason"].values()), 2)
         self.assertEqual(len(errors["by_reason"]), 2, errors["by_reason"])
 
+    def test_retrying_a_leftover_rejected_claim_does_not_add_a_placement(self) -> None:
+        import garden.intake as intake_mod
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cp = Path(tmp) / "hub"
+            catalog = _init_control_plane(cp)
+            inbox = cp / ".garden" / "intake" / "inbox" / "signals"
+            inbox.mkdir(parents=True)
+            (inbox / "bad.md").write_bytes(_make_proposal_md(client_ref="c-1", extra_fm_lines=["oops: 1"]))
+
+            orig_write = intake_mod._write_status_file
+
+            def failing_write(*args, **kwargs):
+                raise OSError("status write failed")
+
+            intake_mod._write_status_file = failing_write
+            try:
+                first = scan_intake(catalog, min_age_sec=0)
+            finally:
+                intake_mod._write_status_file = orig_write
+            self.assertTrue(first["errors"], first)
+
+            # The claim is still there; the next scan retries the same placement.
+            self.assertEqual(scan_intake(catalog, min_age_sec=0)["processed"][0]["state"], "rejected_input")
+            out = collect_proposal_metrics(cp / ".garden" / "proposals")
+            records = list((cp / ".garden" / "proposals" / "rejected_inputs").glob("*/*.json"))
+
+        self.assertEqual(len(records), 1)
+        errors = out["senders"]["signals"]["input_errors"]
+        self.assertEqual((errors["placed_files"], errors["rejected_inputs"]), (1, 1))
+
     def test_cli_without_intake_config_fails_cleanly(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             proc = run_cli("metrics", "--proposals", "--catalog", str(Path(tmp) / "garden.toml"))

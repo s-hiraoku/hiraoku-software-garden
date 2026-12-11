@@ -1063,19 +1063,34 @@ class ProposalStore:
         raw_bytes: bytes,
         at: str | None = None,
         iso_date: str | None = None,
+        placement_id: str | None = None,
     ) -> ReceiptRecord:
-        """Atomically record a rejected input under rejected_inputs/<YYYY-MM-DD>/ (§5.1)."""
+        """Atomically record a rejected input under rejected_inputs/<YYYY-MM-DD>/ (§5.1).
+
+        Each rejected placement gets its own record, so a key rejected twice keeps both
+        records (and both reasons) for the input-error rate. A retry of the same placement
+        (``placement_id`` unchanged, e.g. a claim left over after a failed status write)
+        rewrites its existing record instead of adding one.
+        """
         ts = at or utc_now_iso()
         day = iso_date or utc_today_iso_date()
-        day_dir = self.rejected_inputs_dir / day
-        day_dir.mkdir(parents=True, exist_ok=True)
         rec_hash = hashlib.sha256(f"{key[0]}\0{key[1]}".encode("utf-8")).hexdigest()[:16]
-        # One file per rejected placement: a key rejected twice on the same day keeps both
-        # records (and both reasons) for the input-error rate. The nanosecond suffix makes
-        # name order follow write order, so the newest rejection of a key sorts last.
-        rec_path = day_dir / f"{rec_hash}-{time.time_ns():020d}.json"
-        while rec_path.exists():
-            rec_path = day_dir / f"{rec_hash}-{time.time_ns():020d}.json"
+        placement_tag = (
+            hashlib.sha256(placement_id.encode("utf-8")).hexdigest()[:16]
+            if placement_id
+            else os.urandom(8).hex()
+        )
+        rec_path: Path | None = None
+        if placement_id and self.rejected_inputs_dir.is_dir():
+            existing = sorted(self.rejected_inputs_dir.glob(f"*/{rec_hash}-*-{placement_tag}.json"))
+            if existing:
+                rec_path = existing[-1]
+        if rec_path is None:
+            day_dir = self.rejected_inputs_dir / day
+            day_dir.mkdir(parents=True, exist_ok=True)
+            # The nanosecond part makes name order follow write order, so the newest
+            # rejection of a key sorts last within a day.
+            rec_path = day_dir / f"{rec_hash}-{time.time_ns():020d}-{placement_tag}.json"
         record = {
             "at": ts,
             "key": [key[0], key[1]],
