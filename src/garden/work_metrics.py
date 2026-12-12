@@ -1,6 +1,6 @@
 """Read-only cohort metrics for approved work in one target repository."""
 
-from collections import Counter, defaultdict
+from collections import defaultdict
 from pathlib import Path
 from typing import Any
 import json
@@ -39,11 +39,10 @@ def collect_work_metrics(
             continue
         by_number[number].append((finished, run))
 
-    feedback = Counter(
-        r["run_id"]
-        for r in interventions
-        if r.get("run_id") and (parse_iso_utc(r.get("recorded_at")) or as_of) <= as_of
-    )
+    feedback = defaultdict(list)
+    for record in interventions:
+        if record.get("run_id"):
+            feedback[record["run_id"]].append(parse_iso_utc(record.get("recorded_at")))
     outcomes = {
         name: []
         for name in ("recurrence", "rework_within_7d", "unauthorized_reflection")
@@ -74,6 +73,9 @@ def collect_work_metrics(
             raise ValueError("extra_decisions must be a non-negative integer")
         if effort is not None and (not is_finite_number(effort) or effort < 0):
             raise ValueError("human_minutes must be a non-negative number")
+        for name in outcomes:
+            if item.get(name) is not None and not isinstance(item[name], bool):
+                raise ValueError(f"{name} must be true, false or null")
         if due > as_of:
             continue
 
@@ -82,10 +84,13 @@ def collect_work_metrics(
         ids = [run["run_id"] for _, run in attempts]
         for name, values in outcomes.items():
             if item.get(name) is not None:
-                if not isinstance(item[name], bool):
-                    raise ValueError(f"{name} must be true, false or null")
                 values.append(item[name])
-        count = sum(feedback[rid] for rid in ids)
+        cutoff = min(done, as_of) if done else as_of
+        count = sum(
+            recorded is None or recorded <= cutoff
+            for rid in ids
+            for recorded in feedback[rid]
+        )
         if effort is not None:
             measured += 1
             minutes += effort

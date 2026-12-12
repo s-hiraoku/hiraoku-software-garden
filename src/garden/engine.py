@@ -242,8 +242,12 @@ def _evaluate_criteria(
                 if not isinstance(name, str) or not name.strip() or not name.isprintable():
                     continue
                 if status in ("passed", "failed", "skipped"):
-                    results[cid].setdefault("test_cases", []).append(
-                        {"check": check_name, "name": name, "status": status}
+                    recorded = results[cid].setdefault("test_cases", [])
+                    if len(recorded) == 100:
+                        results[cid]["test_cases_truncated"] = True
+                        break
+                    recorded.append(
+                        {"check": check_name, "name": name[:160], "status": status}
                     )
 
     return results, any_inconclusive, any_unsatisfied

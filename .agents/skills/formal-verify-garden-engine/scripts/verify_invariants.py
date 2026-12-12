@@ -47,11 +47,11 @@ _FINGERPRINT_BEGIN = "# BEGIN SOURCE_FINGERPRINTS"
 _FINGERPRINT_END = "# END SOURCE_FINGERPRINTS"
 # BEGIN SOURCE_FINGERPRINTS
 SOURCE_FINGERPRINTS: dict[str, str] = {
-    "src/garden/engine.py": "7e10ba24471b16f5929181755df9fbde8c687be4abfd9a58a63a5c042559608b",
+    "src/garden/engine.py": "2147e6df75ee3d176dcbf7374b4d5400913e13328eda37cee8c1231f3834815d",
     "src/garden/artifacts.py": "f2fca6a48276cbfe5cd65f130b7bbdeaa25d137176d5bcda1b7d854be6fa9b76",
     "src/garden/definition.py": "39b8cd21f4e88302fc3828e60e562ae0134767fc38f4a7b933397c729310d2b0",
     "src/garden/guard.py": "c57f5e1d28d497ba88054bf6702bf5d38ac6a1c74deb08815083b6dbcf83654b",
-    "src/garden/publish.py": "913610d5f58e15b26a3adfdaf419147de3fa8287a8af9fe16025d25a992e124d",
+    "src/garden/publish.py": "622d79a50fdd3ee91a1ddd61783095c89f0dc4507c6b6c9fc390946b845b68ed",
     "src/garden/intake.py": "07493c31b5c38af3f0d727190ad5716e20cbee7dfe941d8a748251082ef861af",
     "src/garden/worker.py": "32c8238c4dd2e1302ac1bf6fc50223434ca1a0cd307c8b83615f718cc5aa6027",
     "src/garden/handoff/__init__.py": "6775ac6c4bad944dfffed9009e84e8d4332a567bf2e0744db80b17458b3c56c8",

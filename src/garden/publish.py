@@ -349,6 +349,8 @@ def _issue_evidence(decision: ReflectDecision, criteria: dict[str, Any]) -> str:
             f"  - {label(cid)} / {label(case['check'])} / {label(case['name'])} "
             f"({label(case['status'])})"
         )
+    if any(info.get("test_cases_truncated") for info in criteria.values()):
+        lines.append("  - 条件ごとの記録は最大 100 件です。集計は保存したケースを対象とします。")
     if len(cases) > 20:
         lines.append("  - 以降のケースは run.json を参照してください。")
     return "\n".join(lines)

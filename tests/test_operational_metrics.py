@@ -223,3 +223,57 @@ class OperationalMetricsTests(unittest.TestCase):
         self.assertEqual(report["unassisted_on_time"], 0)
         self.assertEqual(report["known_cost_usd_per_completion"], 0.5)
         self.assertEqual(report["unmatched_runs"], 1)
+
+    def test_post_completion_feedback_and_future_invalid_observation(self):
+        done = "2026-12-09T00:00:00Z"
+        self.run_record(
+            "record",
+            trigger={"event": "issues", "issue_or_pr": 1},
+            target={"remote": "project"},
+            verdict="SATISFIED",
+            finished_at=done,
+        )
+        path, record = add_intervention(
+            self.root,
+            garden_dir=self.garden,
+            run_id="record",
+            category="flaky_env",
+            summary="investigate",
+        )
+        record["recorded_at"] = "2026-12-11T00:00:00Z"
+        path.write_text(json.dumps(record))
+        manifest = self.root / "work.json"
+        cohort = {
+            "remote": "project",
+            "as_of": "2026-12-12T00:00:00Z",
+            "items": [
+                {
+                    "issue": 1,
+                    "completed_at": done,
+                    "due_at": done,
+                    "extra_decisions": 0,
+                },
+            ],
+        }
+        manifest.write_text(json.dumps(cohort))
+        self.assertEqual(
+            self.metrics("--work-items", str(manifest))["work_items"][
+                "unassisted_on_time"
+            ],
+            1,
+        )
+        record.pop("recorded_at")
+        path.write_text(json.dumps(record))
+        self.assertEqual(
+            self.metrics("--work-items", str(manifest))["work_items"][
+                "unassisted_on_time"
+            ],
+            0,
+        )
+        cohort["items"].append(
+            {"issue": 2, "due_at": "2026-12-20T00:00:00Z", "recurrence": "yes"}
+        )
+        manifest.write_text(json.dumps(cohort))
+        result = run_cli("metrics", "--work-items", str(manifest))
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("recurrence must be", result.stderr)
