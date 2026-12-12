@@ -106,9 +106,9 @@ Software Meta Factoryの改善対象を明確にするため、Agent SystemをMo
 | **承認ブランチ（Trust Anchor）** | 評価基準となる仕様とガーデン定義の原本を置く信頼済みブランチ | 既定は `main`（CLI/CI の `--approval-branch` で指定）。作業ブランチでの基準改ざんを検知する |
 | **追跡 Issue** | 一つの機能（仕様）の仕事の一覧、着手順、結実通知をまとめる Issue | 仕様フロントマターの `tracking_issue`。`garden:ready` で分割を始め、`garden:paused` で一時停止する |
 | **仕事** | 一つの機能を分けた作業の単位。担当する受け入れ条件と依存関係を持つ | ラベル `garden:work` の Issue（`plan.json` で分割を検証。[詳細設計書 §4.5](docs/design/detailed-design.md#45-仕事の分割と着手順)） |
-| **フロー** | トリガーから名前で呼び出す一連の手順 | `[flows.<名前>]`（`check` / `agent` / `gate` / `report` ステップをステートマシンで実行）。次期設計では `[flows.*]` 省略時の標準合成と Flow スキルへ分離予定（[Flow スキルと極薄 TOML 設計書](docs/design/flow-skill-and-thin-toml.md)） |
-| **Flow スキル** | Issue の解釈、規模に応じた設計・実装・自己検証の段取り、例外時（仕様質問・中断等）の判断を柔軟に担うエージェント向け手順スキル | 次期設計（未実装）。標準 `garden-flow` と対象リポジトリ上書き（承認ブランチ原本）。[Flow スキルと極薄 TOML 設計書](docs/design/flow-skill-and-thin-toml.md) |
-| **道具箱（スキルカタログ）** | 宣言済みの共通の開発ハーネスおよび対象固有のハーネスから自動収集し、エージェントへ渡す利用可能スキル一覧 | 次期設計（未実装）。各スキルの `name`・`description`・解決済み `SKILL.md` パスを `prompt.md` / `request.json` へ注入し、エージェントが Issue に応じて自律選択する |
+| **フロー** | トリガーから名前で呼び出す一連の手順 | `[flows.<名前>]`（`check` / `agent` / `gate` / `report` ステップをステートマシンで実行）。`v0.3.0` 以降は `[flows.*]` を省略すると、`verify` は常に標準合成する。`implement` は、既定の委譲モードが `observe_only` 以外で、使うエージェントを決められる（`[agents.*]` が 1 つ、または `[workflow].default_agent` を指定）ときだけ合成する。進め方は Flow スキルへ分離している（[Flow スキルと極薄 TOML 設計書](docs/design/flow-skill-and-thin-toml.md)） |
+| **Flow スキル** | Issue の解釈、規模に応じた設計・実装・自己検証の段取り、例外時（仕様質問・中断等）の判断を柔軟に担うエージェント向け手順スキル | `v0.3.0` で実装。標準 `garden-flow`（`skills/garden-flow/SKILL.md`）と対象リポジトリ上書き（承認ブランチ原本）。[Flow スキルと極薄 TOML 設計書](docs/design/flow-skill-and-thin-toml.md) |
+| **道具箱（スキルカタログ）** | 宣言済みの共通の開発ハーネスおよび対象固有のハーネスから自動収集し、エージェントへ渡す利用可能スキル一覧 | `v0.3.0` で実装。各スキルの `name`・`description`・解決済み `SKILL.md` パスを `prompt.md` / `request.json` へ注入し、エージェントが Issue に応じて自律選択する |
 | **チェック** | 終了コードで合否が決まる自動コマンド | `[checks.<名前>]`（`kind = "check"` または `kind = "formal_check"`）。「検証」の一部 |
 | **形式検証** | モデル検査・有界全状態探索・定理証明で、定めた前提のもと性質が常に成り立つかを確かめる手法 | `kind = "formal_check"`（`formal.json` を証拠として要求）。実挙動は実行時検証と併用 |
 | **検証** | 仕様（受け入れ条件・不変条件）と実際の振る舞いを照らし合わせること | チェック・実行時観察・形式検証を含む。「テスト通過」だけで検証済みと言わない |

@@ -283,7 +283,7 @@ contains_personal_data: true
 | `INV-INTAKE-PRIVATE-STAYS-IN-HUB` | 引き渡し先・文脈ファイル・状態ファイルに含まれるのは公開してよい要約・仕様参照・リンク・分類だけであり、`## 詳細`・`## 原文の抜粋`・`source_keys` の元の値は含まれない。Git 管理の受付箱では私的な内容を受け付けない |
 | `INV-INTAKE-SENDER-SCOPE` | 提案は受付設定で許可された送り手のディレクトリから、その送り手の `repos` にある対象リポジトリにだけ作られる |
 
-いずれも受付の検査、採否のコマンド、引き渡しの検証で決定論的に守り、外部エージェントの判断には頼りません。既存の 8 つの安全不変条件（[formal-verify-garden-engine](../../.agents/skills/formal-verify-garden-engine/SKILL.md)）は緩めません。
+いずれも受付の検査、採否のコマンド、引き渡しの検証で決定論的に守り、外部エージェントの判断には頼りません。MVP-10 より前からある 8 つの安全不変条件（[formal-verify-garden-engine](../../.agents/skills/formal-verify-garden-engine/SKILL.md)）も緩めません。本節で追加した不変条件のうち、`INV-INTAKE-NO-DIRECT-WORK` は、同じスキルで 9 つ目の安全不変条件として形式検証しています。
 
 ### 8.2 外から来た文章は未信頼のデータ
 

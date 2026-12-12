@@ -8,7 +8,10 @@
 
 ## 1. 現在地サマリー
 
-- **現在の到達段階**: **MVP-9 コア機能実装済み（外部コントロールプレーン `garden hub init|add`、対象リポジトリ無汚染の External モード全 CLI 統合、複数プレーン並走安全・`garden:claim`・クリーン隔離クローンキャッシュ・Commit Status 書き戻し。次は実コントロールプレーンリポジトリでの運用実証とテンプレート還元）**。さらに **MVP-10 の外部エージェント連携（受付箱・`garden proposal`・提案ストア・引き渡しアダプター `github_issue`・採用元マーカーを照合するワーカー・連携スキル `garden-proposal`・`garden metrics --proposals`）を実装済み。実際の外部エージェントと対象リポジトリでの運用実証はこれから**。**MVP-11 のワーカーのクラウド実行（着手マーカーの拡張・許可リスト方式の環境変数・状態ストアと一日の上限・提案ストアの写し・`worker.yml` と起床通知 `garden hub wake`）も実装済みで、実際の対象リポジトリでのクラウド完走は [クラウドワーカー運用ガイド](../guides/worker-cloud.md) §5 のチェックリストで確かめる**
+- **現在の到達段階**: **MVP-1〜MVP-11 のナーサリー側の実装が完了し、`v0.6.0` として発行済み。次は [クラウドワーカー運用ガイド](../guides/worker-cloud.md) §5 のチェックリストに沿った実運用の確認で、まず 1 つの対象リポジトリでクラウドワーカーを完走させる**。
+  - **MVP-9**: 外部コントロールプレーン（`garden hub init|add`、対象リポジトリ無汚染の External モード全 CLI 統合、複数プレーン並走安全・`garden:claim`・クリーン隔離クローンキャッシュ・Commit Status 書き戻し）を実装済み。実コントロールプレーンリポジトリでの定期検証が稼働している（結果は [設計評価と自律運用の改善提案](2026-12-12-design-review.md)）。
+  - **MVP-10**: 外部エージェント連携（受付箱・`garden proposal`・提案ストア・引き渡しアダプター `github_issue`・採用元マーカーを照合するワーカー・連携スキル `garden-proposal`・`garden metrics --proposals`）を `v0.5.0` で実装済み。実際の外部エージェントと対象リポジトリでの運用実証はこれから。
+  - **MVP-11**: ワーカーのクラウド実行（着手マーカーの拡張・許可リスト方式の環境変数・状態ストアと一日の上限・提案ストアの写し・`worker.yml` と起床通知 `garden hub wake`・`CLAUDE_CODE_OAUTH_TOKEN` による Claude Code の認証）を `v0.6.0` で実装済み。実際の対象リポジトリでのクラウド完走はこれから。
 - **稼働実績**
   - **ナーサリー自身（自己ドッグフーディング）**: `.garden/garden.toml` と `docs/specs/nursery-cli.md` により、[Garden Self-Dogfood](../../.github/workflows/garden-dogfood.yml)（本体検証と `reusable-smoke`）が `main` push、手動実行、および `.garden/**`・`docs/specs/**`・対象ワークフロー・形式検証スキルを変更する PR で `SATISFIED` として稼働している。さらに `.garden/garden.toml` の `implement` フロー（委譲 `propose_pr`・PR 作成まで、マージは人）により、`garden:ready` を付けたナーサリー自身の Issue を `garden work` / `garden worker --target <ナーサリーのチェックアウト>` で自律修正できる（PR の自己ドッグフーディング `verify_all` は引き続き `observe_only`）。最新リリースは `v0.6.0`。
   - **1 号目の実対象リポジトリ（CLI 型）**: MVP-4 完了判定 3 条件（[1 号目の対象リポジトリの実証記録](evidence/mvp4-hab/README.md)）、MVP-7 の実 GitHub 自律ループ完走（Issue #314 → PR #316 `garden:pr-ready`）、さらに `v0.3.0` 極薄 TOML（`cli/v2`・185 行 → 70 行、PR #321）への移行と実 Actions（Run `47360570653`・PR #322 `auto` → 合成 `verify`）および隔離クローンでの実 `agy` 合成 `implement`（道具箱 22 スキル自動注入・`SATISFIED`）を実証済み。
@@ -19,9 +22,9 @@
 
 ## 2. 最終形（7 工程）と現在の MVP の対照
 
-| 工程 | 最終形の姿（`docs/design/`） | 現在の MVP（MVP-4）での実装 | 現在の割り切り・未到達点 |
+| 工程 | 最終形の姿（`docs/design/`） | 現在の MVP での実装 | 現在の割り切り・未到達点 |
 | --- | --- | --- | --- |
-| **① 仕事の発見・受付** | Issue、ラベル、PR、スケジュール、CI 失敗など多様なイベントを受け、重複と対象を照合してフローを起動する | `[[triggers]]` の `auto` 解決、`garden-reusable.yml`（PR・PR 上の `/garden resume`・`workflow_dispatch`）、ローカルと HTML マーカーの冪等スキップ、`garden worker`（`garden:ready` / `garden:priority` / `garden:paused` のラベルポーリング・権限検証・排他ロック）を実装済み | 実対象リポジトリでの `garden worker` による Issue → マージ可能 PR の通し実証は次フェーズ（MVP-7 仕上げ）で実施する |
+| **① 仕事の発見・受付** | Issue、ラベル、PR、スケジュール、CI 失敗など多様なイベントを受け、重複と対象を照合してフローを起動する | `[[triggers]]` の `auto` 解決、`garden-reusable.yml`（PR・PR 上の `/garden resume`・`workflow_dispatch`）、ローカルと HTML マーカーの冪等スキップ、`garden worker`（`garden:ready` / `garden:priority` / `garden:paused` のラベルポーリング・権限検証・排他ロック）を実装済み | 実対象リポジトリでの `garden worker` による Issue → マージ可能 PR の通し実証は、手元の機械で動かすワーカーで完了した（1 号目の対象リポジトリの Issue #314 → PR #316 `garden:pr-ready`）。クラウドの実行基盤での同じ完走は残作業（MVP-11） |
 | **② 仕様化** | 人が承認した仕様の原本と委譲範囲を基準に、改定時は影響差分を解析して仕事を組み替える | `docs/specs/*.md` のフロントマター（`tracking_issue` 含む）と `AC-*` / `INV-*` 抽出、保護ブランチ基準の Trust Anchor 照合、`garden spec-diff --format json\|md` および仕様改定 PR の `garden run` / `summary.md` / `$GITHUB_STEP_SUMMARY` への自動影響解析を実装済み | 仕様改定時の自動部分再計画から子仕事 Issue 更新までの実運用通し検証はこれから実施する |
 | **③ 実行管理** | 必須スキルと必須 MCP を含むハーネス環境を検証したうえで、着手順・分割・対象の版・権限を管理して隔離環境で実行する | 宣言的ステートマシン、`git worktree` 隔離と `verified_commit` 永続化、委譲厳格化バリデーター、必須スキル・必須 MCP の設定確認と任意の実接続確認（`--probe-mcp`）、`garden harness list` / `guide` / `sync`（`pstack`・`mattpocock-skills` 等の複数併用）、Preflight `INCONCLUSIVE` 停止、3 段階ラベル着手順、`purpose="plan"` の `plan.json` 決定論的検証、`garden plan validate\|apply\|replan`（`observe_only` 時の追跡 Issue コメントのみ・`propose_pr` 以上の冪等 Issue 作成/更新）、`garden:work` の依存（`CLOSED` かつ `COMPLETED`）・追跡 Issue `garden:paused` ゲートを実装済み | `garden run` は `run.json["plan"]` の検証記録までを担当し、`garden:work` Issue 作成・追跡 Issue 投稿は明示的な `garden plan apply --execute` 呼び出しに分離している。実対象リポジトリ上での連続分割実行・部分再計画の実証と、複数リポジトリ横断の外部コントロールプレーン（MVP-9）は今後の課題 |
 | **④ 調査・実装・修正** | 許可範囲内で再現、調査、実装、修正を行い、仕様判断が必要なら人へ問いを返す | `codex` / `claude` / `gemini` / `antigravity` / `custom` / `mock` の各アダプターと事後ガード（`guard.py`）を実装済み。1 号目の対象リポジトリの隔離クローン上で実 `codex-cli` による `fix_and_retry` → `guard.py` → `SATISFIED` と曖昧仕様 `NEEDS_HUMAN` 停止を実証済み（[Phase 4 実証記録](evidence/phase4-autonomous-e2e/README.md)） | 実 GitHub リポジトリ上での `propose_pr` 本番運用（`garden worker` → 実 PR → `garden pr-watch`）は実対象への導入時に進める |
@@ -39,11 +42,12 @@ Python 3.11 以上・標準ライブラリのみで動作する。モジュー�
 - **標準 Flow スキル（`skills/garden-flow/SKILL.md`）**: ナーサリー同梱の確率論的開発手順（Trust Anchor による対象リポジトリ上書き対応）
 - **外部エージェント向けスキル（`skills/garden-proposal/SKILL.md`）**: ソフトウェアガーデンの外側の外部エージェントが、文脈ファイルを読み、提案ファイルを受付箱に置き、状態ファイルを読むための手順。既定の設定ではワーカーの道具箱に入らない（`GARDEN_SKILL_PATHS` にナーサリーの `skills` を明示した場合は、ほかのスキルと同じく道具箱に並ぶ）
 - **共通の開発ハーネスマニフェスト（`harnesses/*.toml`）**: `harnesses/pstack.toml`・`harnesses/mattpocock-skills.toml`（`pinned_ref` 管理、`[skills].core` の必須検証、`skill_subpaths` による階層探索、`garden harness list` / `sync`、および `[[common_harnesses]]` 複数併用に対応）
-- **GitHub Actions ワークフロー（4 本）**:
+- **GitHub Actions ワークフロー（5 本）**:
   - `.github/workflows/garden-reusable.yml`（対象リポジトリから呼ぶ汎用検証・報告ワークフロー）
   - `.github/workflows/garden-feedback-reusable.yml`（`/garden feedback` コメントからの介入記録ワークフロー）
   - `.github/workflows/ci.yml`（ナーサリー単体・結合テスト CI）
   - `.github/workflows/garden-dogfood.yml`（ナーサリー自己ドッグフーディングと `reusable-smoke`）
+  - `.github/workflows/version-tag.yml`（`v*` タグと `garden.__version__` の一致確認）
 - **現在の検証コマンド**（最新の件数と合否は以下で再確認できる）:
   ```sh
   python3 -m unittest test_garden.py -v
@@ -59,8 +63,8 @@ MVP-11 実装時点で意図的に割り切っている点と既知の制約を�
 
 1. **実対象リポジトリでの必須スキル・必須 MCP の手元＋CI 横断実証（対応予定: MVP-6 完了確認）**
    `.garden/garden.toml` の `required_skills`・`required_mcp` 宣言、`garden doctor --strict-harness --probe-mcp`、Preflight `INCONCLUSIVE` 停止、`garden harness guide` / `sync-pstack`、`garden-reusable.yml` の `sync_pstack` 入力、および 4 テンプレートの `[standard_harness]` 標準パターンはナーサリー側で実装済みである。残作業は 2 つ以上の実対象リポジトリで手元と CI の両方で同じ必須要件を診断する実運用確認である。
-2. **実対象リポジトリの既定モードは `observe_only`（対応予定: MVP-7）**
-   全テンプレートと対象リポジトリの既定委譲モードを `observe_only` に固定している。`propose_pr` と `auto_merge` では既定設定・フロー上書きとも空の `allowed_paths` を設定エラー（終了コード `2`）として拒否するようになり、`claude` / `gemini` / `codex` / `antigravity` アダプターと Issue 駆動実装（`--fetch-issue` / `--issue-file` → `Closes #<N>` PR 作成）が利用可能である。1 号目の対象リポジトリの隔離クローン上で実 `codex-cli` による修正→事後ガード→再検証 `SATISFIED`→`reflect`（`propose_pr`）および曖昧仕様での `NEEDS_HUMAN` 停止を実証済みであり（[Phase 4 実証記録](evidence/phase4-autonomous-e2e/README.md)）、残作業は実 GitHub 上での `garden worker` → 実 PR → `garden pr-watch` 本番稼働確認である。
+2. **テンプレートの既定モードは `observe_only`（`propose_pr` は対象リポジトリごとに選ぶ）**
+   全テンプレートが生成するガーデン定義の初期値は、既定委譲モード `observe_only` である。導入先の対象リポジトリでは、ガーデン定義で `propose_pr` などに変えられる。`propose_pr` と `auto_merge` では既定設定・フロー上書きとも空の `allowed_paths` を設定エラー（終了コード `2`）として拒否するようになり、`claude` / `gemini` / `codex` / `antigravity` アダプターと Issue 駆動実装（`--fetch-issue` / `--issue-file` → `Closes #<N>` PR 作成）が利用可能である。1 号目の対象リポジトリの隔離クローン上で実 `codex-cli` による修正→事後ガード→再検証 `SATISFIED`→`reflect`（`propose_pr`）および曖昧仕様での `NEEDS_HUMAN` 停止を実証済みであり（[Phase 4 実証記録](evidence/phase4-autonomous-e2e/README.md)）、実 GitHub 上でも `garden worker` → 実 PR → `garden pr-watch` → `garden:pr-ready` の自律ループを 1 号目の対象リポジトリで完走した（Issue #314 → PR #316）。既定を `propose_pr` へ広げるかは、複数の対象リポジトリでの実績を見て判断する。
 3. **非公開ナーサリー利用時のトークン要件（運用制約）**
    非公開ナーサリーから別の非公開リポジトリの再利用ワークフローを実行する場合は、ナーサリー側の Actions アクセス許可と、呼び出し側での `secrets.nursery_token`（Contents 読み取り権限）設定が必要である。
 4. **単一リポジトリ評価への割り切り（対応予定: MVP-5 以降）**
@@ -71,12 +75,15 @@ MVP-11 実装時点で意図的に割り切っている点と既知の制約を�
    `garden:ready` / `garden:priority:high|middle|low` / `garden:paused` ラベルによる着手順制御、[Flow スキルと極薄 TOML 設計書](../design/flow-skill-and-thin-toml.md) の全 4 段階、`spec-diff` 自動影響解析、[詳細設計書 §4.5](../design/detailed-design.md#45-仕事の分割と着手順) の仕事分割（`purpose="plan"` の `plan.json` 検証、`garden plan validate|apply|replan`、`garden:work` の依存・追跡 Issue `garden:paused` ゲート）、および [外部コントロールプレーン設計書](../design/external-control-plane.md) のコア機能（`garden hub init|add|watch`、`--garden-dir` External モード全 CLI 統合、`garden:claim` による複数プレーン並走安全、クリーン隔離クローンキャッシュ、`garden report --post-commit-status`、External モードでの統合版結実判定およびコントロールプレーン基準の仕様リンク解決）を実装済みである。残作業は実ユーザー管理の外部コントロールプレーンリポジトリでの継続運用実証である。[MVP-9 ハブの運用設計案](../design/hub-factory-operation.md)
 7. **1 号目の対象固有のハーネス改善候補（対応予定: MVP-5）**
    1 号目の対象リポジトリのデモスクリプトは失敗時に構造化 JSON を出力しないため、`UNSATISFIED` の要約から失敗段階まで直接読み取れない（詳細: [1 号目の対象リポジトリの実証記録](evidence/mvp4-hab/README.md#今後の改善候補post-mvp)）。
+8. **外部エージェント連携とクラウドワーカーは運用実証前（対応予定: MVP-10・MVP-11 の完了確認）**
+   受付箱から採用・引き渡し・状態ファイルまで（MVP-10）と、CI ランナー上の `garden worker`（MVP-11）は、フィクスチャと `gh` を差し替えたテストで確かめている。実際の外部エージェントとの往復と、実際の対象リポジトリで `garden:ready` から `garden:pr-ready` までを手元の機械なしで通すことは、まだ確かめていない。手順は [クラウドワーカー運用ガイド](../guides/worker-cloud.md) §5 にある。
 
 ---
 
 ## 5. 実証記録
 
 - [1 号目の対象リポジトリでの MVP-4 実証記録](evidence/mvp4-hab/README.md)（1 号目の実対象リポジトリでのローカル実証と GitHub Actions 稼働記録）
+- [設計評価と自律運用の改善提案（2026年12月12日）](2026-12-12-design-review.md)（一つの外部コントロールプレーンでの連続 6 回の定期検証の集計と、実証の改善案）
 - [Phase 4 実エージェント E2E 実証記録](evidence/phase4-autonomous-e2e/README.md)（1 号目の対象リポジトリの隔離クローン上での実 `codex-cli` による `fix_and_retry`・事後ガード・`reflect`・`NEEDS_HUMAN` 安全停止の実証記録）
 
 ---

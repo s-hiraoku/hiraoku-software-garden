@@ -1,6 +1,6 @@
 # Phase 4 の実証記録: 実エージェント CLI による自律修正・ガード・安全停止 E2E（HAB 隔離クローン）
 
-[MVP 成長プラン（MVP-7）](../../roadmap.md#mvp-7-自律育成ループと委譲拡大observe_only-から-propose_pr-へ) の到達確認として、実際の対象リポジトリ [s-hiraoku/hiraoku-agent-base](https://github.com/s-hiraoku/hiraoku-agent-base)（HAB・`origin/main` `3abb8ed`）の完全隔離クローン（`/tmp/garden-phase4-hab`）上で、ローカルのサブスクリプション CLI エージェント（`codex-cli 0.149.0`・ChatGPT サインイン）を用いた `garden work` / `garden run` / `garden reflect` の通し実証を行いました。
+[MVP 成長プラン（MVP-7）](../../roadmap.md#mvp-7-自律育成ループと委譲拡大observe_only-から-propose_pr-へ中核実証済み) の到達確認として、実際の対象リポジトリ [s-hiraoku/hiraoku-agent-base](https://github.com/s-hiraoku/hiraoku-agent-base)（HAB・`origin/main` `3abb8ed`）の完全隔離クローン（`/tmp/garden-phase4-hab`）上で、ローカルのサブスクリプション CLI エージェント（`codex-cli 0.149.0`・ChatGPT サインイン）を用いた `garden work` / `garden run` / `garden reflect` の通し実証を行いました。
 
 元の作業ツリーおよび GitHub 上の HAB リポジトリには一切変更を加えていません。
 

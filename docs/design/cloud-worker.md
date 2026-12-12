@@ -438,7 +438,7 @@ max_cost_usd = 1.5
 
 ### 安全不変条件
 
-既存の 8 つの安全不変条件（[formal-verify-garden-engine](../../.agents/skills/formal-verify-garden-engine/SKILL.md)）は、クラウドでも緩めません。本設計では次の性質を加え、Step 1 の回帰テストで固定します。形式検証の対象に加えるかは、Step 1 の実装時に判断します。
+既存の 9 つの安全不変条件（[formal-verify-garden-engine](../../.agents/skills/formal-verify-garden-engine/SKILL.md)）は、クラウドでも緩めません。本設計では次の性質を加え、Step 1 の回帰テストで固定します。形式検証の対象に加えるかは、Step 1 の実装時に判断します。
 
 - **同じ Issue に、有効な着手マーカーを持つ担当は一つ**（`hub_id` と `runner_id` の組で数える）。
 - **エージェントとチェックのプロセスに、対象への書き込みの鍵と状態ストアの鍵が渡らない**。

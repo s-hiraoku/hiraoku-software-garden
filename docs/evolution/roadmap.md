@@ -173,7 +173,7 @@ flowchart LR
   3. **連携スキル**: 外部エージェント向けの `garden-proposal` と、実際の外部エージェントとの連携。
   4. **改善の循環**: 送り手ごとの採用率・却下理由・重複率・再発を `garden metrics --proposals` で集計する。
 - **実装の状況**
-  - 段階 1〜4 はナーサリーに実装済みで、フィクスチャと `gh` を差し替えたテストで確かめている。段階 3 のスキル（`skills/garden-proposal/SKILL.md`）は、スキルに載せた例の提案ファイルで「文脈ファイルを読む → 提案ファイルを置く → 状態ファイルを読む」の 1 往復をテストで確かめた。
+  - 段階 1〜4 はナーサリーに実装済み（PR #72・#73・#77・#78、`v0.5.0` で発行）で、フィクスチャと `gh` を差し替えたテストで確かめている。段階 3 のスキル（`skills/garden-proposal/SKILL.md`）は、スキルに載せた例の提案ファイルで「文脈ファイルを読む → 提案ファイルを置く → 状態ファイルを読む」の 1 往復をテストで確かめた。
   - 残りは、実際の外部エージェントにスキルを読ませた往復と、実際の対象リポジトリで提案から PR または仕様の新版までを 1 件通すこと（下の完了条件）。
 - **完了条件**
   - 外部エージェントが置いた提案が、人の採用を経て対象リポジトリの PR または仕様の新版になり、状態ファイルが `resolved` になって外部エージェントがそれを読めている。
@@ -190,8 +190,9 @@ flowchart LR
 - **実装の状況**
   - Step 1（PR #68・#69）: `runner_id`・`expires` 付きの着手マーカー、着手マーカーへの失敗保留、許可リスト方式の環境変数、PR の世話と `--no-watch` の分離、`[worker]` 設定。
   - Step 2（PR #70）: 差し替えられる状態ストア（`git_branch` / `directory` / `command`）、一日の費用・回数の台帳、`worker.yml` の雛形、`garden doctor --cloud-worker`、`garden status` の実行要約。
-  - Step 3: `[intake].store_backend = "state_store"` による提案ストアの状態ストアへの写し、`garden proposal migrate-store`、状態ストアが読めないときに提案由来の Issue に着手しない検査、`garden doctor --cloud-worker` の提案ストア確認。
-  - Step 4: `worker.yml` の起床通知（`repository_dispatch` の `garden-wake`、本文は読まない）と `garden hub wake`、既存のコントロールプレーンに `worker.yml` を足す `garden hub worker-workflow`、ランナーへのエージェント CLI と共通の開発ハーネスの導入、対象の絞り込み（`GARDEN_WORKER_REPOS`・`doctor --repo`）、[運用ガイド](../guides/worker-cloud.md)の常駐ホスト型の手順。
+  - Step 3（PR #82）: `[intake].store_backend = "state_store"` による提案ストアの状態ストアへの写し、`garden proposal migrate-store`、状態ストアが読めないときに提案由来の Issue に着手しない検査、`garden doctor --cloud-worker` の提案ストア確認。
+  - Step 4（PR #82）: `worker.yml` の起床通知（`repository_dispatch` の `garden-wake`、本文は読まない）と `garden hub wake`、既存のコントロールプレーンに `worker.yml` を足す `garden hub worker-workflow`、ランナーへのエージェント CLI と共通の開発ハーネスの導入、対象の絞り込み（`GARDEN_WORKER_REPOS`・`doctor --repo`）、[運用ガイド](../guides/worker-cloud.md)の常駐ホスト型の手順。Claude Code の認証は `ANTHROPIC_API_KEY` に加えて、契約の利用枠に結びついた `CLAUDE_CODE_OAUTH_TOKEN` も使える。
+  - Step 1・2 は `v0.5.0`、Step 3・4 は `v0.6.0` で発行した。
   - 残りは、実際の対象リポジトリでの運用実証（運用ガイド §5 のチェックリスト）。
 - **完了条件**
   - 実際の対象リポジトリで、`garden:ready` から修正 PR、`garden:pr-ready` までが手元の機械を使わずに完走している。

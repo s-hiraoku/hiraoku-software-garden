@@ -78,7 +78,7 @@ flowchart LR
 
 ```sh
 # 1. ユーザーが作成した空リポジトリをコントロールプレーンとして初期化
-garden hub init --target . --nursery-ref v0.4.0
+garden hub init --target . --nursery-ref v0.6.0
 
 # 2. 対象リポジトリを External（無汚染）モードで登録
 garden hub add https://github.com/example-org/example-cli.git --type cli
