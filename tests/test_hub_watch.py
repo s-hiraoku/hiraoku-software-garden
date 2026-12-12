@@ -12,6 +12,7 @@ import unittest
 from unittest import mock
 
 from garden.cli import main as cli_main
+from garden.engine import EngineRunResult
 from garden.hub import add_hub_target, init_hub
 from garden.hub_watch import watch_hub
 from garden.worker import _acquire_worker_lock
@@ -141,6 +142,50 @@ class TestHubWatchOrchestrator(unittest.TestCase):
             self.assertFalse(lock_file.exists())
             self.assertFalse(cache_dir.exists())
 
+    def test_in_repo_watch_reports_gate_and_preflight_errors_without_raw_detail(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        init_hub(root, hub_id="local")
+        catalog = root / "garden.toml"
+        with catalog.open("a") as fh:
+            fh.write(
+                '\n[repositories.app]\npath = "app"\n'
+                'remote = "https://example.org/app.git"\n'
+                'description = "App"\ncheck = ["true"]\n'
+            )
+        (root / "app").mkdir()
+        gate = root / "steps" / "02-gate" / "step.json"
+        gate.parent.mkdir(parents=True)
+        gate.write_text(json.dumps({
+            "step_id": "gate", "type": "gate",
+            "checks": {
+                "node": {"status": "inconclusive", "reason": "exit_code_inconclusive"},
+                "smoke": {"status": "passed", "reason": "ok"},
+            },
+        }))
+        data = {
+            "steps": ["steps/02-gate/step.json"],
+            "escalation": {"reason": "exit_code_inconclusive", "detail": "sensitive output"},
+            "artifacts_url": "https://example.org/actions/runs/1",
+        }
+        run = EngineRunResult(3, "INCONCLUSIVE", "run", root, data)
+        with mock.patch("garden.hub_watch.run_flow", return_value=run):
+            item = watch_hub(catalog, workspace=root)["results"][0]
+            self.assertEqual(item["diagnostic"]["step_id"], "gate")
+            self.assertEqual(item["diagnostic"]["check"], "node")
+            self.assertEqual(item["diagnostic"]["reason"], "exit_code_inconclusive")
+            self.assertEqual(item["diagnostic"]["artifacts_url"], "https://example.org/actions/runs/1")
+            self.assertNotIn("sensitive output", json.dumps(item))
+
+            gate.write_text("broken json")
+            item = watch_hub(catalog, workspace=root)["results"][0]
+            self.assertEqual(item["verdict"], "INCONCLUSIVE")
+            self.assertEqual(item["diagnostic"]["reason"], "exit_code_inconclusive")
+
+            data.update(steps=[], escalation={"reason": "harness_requirements_missing"})
+            item = watch_hub(catalog, workspace=root)["results"][0]
+            self.assertEqual(item["diagnostic"]["reason"], "harness_requirements_missing")
+            self.assertIsNone(item["diagnostic"].get("check"))
+
     def test_hub_watch_dry_run_isolation_status_writeback_dedupe_and_locking(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
@@ -207,6 +252,14 @@ class TestHubWatchOrchestrator(unittest.TestCase):
             by_repo = {r["repo"]: r for r in run_out["results"]}
             self.assertEqual(by_repo["app-ok"]["verdict"], "SATISFIED")
             self.assertEqual(by_repo["app-bad"]["verdict"], "UNSATISFIED")
+            self.assertNotIn("diagnostic", by_repo["app-ok"])
+            bad = by_repo["app-bad"]
+            diagnostic = bad["diagnostic"]
+            self.assertEqual(diagnostic["reason"], "assertion_failed")
+            self.assertEqual(diagnostic["check"], "exists_check")
+            self.assertEqual(diagnostic["step_id"], "check_exists_check")
+            self.assertEqual(diagnostic["exit_code"], 1)
+            self.assertTrue((Path(bad["run_dir"]) / diagnostic["step_path"]).is_file())
             # Zero pollution in clean clones
             self.assertFalse((cache_dir / "app-ok" / ".garden").exists())
             self.assertFalse((cache_dir / "app-bad" / ".garden").exists())

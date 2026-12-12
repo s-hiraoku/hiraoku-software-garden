@@ -176,6 +176,7 @@ def _evaluate_criteria(
             results[cid] = {
                 "verdict": "not_evaluated",
                 "checks": [],
+                "reason": "outside_scope",
                 "note": "outside flow scope (flow_checks)",
             }
             continue
@@ -191,6 +192,7 @@ def _evaluate_criteria(
                 results[cid] = {
                     "verdict": "not_evaluated",
                     "checks": [],
+                    "reason": "halted",
                     "note": "not executed because an earlier step halted the flow",
                 }
             else:
@@ -228,6 +230,25 @@ def _evaluate_criteria(
             "checks": check_names,
             "note": "; ".join(notes) if notes else "なし",
         }
+
+        for check_name, result in covering_executed:
+            cases = (result.report or {}).get("test_cases")
+            if not isinstance(cases, list):
+                continue
+            for case in cases:
+                if not isinstance(case, dict) or case.get("criterion") != cid:
+                    continue
+                name, status = case.get("name"), case.get("status")
+                if not isinstance(name, str) or not name.strip() or not name.isprintable():
+                    continue
+                if status in ("passed", "failed", "skipped"):
+                    recorded = results[cid].setdefault("test_cases", [])
+                    if len(recorded) == 100:
+                        results[cid]["test_cases_truncated"] = True
+                        break
+                    recorded.append(
+                        {"check": check_name, "name": name[:160], "status": status}
+                    )
 
     return results, any_inconclusive, any_unsatisfied
 

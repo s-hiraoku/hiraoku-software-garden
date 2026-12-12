@@ -13,6 +13,7 @@ from garden.artifacts import render_summary_markdown
 from garden.git_utils import list_remotes
 from garden.issues import parse_repo_identity
 from garden.report import load_run_data
+from garden.spec_diff import sanitize_markdown_inline
 
 
 @dataclass(frozen=True)
@@ -25,6 +26,7 @@ class ReflectDecision:
     target_commit: str
     effective_mode: str
     verdict: str
+    verified_files: tuple[str, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -279,10 +281,9 @@ def _verify_branch_in_git(
         )
 
     diff_proc = subprocess.run(
-        ["git", "diff", "--name-only", "--no-renames", decision.target_commit, tip_sha],
+        ["git", "diff", "--name-only", "--no-renames", "-z", decision.target_commit, tip_sha],
         cwd=git_root,
         capture_output=True,
-        text=True,
         check=False,
     )
     if diff_proc.returncode != 0:
@@ -292,9 +293,7 @@ def _verify_branch_in_git(
             reasons=("diff_verification_failed",),
         )
 
-    diff_files = [
-        line.strip() for line in diff_proc.stdout.splitlines() if line.strip()
-    ]
+    diff_files = tuple(path for path in diff_proc.stdout.decode("utf-8", "surrogateescape").split("\0") if path)
     if not diff_files:
         return replace(
             decision,
@@ -317,7 +316,44 @@ def _verify_branch_in_git(
             reasons=(f"unapproved_files_in_verified_commit:{','.join(unapproved)}",),
         )
 
-    return decision
+    return replace(decision, verified_files=diff_files)
+
+
+def _issue_evidence(decision: ReflectDecision, criteria: dict[str, Any]) -> str:
+    def label(value: str) -> str:
+        text = sanitize_markdown_inline(value).replace("@", "＠").replace("#", "＃")
+        return f"`{text}`" if len(text) <= 120 else f"`{text[:120]}…`"
+
+    files = decision.verified_files
+    paths = ", ".join(label(path) for path in files[:20])
+    lines = [
+        f"- **検証済みコミット**: `{decision.verified_commit}`",
+        f"- **変更ファイル（{len(files)} 件）**: {paths}" + (" ほか" if len(files) > 20 else ""),
+        "- **テストケース**（チェックの報告値。記録のない条件は未確認）",
+    ]
+    cases = [
+        (cid, case)
+        for cid, info in criteria.items()
+        for case in info.get("test_cases", [])
+    ]
+    if not cases:
+        lines.append("  - 未確認（ケース別の実行記録なし）")
+    else:
+        skipped = sum(case["status"] == "skipped" for _, case in cases)
+        failed = sum(case["status"] == "failed" for _, case in cases)
+        lines.append(
+            f"  - 記録 {len(cases)} 件、失敗 {failed} 件、スキップ {skipped} 件"
+        )
+    for cid, case in cases[:20]:
+        lines.append(
+            f"  - {label(cid)} / {label(case['check'])} / {label(case['name'])} "
+            f"({label(case['status'])})"
+        )
+    if any(info.get("test_cases_truncated") for info in criteria.values()):
+        lines.append("  - 条件ごとの記録は最大 100 件です。集計は保存したケースを対象とします。")
+    if len(cases) > 20:
+        lines.append("  - 以降のケースは run.json を参照してください。")
+    return "\n".join(lines)
 
 
 def reflect_run(
@@ -446,6 +482,8 @@ def reflect_run(
     else:
         base_body = f"Automated Garden run `{decision.run_id}` (`{decision.verdict}`)."
     if issue_repo_matched and issue_number is not None:
+        evidence = _issue_evidence(decision, run_data.get("criteria_results") or {})
+        base_body = f"{evidence}\n\n{base_body}"
         if not re.search(rf"(?i)\bcloses\s+#{issue_number}\b", base_body):
             base_body = f"Closes #{issue_number}\n\n{base_body}"
     elif issue_url and issue_url not in base_body:

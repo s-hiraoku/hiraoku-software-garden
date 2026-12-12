@@ -22,6 +22,7 @@ and labels, the open-PR links, and the authorization of the latest
 
 from __future__ import annotations
 
+from collections import Counter
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -208,6 +209,9 @@ class CandidateIssue:
     priority_level: str | None = None
     priority_rank: int = PRIORITY_LEVEL_RANKS[None]
     work_marker: dict[str, Any] | None = None
+
+    def sort_key(self) -> tuple[int, str, int]:
+        return self.priority_rank, self.created_at, self.number
 
     def to_dict(self) -> dict[str, Any]:
         payload: dict[str, Any] = {
@@ -630,7 +634,7 @@ def select_candidate_issues(
             )
         )
 
-    eligible.sort(key=lambda c: (c.priority_rank, c.created_at, c.number))
+    eligible.sort(key=CandidateIssue.sort_key)
     return eligible, skipped
 
 
@@ -2419,12 +2423,7 @@ def poll_worker_once(
 
     # Global priority sort across all polled repositories before authorization API calls
     all_candidates.sort(
-        key=lambda item: (
-            item["candidate"].priority_rank,
-            item["candidate"].created_at,
-            item["candidate"].number,
-            item["target"].repo_id,
-        )
+        key=lambda item: (item["candidate"].sort_key(), item["target"].repo_id)
     )
 
     now = clock()
@@ -3143,6 +3142,23 @@ def _sleep_until_stop(stop: _StopRequest, seconds: float) -> None:
         time.sleep(min(1.0, remaining))
 
 
+def _poll_outcome(cycle: dict[str, Any]) -> str:
+    if cycle.get("exit_code") or cycle.get("repo_errors"):
+        return "error"
+    if cycle["status"] != "idle":
+        return cycle["status"]
+    if (
+        cycle["skipped_targets"]
+        or cycle.get("skipped_issues")
+        or cycle.get("eligible_count")
+        or cycle.get("budget_exhausted")
+        or cycle.get("stop_requested")
+        or (cycle.get("pr_care") or {}).get("skipped")
+    ):
+        return "skipped"
+    return "idle"
+
+
 def run_worker(
     *,
     targets: list[Path] | None = None,
@@ -3176,6 +3192,7 @@ def run_worker(
     intake_enabled: bool = False,
 ) -> dict[str, Any]:
     """Run the Garden label-polling worker once or continuously until SIGINT/SIGTERM."""
+    started = time.monotonic()
     worker_cfg = (
         read_worker_config(catalog_path)
         if catalog_path is not None
@@ -3640,31 +3657,30 @@ def run_worker(
                         }
             return result
 
+        startup_sec = round(time.monotonic() - started, 6)
+        poll_counts: Counter[str] = Counter()
+
+        def _poll() -> dict[str, Any]:
+            cycle = _cycle(is_dry_run=dry_run)
+            cycle["skipped_targets"] = [*skipped_targets, *(cycle.get("skipped_targets") or [])]
+            poll_counts[_poll_outcome(cycle)] += 1
+            return cycle
+
         if dry_run:
-            cycle = _cycle(is_dry_run=True)
-            return cycle | {
-                "skipped_targets": [*skipped_targets, *(cycle.get("skipped_targets") or [])],
-                "cycles": 1,
-            }
+            result = _poll()
+        else:
+            with _graceful_stop_handlers(stop):
+                if once:
+                    result = _poll()
+                else:
+                    result = {"skipped_targets": skipped_targets}
+                    while not stop():
+                        result = _poll()
+                        _sleep_until_stop(stop, interval_sec)
+                    result = result | {"status": "stopped", "exit_code": 0}
 
-        with _graceful_stop_handlers(stop):
-            if once:
-                cycle = _cycle(is_dry_run=False)
-                return cycle | {
-                    "skipped_targets": [*skipped_targets, *(cycle.get("skipped_targets") or [])],
-                    "cycles": 1,
-                }
-
-            cycles = 0
-            last_cycle: dict[str, Any] = {}
-            while not stop():
-                cycles += 1
-                last_cycle = _cycle(is_dry_run=False)
-                _sleep_until_stop(stop, interval_sec)
-
-        return last_cycle | {
-            "status": "stopped",
-            "skipped_targets": [*skipped_targets, *(last_cycle.get("skipped_targets") or [])],
-            "cycles": cycles,
-            "exit_code": 0,
+        return result | {
+            "cycles": poll_counts.total(),
+            "poll_counts": dict(poll_counts),
+            "startup_sec": startup_sec,
         }
