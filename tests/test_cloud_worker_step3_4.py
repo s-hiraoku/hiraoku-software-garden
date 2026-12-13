@@ -327,8 +327,8 @@ class WakeAndWorkflowTests(unittest.TestCase):
                 write_worker_workflow(root)
             write_worker_workflow(root, nursery_ref="v1.2.3", force=True)
             self.assertIn("ref: v1.2.3", (root / ".github" / "workflows" / "worker.yml").read_text(encoding="utf-8"))
-            with self.assertRaisesRegex(ValueError, "older than v0.6.0"):
-                write_worker_workflow(root, nursery_ref="v0.5.0", force=True)
+            with self.assertRaisesRegex(ValueError, "older than v0.6.1"):
+                write_worker_workflow(root, nursery_ref="v0.6.0", force=True)
             write_worker_workflow(root, nursery_ref="main", force=True)  # branches are accepted
             catalog.write_text("[repositories]\n", encoding="utf-8")
             with self.assertRaisesRegex(ValueError, "explicit \\[hub\\].id"):
@@ -396,5 +396,5 @@ class TestControlPlaneApprovalFetchToken(unittest.TestCase):
     def test_worker_workflow_passes_job_token_for_control_plane(self) -> None:
         from garden.hub import _render_hub_worker_workflow
 
-        text = _render_hub_worker_workflow(hub_id="h", nursery_ref="v0.6.0")
+        text = _render_hub_worker_workflow(hub_id="h", nursery_ref="v0.6.1")
         self.assertEqual(text.count("GARDEN_CONTROL_PLANE_TOKEN: ${{ github.token }}"), 1)
