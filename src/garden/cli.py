@@ -41,7 +41,7 @@ from garden.hub import (
     write_worker_workflow,
 )
 from garden.hub_watch import watch_hub
-from garden.wake import send_wake
+from garden.wake import resolve_wake_repository, send_wake, write_wake_sender_workflow
 from garden.intake import (
     IntakeConfigError,
     IntakeHandoffError,
@@ -851,6 +851,41 @@ def build_parser() -> argparse.ArgumentParser:
         help="Control Plane GitHub owner/repo (defaults to the Control Plane's origin remote)",
     )
     hub_wake.add_argument("--dry-run", action="store_true")
+
+    hub_wwk = hub_sub.add_parser(
+        "wake-workflow",
+        help="add a sender workflow (.github/workflows/garden-wake.yml) to a target repository that wakes the cloud worker when its PRs change",
+    )
+    hub_wwk.add_argument(
+        "--target",
+        type=Path,
+        default=Path("."),
+        help="target repository root to write the workflow into (default: current directory)",
+    )
+    hub_wwk.add_argument(
+        "--hub",
+        type=Path,
+        default=None,
+        help="Control Plane root directory, used to read its origin remote when --repository is omitted",
+    )
+    hub_wwk.add_argument(
+        "--repository",
+        default=None,
+        help="Control Plane GitHub owner/repo to wake (defaults to the Control Plane's origin remote)",
+    )
+    hub_wwk.add_argument(
+        "--repository-from-variable",
+        action="store_true",
+        help="read the Control Plane from the target's repository variable GARDEN_CONTROL_PLANE instead of writing it into the file",
+    )
+    hub_wwk.add_argument(
+        "--ci-workflow",
+        action="append",
+        default=None,
+        metavar="NAME",
+        help="CI workflow name whose completion wakes the worker (repeatable; default: every workflow under the target's .github/workflows)",
+    )
+    hub_wwk.add_argument("--force", action="store_true")
 
     # External agent proposal intake (MVP-10)
     prop_cmd = commands.add_parser(
@@ -1829,6 +1864,20 @@ def main(argv: list[str] | None = None) -> int:
                 )
             elif args.hub_action == "wake":
                 res = send_wake(hub_root, repository=args.repository, dry_run=args.dry_run)
+            elif args.hub_action == "wake-workflow":
+                if args.repository_from_variable:
+                    if args.repository:
+                        raise ValueError("--repository and --repository-from-variable are exclusive")
+                    control_plane = None
+                else:
+                    owner, repo = resolve_wake_repository(hub_root, args.repository)
+                    control_plane = f"{owner}/{repo}"
+                res = write_wake_sender_workflow(
+                    args.target,
+                    control_plane=control_plane,
+                    ci_workflows=args.ci_workflow,
+                    force=args.force,
+                )
             else:
                 parser.error(f"unknown hub action: {args.hub_action}")
                 return 2
