@@ -129,9 +129,29 @@ garden hub worker-workflow --hub . --nursery-ref v0.6.0  # 版を明示する
 - **定期起動**: 30 分ごと。`worker.yml` の `cron` で変えられます。
 - **手動起動**: Actions → Garden Cloud Worker → Run workflow。`repo` に対象リポジトリ ID、`dry_run` で書き込みなしの確認ができます。
 - **起床通知**: `garden hub wake`（コントロールプレーンの `origin` へ `repository_dispatch` の `garden-wake` を送る）で一回早く起こします。中身は運ばないので、偽の起床通知が届いても余分に一回動くだけです。届かなかった分は定期起動が拾います。送る側には、コントロールプレーンへのワークフロー起動権限（Contents の書き込み）が要ります。
+- **PR の変化で起こす（任意）**: 対象リポジトリに送信用のワークフローを置くと、ワーカーが作った PR の CI が終わったとき、レビューが付いたとき、PR が開かれたときに起床通知を送り、次の定期起動を待たずに「PR の世話」が動きます。詳しくは §3.1。
 - **止める**: Actions の画面で `worker.yml` を Disable にします。実行中の一回は最後まで進みます。着手マーカーは期限（`max_runtime_sec` ＋余裕）で切れます。
 
 同じコントロールプレーンの実行は `garden-worker-<hub_id>` の同時実行グループで一本になります。手元のワーカーと同じ対象・同じ受付ラベルを定常的に両方で動かす構成は採りません。手元から移すときは、クラウドを `dry_run` で動かして候補が手元と一致することを確かめ、手元の定期起動を止めてから、クラウドの書き込みを有効にします。
+
+### 3.1 PR の変化で起こす送信ワークフロー
+
+対象リポジトリで次を実行し、できた `.github/workflows/garden-wake.yml` を対象リポジトリの既定ブランチへマージします。
+
+```sh
+garden hub wake-workflow --target . --repository owner/control-plane --ci-workflow "CI"
+garden hub wake-workflow --target . --repository-from-variable --ci-workflow "CI"   # コントロールプレーン名をファイルに書かない
+```
+
+- **起こす条件はイベントの値だけで決まる**: 次のどれかで、PR の head ブランチが `garden/` で始まり、同じリポジトリのもの（フォークではない）のときだけ送ります。AI や PR の本文は判断に使いません。
+  - `--ci-workflow` に挙げたワークフローの実行が終わった（成否を問わない）。省略すると、対象リポジトリの `.github/workflows/` にある全ワークフローの `name:` を使います
+  - PR にレビューが付いた
+  - PR が開かれた、または開き直された
+- **送るもの**: 固定の `garden-wake` だけで、中身は付けません。ワーカーは通知の内容ではなく GitHub の今の状態から、PR の世話と着手を決めます。同じ入力からは常に同じファイルが生成されます。
+- **秘密と変数**（対象リポジトリに登録）:
+  - `GARDEN_WAKE_TOKEN`: コントロールプレーンだけを対象にした細かい権限のトークン（Contents: Read and write）。未登録なら警告だけ出して終わり、定期起動が拾います
+  - `GARDEN_CONTROL_PLANE`（`--repository-from-variable` のときだけ）: コントロールプレーンの `owner/repo`
+- 公開の対象リポジトリでは、非公開のコントロールプレーン名を出さないよう `--repository-from-variable` を使います。
 
 ## 4. 常駐ホストで動かす（任意）
 
