@@ -19,6 +19,7 @@
 | 資料 | 読める観点 |
 | --- | --- |
 | [仕様を計画・実装・検証につなげる](methods/specification.md) | GitHub Spec Kit の仕様駆動開発と、実装に渡す前に人が決めること |
+| [ハーネスエンジニアリングのベストプラクティス](methods/harness-engineering.md) | 仕組みで品質を強制する考え方、速い層へのチェック移動、案内板型の AGENTS.md、ソフトウェアガーデンでの対応状況 |
 | [形式検証の入口](methods/formal-verification.md) | TLA⁺・TLC、Quint、Lean 4 が扱う問いと、それぞれで得られる証拠 |
 | [出荷後の確認と改善](methods/release-and-improvement.md) | Argo Rollouts の段階的な公開、DORA のデリバリー指標 |
 | [開発から本番運用までの検証](sources/all-code-is-slop/verification-lifecycle.md) | 本番前、デプロイ、リリース、運用中に確かめること |

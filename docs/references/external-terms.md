@@ -19,6 +19,8 @@
 | Ralph Wiggum | エージェントが小さなタスクを選び、実装し、型チェックやテストで確かめ、コミットすることをループで繰り返す使い方。 | 参考。 | [software-factory-timeline.md](software-factory-timeline.md) |
 | Dark Factory | 仕様を入力するとソフトウェアができあがる最終段階を自動運転になぞらえた Dan Shapiro の言葉。 | 参考。ソフトウェアガーデンは最後の完成・出荷判断を人に残す点で異なる。 | [software-factory-timeline.md](software-factory-timeline.md) |
 | Harness Engineering | OpenAI の記事。エージェントがバグの再現、修正前後の記録、PR と CI の追跡までできる環境を整える考え方。 | 参考。 | [openai.md](cases/openai.md) |
+| Claude Code のフック（`PreToolUse` / `PostToolUse` / `Stop`） | Claude Code がツール実行の前後や終了時に決まったコマンドを走らせる仕組み。実行前の安全ゲート、編集直後の品質ループ、終了時の完了ゲートに使われる。 | 参考。テンプレートと共通の開発ハーネスには未導入。 | [harness-engineering.md](methods/harness-engineering.md) |
+| 最小実行可能ハーネス（MVH） | 短い AGENTS.md、コミット前フック、自動整形などの最小限から始め、ミスのたびにテストやルールを足して育てるハーネス導入の進め方。 | 参考。 | [harness-engineering.md](methods/harness-engineering.md) |
 | Symphony | イシュートラッカーを読み、チケットごとに作業環境を用意してエージェントに割り当てる OpenAI の公開仕様。`WORKFLOW.md` で設定する。 | 参考。 | [openai.md](cases/openai.md) |
 | Attractor / `goal_gate` | StrongDM の公開仕様。Graphviz DOT で工程と遷移を定義し、`goal_gate` で重要工程の結果を終了時に確認する。 | 参考。 | [strongdm.md](cases/strongdm.md) |
 | Factories-as-code（`factory.yaml`） | Warp の考え方。ワークフロー、スキル、MCP、モデル選択などをコードとしてバージョン管理する。 | 参考。対象リポジトリの `.garden/garden.toml`（ガーデン定義）と発想が近い。 | [warp.md](cases/warp.md) |
