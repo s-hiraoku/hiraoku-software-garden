@@ -84,6 +84,7 @@ FORBIDDEN_ENV_ALLOW_KEYS: frozenset[str] = frozenset(
         "GITHUB_PAT",
         "GARDEN_TARGET_TOKEN",
         "GARDEN_STATE_TOKEN",
+        "GARDEN_CONTROL_PLANE_TOKEN",
         "GIT_ASKPASS",
         "GIT_HTTP_EXTRAHEADER",
         "GIT_CONFIG_PARAMETERS",

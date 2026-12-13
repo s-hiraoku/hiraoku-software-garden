@@ -28,6 +28,7 @@ import subprocess
 import tempfile
 import time
 from typing import Any
+import base64
 from urllib.parse import quote as _url_quote, unquote as _url_unquote
 
 from garden.adapters import (
@@ -1370,6 +1371,39 @@ def _resolve_pr_sandbox_prefix(
     return None
 
 
+CONTROL_PLANE_TOKEN_ENV = "GARDEN_CONTROL_PLANE_TOKEN"
+
+
+def _fetch_control_plane_approval(cfg_root: Path, origin_url: str, approval_branch: str) -> subprocess.CompletedProcess:
+    """Fetch the Control Plane approval branch, optionally with a read-only token.
+
+    On the cloud worker the machine identity is not a collaborator on the Control
+    Plane, so `GARDEN_CONTROL_PLANE_TOKEN` (the job's own `github.token`, contents:
+    read on the Control Plane) authenticates this single fetch. It is passed through
+    `GIT_CONFIG_*` for an https origin only, never written to git config or argv, and
+    is not in any agent/check env allowlist.
+    """
+    refspec = f"+refs/heads/{approval_branch}:refs/remotes/origin/{approval_branch}"
+    env = os.environ.copy()
+    token = env.pop(CONTROL_PLANE_TOKEN_ENV, "").strip()
+    if token and origin_url.startswith("https://"):
+        basic = base64.b64encode(f"x-access-token:{token}".encode("utf-8")).decode("ascii")
+        try:
+            index = max(int(env.get("GIT_CONFIG_COUNT", "0")), 0)
+        except ValueError:
+            index = 0
+        env["GIT_CONFIG_COUNT"] = str(index + 1)
+        env[f"GIT_CONFIG_KEY_{index}"] = f"http.{origin_url}.extraheader"
+        env[f"GIT_CONFIG_VALUE_{index}"] = f"AUTHORIZATION: basic {basic}"
+    return subprocess.run(
+        ["git", "-C", str(cfg_root), "fetch", "origin", refspec],
+        capture_output=True,
+        text=True,
+        check=False,
+        env=env,
+    )
+
+
 def _run_pr_fix_round(
     root: Path,
     snapshot: PrSnapshot,
@@ -1407,11 +1441,8 @@ def _run_pr_fix_round(
     if layout.mode == "external":
         cfg_origin = git_run(layout.config_repo_root, "remote", "get-url", "origin")
         if cfg_origin.returncode == 0 and cfg_origin.stdout.strip():
-            fetch_approval = git_run(
-                layout.config_repo_root,
-                "fetch",
-                "origin",
-                f"+refs/heads/{approval_branch}:refs/remotes/origin/{approval_branch}",
+            fetch_approval = _fetch_control_plane_approval(
+                layout.config_repo_root, cfg_origin.stdout.strip(), approval_branch
             )
             if fetch_approval.returncode != 0:
                 return {
@@ -1953,11 +1984,8 @@ def _run_pr_fix_round(
         # Re-verify Trust Anchor on the frozen candidate commit (catches upstream criteria edits)
         if layout.mode == "external":
             if anchor_prefer_remote:
-                refetch_approval = git_run(
-                    layout.config_repo_root,
-                    "fetch",
-                    "origin",
-                    f"+refs/heads/{approval_branch}:refs/remotes/origin/{approval_branch}",
+                refetch_approval = _fetch_control_plane_approval(
+                    layout.config_repo_root, cfg_origin.stdout.strip(), approval_branch
                 )
                 if refetch_approval.returncode != 0:
                     return {

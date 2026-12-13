@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 import json
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -357,3 +358,43 @@ class WakeAndWorkflowTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestControlPlaneApprovalFetchToken(unittest.TestCase):
+    def test_token_goes_through_git_config_env_only(self) -> None:
+        from unittest import mock
+        from garden import pr_watch
+        from garden.env_sanitize import FORBIDDEN_ENV_ALLOW_KEYS
+
+        self.assertIn("GARDEN_CONTROL_PLANE_TOKEN", FORBIDDEN_ENV_ALLOW_KEYS)
+        captured = {}
+
+        def fake_run(cmd, **kw):
+            captured["cmd"] = cmd
+            captured["env"] = kw["env"]
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+
+        base = {"GARDEN_CONTROL_PLANE_TOKEN": "tok123", "GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "a.b", "GIT_CONFIG_VALUE_0": "c"}
+        with mock.patch.dict(os.environ, base), mock.patch.object(
+            pr_watch.subprocess, "run", side_effect=fake_run
+        ):
+            pr_watch._fetch_control_plane_approval(Path("/cp"), "https://github.com/o/cp", "main")
+        self.assertNotIn("tok123", " ".join(captured["cmd"]))
+        env = captured["env"]
+        self.assertNotIn("GARDEN_CONTROL_PLANE_TOKEN", env)
+        self.assertEqual(env["GIT_CONFIG_COUNT"], "2")
+        self.assertEqual(env["GIT_CONFIG_KEY_0"], "a.b")  # existing entries are kept
+        self.assertEqual(env["GIT_CONFIG_KEY_1"], "http.https://github.com/o/cp.extraheader")
+        self.assertTrue(env["GIT_CONFIG_VALUE_1"].startswith("AUTHORIZATION: basic "))
+
+        with mock.patch.dict(os.environ, {"GARDEN_CONTROL_PLANE_TOKEN": "tok123"}), mock.patch.object(
+            pr_watch.subprocess, "run", side_effect=fake_run
+        ):
+            pr_watch._fetch_control_plane_approval(Path("/cp"), "git@github.com:o/cp.git", "main")
+        self.assertFalse(any("extraheader" in v for v in captured["env"].values()))
+
+    def test_worker_workflow_passes_job_token_for_control_plane(self) -> None:
+        from garden.hub import _render_hub_worker_workflow
+
+        text = _render_hub_worker_workflow(hub_id="h", nursery_ref="v0.6.0")
+        self.assertEqual(text.count("GARDEN_CONTROL_PLANE_TOKEN: ${{ github.token }}"), 1)
