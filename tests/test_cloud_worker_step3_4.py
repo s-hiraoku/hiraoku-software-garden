@@ -327,8 +327,8 @@ class WakeAndWorkflowTests(unittest.TestCase):
                 write_worker_workflow(root)
             write_worker_workflow(root, nursery_ref="v1.2.3", force=True)
             self.assertIn("ref: v1.2.3", (root / ".github" / "workflows" / "worker.yml").read_text(encoding="utf-8"))
-            with self.assertRaisesRegex(ValueError, "older than v0.6.1"):
-                write_worker_workflow(root, nursery_ref="v0.6.0", force=True)
+            with self.assertRaisesRegex(ValueError, "older than v0.6.2"):
+                write_worker_workflow(root, nursery_ref="v0.6.1", force=True)
             write_worker_workflow(root, nursery_ref="main", force=True)  # branches are accepted
             catalog.write_text("[repositories]\n", encoding="utf-8")
             with self.assertRaisesRegex(ValueError, "explicit \\[hub\\].id"):
