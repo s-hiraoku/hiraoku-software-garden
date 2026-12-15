@@ -24,7 +24,7 @@
 ### 2.1 機械用の身元を用意する
 
 1. 運用担当者とは別の GitHub アカウントを作ります。**運用担当者本人のトークンは使いません。** クラウドのワーカーは自分の身元が付けた `garden:ready` を拒否するため、同じアカウントだと人が付けた `garden:ready` も拒否されます。
-2. そのアカウントを、ワーカーに任せる対象リポジトリの協力者（Write）にします。状態ストアの非公開リポジトリにも協力者（Write）として加えます。コントロールプレーンには加えません。PR の世話で承認ブランチを取り直すときは、`worker.yml` がジョブ自身の `github.token`（コントロールプレーンの読み取りだけ）を `GARDEN_CONTROL_PLANE_TOKEN` として渡し、その取得にだけ使います。エージェントとチェックのプロセスには渡りません。
+2. そのアカウントを、ワーカーに任せる対象リポジトリの協力者（Write）にします。状態ストアの非公開リポジトリにも協力者（Write）として加えます。コントロールプレーンには加えません。PR の世話で承認ブランチを取り直すときは、GitHub Actions では `worker.yml` がジョブ自身の `github.token`（コントロールプレーンの読み取りだけ）を `GARDEN_CONTROL_PLANE_TOKEN` として渡し、その取得にだけ使います。エージェントとチェックのプロセスには渡りません（常駐ホストでの渡し方は §4）。
 3. そのアカウントでトークンを作ります。個人のリポジトリに協力者として入る場合、細かい権限のトークンは使えないため、従来型のトークン（`repo` スコープ）を使い、有効期限を設けます。
 4. 承認ブランチ（既定 `main`）のブランチ保護で、機械用の身元からの直接 push を拒否しておきます。
 
@@ -37,7 +37,7 @@
 ```toml
 [hub]
 id = "personal-hub"
-nursery_ref = "v0.6.0"
+nursery_ref = "v0.6.1"
 
 [worker]
 runner_id = "cloud-ci"
@@ -90,10 +90,10 @@ garden proposal migrate-store
 
 ```sh
 garden hub worker-workflow --hub .                       # [hub].nursery_ref の版で固定する
-garden hub worker-workflow --hub . --nursery-ref v0.6.0  # 版を明示する
+garden hub worker-workflow --hub . --nursery-ref v0.6.1  # 版を明示する
 ```
 
-`worker.yml` が使うオプション（`--repo` など）は v0.6.0 で入ったため、`v0.6.0` より古い版のタグは拒否します。ブランチ名やコミットは確かめずに使います。
+`worker.yml` が使うオプション（`--repo` など）は v0.6.0 で、非公開のコントロールプレーンから承認ブランチを取り直すための `GARDEN_CONTROL_PLANE_TOKEN` は v0.6.1 で入ったため、`v0.6.1` より古い版のタグは拒否します。ブランチ名やコミットは確かめずに使います。
 
 ### 2.6 秘密と変数を登録する
 
@@ -167,7 +167,9 @@ CI の実行時間や起動間隔が合わない場合は、同じ契約の上�
      python3 /opt/nursery/garden.py --catalog garden.toml worker --once --runner-id vps --json
    ```
 
-   `worker.env` には `GH_TOKEN`（機械用の身元）、`GARDEN_STATE_TOKEN`、エージェントの認証（`CLAUDE_CODE_OAUTH_TOKEN` など）だけを書き、権限を `0600` にします。
+   `worker.env` には `GH_TOKEN`（機械用の身元）、`GARDEN_STATE_TOKEN`、エージェントの認証（`CLAUDE_CODE_OAUTH_TOKEN` など）と、コントロールプレーンが非公開なら `GARDEN_CONTROL_PLANE_TOKEN` だけを書き、権限を `0600` にします。
+
+   常駐ホストには GitHub Actions のジョブトークンがないため、`GARDEN_CONTROL_PLANE_TOKEN` には運用担当者が作る細かい権限のトークン（対象はコントロールプレーンだけ、Contents: Read-only、有効期限あり）を使います。機械用の身元はコントロールプレーンに加えないままにします。このトークンは承認ブランチの取得にだけ使われ、エージェントとチェックのプロセスには渡りません（`env_allow` にも書けません）。
 4. タイマーは前回の実行が終わってから次を起こす設定（systemd の `OnUnitInactiveSec` など）にして、同じコントロールプレーンの実行を一本に保ちます。
 5. 実行前に `garden --catalog garden.toml doctor --cloud-worker` を流し、`error` があれば着手させません。
 
@@ -179,7 +181,7 @@ CI の実行時間や起動間隔が合わない場合は、同じ契約の上�
 
 - [ ] 機械用の身元が、対象リポジトリと状態ストアの協力者（Write）になっている
 - [ ] 承認ブランチで、機械用の身元の直接 push が拒否される
-- [ ] `garden.toml` の `[hub].nursery_ref` と `worker.yml` の版が、クラウドワーカーを含む版（`v0.6.0` 以降）になっている
+- [ ] `garden.toml` の `[hub].nursery_ref` と `worker.yml` の版が、クラウドワーカーを含む版（`v0.6.1` 以降）になっている
 - [ ] 秘密 `GARDEN_TARGET_TOKEN`・`GARDEN_STATE_TOKEN`・Claude Code の認証（`CLAUDE_CODE_OAUTH_TOKEN` か `ANTHROPIC_API_KEY` の一方）と、変数 `GARDEN_AGENT_NPM_PACKAGES`・`GARDEN_PSTACK_ADAPTER`・`GARDEN_WORKER_REPOS`・`GARDEN_TRUST_PR_CODE` を登録した
 
 ### 5.2 書き込みなしの確認

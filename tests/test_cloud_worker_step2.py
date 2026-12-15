@@ -624,7 +624,7 @@ class TestHubInitWorkerWorkflowAndCloudDoctor(unittest.TestCase):
             res = init_hub(
                 hub_dir,
                 hub_id="my-cloud-hub",
-                nursery_ref="v0.6.0",
+                nursery_ref="v0.6.1",
                 with_worker_workflow=True,
             )
             wf_path = hub_dir / ".github" / "workflows" / "worker.yml"
@@ -927,7 +927,7 @@ class TestStep2AdversarialHardening(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             hub_dir = Path(tmp) / "hub"
             hub_dir.mkdir()
-            init_hub(hub_dir, hub_id="secure-hub", nursery_ref="v0.6.0", with_worker_workflow=True)
+            init_hub(hub_dir, hub_id="secure-hub", nursery_ref="v0.6.1", with_worker_workflow=True)
             wf = (hub_dir / ".github" / "workflows" / "worker.yml").read_text(encoding="utf-8")
             self.assertEqual(wf.count("persist-credentials: false"), 2)
             self.assertNotIn("|| github.token", wf)
