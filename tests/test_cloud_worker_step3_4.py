@@ -393,6 +393,30 @@ class TestControlPlaneApprovalFetchToken(unittest.TestCase):
             pr_watch._fetch_control_plane_approval(Path("/cp"), "git@github.com:o/cp.git", "main")
         self.assertFalse(any("extraheader" in v for v in captured["env"].values()))
 
+    def test_commit_identity_fallback_only_when_git_has_none(self) -> None:
+        from unittest import mock
+        from garden import pr_watch
+
+        clean = {k: v for k, v in os.environ.items() if not k.startswith(("GIT_", "EMAIL"))}
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, clean, clear=True):
+            os.environ.update({"HOME": tmp, "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"})
+            repo = Path(tmp) / "r"
+            subprocess.run(["git", "init", "-q", str(repo)], check=True)
+            # Like an ephemeral CI runner: no usable identity.
+            subprocess.run(["git", "-C", str(repo), "config", "user.name", ""], check=True)
+            (repo / "f.txt").write_text("x\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(repo), "add", "f.txt"], check=True)
+            bare = subprocess.run(["git", "-C", str(repo), "commit", "-qm", "m"], capture_output=True, text=True)
+            self.assertNotEqual(bare.returncode, 0)
+            args = pr_watch._commit_identity_args(repo)
+            self.assertIn("user.name=Software Garden", args)
+            proc = subprocess.run(["git", "-C", str(repo), *args, "commit", "-qm", "m"], capture_output=True, text=True)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+
+            subprocess.run(["git", "-C", str(repo), "config", "user.name", "Op"], check=True)
+            subprocess.run(["git", "-C", str(repo), "config", "user.email", "op@example.invalid"], check=True)
+            self.assertEqual(pr_watch._commit_identity_args(repo), [])  # the operator's identity wins
+
     def test_worker_workflow_passes_job_token_for_control_plane(self) -> None:
         from garden.hub import _render_hub_worker_workflow
 
