@@ -53,10 +53,11 @@ def _pid_running(pid: int) -> bool:
     except ProcessLookupError:
         return False
     try:
-        state = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8").rsplit(")", 1)[1].split()[0]
+        # Bytes, not text: the comm field can hold a multibyte name cut mid-character.
+        state = Path(f"/proc/{pid}/stat").read_bytes().rsplit(b")", 1)[1].split()[0]
     except (OSError, IndexError):
         return True
-    return state != "Z"
+    return state != b"Z"
 
 
 def _write_skill(root: Path, name: str, *, nested: bool = False) -> Path:
