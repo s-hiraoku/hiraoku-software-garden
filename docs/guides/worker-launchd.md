@@ -18,7 +18,7 @@
 | `garden:running` | 実行中ロック。`garden work` 開始時に付与され、終了時に解除されます |
 | `garden:needs-human` | 仕様判断・ガード違反・上限到達などで人対応待ち。付いている間は再着手しません |
 | `garden:harvest-ready` | 結実通知済み。これだけでは着手を止めません。成功時は `garden:ready` が外れるため、両方が付いている Issue は反映がブロックされた（再試行のため `garden:ready` を残した）か、人が再着手を依頼したものとして扱います |
-| `garden:pr-ready` | `garden pr-watch` が CI 緑・コンフリクトなし・未解決指摘ゼロ・GitHub マージ可能を確認した PR に付与します |
+| `garden:pr-ready` | `garden pr-watch` が CI 緑・コンフリクトなし・未解決指摘ゼロ・GitHub マージ可能を確認した PR に付与します（指摘を直して push したときは、対応した会話に返信して resolve します） |
 
 既存 PR の判定: 同じリポジトリの open PR が GitHub 上でその Issue にリンクしている（`closingIssuesReferences`）か、PR 本文にクローズキーワード（`Fixes #N`・`Closes owner/repo#N`・同リポジトリの Issue URL）で書かれている場合は「PR あり」として着手しません。本文の判定は既定ブランチ以外を向く PR（GitHub はリンクを作らない）にも適用します。重複作業を避けるための意図的な規則です。
 

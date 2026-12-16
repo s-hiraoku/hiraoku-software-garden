@@ -755,3 +755,39 @@ class PrWatchAndWorkIntegrationTests(unittest.TestCase):
             self.assertEqual(bad_pw.returncode, 2)
             bad_work = run_cli("work", "--target", str(repo))
             self.assertEqual(bad_work.returncode, 2)
+
+
+class ResolveAddressedReviewThreadsTests(unittest.TestCase):
+    def test_replies_and_resolves_each_thread_and_reports_failures(self) -> None:
+        import json as _json
+        import subprocess as _sp
+        from unittest.mock import patch as _patch
+
+        from garden import pr_watch
+
+        calls: list[list[str]] = []
+
+        def fake_run_gh(args, *, cwd, gh_repo=None, timeout=0):
+            calls.append(list(args))
+            thread = next(a.split("=", 1)[1] for a in args if a.startswith("threadId="))
+            if thread == "PRRT_bad":
+                return _sp.CompletedProcess(args, 0, _json.dumps({"errors": [{"message": "no"}]}), "")
+            return _sp.CompletedProcess(args, 0, _json.dumps({"data": {}}), "")
+
+        with _patch("garden.pr_watch._run_gh", side_effect=fake_run_gh):
+            warnings = pr_watch._resolve_addressed_review_threads(
+                ["PRRT_ok", "PRRT_bad"], "abcdef1234567", cwd=Path(".")
+            )
+        self.assertEqual(len(calls), 2)
+        query = next(a for a in calls[0] if a.startswith("query="))
+        self.assertIn("resolveReviewThread", query)
+        self.assertIn("addPullRequestReviewThreadReply", query)
+        body = next(a for a in calls[0] if a.startswith("body="))
+        self.assertIn("abcdef1", body)
+        self.assertIn("kind=pr_watch_thread_resolved", body)
+        self.assertEqual(len(warnings), 1)
+        self.assertIn("PRRT_bad", warnings[0])
+
+        with _patch("garden.pr_watch._run_gh") as never:
+            self.assertEqual(pr_watch._resolve_addressed_review_threads([], "abc", cwd=Path(".")), [])
+            never.assert_not_called()

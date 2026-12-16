@@ -1210,8 +1210,9 @@ def init_hub(
 # The generated worker.yml uses CLI options added in this version (doctor --repo,
 # CLAUDE_CODE_OAUTH_TOKEN, mirrored Proposal Store) and GARDEN_CONTROL_PLANE_TOKEN,
 # which PR care needs to fetch the approval branch of a private control plane (v0.6.1),
-# and the fallback commit identity PR care needs on identity-less CI runners (v0.6.2).
-MIN_WORKER_WORKFLOW_VERSION = (0, 6, 2)
+# the fallback commit identity PR care needs on identity-less CI runners (v0.6.2),
+# and resolving addressed review threads so PRs can reach garden:pr-ready (v0.6.3).
+MIN_WORKER_WORKFLOW_VERSION = (0, 6, 3)
 _SEMVER_TAG_RE = re.compile(r"^v(\d+)\.(\d+)\.(\d+)$")
 
 
