@@ -585,6 +585,60 @@ query($id: ID!, $after: String) {
     return extra, False
 
 
+_RESOLVE_THREAD_MUTATION = """
+mutation($threadId: ID!, $body: String!) {
+  addPullRequestReviewThreadReply(input: {pullRequestReviewThreadId: $threadId, body: $body}) {
+    clientMutationId
+  }
+  resolveReviewThread(input: {threadId: $threadId}) {
+    thread { id isResolved }
+  }
+}
+"""
+
+
+def _resolve_addressed_review_threads(
+    thread_ids: list[str], commit_sha: str, *, cwd: Path
+) -> list[str]:
+    """Reply on and resolve each review thread a pushed fix round addressed.
+
+    Unresolved threads keep a PR out of ``garden:pr-ready`` (and block merges
+    where conversation resolution is required), so the round closes the
+    threads it delivered to the agent. The reviewer can reopen a thread; a new
+    review comment becomes a new finding. Returns warnings; never raises.
+    """
+    warnings: list[str] = []
+    body = (
+        f"<!-- garden:v1 kind=pr_watch_thread_resolved commit={commit_sha} -->\n"
+        f"[Garden] {commit_sha[:7]} で対応しました。違っていれば会話を再開してください。"
+    )
+    for thread_id in thread_ids:
+        args = [
+            "api", "graphql",
+            "-f", f"query={_RESOLVE_THREAD_MUTATION}",
+            "-f", f"threadId={thread_id}",
+            "-f", f"body={body}",
+        ]
+        try:
+            proc = _run_gh(args, cwd=cwd)
+        except RuntimeError as error:
+            warnings.append(f"resolve {thread_id}: {error}")
+            continue
+        detail = ""
+        if proc.returncode != 0:
+            detail = proc.stderr.strip() or proc.stdout.strip() or "gh api graphql failed"
+        else:
+            try:
+                payload = json.loads(proc.stdout or "{}")
+            except json.JSONDecodeError:
+                payload = {}
+            if payload.get("errors"):
+                detail = str(payload["errors"])[:300]
+        if detail:
+            warnings.append(f"resolve {thread_id}: {detail}")
+    return warnings
+
+
 def _fetch_review_threads_graphql(
     owner: str, repo: str, pr_number: int, *, cwd: Path
 ) -> tuple[list[dict[str, Any]], bool, str | None]:
@@ -1701,6 +1755,11 @@ def _run_pr_fix_round(
             for item in selected_findings_dicts
             if item.get("version_key")
         ]
+        delivered_thread_ids = [
+            str(item["finding_id"])
+            for item in selected_findings_dicts
+            if item.get("source") == "thread" and item.get("finding_id")
+        ]
         needs_agent = bool(conflict_files or failed_checks or selected_findings_dicts)
 
         round_max_cost_usd = (
@@ -2166,6 +2225,7 @@ def _run_pr_fix_round(
             "new_head_oid": candidate_sha,
             "changed_files": list(guard_res.changed_files),
             "delivered_finding_versions": delivered_finding_versions,
+            "delivered_thread_ids": delivered_thread_ids,
             "cost_usd": step_cost_usd,
             "max_cost_usd": round_max_cost_usd,
             "agent_invoked": agent_invoked,
@@ -2797,6 +2857,11 @@ def watch_pr(
             previous_local_failure = None
             for vkey in round_res.get("delivered_finding_versions") or []:
                 addressed_finding_versions.add(str(vkey))
+            thread_warnings = _resolve_addressed_review_threads(
+                [str(t) for t in round_res.get("delivered_thread_ids") or []],
+                str(round_res.get("new_head_oid") or ""),
+                cwd=root,
+            )
             if once:
                 encoded_addr = ",".join(
                     _url_quote(v, safe=":") for v in sorted(addressed_finding_versions)
@@ -2834,6 +2899,8 @@ def watch_pr(
                 }
                 if round_marker_warning is not None:
                     push_payload["round_marker_warning"] = round_marker_warning
+                if thread_warnings:
+                    push_payload["thread_resolve_warnings"] = thread_warnings
                 return push_payload
             if time.monotonic() >= deadline_mono:
                 return {
