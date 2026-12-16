@@ -1380,13 +1380,14 @@ _FALLBACK_COMMIT_IDENTITY = ("Software Garden", "garden@local.invalid")
 
 
 def _commit_identity_args(wt_path: Path) -> list[str]:
-    """Return ``-c user.*`` overrides only when git has no usable identity."""
-    have_author = git_run(wt_path, "var", "GIT_AUTHOR_IDENT").returncode == 0
-    have_committer = git_run(wt_path, "var", "GIT_COMMITTER_IDENT").returncode == 0
-    if have_author and have_committer:
-        return []
+    """Return ``-c author.*`` / ``-c committer.*`` overrides for each role git
+    cannot resolve, leaving a role that already resolves untouched."""
     name, email = _FALLBACK_COMMIT_IDENTITY
-    return ["-c", f"user.name={name}", "-c", f"user.email={email}"]
+    args: list[str] = []
+    for role, var in (("author", "GIT_AUTHOR_IDENT"), ("committer", "GIT_COMMITTER_IDENT")):
+        if git_run(wt_path, "var", var).returncode != 0:
+            args += ["-c", f"{role}.name={name}", "-c", f"{role}.email={email}"]
+    return args
 
 
 def _fetch_control_plane_approval(cfg_root: Path, origin_url: str, approval_branch: str) -> subprocess.CompletedProcess:

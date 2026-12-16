@@ -409,13 +409,29 @@ class TestControlPlaneApprovalFetchToken(unittest.TestCase):
             bare = subprocess.run(["git", "-C", str(repo), "commit", "-qm", "m"], capture_output=True, text=True)
             self.assertNotEqual(bare.returncode, 0)
             args = pr_watch._commit_identity_args(repo)
-            self.assertIn("user.name=Software Garden", args)
+            self.assertIn("author.name=Software Garden", args)
+            self.assertIn("committer.name=Software Garden", args)
             proc = subprocess.run(["git", "-C", str(repo), *args, "commit", "-qm", "m"], capture_output=True, text=True)
             self.assertEqual(proc.returncode, 0, proc.stderr)
 
             subprocess.run(["git", "-C", str(repo), "config", "user.name", "Op"], check=True)
             subprocess.run(["git", "-C", str(repo), "config", "user.email", "op@example.invalid"], check=True)
             self.assertEqual(pr_watch._commit_identity_args(repo), [])  # the operator's identity wins
+
+            # Only the committer is unresolved: the resolved author is kept as is.
+            subprocess.run(["git", "-C", str(repo), "config", "user.name", ""], check=True)
+            subprocess.run(["git", "-C", str(repo), "config", "author.name", "Op"], check=True)
+            args = pr_watch._commit_identity_args(repo)
+            self.assertFalse(any(a.startswith("author.") for a in args))
+            self.assertIn("committer.name=Software Garden", args)
+            (repo / "g.txt").write_text("y\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(repo), "add", "g.txt"], check=True)
+            subprocess.run(["git", "-C", str(repo), *args, "commit", "-qm", "m2"], check=True)
+            log = subprocess.run(
+                ["git", "-C", str(repo), "log", "-1", "--format=%an <%ae>|%cn <%ce>"],
+                capture_output=True, text=True, check=True,
+            ).stdout.strip()
+            self.assertEqual(log, "Op <op@example.invalid>|Software Garden <garden@local.invalid>")
 
     def test_worker_workflow_passes_job_token_for_control_plane(self) -> None:
         from garden.hub import _render_hub_worker_workflow
