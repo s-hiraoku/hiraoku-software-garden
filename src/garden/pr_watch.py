@@ -1374,6 +1374,21 @@ def _resolve_pr_sandbox_prefix(
 CONTROL_PLANE_TOKEN_ENV = "GARDEN_CONTROL_PLANE_TOKEN"
 
 
+# Same fallback identity the engine uses for its own commits. Ephemeral CI
+# runners have no git identity, so a fix-round commit would otherwise fail.
+_FALLBACK_COMMIT_IDENTITY = ("Software Garden", "garden@local.invalid")
+
+
+def _commit_identity_args(wt_path: Path) -> list[str]:
+    """Return ``-c user.*`` overrides only when git has no usable identity."""
+    have_author = git_run(wt_path, "var", "GIT_AUTHOR_IDENT").returncode == 0
+    have_committer = git_run(wt_path, "var", "GIT_COMMITTER_IDENT").returncode == 0
+    if have_author and have_committer:
+        return []
+    name, email = _FALLBACK_COMMIT_IDENTITY
+    return ["-c", f"user.name={name}", "-c", f"user.email={email}"]
+
+
 def _fetch_control_plane_approval(cfg_root: Path, origin_url: str, approval_branch: str) -> subprocess.CompletedProcess:
     """Fetch the Control Plane approval branch, optionally with a read-only token.
 
@@ -1649,6 +1664,7 @@ def _run_pr_fix_round(
         if has_conflict or is_behind:
             merge_proc = git_run(
                 wt_path,
+                *_commit_identity_args(wt_path),
                 "merge",
                 "--no-commit",
                 "--no-ff",
@@ -1942,7 +1958,9 @@ def _run_pr_fix_round(
             commit_msg = (
                 f"fix(garden): address PR #{snapshot.number} CI/review feedback (round {round_num})"
             )
-            commit_proc = git_run(wt_path, "commit", "--no-verify", "-m", commit_msg)
+            commit_proc = git_run(
+                wt_path, *_commit_identity_args(wt_path), "commit", "--no-verify", "-m", commit_msg
+            )
             if commit_proc.returncode != 0:
                 return {
                     "outcome": "needs_human",

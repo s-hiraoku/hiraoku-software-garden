@@ -37,7 +37,7 @@
 ```toml
 [hub]
 id = "personal-hub"
-nursery_ref = "v0.6.1"
+nursery_ref = "v0.6.2"
 
 [worker]
 runner_id = "cloud-ci"
@@ -90,10 +90,10 @@ garden proposal migrate-store
 
 ```sh
 garden hub worker-workflow --hub .                       # [hub].nursery_ref の版で固定する
-garden hub worker-workflow --hub . --nursery-ref v0.6.1  # 版を明示する
+garden hub worker-workflow --hub . --nursery-ref v0.6.2  # 版を明示する
 ```
 
-`worker.yml` が使うオプション（`--repo` など）は v0.6.0 で、非公開のコントロールプレーンから承認ブランチを取り直すための `GARDEN_CONTROL_PLANE_TOKEN` は v0.6.1 で入ったため、`v0.6.1` より古い版のタグは拒否します。ブランチ名やコミットは確かめずに使います。
+`worker.yml` が使うオプション（`--repo` など）は v0.6.0 で、非公開のコントロールプレーンから承認ブランチを取り直すための `GARDEN_CONTROL_PLANE_TOKEN` は v0.6.1 で、作者情報のない CI ランナーで PR の世話が commit するための代わりの作者は v0.6.2 で入ったため、`v0.6.2` より古い版のタグは拒否します。ブランチ名やコミットは確かめずに使います。
 
 ### 2.6 秘密と変数を登録する
 
@@ -169,7 +169,7 @@ CI の実行時間や起動間隔が合わない場合は、同じ契約の上�
 
    `worker.env` には `GH_TOKEN`（機械用の身元）、`GARDEN_STATE_TOKEN`、エージェントの認証（`CLAUDE_CODE_OAUTH_TOKEN` など）と、コントロールプレーンが非公開なら `GARDEN_CONTROL_PLANE_TOKEN` だけを書き、権限を `0600` にします。
 
-   常駐ホストには GitHub Actions のジョブトークンがないため、`GARDEN_CONTROL_PLANE_TOKEN` には運用担当者が作る細かい権限のトークン（対象はコントロールプレーンだけ、Contents: Read-only、有効期限あり）を使います。機械用の身元はコントロールプレーンに加えないままにします。このトークンは承認ブランチの取得にだけ使われ、エージェントとチェックのプロセスには渡りません（`env_allow` にも書けません）。
+   常駐ホストには GitHub Actions のジョブトークンがないため、`GARDEN_CONTROL_PLANE_TOKEN` には運用担当者が作る細かい権限のトークン（対象はコントロールプレーンだけ、Contents: Read-only、有効期限あり）を使います。機械用の身元はコントロールプレーンに加えないままにします。このトークンは承認ブランチの取得にだけ使われ、エージェントとチェックのプロセスには渡りません（`env_allow` にも書けません）。トークンは HTTPS の origin にだけ付くため、ホスト上のコントロールプレーンのクローンは HTTPS の origin にしておきます（SSH の origin のままなら、ホストの SSH 鍵にコントロールプレーンの読み取り権限が必要です）。
 4. タイマーは前回の実行が終わってから次を起こす設定（systemd の `OnUnitInactiveSec` など）にして、同じコントロールプレーンの実行を一本に保ちます。
 5. 実行前に `garden --catalog garden.toml doctor --cloud-worker` を流し、`error` があれば着手させません。
 
@@ -181,7 +181,7 @@ CI の実行時間や起動間隔が合わない場合は、同じ契約の上�
 
 - [ ] 機械用の身元が、対象リポジトリと状態ストアの協力者（Write）になっている
 - [ ] 承認ブランチで、機械用の身元の直接 push が拒否される
-- [ ] `garden.toml` の `[hub].nursery_ref` と `worker.yml` の版が、クラウドワーカーを含む版（`v0.6.1` 以降）になっている
+- [ ] `garden.toml` の `[hub].nursery_ref` と `worker.yml` の版が、クラウドワーカーを含む版（`v0.6.2` 以降）になっている
 - [ ] 秘密 `GARDEN_TARGET_TOKEN`・`GARDEN_STATE_TOKEN`・Claude Code の認証（`CLAUDE_CODE_OAUTH_TOKEN` か `ANTHROPIC_API_KEY` の一方）と、変数 `GARDEN_AGENT_NPM_PACKAGES`・`GARDEN_PSTACK_ADAPTER`・`GARDEN_WORKER_REPOS`・`GARDEN_TRUST_PR_CODE` を登録した
 
 ### 5.2 書き込みなしの確認
