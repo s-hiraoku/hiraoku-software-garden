@@ -41,6 +41,25 @@ VALID_INIT_RESULT = {
 }
 
 
+def _pid_running(pid: int) -> bool:
+    """True while `pid` exists and is not a zombie.
+
+    A killed child whose parent has exited stays a zombie until its reaper collects
+    it. Under a sandbox (bwrap) or a container init that reaps slowly, that can take
+    longer than the test waits, and `os.kill(pid, 0)` still succeeds on a zombie.
+    """
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    try:
+        # Bytes, not text: the comm field can hold a multibyte name cut mid-character.
+        state = Path(f"/proc/{pid}/stat").read_bytes().rsplit(b")", 1)[1].split()[0]
+    except (OSError, IndexError):
+        return True
+    return state != b"Z"
+
+
 def _write_skill(root: Path, name: str, *, nested: bool = False) -> Path:
     skill_dir = (root / "skills" / name) if nested else (root / name)
     skill_dir.mkdir(parents=True, exist_ok=True)
@@ -1602,12 +1621,10 @@ core = [
                 # Verify orphan process was terminated (wait briefly for OS reap)
                 alive = True
                 for _ in range(20):
-                    try:
-                        os.kill(orphan_pid, 0)
-                        time.sleep(0.05)
-                    except ProcessLookupError:
+                    if not _pid_running(orphan_pid):
                         alive = False
                         break
+                    time.sleep(0.05)
                 self.assertFalse(alive, f"orphan pid {orphan_pid} survived probe timeout")
 
     def test_pr30_sync_pstack_flow_scope_multi_dest_atomicity_cwd_dest_and_backup_keep(self):
