@@ -296,6 +296,11 @@ class WakeAndWorkflowTests(unittest.TestCase):
         self.assertIn("schedule:", wf)  # wake never replaces the periodic run
         self.assertIn("GARDEN_AGENT_NPM_PACKAGES", wf)
         self.assertIn("GARDEN_PSTACK_ADAPTER", wf)
+        self.assertIn("uses: actions/checkout@v5", wf)
+        self.assertIn("uses: actions/setup-python@v6", wf)
+        self.assertIn("uses: actions/setup-node@v5", wf)
+        self.assertIn("package-manager-cache: false", wf)
+        self.assertIn("uses: actions/upload-artifact@v6", wf)
         self.assertIn("--clean-clone-cache .garden/clones", wf)
         self.assertEqual(wf.count("CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}"), 2)
 
