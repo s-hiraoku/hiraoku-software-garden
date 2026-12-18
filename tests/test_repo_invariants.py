@@ -238,6 +238,96 @@ class RepoInvariantsTests(unittest.TestCase):
         self.assertIn("garden.toml", blob)
 
 
+    def test_worker_version_alignment_names_the_fix_for_a_lagging_floor(self) -> None:
+        version = '"""doc"""\n__version__ = "0.6.1"\n'
+        hub = (
+            "from garden import __version__\n"
+            "MIN_WORKER_WORKFLOW_VERSION = (0, 6, 0)\n"
+        )
+        guide = (
+            'nursery_ref = "v0.6.0"\n'
+            "garden hub worker-workflow --hub . --nursery-ref v0.6.0\n"
+            "`worker.yml` は v0.6.0 で入ったため、`v0.6.0` より古い版のタグは拒否します。\n"
+            "クラウドワーカーを含む版（`v0.6.0` 以降）になっている\n"
+        )
+        step2 = 'init_hub(hub, nursery_ref="v0.6.0", with_worker_workflow=True)\n'
+        step3 = 'self.assertRaisesRegex(ValueError, "older than v0.6.0")\n'
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for rel, text in (
+                ("src/garden/__init__.py", version),
+                ("src/garden/hub.py", hub),
+                ("docs/guides/worker-cloud.md", guide),
+                ("tests/test_cloud_worker_step2.py", step2),
+                ("tests/test_cloud_worker_step3_4.py", step3),
+            ):
+                path = root / rel
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(text, encoding="utf-8")
+            errors = self.chk.check_worker_version_alignment(root)
+        blob = "\n".join(errors)
+        self.assertGreaterEqual(len(errors), 6, blob)
+        self.assertIn("hand-written tuple (0, 6, 0)", blob)
+        self.assertIn("must be derived from garden.__version__ 0.6.1", blob)
+        self.assertIn('_version_tuple(__version__)', blob)
+        self.assertIn('nursery_ref = "v0.6.1"', blob)
+        self.assertIn("--nursery-ref v0.6.1", blob)
+        self.assertIn("`v0.6.1` より古い", blob)
+        self.assertIn("`v0.6.1` 以降", blob)
+        self.assertIn('f"v{__version__}"', blob)
+        self.assertIn('f"older than v{__version__}"', blob)
+
+    def test_worker_version_alignment_fails_on_merged_pr89_tree(self) -> None:
+        rev = "543fbb575a301ab4a7944b5a9a9246c23b2275f0"
+        probe = subprocess.run(
+            ["git", "cat-file", "-e", f"{rev}^{{commit}}"],
+            cwd=REPO_ROOT,
+            capture_output=True,
+            text=True,
+        )
+        if probe.returncode != 0:
+            self.skipTest("PR #89 merge commit is not in this clone")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            paths = subprocess.check_output(
+                ["git", "ls-tree", "-r", "--name-only", rev],
+                cwd=REPO_ROOT,
+                text=True,
+            ).splitlines()
+            wanted = [
+                path
+                for path in paths
+                if path in {
+                    "src/garden/__init__.py",
+                    "src/garden/hub.py",
+                    "docs/guides/worker-cloud.md",
+                }
+                or (path.startswith("tests/") and path.endswith(".py") and path.count("/") == 1)
+            ]
+            for rel in wanted:
+                text = subprocess.check_output(
+                    ["git", "show", f"{rev}:{rel}"],
+                    cwd=REPO_ROOT,
+                    text=True,
+                )
+                dest = root / rel
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                dest.write_text(text, encoding="utf-8")
+            errors = self.chk.check_worker_version_alignment(root)
+        blob = "\n".join(errors)
+        self.assertIn("src/garden/hub.py", blob)
+        self.assertIn("hand-written tuple (0, 6, 0)", blob)
+        self.assertIn("garden.__version__ 0.6.1", blob)
+        self.assertIn("docs/guides/worker-cloud.md:40:", blob)
+        self.assertIn('nursery_ref = "v0.6.1"', blob)
+        self.assertIn("docs/guides/worker-cloud.md:93:", blob)
+        self.assertIn("--nursery-ref v0.6.1", blob)
+        self.assertIn("`v0.6.1` より古い", blob)
+        self.assertIn("`v0.6.1` 以降", blob)
+        self.assertIn('nursery_ref="v0.6.0"', blob)
+        self.assertIn("expected worker floor text is 'v0.6.0'", blob)
+
+
 class CanonicalHelperUnitTests(unittest.TestCase):
     def test_strict_numeric_helpers_reject_bool_and_non_finite(self) -> None:
         self.assertTrue(is_strict_int(42))

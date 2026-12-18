@@ -1208,13 +1208,29 @@ def init_hub(
     }
 
 
-# The generated worker.yml uses CLI options added in this version (doctor --repo,
-# CLAUDE_CODE_OAUTH_TOKEN, mirrored Proposal Store) and GARDEN_CONTROL_PLANE_TOKEN,
-# which PR care needs to fetch the approval branch of a private control plane (v0.6.1),
-# the fallback commit identity PR care needs on identity-less CI runners (v0.6.2),
-# and resolving addressed review threads so PRs can reach garden:pr-ready (v0.6.3).
-MIN_WORKER_WORKFLOW_VERSION = (0, 6, 3)
+# Release-tag floor for generated worker.yml. It is the running Nursery
+# (garden.__version__), not a second literal: PR #89 shipped 0.6.1 while this
+# floor and docs/guides/worker-cloud.md still said v0.6.0, and PR #91 had to
+# catch up. scripts/check_repo_invariants.py rejects a hand-written tuple and
+# stale operative pins in that guide. Why each bump was required is recorded
+# there (v0.6.1 approval-branch fetch, v0.6.2 identity-less commits, v0.6.3
+# review-thread resolve).
 _SEMVER_TAG_RE = re.compile(r"^v(\d+)\.(\d+)\.(\d+)$")
+
+
+def _version_tuple(version: str) -> tuple[int, int, int]:
+    """Parse MAJOR.MINOR.PATCH. The worker.yml floor is this package version."""
+    match = _SEMVER_TAG_RE.match(f"v{version}")
+    if not match:
+        raise RuntimeError(
+            f"garden.__version__ {version!r} must be MAJOR.MINOR.PATCH "
+            "so the cloud worker workflow floor can track it"
+        )
+    major, minor, patch = (int(part) for part in match.groups())
+    return (major, minor, patch)
+
+
+MIN_WORKER_WORKFLOW_VERSION = _version_tuple(__version__)
 
 
 def _require_worker_capable_ref(ref: str) -> None:
