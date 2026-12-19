@@ -13,6 +13,7 @@ import tempfile
 import unittest
 from unittest import mock
 
+from garden import __version__
 from garden.doctor import run_cloud_worker_doctor
 from garden.hub import _render_hub_worker_workflow, read_intake_config, write_worker_workflow
 from garden.intake import (
@@ -332,7 +333,7 @@ class WakeAndWorkflowTests(unittest.TestCase):
                 write_worker_workflow(root)
             write_worker_workflow(root, nursery_ref="v1.2.3", force=True)
             self.assertIn("ref: v1.2.3", (root / ".github" / "workflows" / "worker.yml").read_text(encoding="utf-8"))
-            with self.assertRaisesRegex(ValueError, "older than v0.6.3"):
+            with self.assertRaisesRegex(ValueError, f"older than v{__version__}"):
                 write_worker_workflow(root, nursery_ref="v0.6.2", force=True)
             write_worker_workflow(root, nursery_ref="main", force=True)  # branches are accepted
             catalog.write_text("[repositories]\n", encoding="utf-8")

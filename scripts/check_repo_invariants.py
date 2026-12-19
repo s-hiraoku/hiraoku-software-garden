@@ -916,6 +916,267 @@ def check_catalog_hub_resolution(repo_root: Path = REPO_ROOT) -> list[str]:
     )
 
 
+_SEMVER_LITERAL_RE = re.compile(r"^(\d+)\.(\d+)\.(\d+)$")
+_GUIDE_PIN_SPECS: tuple[tuple[re.Pattern[str], str, str], ...] = (
+    (
+        re.compile(r'(?m)^nursery_ref = "(v\d+\.\d+\.\d+)"'),
+        'nursery_ref = "{tag}"',
+        "[hub].nursery_ref example",
+    ),
+    (
+        re.compile(r"--nursery-ref (v\d+\.\d+\.\d+)"),
+        "--nursery-ref {tag}",
+        "worker-workflow example",
+    ),
+    (
+        re.compile(r"`(v\d+\.\d+\.\d+)` より古い"),
+        "`{tag}` より古い",
+        "worker.yml floor sentence",
+    ),
+    (
+        re.compile(r"`(v\d+\.\d+\.\d+)` 以降"),
+        "`{tag}` 以降",
+        "checklist",
+    ),
+)
+_OLDER_THAN_RE = re.compile(r"older than (v\d+\.\d+\.\d+)")
+_WITH_WORKER_TRUE_RE = re.compile(r"with_worker_workflow\s*=\s*True")
+_NURSERY_REF_LITERAL_RE = re.compile(
+    r'nursery_ref\s*=\s*["\']v(\d+)\.(\d+)\.(\d+)["\']'
+)
+_MIN_WORKER_NAME = "MIN_WORKER_WORKFLOW_VERSION"
+
+
+def _line_of(text: str, index: int) -> int:
+    return text.count("\n", 0, index) + 1
+
+
+def _semver_tuple(version: str) -> tuple[int, int, int] | None:
+    match = _SEMVER_LITERAL_RE.fullmatch(version)
+    if not match:
+        return None
+    major, minor, patch = (int(part) for part in match.groups())
+    return (major, minor, patch)
+
+
+def _is_int_constant(node: ast.AST) -> bool:
+    return isinstance(node, ast.Constant) and type(node.value) is int
+
+
+def _baked_version_literals(value: ast.AST) -> list[str]:
+    baked: list[str] = []
+    for node in ast.walk(value):
+        if (
+            isinstance(node, ast.Tuple)
+            and len(node.elts) == 3
+            and all(_is_int_constant(elt) for elt in node.elts)
+        ):
+            parts = tuple(elt.value for elt in node.elts if isinstance(elt, ast.Constant))
+            baked.append(f"hand-written tuple {parts}")
+        elif isinstance(node, ast.Constant) and isinstance(node.value, str):
+            raw = node.value[1:] if node.value.startswith("v") else node.value
+            if _semver_tuple(raw) is not None:
+                baked.append(f"hand-written version {node.value!r}")
+    return baked
+
+
+def _read_canonical_version(text: str, filename: str) -> tuple[str | None, list[str]]:
+    """Return garden.__version__ from its canonical assignment, or errors."""
+    try:
+        tree = ast.parse(text, filename=filename)
+    except SyntaxError as exc:
+        return None, [
+            f"{filename}:{exc.lineno}: cannot parse garden.__version__; "
+            "keep __version__ = \"MAJOR.MINOR.PATCH\" in src/garden/__init__.py"
+        ]
+    found: list[tuple[int, str]] = []
+    for node in tree.body:
+        if not isinstance(node, ast.Assign):
+            continue
+        for target in node.targets:
+            if isinstance(target, ast.Name) and target.id == "__version__":
+                if (
+                    isinstance(node.value, ast.Constant)
+                    and isinstance(node.value.value, str)
+                    and node.value.value
+                ):
+                    found.append((node.lineno, node.value.value))
+                else:
+                    return None, [
+                        f"{filename}:{node.lineno}: __version__ must be a non-empty string literal "
+                        "in src/garden/__init__.py"
+                    ]
+    if not found:
+        return None, [
+            f"{filename}: __version__ assignment not found; "
+            "the only version literal is src/garden/__init__.py"
+        ]
+    version = found[-1][1]
+    if _semver_tuple(version) is None:
+        return None, [
+            f"{filename}: garden.__version__ {version!r} must be MAJOR.MINOR.PATCH "
+            f"so worker.yml pins can match v{version}"
+        ]
+    return version, []
+
+
+def _check_min_worker_assignment(hub_text: str, filename: str, version: str) -> list[str]:
+    try:
+        tree = ast.parse(hub_text, filename=filename)
+    except SyntaxError as exc:
+        return [
+            f"{filename}:{exc.lineno}: cannot parse {_MIN_WORKER_NAME}; "
+            f"derive it from garden.__version__ ({version})"
+        ]
+    assigns: list[ast.Assign | ast.AnnAssign] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Assign):
+            targets = node.targets
+            value = node.value
+        elif isinstance(node, ast.AnnAssign):
+            targets = [node.target]
+            value = node.value
+        else:
+            continue
+        if any(isinstance(target, ast.Name) and target.id == _MIN_WORKER_NAME for target in targets):
+            assigns.append(node)
+            if value is None:
+                return [
+                    f"{filename}:{node.lineno}: {_MIN_WORKER_NAME} has no value; "
+                    f"derive it from garden.__version__ ({version})"
+                ]
+    if len(assigns) != 1:
+        return [
+            f"{filename}: assign {_MIN_WORKER_NAME} exactly once from garden.__version__ "
+            f"({version}); found {len(assigns)} assignments. "
+            "Do not keep a second version literal for the worker.yml floor"
+        ]
+    node = assigns[0]
+    value = node.value
+    assert value is not None
+    problems: list[str] = []
+    if not any(isinstance(child, ast.Name) and child.id == "__version__" for child in ast.walk(value)):
+        problems.append("does not reference garden.__version__")
+    problems.extend(_baked_version_literals(value))
+    if not problems:
+        return []
+    return [
+        f"{filename}:{node.lineno}: {_MIN_WORKER_NAME} ({'; '.join(problems)}) "
+        f"must be derived from garden.__version__ {version} "
+        f"(MIN_WORKER_WORKFLOW_VERSION = _version_tuple(__version__)). "
+        "Do not keep a hand-written tuple; PR #89 shipped 0.6.1 while the floor stayed (0, 6, 0)"
+    ]
+
+
+def _check_worker_guide_pins(guide_text: str, filename: str, version: str) -> list[str]:
+    tag = f"v{version}"
+    errors: list[str] = []
+    for pattern, template, label in _GUIDE_PIN_SPECS:
+        expected = template.format(tag=tag)
+        matches = list(pattern.finditer(guide_text))
+        if not matches:
+            errors.append(
+                f"{filename}: missing {label}; add {expected} so the cloud worker guide "
+                f"matches garden.__version__ {version}"
+            )
+            continue
+        for match in matches:
+            found = match.group(1)
+            if found == tag:
+                continue
+            errors.append(
+                f"{filename}:{_line_of(guide_text, match.start())}: {label} pins {found} "
+                f"but garden.__version__ is {version}; replace it with {expected}"
+            )
+    return errors
+
+
+def _check_worker_test_pins(test_text: str, filename: str, version: str) -> list[str]:
+    tag = f"v{version}"
+    floor = _semver_tuple(version)
+    assert floor is not None
+    errors: list[str] = []
+    for match in _OLDER_THAN_RE.finditer(test_text):
+        found = match.group(1)
+        if found == tag:
+            continue
+        errors.append(
+            f"{filename}:{_line_of(test_text, match.start())}: expected worker floor text is "
+            f"{found!r} but garden.__version__ is {version}; "
+            f'write f"older than v{{__version__}}" (from garden import __version__) '
+            "instead of a second version literal"
+        )
+    for match in _WITH_WORKER_TRUE_RE.finditer(test_text):
+        span_start = max(0, match.start() - 250)
+        span_end = min(len(test_text), match.end() + 80)
+        window = test_text[span_start:span_end]
+        refs = list(_NURSERY_REF_LITERAL_RE.finditer(window))
+        if not refs:
+            continue
+        ref = refs[-1]
+        got = tuple(int(part) for part in ref.groups())
+        if got >= floor:
+            continue
+        found = f"v{got[0]}.{got[1]}.{got[2]}"
+        errors.append(
+            f"{filename}:{_line_of(test_text, span_start + ref.start())}: "
+            f'nursery_ref="{found}" with with_worker_workflow=True is older than '
+            f"garden.__version__ {version}; pass f\"v{{__version__}}\" "
+            "(from garden import __version__)"
+        )
+    return errors
+
+
+def check_worker_version_alignment(repo_root: Path = REPO_ROOT) -> list[str]:
+    """Fail when the worker.yml floor or its operative pins lag garden.__version__.
+
+    The floor in src/garden/hub.py must be derived from __version__. Operative pins in
+    docs/guides/worker-cloud.md, ``older than vX.Y.Z`` assertions, and literal
+    nursery_ref values passed with with_worker_workflow=True must match that version.
+    """
+    version_path = repo_root / "src" / "garden" / "__init__.py"
+    hub_path = repo_root / "src" / "garden" / "hub.py"
+    guide_path = repo_root / "docs" / "guides" / "worker-cloud.md"
+    missing = [path for path in (version_path, hub_path, guide_path) if not path.is_file()]
+    if missing:
+        return [
+            f"{path}: required for the worker.yml version floor check but not found"
+            for path in missing
+        ]
+    version, errors = _read_canonical_version(
+        version_path.read_text(encoding="utf-8"),
+        "src/garden/__init__.py",
+    )
+    if version is None:
+        return errors
+    errors.extend(
+        _check_min_worker_assignment(
+            hub_path.read_text(encoding="utf-8"),
+            "src/garden/hub.py",
+            version,
+        )
+    )
+    errors.extend(
+        _check_worker_guide_pins(
+            guide_path.read_text(encoding="utf-8"),
+            "docs/guides/worker-cloud.md",
+            version,
+        )
+    )
+    # Only the suites that pin the worker.yml floor. Scanning every test would
+    # flag fixtures inside this check's own regression test.
+    for rel in (
+        "tests/test_cloud_worker_step2.py",
+        "tests/test_cloud_worker_step3_4.py",
+    ):
+        path = repo_root / rel
+        if path.is_file():
+            errors.extend(
+                _check_worker_test_pins(path.read_text(encoding="utf-8"), rel, version)
+            )
+    return errors
+
+
 def run_all_checks(repo_root: Path = REPO_ROOT) -> list[str]:
     src_root = repo_root / "src" / "garden"
     return [
@@ -924,6 +1185,7 @@ def run_all_checks(repo_root: Path = REPO_ROOT) -> list[str]:
         *check_single_source_helpers(src_root),
         *check_control_plane_workflow_checkout_credentials(),
         *check_catalog_hub_resolution(repo_root),
+        *check_worker_version_alignment(repo_root),
     ]
 
 
