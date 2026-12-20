@@ -562,6 +562,8 @@ def _strip_yaml_comment(line: str) -> str:
 
 def check_control_plane_workflow_checkout_credentials(
     workflows: dict[str, str] | None = None,
+    *,
+    repo_root: Path = REPO_ROOT,
 ) -> list[str]:
     """Verify generated Control Plane workflows never persist checkout tokens into .git/config."""
     if workflows is None:
@@ -574,6 +576,14 @@ def check_control_plane_workflow_checkout_credentials(
             "hub-watch.yml": _render_hub_watch_workflow("v0.0.0"),
             "worker.yml": _render_hub_worker_workflow(hub_id="check-hub", nursery_ref="v0.0.0"),
         }
+        for rel in (
+            ".github/workflows/garden-reusable.yml",
+            ".github/workflows/garden-feedback-reusable.yml",
+            ".github/workflows/garden-dogfood.yml",
+        ):
+            wf_path = repo_root / rel
+            if wf_path.is_file():
+                workflows[rel] = wf_path.read_text(encoding="utf-8")
 
     errors: list[str] = []
     for name, text in sorted(workflows.items()):
@@ -1177,15 +1187,43 @@ def check_worker_version_alignment(repo_root: Path = REPO_ROOT) -> list[str]:
     return errors
 
 
+def check_pyproject_packages(repo_root: Path = REPO_ROOT) -> list[str]:
+    """Verify every Python package under src/garden/ is listed in pyproject.toml packages."""
+    pyproject_path = repo_root / "pyproject.toml"
+    src_garden = repo_root / "src" / "garden"
+    if not pyproject_path.is_file() or not src_garden.is_dir():
+        return []
+    import tomllib
+
+    try:
+        data = tomllib.loads(pyproject_path.read_text(encoding="utf-8"))
+    except (OSError, tomllib.TOMLDecodeError) as exc:
+        return [f"pyproject.toml: failed to parse TOML: {exc}"]
+    raw_pkgs = (data.get("tool") or {}).get("setuptools", {}).get("packages")
+    if not isinstance(raw_pkgs, list) or not all(isinstance(p, str) for p in raw_pkgs):
+        return ["pyproject.toml: [tool.setuptools].packages must be a list of strings"]
+    declared = set(raw_pkgs)
+    discovered: set[str] = set()
+    for init_py in sorted(src_garden.rglob("__init__.py")):
+        rel_parts = init_py.parent.relative_to(repo_root / "src").parts
+        discovered.add(".".join(rel_parts))
+    missing = sorted(discovered - declared)
+    return [
+        f"pyproject.toml: package '{pkg}' exists under src/ but is missing from [tool.setuptools].packages"
+        for pkg in missing
+    ]
+
+
 def run_all_checks(repo_root: Path = REPO_ROOT) -> list[str]:
     src_root = repo_root / "src" / "garden"
     return [
         *check_numeric_bool_guards(src_root),
         *check_cross_module_call_signatures(src_root),
         *check_single_source_helpers(src_root),
-        *check_control_plane_workflow_checkout_credentials(),
+        *check_control_plane_workflow_checkout_credentials(repo_root=repo_root),
         *check_catalog_hub_resolution(repo_root),
         *check_worker_version_alignment(repo_root),
+        *check_pyproject_packages(repo_root),
     ]
 
 

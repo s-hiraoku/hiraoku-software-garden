@@ -38,6 +38,7 @@ from garden.git_utils import (
     repo_root,
     resolve_branch_commit,
 )
+from garden.fs_utils import read_regular_file_bytes
 from garden.guard import snapshot_untracked_files, verify_post_agent_guard
 from garden.harness import (
     FlowSkillError,
@@ -877,6 +878,7 @@ def run_flow(
     def _exec_check(
         check_cfg: CheckConfig, step_label: str
     ) -> CheckExecutionResult:
+        nonlocal needs_human, escalation
         sdir, rel_step = _next_step_dir(step_label)
         check_extra = (
             {"garden_dir": layout.garden_dir} if layout.mode == "external" else {}
@@ -889,21 +891,43 @@ def run_flow(
             step_dir=sdir,
             **check_extra,
         )
-        write_step_json(
-            sdir,
-            {
-                "step_id": step_label,
-                "type": "check",
-                "check": check_cfg.name,
-                "kind": check_cfg.kind,
-                "status": res.status,
-                "reason": res.reason,
-                "exit_code": res.exit_code,
-                "duration_sec": res.duration_sec,
-                "detail": res.detail,
-                "formal": res.formal,
-            },
-        )
+        try:
+            write_step_json(
+                sdir,
+                {
+                    "step_id": step_label,
+                    "type": "check",
+                    "check": check_cfg.name,
+                    "kind": check_cfg.kind,
+                    "status": res.status,
+                    "reason": res.reason,
+                    "exit_code": res.exit_code,
+                    "duration_sec": res.duration_sec,
+                    "detail": res.detail,
+                    "formal": res.formal,
+                },
+            )
+        except (ValueError, OSError) as error:
+            needs_human = True
+            escalation = {
+                "kind": "escalation",
+                "reason": "step_artifact_tamper",
+                "detail": str(error),
+            }
+            return CheckExecutionResult(
+                check_name=res.check_name,
+                kind=res.kind,
+                status="inconclusive",
+                reason="step_artifact_tamper",
+                exit_code=res.exit_code,
+                duration_sec=res.duration_sec,
+                stdout_path=res.stdout_path,
+                stderr_path=res.stderr_path,
+                evidence_dir=res.evidence_dir,
+                report=res.report,
+                formal=res.formal,
+                detail=str(error),
+            )
         step_records.append(rel_step)
         check_cache[check_cfg.name] = res
         if check_cfg.status == "active":
@@ -1075,23 +1099,34 @@ def run_flow(
             ignore_prefixes=guard_ignore_prefixes,
         )
 
-        write_step_json(
-            sdir,
-            {
-                "step_id": agent_step.id,
-                "type": "agent",
-                "agent": agent_cfg.name,
-                "adapter": agent_cfg.adapter,
-                "flow_skill": flow_skill_res.to_dict(),
-                "outcome": response.outcome,
-                "exit_code": exit_code,
-                "summary": response.summary,
-                "guard_ok": guard_res.ok,
-                "guard_violations": list(guard_res.violations),
-                "changed_files": list(guard_res.changed_files),
-                "usage": response.usage.to_dict(),
-            },
-        )
+        try:
+            write_step_json(
+                sdir,
+                {
+                    "step_id": agent_step.id,
+                    "type": "agent",
+                    "agent": agent_cfg.name,
+                    "adapter": agent_cfg.adapter,
+                    "flow_skill": flow_skill_res.to_dict(),
+                    "outcome": response.outcome,
+                    "exit_code": exit_code,
+                    "summary": response.summary,
+                    "guard_ok": guard_res.ok,
+                    "guard_violations": list(guard_res.violations),
+                    "changed_files": list(guard_res.changed_files),
+                    "usage": response.usage.to_dict(),
+                },
+            )
+        except (ValueError, OSError) as error:
+            if guard_res.changed_files:
+                check_cache.clear()
+            needs_human = True
+            escalation = {
+                "kind": "escalation",
+                "reason": "step_artifact_tamper",
+                "detail": str(error),
+            }
+            return response, False
         step_records.append(rel_step)
 
         if guard_res.changed_files:
@@ -1129,7 +1164,9 @@ def run_flow(
         if agent_step.purpose == "plan":
             plan_path = sdir / "plan.json"
             try:
-                raw_plan = json.loads(plan_path.read_text(encoding="utf-8"))
+                raw_plan = json.loads(
+                    read_regular_file_bytes(plan_path).decode("utf-8")
+                )
                 if not isinstance(raw_plan, dict):
                     raise PlanValidationError("plan.json must be a JSON object")
                 if not anchor.specs:
@@ -1151,7 +1188,13 @@ def run_flow(
                             f"plan.spec_id ({raw_spec_id!r}) does not match any approved spec"
                         )
                 validated_plan = validate_work_plan(raw_plan, target_spec).to_dict()
-            except (OSError, json.JSONDecodeError, PlanValidationError) as error:
+            except (
+                OSError,
+                ValueError,
+                UnicodeDecodeError,
+                json.JSONDecodeError,
+                PlanValidationError,
+            ) as error:
                 needs_human = True
                 escalation = {
                     "kind": "escalation",
@@ -1273,6 +1316,9 @@ def run_flow(
 
                 while True:
                     res = _exec_check(check_cfg, step.id)
+                    if needs_human:
+                        stop_flow = True
+                        break
                     if check_cfg.status == "proposed":
                         # Proposed checks never block mandatory flow progression
                         break
@@ -1417,6 +1463,8 @@ def run_flow(
                     else:
                         res = _exec_check(check_cfg, f"{step.id}-{cname}")
                         reused = False
+                    if needs_human:
+                        break
                     gate_summary[cname] = {
                         "status": res.status,
                         "reason": res.reason,
@@ -1438,16 +1486,25 @@ def run_flow(
                         }
 
                 sdir, rel_step = _next_step_dir(step.id)
-                write_step_json(
-                    sdir,
-                    {
-                        "step_id": step.id,
-                        "type": "gate",
-                        "checks": gate_summary,
-                    },
-                )
+                try:
+                    write_step_json(
+                        sdir,
+                        {
+                            "step_id": step.id,
+                            "type": "gate",
+                            "checks": gate_summary,
+                        },
+                    )
+                except (ValueError, OSError) as error:
+                    needs_human = True
+                    escalation = {
+                        "kind": "escalation",
+                        "reason": "step_artifact_tamper",
+                        "detail": str(error),
+                    }
+                    break
                 step_records.append(rel_step)
-                if inconclusive_occurred or failed_occurred:
+                if needs_human or inconclusive_occurred or failed_occurred:
                     break
 
             elif step.type == "report":

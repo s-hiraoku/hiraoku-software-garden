@@ -154,7 +154,7 @@ def filter_trusted_claim_comments(
     normalized_bots = {b.strip().lower() for b in trusted_bots if b.strip()}
     bot_app_entries = {b for b in normalized_bots if b.endswith("[bot]") and len(b) > 5}
     bot_app_slugs = {b[:-5] for b in bot_app_entries}
-    machine_user_entries = normalized_bots - bot_app_entries
+    machine_user_entries = normalized_bots - bot_app_entries - bot_app_slugs
     bodies: list[str] = []
     for entry in raw_comments:
         if isinstance(entry, str):
@@ -465,18 +465,285 @@ def find_spec_harvest_marker(
     return None
 
 
+DEFAULT_TRUSTED_MARKER_BOTS: frozenset[str] = frozenset({"github-actions[bot]"})
+
+
+def filter_trusted_marker_comments(
+    raw_comments: list[Any],
+    *,
+    trusted_bots: frozenset[str] = DEFAULT_TRUSTED_MARKER_BOTS,
+    trusted_reviewers: frozenset[str] = frozenset(),
+) -> list[str]:
+    """Return comment bodies posted by identities trusted to emit `garden:v1` markers.
+
+    Fail-closed against marker forgery by external PR authors or read-only collaborators:
+    a comment dict is accepted only when `viewerDidAuthor` is True, or its author is a
+    non-bot `OWNER` / explicit `trusted_reviewers` / machine user, or a verified Bot
+    matching `trusted_bots` (with strict Bot/User parity).
+    """
+    normalized_bots = {b.strip().lower() for b in trusted_bots if b.strip()}
+    normalized_reviewers = {u.strip().lower() for u in trusted_reviewers if u.strip()}
+    bot_app_entries = {b for b in normalized_bots if b.endswith("[bot]") and len(b) > 5}
+    bot_app_slugs = {b[:-5] for b in bot_app_entries}
+    machine_user_entries = normalized_bots - bot_app_entries - bot_app_slugs
+
+    bodies: list[str] = []
+    for item in raw_comments:
+        if not isinstance(item, dict):
+            continue
+        if item.get("viewerDidAuthor") is True:
+            bodies.append(str(item.get("body") or ""))
+            continue
+        assoc = str(
+            item.get("authorAssociation") or item.get("author_association") or ""
+        ).strip().upper()
+        author_obj = item.get("author")
+        login = ""
+        if isinstance(author_obj, dict):
+            login = str(author_obj.get("login") or "").strip().lower()
+        elif isinstance(author_obj, str):
+            login = author_obj.strip().lower()
+        is_bot = _comment_author_is_bot(author_obj, login)
+        if is_bot:
+            if login and (
+                login in bot_app_entries
+                or f"{login}[bot]" in bot_app_entries
+                or login in bot_app_slugs
+            ):
+                bodies.append(str(item.get("body") or ""))
+            continue
+        if login and (
+            assoc == "OWNER"
+            or login in normalized_reviewers
+            or login in machine_user_entries
+        ):
+            bodies.append(str(item.get("body") or ""))
+    return bodies
+
+
+_ISSUE_COMMENTS_GRAPHQL_QUERY = """
+query($owner: String!, $repo: String!, $number: Int!, $after: String) {
+  repository(owner: $owner, name: $repo) {
+    issueOrPullRequest(number: $number) {
+      ... on Issue {
+        comments(first: 100, after: $after) {
+          pageInfo {
+            hasNextPage
+            endCursor
+          }
+          nodes {
+            body
+            authorAssociation
+            viewerDidAuthor
+            author {
+              login
+              __typename
+            }
+          }
+        }
+      }
+      ... on PullRequest {
+        comments(first: 100, after: $after) {
+          pageInfo {
+            hasNextPage
+            endCursor
+          }
+          nodes {
+            body
+            authorAssociation
+            viewerDidAuthor
+            author {
+              login
+              __typename
+            }
+          }
+        }
+      }
+    }
+  }
+}
+"""
+
+
+def _resolve_github_target(
+    cwd: Path | None, gh_repo: str | None
+) -> tuple[str | None, str, str] | None:
+    """Resolve `(hostname, owner, repo)` using `garden.issues` single-owner parsers.
+
+    Preserves explicit hostnames (including `github.com`) from host-qualified selectors
+    and inferred remote URLs so an enterprise `GH_HOST` can never hijack queries.
+    """
+    from garden.git_utils import list_remotes
+    from garden.issues import parse_github_owner_repo, parse_repo_identity
+
+    if gh_repo:
+        raw = gh_repo.strip()
+        ident = parse_repo_identity(raw)
+        if ident is None and "://" not in raw and ":" not in raw:
+            parts = [p for p in raw.strip("/").split("/") if p]
+            if len(parts) == 3:
+                ident = parse_repo_identity(f"https://{raw}")
+            elif len(parts) == 2:
+                parsed = parse_github_owner_repo("/".join(parts))
+                if parsed is not None:
+                    return None, parsed[0], parsed[1]
+        if ident is not None:
+            parts = ident.split("/")
+            if len(parts) == 3:
+                return parts[0], parts[1], parts[2]
+        return None
+
+    if cwd is not None:
+        try:
+            origin = list_remotes(cwd).get("origin")
+        except Exception:
+            origin = None
+        ident = parse_repo_identity(origin)
+        if ident is not None:
+            parts = ident.split("/")
+            if len(parts) == 3:
+                return parts[0], parts[1], parts[2]
+    return None
+
+
+def comments_need_author_type_enrichment(
+    raw_comments: list[Any],
+    *,
+    trusted_bots: frozenset[str] = frozenset(),
+) -> bool:
+    """Return True if any comment dict carries an untyped bare `author.login` matching a configured `[bot]` slug.
+
+    Avoids extra GraphQL round-trips when comments are already typed or belong only to
+    logins that cannot match any configured GitHub App bot slug.
+    """
+    bot_app_slugs = {
+        b.strip().lower()[:-5]
+        for b in trusted_bots
+        if b.strip().lower().endswith("[bot]") and len(b.strip()) > 5
+    }
+    if not bot_app_slugs:
+        return False
+    for item in raw_comments:
+        if not isinstance(item, dict):
+            continue
+        author = item.get("author")
+        if not isinstance(author, dict):
+            continue
+        login = str(author.get("login") or "").strip().lower()
+        if not login or login.endswith("[bot]") or login not in bot_app_slugs:
+            continue
+        if any(key in author for key in ("__typename", "type", "is_bot")):
+            continue
+        return True
+    return False
+
+
+def _fetch_issue_comments_graphql(
+    owner: str,
+    repo: str,
+    issue_number: int,
+    *,
+    cwd: Path | None = None,
+    hostname: str | None = None,
+    gh_runner: Any | None = None,
+) -> list[dict[str, Any]] | None:
+    """Fetch paginated Issue/PR comments with exact `author.__typename` via GraphQL."""
+    all_nodes: list[dict[str, Any]] = []
+    cursor: str | None = None
+    for _ in range(20):
+        gh_args = [
+            "api",
+            "graphql",
+            "-f",
+            f"query={_ISSUE_COMMENTS_GRAPHQL_QUERY}",
+            "-f",
+            f"owner={owner}",
+            "-f",
+            f"repo={repo}",
+            "-F",
+            f"number={issue_number}",
+        ]
+        if hostname:
+            gh_args.extend(["--hostname", hostname])
+        if cursor:
+            gh_args.extend(["-f", f"after={cursor}"])
+        try:
+            if gh_runner is not None:
+                proc = gh_runner(gh_args, cwd=cwd, timeout=15)
+            else:
+                proc = subprocess.run(
+                    ["gh", *gh_args],
+                    cwd=cwd,
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
+                    check=False,
+                )
+        except (OSError, RuntimeError, subprocess.TimeoutExpired):
+            return None
+        if proc.returncode != 0:
+            return None
+        try:
+            payload = json.loads(proc.stdout)
+        except json.JSONDecodeError:
+            return None
+        if not isinstance(payload, dict) or payload.get("errors"):
+            return None
+        item = (
+            (payload.get("data") or {}).get("repository") or {}
+        ).get("issueOrPullRequest")
+        if not isinstance(item, dict):
+            return None
+        conn = item.get("comments")
+        if not isinstance(conn, dict):
+            return None
+        nodes = conn.get("nodes")
+        if not isinstance(nodes, list):
+            return None
+        all_nodes.extend(n for n in nodes if isinstance(n, dict))
+        page_info = conn.get("pageInfo") or {}
+        if not page_info.get("hasNextPage"):
+            return all_nodes
+        cursor = page_info.get("endCursor")
+        if not cursor:
+            return None
+    return None
+
+
 def _fetch_github_issue_comments_checked(
-    issue_number: int, *, cwd: Path | None = None, gh_repo: str | None = None
+    issue_number: int,
+    *,
+    cwd: Path | None = None,
+    gh_repo: str | None = None,
+    trusted_bots: frozenset[str] = DEFAULT_TRUSTED_MARKER_BOTS,
+    trusted_reviewers: frozenset[str] = frozenset(),
 ) -> list[str] | None:
-    """Fetch comment bodies from a GitHub Issue or PR; returns None on lookup failure."""
-    proc = subprocess.run(
-        _with_repo(["gh", "issue", "view", str(issue_number), "--json", "comments"], gh_repo),
-        cwd=cwd,
-        capture_output=True,
-        text=True,
-        timeout=15,
-        check=False,
-    )
+    """Fetch trusted marker comment bodies from a GitHub Issue or PR; returns None on lookup failure."""
+    target = _resolve_github_target(cwd, gh_repo)
+    if target is not None:
+        hostname, owner, repo = target
+        raw_comments = _fetch_issue_comments_graphql(
+            owner, repo, issue_number, cwd=cwd, hostname=hostname
+        )
+        if raw_comments is None:
+            return None
+        return filter_trusted_marker_comments(
+            raw_comments,
+            trusted_bots=trusted_bots,
+            trusted_reviewers=trusted_reviewers,
+        )
+
+    try:
+        proc = subprocess.run(
+            _with_repo(["gh", "issue", "view", str(issue_number), "--json", "comments"], gh_repo),
+            cwd=cwd,
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
     if proc.returncode != 0:
         return None
     try:
@@ -486,18 +753,32 @@ def _fetch_github_issue_comments_checked(
     raw_comments = data.get("comments") if isinstance(data, dict) else None
     if not isinstance(raw_comments, list):
         return None
-    return [
-        str(item.get("body") or "")
-        for item in raw_comments
-        if isinstance(item, dict)
-    ]
+    return filter_trusted_marker_comments(
+        raw_comments,
+        trusted_bots=trusted_bots,
+        trusted_reviewers=trusted_reviewers,
+    )
 
 
 def fetch_github_issue_comments(
-    issue_number: int, *, cwd: Path | None = None, gh_repo: str | None = None
+    issue_number: int,
+    *,
+    cwd: Path | None = None,
+    gh_repo: str | None = None,
+    trusted_bots: frozenset[str] = DEFAULT_TRUSTED_MARKER_BOTS,
+    trusted_reviewers: frozenset[str] = frozenset(),
 ) -> list[str]:
-    """Fetch comment bodies from a GitHub Issue or PR using `gh issue view`."""
-    return _fetch_github_issue_comments_checked(issue_number, cwd=cwd, gh_repo=gh_repo) or []
+    """Fetch trusted marker comment bodies from a GitHub Issue or PR using `gh issue view`."""
+    return (
+        _fetch_github_issue_comments_checked(
+            issue_number,
+            cwd=cwd,
+            gh_repo=gh_repo,
+            trusted_bots=trusted_bots,
+            trusted_reviewers=trusted_reviewers,
+        )
+        or []
+    )
 
 
 def load_run_data(run_dir: Path) -> dict[str, Any]:

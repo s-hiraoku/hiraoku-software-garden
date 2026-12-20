@@ -207,11 +207,11 @@ class PrWatchClassificationTests(unittest.TestCase):
             {f.finding_id for f in snap_write.findings}, {"t_readonly_collab", "t_coderabbit"}
         )
 
-        # Codex running on CURRENT HEAD from chatgpt-codex-connector -> waiting!
+        # Codex running on CURRENT HEAD from chatgpt-codex-connector (Bot) -> waiting!
         pr_codex_running = dict(pr_view)
         pr_codex_running["comments"] = [
             {
-                "author": {"login": "chatgpt-codex-connector"},
+                "author": {"login": "chatgpt-codex-connector", "__typename": "Bot"},
                 "body": f'<!-- codex-review-state:v1 {{"security_review":{{"commit_sha":"{head_oid}","status":"running"}}}} -->',
             }
         ]

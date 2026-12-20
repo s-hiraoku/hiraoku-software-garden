@@ -283,9 +283,18 @@ def verify_trust_anchor(
     approved_def_blob_sha = blob_sha_at(repo_root, approval_commit, definition_rel_path)
 
     change_reasons: list[str] = []
+    specs_approved = True
+    spec_failure_reason: str | None = None
+    force_observe_only = False
     if approved_def_bytes is None:
         active_definition = head_def
         change_reasons.append("initial_garden_definition_not_on_approval_branch")
+        # Fail closed: an unapproved HEAD garden.toml must never execute under propose_pr/auto_merge (H5).
+        specs_approved = False
+        spec_failure_reason = (
+            f"garden_definition_not_approved: '{definition_rel_path}' not found on {approval_branch}"
+        )
+        force_observe_only = True
     else:
         active_definition = load_definition_bytes(
             approved_def_bytes, f"{approval_branch}:{definition_rel_path}"
@@ -294,9 +303,6 @@ def verify_trust_anchor(
             change_reasons.append("garden_definition_differs_from_approval_branch")
 
     approved_specs: list[ApprovedSpecRecord] = []
-    specs_approved = True
-    spec_failure_reason: str | None = None
-    force_observe_only = False
 
     for spec_path in active_definition.spec.paths:
         repo_spec_path = _resolve_repo_spec_path(spec_base_rel_dir, spec_path)
@@ -304,7 +310,8 @@ def verify_trust_anchor(
         approved_sha = blob_sha_at(repo_root, approval_commit, repo_spec_path)
         if approved_bytes is None or approved_sha is None:
             specs_approved = False
-            spec_failure_reason = f"spec_not_approved: '{repo_spec_path}' not found on {approval_branch}"
+            if spec_failure_reason is None:
+                spec_failure_reason = f"spec_not_approved: '{repo_spec_path}' not found on {approval_branch}"
             break
         try:
             doc = parse_spec_markdown(
@@ -312,14 +319,16 @@ def verify_trust_anchor(
             )
         except (UnicodeDecodeError, SpecError) as error:
             specs_approved = False
-            spec_failure_reason = f"spec_invalid: {error}"
+            if spec_failure_reason is None:
+                spec_failure_reason = f"spec_invalid: {error}"
             break
 
         if doc.status != "approved":
             specs_approved = False
-            spec_failure_reason = (
-                f"spec_not_approved: '{repo_spec_path}' has status='{doc.status}' on {approval_branch}"
-            )
+            if spec_failure_reason is None:
+                spec_failure_reason = (
+                    f"spec_not_approved: '{repo_spec_path}' has status='{doc.status}' on {approval_branch}"
+                )
             break
 
         worktree_spec_file = repo_root / repo_spec_path

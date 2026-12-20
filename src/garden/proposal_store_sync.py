@@ -239,7 +239,7 @@ def _acquire_lease(store: Any, *, now: float) -> tuple[StateSnapshot, str]:
 
 
 def _commit_and_release(
-    store: Any, snapshot: StateSnapshot, lease_id: str, files: dict[str, bytes]
+    store: Any, snapshot: StateSnapshot, lease_id: str, files: dict[str, bytes] | None
 ) -> None:
     current = snapshot
     for _ in range(_PUSH_ATTEMPTS):
@@ -250,7 +250,10 @@ def _commit_and_release(
                 "the Proposal Store lease expired and was taken by another operation; "
                 "this operation's changes were not saved"
             )
-        new_section = encode_bundle(files)
+        if files is None:
+            new_section = {k: v for k, v in section.items() if k != "lease"}
+        else:
+            new_section = encode_bundle(files)
         try:
             _write_section(store, current, new_section)
             return
@@ -280,20 +283,35 @@ def synced_proposal_store(cfg: IntakeConfig, *, write: bool, now: float | None =
         snapshot, lease_id = _acquire_lease(store, now=time.time() if now is None else now)
     else:
         snapshot = _read(store)
-    files = parse_bundle(snapshot.data.get(PROPOSAL_STORE_STATE_KEY))
-    scratch = Path(tempfile.mkdtemp(prefix="garden-proposals-"))
-    token = PROPOSAL_STORE_PATH_OVERRIDE.set(scratch)
+    scratch: Path | None = None
+    token = None
+    materialized = False
     try:
+        files = parse_bundle(snapshot.data.get(PROPOSAL_STORE_STATE_KEY))
+        scratch = Path(tempfile.mkdtemp(prefix="garden-proposals-"))
+        token = PROPOSAL_STORE_PATH_OVERRIDE.set(scratch)
         materialize(scratch, files)
+        materialized = True
         yield
     finally:
-        PROPOSAL_STORE_PATH_OVERRIDE.reset(token)
+        if token is not None:
+            PROPOSAL_STORE_PATH_OVERRIDE.reset(token)
         try:
             if lease_id is not None:
-                _commit_and_release(store, snapshot, lease_id, pack_store_dir(scratch))
+                # Never overwrite the remote bundle with a partially materialized scratch dir
+                # if parse_bundle/materialize aborted before yielding (H8): pass None to release
+                # only the lease while preserving the existing remote bundle verbatim.
+                payload = (
+                    pack_store_dir(scratch)
+                    if materialized and scratch is not None
+                    else None
+                )
+                _commit_and_release(store, snapshot, lease_id, payload)
         except ProposalStoreSyncError as exc:
-            raise ProposalStoreSyncError(f"{exc}; the unsaved Proposal Store is kept at {scratch}") from exc
-        shutil.rmtree(scratch, ignore_errors=True)
+            kept = f"; the unsaved Proposal Store is kept at {scratch}" if scratch is not None else ""
+            raise ProposalStoreSyncError(f"{exc}{kept}") from exc
+        if scratch is not None:
+            shutil.rmtree(scratch, ignore_errors=True)
 
 
 def migrate_local_store(cfg: IntakeConfig, *, dry_run: bool = False, now: float | None = None) -> dict[str, Any]:
