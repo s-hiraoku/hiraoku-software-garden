@@ -152,7 +152,17 @@ class PerSpecHarvestAndNotificationTests(unittest.TestCase):
                         cmd,
                         0,
                         stdout=json.dumps(
-                            {"comments": [{"body": b} for b in posted_comments[num]]}
+                            {
+                                "comments": [
+                                    {
+                                        "body": b,
+                                        "viewerDidAuthor": True,
+                                        "author": {"login": "github-actions[bot]", "is_bot": True},
+                                        "authorAssociation": "NONE",
+                                    }
+                                    for b in posted_comments[num]
+                                ]
+                            }
                         ),
                         stderr="",
                     )
@@ -241,7 +251,22 @@ class PerSpecHarvestAndNotificationTests(unittest.TestCase):
                 if cmd[:3] == ["gh", "issue", "view"] and "comments" in cmd:
                     num = int(cmd[3])
                     return subprocess.CompletedProcess(
-                        cmd, 0, stdout=json.dumps({"comments": [{"body": b} for b in posted[num]]}), stderr=""
+                        cmd,
+                        0,
+                        stdout=json.dumps(
+                            {
+                                "comments": [
+                                    {
+                                        "body": b,
+                                        "viewerDidAuthor": True,
+                                        "author": {"login": "github-actions[bot]", "is_bot": True},
+                                        "authorAssociation": "NONE",
+                                    }
+                                    for b in posted[num]
+                                ]
+                            }
+                        ),
+                        stderr="",
                     )
                 if cmd[:3] == ["gh", "issue", "view"] and "labels" in cmd:
                     num = int(cmd[3])
@@ -325,7 +350,22 @@ class PerSpecHarvestAndNotificationTests(unittest.TestCase):
                 if cmd[:3] == ["gh", "issue", "view"] and "comments" in cmd:
                     num = int(cmd[3])
                     return subprocess.CompletedProcess(
-                        cmd, 0, stdout=json.dumps({"comments": [{"body": b} for b in posted[num]]}), stderr=""
+                        cmd,
+                        0,
+                        stdout=json.dumps(
+                            {
+                                "comments": [
+                                    {
+                                        "body": b,
+                                        "viewerDidAuthor": True,
+                                        "author": {"login": "github-actions[bot]", "is_bot": True},
+                                        "authorAssociation": "NONE",
+                                    }
+                                    for b in posted[num]
+                                ]
+                            }
+                        ),
+                        stderr="",
                     )
                 if cmd[:3] == ["gh", "issue", "view"] and "labels" in cmd:
                     num = int(cmd[3])

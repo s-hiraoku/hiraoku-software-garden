@@ -38,6 +38,7 @@ from garden.git_utils import (
     repo_root,
     resolve_branch_commit,
 )
+from garden.fs_utils import read_regular_file_bytes
 from garden.guard import snapshot_untracked_files, verify_post_agent_guard
 from garden.harness import (
     FlowSkillError,
@@ -1075,23 +1076,34 @@ def run_flow(
             ignore_prefixes=guard_ignore_prefixes,
         )
 
-        write_step_json(
-            sdir,
-            {
-                "step_id": agent_step.id,
-                "type": "agent",
-                "agent": agent_cfg.name,
-                "adapter": agent_cfg.adapter,
-                "flow_skill": flow_skill_res.to_dict(),
-                "outcome": response.outcome,
-                "exit_code": exit_code,
-                "summary": response.summary,
-                "guard_ok": guard_res.ok,
-                "guard_violations": list(guard_res.violations),
-                "changed_files": list(guard_res.changed_files),
-                "usage": response.usage.to_dict(),
-            },
-        )
+        try:
+            write_step_json(
+                sdir,
+                {
+                    "step_id": agent_step.id,
+                    "type": "agent",
+                    "agent": agent_cfg.name,
+                    "adapter": agent_cfg.adapter,
+                    "flow_skill": flow_skill_res.to_dict(),
+                    "outcome": response.outcome,
+                    "exit_code": exit_code,
+                    "summary": response.summary,
+                    "guard_ok": guard_res.ok,
+                    "guard_violations": list(guard_res.violations),
+                    "changed_files": list(guard_res.changed_files),
+                    "usage": response.usage.to_dict(),
+                },
+            )
+        except (ValueError, OSError) as error:
+            if guard_res.changed_files:
+                check_cache.clear()
+            needs_human = True
+            escalation = {
+                "kind": "escalation",
+                "reason": "step_artifact_tamper",
+                "detail": str(error),
+            }
+            return response, False
         step_records.append(rel_step)
 
         if guard_res.changed_files:
@@ -1129,7 +1141,9 @@ def run_flow(
         if agent_step.purpose == "plan":
             plan_path = sdir / "plan.json"
             try:
-                raw_plan = json.loads(plan_path.read_text(encoding="utf-8"))
+                raw_plan = json.loads(
+                    read_regular_file_bytes(plan_path).decode("utf-8")
+                )
                 if not isinstance(raw_plan, dict):
                     raise PlanValidationError("plan.json must be a JSON object")
                 if not anchor.specs:
@@ -1151,7 +1165,13 @@ def run_flow(
                             f"plan.spec_id ({raw_spec_id!r}) does not match any approved spec"
                         )
                 validated_plan = validate_work_plan(raw_plan, target_spec).to_dict()
-            except (OSError, json.JSONDecodeError, PlanValidationError) as error:
+            except (
+                OSError,
+                ValueError,
+                UnicodeDecodeError,
+                json.JSONDecodeError,
+                PlanValidationError,
+            ) as error:
                 needs_human = True
                 escalation = {
                     "kind": "escalation",

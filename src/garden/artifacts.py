@@ -9,6 +9,7 @@ import re
 from typing import Any
 from urllib import parse as urllib_parse
 
+from garden.fs_utils import atomic_write_private_bytes, ensure_no_symlink_subpath
 from garden.spec_diff import render_spec_diff_markdown, sanitize_markdown_inline
 
 
@@ -506,10 +507,10 @@ def render_summary_markdown(
 
 def write_step_json(step_dir: Path, step_data: dict[str, Any]) -> Path:
     step_dir.mkdir(parents=True, exist_ok=True)
-    path = step_dir / "step.json"
-    path.write_text(
-        json.dumps(step_data, ensure_ascii=False, indent=2) + "\n",
-        encoding="utf-8",
+    path = ensure_no_symlink_subpath(step_dir, "step.json")
+    atomic_write_private_bytes(
+        path,
+        (json.dumps(step_data, ensure_ascii=False, indent=2) + "\n").encode("utf-8"),
     )
     return path
 

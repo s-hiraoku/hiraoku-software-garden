@@ -8,6 +8,8 @@ import math
 from pathlib import Path
 from typing import Any
 
+from garden.fs_utils import read_regular_file_bytes
+
 
 VALID_OUTCOMES = ("completed", "needs_spec_decision", "blocked", "failed")
 
@@ -119,14 +121,15 @@ class AgentResponse:
 
 
 def load_agent_response(path: Path) -> AgentResponse:
-    if not path.is_file():
+    if not path.exists() and not path.is_symlink():
         return AgentResponse(
             outcome="failed",
             summary=f"adapter did not produce response file: {path.name}",
         )
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as error:
+        raw_bytes = read_regular_file_bytes(path)
+        data = json.loads(raw_bytes.decode("utf-8"))
+    except (OSError, ValueError, UnicodeDecodeError, json.JSONDecodeError) as error:
         return AgentResponse(
             outcome="failed",
             summary=f"invalid adapter response JSON: {error}",

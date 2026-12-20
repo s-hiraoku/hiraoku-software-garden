@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 import os
 from pathlib import Path
+import stat
 import tempfile
 from typing import Any
 
@@ -78,3 +79,32 @@ def atomic_write_private_bytes(path: Path, payload: bytes) -> None:
         raise
     os.close(tmp_fd)
     os.replace(tmp_path, path)
+
+
+def read_regular_file_bytes(path: Path) -> bytes:
+    """Atomically read a regular file without following symlinks or blocking on FIFOs.
+
+    Raises `ValueError` if `path` is a symlink or non-regular file (directory, FIFO, device),
+    and `FileNotFoundError` / `OSError` for missing or unreadable paths.
+    """
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError as err:
+        # ELOOP (POSIX) or EMLINK (BSD/macOS) when O_NOFOLLOW hits a symlink
+        if getattr(err, "errno", None) in (getattr(os, "ELOOP", -1), 62, 40, 31):
+            raise ValueError(f"refusing to read symlink file: {path}") from err
+        raise
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"refusing to read non-regular file: {path}")
+        chunks: list[bytes] = []
+        while True:
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                break
+            chunks.append(chunk)
+        return b"".join(chunks)
+    finally:
+        os.close(fd)

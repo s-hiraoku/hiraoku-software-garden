@@ -447,14 +447,27 @@ def _is_trusted_reviewer(
     trusted_bots: frozenset[str],
     trusted_humans: frozenset[str] | None = None,
 ) -> bool:
-    """Allow only explicitly trusted review bots, repo OWNER, or verified write-access humans."""
+    """Allow only explicitly trusted review bots, repo OWNER, or verified write-access humans.
+
+    Enforces strict Bot/User parity (H7): entries ending in `[bot]` in `trusted_bots`
+    only match verified bot accounts, never a regular User account sharing the same slug.
+    """
     login = _author_login_lower(author_raw)
     if not login:
         return False
-    if login in trusted_bots or f"{login}[bot]" in trusted_bots:
+    is_bot = _is_bot_author(author_raw)
+    normalized_bots = {b.strip().lower() for b in trusted_bots if b.strip()}
+    bot_app_entries = {b for b in normalized_bots if b.endswith("[bot]") and len(b) > 5}
+    bot_app_slugs = {b[:-5] for b in bot_app_entries}
+    machine_user_entries = normalized_bots - bot_app_entries - bot_app_slugs
+    if is_bot:
+        return (
+            login in bot_app_entries
+            or f"{login}[bot]" in bot_app_entries
+            or login in bot_app_slugs
+        )
+    if login in machine_user_entries:
         return True
-    if _is_bot_author(author_raw):
-        return False
     if trusted_humans is not None and login in trusted_humans:
         return True
     return author_association.strip().upper() == "OWNER"
@@ -529,7 +542,11 @@ def _fetch_failed_check_log(
 
 
 def _fetch_more_thread_comments(
-    thread_id: str, start_cursor: str, *, cwd: Path
+    thread_id: str,
+    start_cursor: str,
+    *,
+    cwd: Path,
+    hostname: str | None = None,
 ) -> tuple[list[dict[str, Any]], bool]:
     query = """
 query($id: ID!, $after: String) {
@@ -559,6 +576,8 @@ query($id: ID!, $after: String) {
     cursor: str | None = start_cursor
     for _ in range(20):
         args = ["api", "graphql", "-f", f"query={query}", "-f", f"id={thread_id}"]
+        if hostname:
+            args.extend(["--hostname", hostname])
         if cursor:
             args.extend(["-f", f"after={cursor}"])
         try:
@@ -640,7 +659,12 @@ def _resolve_addressed_review_threads(
 
 
 def _fetch_review_threads_graphql(
-    owner: str, repo: str, pr_number: int, *, cwd: Path
+    owner: str,
+    repo: str,
+    pr_number: int,
+    *,
+    cwd: Path,
+    hostname: str | None = None,
 ) -> tuple[list[dict[str, Any]], bool, str | None]:
     """Fetch ALL review threads & replies with full cursor pagination.
 
@@ -699,6 +723,8 @@ query($owner: String!, $repo: String!, $number: Int!, $after: String) {
             "-F",
             f"number={pr_number}",
         ]
+        if hostname:
+            args.extend(["--hostname", hostname])
         if cursor:
             args.extend(["-f", f"after={cursor}"])
         try:
@@ -738,7 +764,9 @@ query($owner: String!, $repo: String!, $number: Int!, $after: String) {
                 c_cursor = str(c_page.get("endCursor") or "")
                 if not tid or not c_cursor:
                     return all_threads, False, f"incomplete comment pagination for thread {tid}"
-                extra_comments, c_ok = _fetch_more_thread_comments(tid, c_cursor, cwd=cwd)
+                extra_comments, c_ok = _fetch_more_thread_comments(
+                    tid, c_cursor, cwd=cwd, hostname=hostname
+                )
                 if not c_ok:
                     return all_threads, False, f"failed to paginate comments for thread {tid}"
                 merged_nodes = list(comments_conn.get("nodes") or []) + extra_comments
@@ -756,6 +784,143 @@ query($owner: String!, $repo: String!, $number: Int!, $after: String) {
     return all_threads, False, "reviewThreads pagination exceeded page limit"
 
 
+def _fetch_pr_typed_comments_and_reviews_graphql(
+    owner: str,
+    repo: str,
+    pr_number: int,
+    *,
+    cwd: Path,
+    hostname: str | None = None,
+) -> tuple[list[dict[str, Any]] | None, list[dict[str, Any]] | None, str | None]:
+    """Fetch ALL paginated PR comments and reviews with exact `author.__typename` via GraphQL.
+
+    `gh pr view --json comments,reviews` strips GraphQL `__typename` and `[bot]`
+    suffixes from `author`, making Bot vs User indistinguishable. Paginating both
+    connections via GraphQL restores strict Bot/User parity (H7) without silently
+    evicting sticky bot comments (e.g. CodeRabbit comment #1) or older reviews.
+    """
+    comments_query = """
+query($owner: String!, $repo: String!, $number: Int!, $after: String) {
+  repository(owner: $owner, name: $repo) {
+    pullRequest(number: $number) {
+      comments(first: 100, after: $after) {
+        pageInfo {
+          hasNextPage
+          endCursor
+        }
+        nodes {
+          id
+          body
+          createdAt
+          authorAssociation
+          author {
+            login
+            __typename
+          }
+        }
+      }
+    }
+  }
+}
+"""
+    reviews_query = """
+query($owner: String!, $repo: String!, $number: Int!, $after: String) {
+  repository(owner: $owner, name: $repo) {
+    pullRequest(number: $number) {
+      reviews(first: 100, after: $after) {
+        pageInfo {
+          hasNextPage
+          endCursor
+        }
+        nodes {
+          id
+          state
+          body
+          submittedAt
+          authorAssociation
+          author {
+            login
+            __typename
+          }
+        }
+      }
+    }
+  }
+}
+"""
+
+    def _paginate_connection(
+        query: str, field_name: str
+    ) -> tuple[list[dict[str, Any]] | None, str | None]:
+        items: list[dict[str, Any]] = []
+        cursor: str | None = None
+        for _ in range(20):
+            args = [
+                "api",
+                "graphql",
+                "-f",
+                f"query={query}",
+                "-f",
+                f"owner={owner}",
+                "-f",
+                f"repo={repo}",
+                "-F",
+                f"number={pr_number}",
+            ]
+            if hostname:
+                args.extend(["--hostname", hostname])
+            if cursor:
+                args.extend(["-f", f"after={cursor}"])
+            try:
+                proc = _run_gh(args, cwd=cwd)
+            except RuntimeError as error:
+                return None, str(error)
+            if proc.returncode != 0:
+                return (
+                    None,
+                    proc.stderr.strip()
+                    or proc.stdout.strip()
+                    or f"graphql {field_name} failed",
+                )
+            try:
+                payload = json.loads(proc.stdout)
+            except json.JSONDecodeError as error:
+                return None, f"invalid graphql JSON for {field_name}: {error}"
+            if not isinstance(payload, dict) or payload.get("errors"):
+                return (
+                    None,
+                    f"graphql errors for {field_name}: "
+                    f"{payload.get('errors') if isinstance(payload, dict) else 'non-object'}",
+                )
+            pr_node = (
+                (payload.get("data") or {}).get("repository") or {}
+            ).get("pullRequest")
+            if not isinstance(pr_node, dict):
+                return None, f"graphql response missing pullRequest node for {field_name}"
+            conn = pr_node.get(field_name)
+            if not isinstance(conn, dict):
+                return None, f"graphql response missing {field_name} connection"
+            nodes = conn.get("nodes")
+            if not isinstance(nodes, list):
+                return None, f"graphql response missing {field_name} nodes"
+            items.extend(n for n in nodes if isinstance(n, dict))
+            page_info = conn.get("pageInfo") or {}
+            if not page_info.get("hasNextPage"):
+                return items, None
+            cursor = page_info.get("endCursor")
+            if not cursor:
+                return None, f"graphql {field_name} hasNextPage without endCursor"
+        return None, f"graphql {field_name} pagination exceeded page limit"
+
+    typed_comments, comments_err = _paginate_connection(comments_query, "comments")
+    if comments_err is not None or typed_comments is None:
+        return None, None, comments_err or "failed to fetch PR comments"
+    typed_reviews, reviews_err = _paginate_connection(reviews_query, "reviews")
+    if reviews_err is not None or typed_reviews is None:
+        return None, None, reviews_err or "failed to fetch PR reviews"
+    return typed_comments, typed_reviews, None
+
+
 def _detect_review_bot_pending(raw_comments: Any, head_oid: str) -> bool:
     """Detect active bot reviews strictly bound to verified bot authors and current HEAD."""
     if not isinstance(raw_comments, list):
@@ -763,7 +928,10 @@ def _detect_review_bot_pending(raw_comments: Any, head_oid: str) -> bool:
     for cmt in raw_comments:
         if not isinstance(cmt, dict):
             continue
-        login = _author_login_lower(cmt.get("author"))
+        author_raw = cmt.get("author")
+        if not _is_bot_author(author_raw):
+            continue
+        login = _author_login_lower(author_raw)
         body = str(cmt.get("body") or "")
         if login in _CODERABBIT_BOT_LOGINS:
             if "review in progress by coderabbit.ai" in body.lower():
@@ -989,13 +1157,31 @@ def fetch_pr_snapshot(
     threads_complete = False
     threads_error: str | None = None
     owner_repo: tuple[str, str] | None = None
+    hostname: str | None = None
     if repo_id:
         parts = repo_id.split("/")
         if len(parts) == 3:
+            hostname = parts[0] if parts[0] != "github.com" else None
             owner_repo = (parts[1], parts[2])
             threads, threads_complete, threads_error = _fetch_review_threads_graphql(
-                parts[1], parts[2], pr_number, cwd=cwd
+                parts[1], parts[2], pr_number, cwd=cwd, hostname=hostname
             )
+            typed_comments, typed_reviews, meta_error = (
+                _fetch_pr_typed_comments_and_reviews_graphql(
+                    parts[1], parts[2], pr_number, cwd=cwd, hostname=hostname
+                )
+            )
+            if typed_comments is not None and typed_reviews is not None:
+                pr_data = dict(pr_data)
+                pr_data["comments"] = typed_comments
+                pr_data["reviews"] = typed_reviews
+            else:
+                pr_data = dict(pr_data)
+                pr_data["comments"] = []
+                pr_data["reviews"] = []
+                threads_complete = False
+                if not threads_error:
+                    threads_error = meta_error or "failed to fetch typed PR comments/reviews"
     else:
         threads_error = "cannot determine repository owner/name from PR URL"
 
@@ -1040,7 +1226,12 @@ def fetch_pr_snapshot(
 
         for login in sorted(candidate_logins):
             perm = _fetch_user_repo_permission(
-                owner_repo[0], owner_repo[1], login, cwd=cwd, cache=perm_cache
+                owner_repo[0],
+                owner_repo[1],
+                login,
+                cwd=cwd,
+                cache=perm_cache,
+                hostname=hostname,
             )
             if perm in _WRITE_PERMISSIONS:
                 verified_humans.add(login)
@@ -1288,7 +1479,20 @@ def _bwrap_usable(*, allow_network: bool) -> bool:
     if platform.system() != "Linux" or not shutil.which("bwrap"):
         _BWRAP_OK_CACHE[allow_network] = False
         return False
-    probe_cmd = ["bwrap", "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc"]
+    probe_cmd = [
+        "bwrap",
+        "--unshare-pid",
+        "--unshare-ipc",
+        "--die-with-parent",
+        "--new-session",
+        "--ro-bind",
+        "/",
+        "/",
+        "--dev",
+        "/dev",
+        "--proc",
+        "/proc",
+    ]
     if not allow_network:
         probe_cmd.append("--unshare-net")
     probe_cmd.extend(["--", "/bin/true"])
@@ -1386,6 +1590,10 @@ def _resolve_pr_sandbox_prefix(
         sandbox_tmp.mkdir(parents=True, exist_ok=True)
         cmd = [
             "bwrap",
+            "--unshare-pid",
+            "--unshare-ipc",
+            "--die-with-parent",
+            "--new-session",
             "--ro-bind",
             "/",
             "/",
@@ -1407,10 +1615,29 @@ def _resolve_pr_sandbox_prefix(
             cmd.extend(["--bind", str(gd), str(gd)])
         if not allow_network:
             cmd.append("--unshare-net")
+        masked_targets: set[Path] = set()
         for rel in _DENIED_HOME_SUBDIRS:
-            target = home_res / rel
-            if target.is_dir():
-                cmd.extend(["--tmpfs", str(target)])
+            raw_target = home_res / rel
+            try:
+                resolved = raw_target.resolve(strict=True)
+            except OSError:
+                continue
+            if (
+                resolved in masked_targets
+                or resolved == Path("/")
+                or resolved == home_res
+                or resolved == wt_res
+                or resolved == step_res
+                or wt_res.is_relative_to(resolved)
+                or step_res.is_relative_to(resolved)
+                or (gd is not None and gd.is_relative_to(resolved))
+            ):
+                continue
+            masked_targets.add(resolved)
+            if resolved.is_dir():
+                cmd.extend(["--tmpfs", str(resolved)])
+            elif resolved.is_file():
+                cmd.extend(["--ro-bind", "/dev/null", str(resolved)])
         if allow_network and adapter:
             for rel in _ADAPTER_HOME_WRITE_SUBDIRS.get(adapter, ()):
                 target = home_res / rel
@@ -2263,7 +2490,7 @@ def _filter_pr_watch_round_comments(
     normalized_bots = {b.strip().lower() for b in claim_trusted_bots if b.strip()}
     bot_app_entries = {b for b in normalized_bots if b.endswith("[bot]") and len(b) > 5}
     bot_app_slugs = {b[:-5] for b in bot_app_entries}
-    machine_user_entries = normalized_bots - bot_app_entries
+    machine_user_entries = normalized_bots - bot_app_entries - bot_app_slugs
     normalized_reviewers = {u.strip().lower() for u in trusted_reviewers if u.strip()}
 
     bodies: list[str] = []

@@ -12,6 +12,11 @@ from typing import Any
 
 from garden.definition import CheckConfig
 from garden.env_sanitize import FORBIDDEN_CHECK_ENV_ALLOW_KEYS, build_allowed_env
+from garden.fs_utils import (
+    atomic_write_private_bytes,
+    ensure_no_symlink_subpath,
+    read_regular_file_bytes,
+)
 
 
 FORMAL_RESULTS = ("proved", "counterexample_found", "inconclusive")
@@ -33,14 +38,27 @@ class CheckExecutionResult:
     detail: str | None = None
 
 
+def _safe_write_check_log(step_dir: Path, path: Path, content: bytes) -> str | None:
+    """Write a check log without following symlinks; returns an error string on symlink/dir tamper."""
+    try:
+        ensure_no_symlink_subpath(step_dir, path.name)
+        atomic_write_private_bytes(path, content)
+    except (ValueError, OSError) as err:
+        return str(err)
+    return None
+
+
 def _validate_formal_json(
     formal_path: Path, check: CheckConfig
 ) -> tuple[dict[str, Any] | None, str | None]:
-    if not formal_path.is_file() or formal_path.stat().st_size == 0:
+    if not formal_path.exists() and not formal_path.is_symlink():
         return None, f"missing formal metadata: {formal_path.name}"
     try:
-        data = json.loads(formal_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as error:
+        raw_bytes = read_regular_file_bytes(formal_path)
+        if not raw_bytes:
+            return None, f"missing formal metadata: {formal_path.name}"
+        data = json.loads(raw_bytes.decode("utf-8"))
+    except (OSError, ValueError, UnicodeDecodeError, json.JSONDecodeError) as error:
         return None, f"invalid formal metadata JSON: {error}"
     if not isinstance(data, dict):
         return None, "formal metadata must be a JSON object"
@@ -118,10 +136,18 @@ def run_check(
         )
     except subprocess.TimeoutExpired as error:
         duration = round(time.monotonic() - started, 3)
-        stdout_text = error.stdout.decode("utf-8", errors="replace") if isinstance(error.stdout, bytes) else (error.stdout or "")
-        stderr_text = error.stderr.decode("utf-8", errors="replace") if isinstance(error.stderr, bytes) else (error.stderr or "")
-        stdout_file.write_text(stdout_text, encoding="utf-8")
-        stderr_file.write_text(stderr_text, encoding="utf-8")
+        stdout_bytes = (
+            error.stdout
+            if isinstance(error.stdout, bytes)
+            else (error.stdout or "").encode("utf-8", errors="replace")
+        )
+        stderr_bytes = (
+            error.stderr
+            if isinstance(error.stderr, bytes)
+            else (error.stderr or "").encode("utf-8", errors="replace")
+        )
+        _safe_write_check_log(step_dir, stdout_file, stdout_bytes)
+        _safe_write_check_log(step_dir, stderr_file, stderr_bytes)
         return CheckExecutionResult(
             check_name=check.name,
             kind=check.kind,
@@ -136,8 +162,10 @@ def run_check(
         )
     except OSError as error:
         duration = round(time.monotonic() - started, 3)
-        stdout_file.write_text("", encoding="utf-8")
-        stderr_file.write_text(str(error), encoding="utf-8")
+        _safe_write_check_log(step_dir, stdout_file, b"")
+        _safe_write_check_log(
+            step_dir, stderr_file, str(error).encode("utf-8", errors="replace")
+        )
         return CheckExecutionResult(
             check_name=check.name,
             kind=check.kind,
@@ -152,8 +180,27 @@ def run_check(
         )
 
     duration = round(time.monotonic() - started, 3)
-    stdout_file.write_text(proc.stdout, encoding="utf-8")
-    stderr_file.write_text(proc.stderr, encoding="utf-8")
+    log_tamper = (
+        _safe_write_check_log(
+            step_dir, stdout_file, proc.stdout.encode("utf-8", errors="replace")
+        )
+        or _safe_write_check_log(
+            step_dir, stderr_file, proc.stderr.encode("utf-8", errors="replace")
+        )
+    )
+    if log_tamper is not None:
+        return CheckExecutionResult(
+            check_name=check.name,
+            kind=check.kind,
+            status="inconclusive",
+            reason="step_artifact_tamper",
+            exit_code=proc.returncode,
+            duration_sec=duration,
+            stdout_path=str(stdout_file),
+            stderr_path=str(stderr_file),
+            evidence_dir=str(evidence_dir),
+            detail=f"refusing tampered check log artifact: {log_tamper}",
+        )
 
     # Priority 2: explicit inconclusive exit codes (default [75])
     if proc.returncode in check.inconclusive_exit_codes:
@@ -172,12 +219,13 @@ def run_check(
 
     # Priority 3: structured report JSON declaring inconclusive
     report_data: dict[str, Any] | None = None
-    if report_file is not None and report_file.is_file():
+    if report_file is not None and (report_file.exists() or report_file.is_symlink()):
         try:
-            parsed = json.loads(report_file.read_text(encoding="utf-8"))
+            ensure_no_symlink_subpath(evidence_dir, check.report_path)
+            parsed = json.loads(read_regular_file_bytes(report_file).decode("utf-8"))
             if isinstance(parsed, dict):
                 report_data = parsed
-        except (OSError, json.JSONDecodeError) as error:
+        except (OSError, ValueError, UnicodeDecodeError, json.JSONDecodeError) as error:
             return CheckExecutionResult(
                 check_name=check.name,
                 kind=check.kind,

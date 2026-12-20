@@ -19,6 +19,7 @@ garden = "garden.cli:main"
 packages = [
   "garden",
   "garden.adapters",
+  "garden.handoff",
   "garden._nursery.templates",
   "garden._nursery.harnesses",
   "garden._nursery.skills",

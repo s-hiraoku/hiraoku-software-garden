@@ -17,9 +17,20 @@ from garden.adapters.providers import (
 )
 from garden.definition import AgentConfig
 from garden.env_sanitize import FORBIDDEN_ENV_ALLOW_KEYS, build_allowed_env
+from garden.fs_utils import atomic_write_private_bytes, ensure_no_symlink_subpath
 
 
 PROVIDER_ADAPTERS = ("codex", "claude", "gemini", "antigravity")
+
+
+def _safe_write_step_file(step_dir: Path, path: Path, content: bytes) -> str | None:
+    """Write a step artifact without following symlinks; returns an error string on symlink/dir tamper."""
+    try:
+        ensure_no_symlink_subpath(step_dir, path.name)
+        atomic_write_private_bytes(path, content)
+    except (ValueError, OSError) as err:
+        return str(err)
+    return None
 
 
 def run_command_adapter(
@@ -38,12 +49,25 @@ def run_command_adapter(
     stdout_file = step_dir / "stdout.log"
     stderr_file = step_dir / "stderr.log"
 
-    req_path.write_text(
-        json.dumps(request.to_dict(), ensure_ascii=False, indent=2),
-        encoding="utf-8",
+    init_err = _safe_write_step_file(
+        step_dir,
+        req_path,
+        json.dumps(request.to_dict(), ensure_ascii=False, indent=2).encode("utf-8"),
     )
     prompt_text = build_agent_prompt(request)
-    prompt_path.write_text(prompt_text, encoding="utf-8")
+    if init_err is None:
+        init_err = _safe_write_step_file(
+            step_dir, prompt_path, prompt_text.encode("utf-8")
+        )
+    if init_err is not None:
+        return (
+            AgentResponse(
+                outcome="failed",
+                summary=f"refusing tampered agent step input artifact: {init_err}",
+                usage=AgentUsage(cost_usd=None),
+            ),
+            None,
+        )
 
     env = (
         {
@@ -78,14 +102,18 @@ def run_command_adapter(
             check=False,
         )
     except subprocess.TimeoutExpired as error:
-        stdout_file.write_text(
-            error.stdout.decode("utf-8", errors="replace") if isinstance(error.stdout, bytes) else (error.stdout or ""),
-            encoding="utf-8",
+        out_bytes = (
+            error.stdout
+            if isinstance(error.stdout, bytes)
+            else (error.stdout or "").encode("utf-8", errors="replace")
         )
-        stderr_file.write_text(
-            error.stderr.decode("utf-8", errors="replace") if isinstance(error.stderr, bytes) else (error.stderr or ""),
-            encoding="utf-8",
+        err_bytes = (
+            error.stderr
+            if isinstance(error.stderr, bytes)
+            else (error.stderr or "").encode("utf-8", errors="replace")
         )
+        _safe_write_step_file(step_dir, stdout_file, out_bytes)
+        _safe_write_step_file(step_dir, stderr_file, err_bytes)
         return (
             AgentResponse(
                 outcome="failed",
@@ -94,8 +122,10 @@ def run_command_adapter(
             None,
         )
     except OSError as error:
-        stdout_file.write_text("", encoding="utf-8")
-        stderr_file.write_text(str(error), encoding="utf-8")
+        _safe_write_step_file(step_dir, stdout_file, b"")
+        _safe_write_step_file(
+            step_dir, stderr_file, str(error).encode("utf-8", errors="replace")
+        )
         return (
             AgentResponse(
                 outcome="failed",
@@ -104,8 +134,37 @@ def run_command_adapter(
             None,
         )
 
-    stdout_file.write_text(proc.stdout, encoding="utf-8")
-    stderr_file.write_text(proc.stderr, encoding="utf-8")
+    # Guard against a sandboxed agent swapping step_dir artifacts for symlinks
+    # targeting outside step_dir before the unsandboxed parent reads/writes them (H4).
+    tamper_err = (
+        _safe_write_step_file(
+            step_dir, stdout_file, proc.stdout.encode("utf-8", errors="replace")
+        )
+        or _safe_write_step_file(
+            step_dir, stderr_file, proc.stderr.encode("utf-8", errors="replace")
+        )
+    )
+    if tamper_err is not None:
+        return (
+            AgentResponse(
+                outcome="failed",
+                summary=f"refusing symlinked agent step artifact: {tamper_err}",
+                usage=AgentUsage(cost_usd=None),
+            ),
+            proc.returncode,
+        )
+
+    try:
+        ensure_no_symlink_subpath(step_dir, res_path.name)
+    except ValueError as err:
+        return (
+            AgentResponse(
+                outcome="failed",
+                summary=f"refusing symlinked agent response file: {err}",
+                usage=AgentUsage(cost_usd=None),
+            ),
+            proc.returncode,
+        )
 
     if res_path.is_file():
         response = load_agent_response(res_path)
@@ -125,16 +184,47 @@ def run_command_adapter(
                     question=response.question,
                     usage=merge_authoritative_usage(response.usage, cli_usage),
                 )
-                res_path.write_text(
-                    json.dumps(response.to_dict(), ensure_ascii=False, indent=2) + "\n",
-                    encoding="utf-8",
+                write_err = _safe_write_step_file(
+                    step_dir,
+                    res_path,
+                    (json.dumps(response.to_dict(), ensure_ascii=False, indent=2) + "\n").encode(
+                        "utf-8"
+                    ),
                 )
+                if write_err is not None:
+                    return (
+                        AgentResponse(
+                            outcome="failed",
+                            summary=f"refusing tampered agent response file: {write_err}",
+                            usage=AgentUsage(cost_usd=None),
+                        ),
+                        proc.returncode,
+                    )
+    elif res_path.exists() or res_path.is_symlink():
+        return (
+            AgentResponse(
+                outcome="failed",
+                summary=f"refusing non-regular agent response file: {res_path.name}",
+                usage=AgentUsage(cost_usd=None),
+            ),
+            proc.returncode,
+        )
     elif agent.adapter in PROVIDER_ADAPTERS:
         response = parse_provider_stdout(agent.adapter, proc.stdout, proc.returncode)
-        res_path.write_text(
-            json.dumps(response.to_dict(), ensure_ascii=False, indent=2) + "\n",
-            encoding="utf-8",
+        write_err = _safe_write_step_file(
+            step_dir,
+            res_path,
+            (json.dumps(response.to_dict(), ensure_ascii=False, indent=2) + "\n").encode("utf-8"),
         )
+        if write_err is not None:
+            return (
+                AgentResponse(
+                    outcome="failed",
+                    summary=f"refusing tampered agent response file: {write_err}",
+                    usage=AgentUsage(cost_usd=None),
+                ),
+                proc.returncode,
+            )
     else:
         response = load_agent_response(res_path)
 
