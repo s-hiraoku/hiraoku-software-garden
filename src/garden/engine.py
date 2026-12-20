@@ -878,6 +878,7 @@ def run_flow(
     def _exec_check(
         check_cfg: CheckConfig, step_label: str
     ) -> CheckExecutionResult:
+        nonlocal needs_human, escalation
         sdir, rel_step = _next_step_dir(step_label)
         check_extra = (
             {"garden_dir": layout.garden_dir} if layout.mode == "external" else {}
@@ -890,21 +891,43 @@ def run_flow(
             step_dir=sdir,
             **check_extra,
         )
-        write_step_json(
-            sdir,
-            {
-                "step_id": step_label,
-                "type": "check",
-                "check": check_cfg.name,
-                "kind": check_cfg.kind,
-                "status": res.status,
-                "reason": res.reason,
-                "exit_code": res.exit_code,
-                "duration_sec": res.duration_sec,
-                "detail": res.detail,
-                "formal": res.formal,
-            },
-        )
+        try:
+            write_step_json(
+                sdir,
+                {
+                    "step_id": step_label,
+                    "type": "check",
+                    "check": check_cfg.name,
+                    "kind": check_cfg.kind,
+                    "status": res.status,
+                    "reason": res.reason,
+                    "exit_code": res.exit_code,
+                    "duration_sec": res.duration_sec,
+                    "detail": res.detail,
+                    "formal": res.formal,
+                },
+            )
+        except (ValueError, OSError) as error:
+            needs_human = True
+            escalation = {
+                "kind": "escalation",
+                "reason": "step_artifact_tamper",
+                "detail": str(error),
+            }
+            return CheckExecutionResult(
+                check_name=res.check_name,
+                kind=res.kind,
+                status="inconclusive",
+                reason="step_artifact_tamper",
+                exit_code=res.exit_code,
+                duration_sec=res.duration_sec,
+                stdout_path=res.stdout_path,
+                stderr_path=res.stderr_path,
+                evidence_dir=res.evidence_dir,
+                report=res.report,
+                formal=res.formal,
+                detail=str(error),
+            )
         step_records.append(rel_step)
         check_cache[check_cfg.name] = res
         if check_cfg.status == "active":
@@ -1293,6 +1316,9 @@ def run_flow(
 
                 while True:
                     res = _exec_check(check_cfg, step.id)
+                    if needs_human:
+                        stop_flow = True
+                        break
                     if check_cfg.status == "proposed":
                         # Proposed checks never block mandatory flow progression
                         break
@@ -1437,6 +1463,8 @@ def run_flow(
                     else:
                         res = _exec_check(check_cfg, f"{step.id}-{cname}")
                         reused = False
+                    if needs_human:
+                        break
                     gate_summary[cname] = {
                         "status": res.status,
                         "reason": res.reason,
@@ -1458,16 +1486,25 @@ def run_flow(
                         }
 
                 sdir, rel_step = _next_step_dir(step.id)
-                write_step_json(
-                    sdir,
-                    {
-                        "step_id": step.id,
-                        "type": "gate",
-                        "checks": gate_summary,
-                    },
-                )
+                try:
+                    write_step_json(
+                        sdir,
+                        {
+                            "step_id": step.id,
+                            "type": "gate",
+                            "checks": gate_summary,
+                        },
+                    )
+                except (ValueError, OSError) as error:
+                    needs_human = True
+                    escalation = {
+                        "kind": "escalation",
+                        "reason": "step_artifact_tamper",
+                        "detail": str(error),
+                    }
+                    break
                 step_records.append(rel_step)
-                if inconclusive_occurred or failed_occurred:
+                if needs_human or inconclusive_occurred or failed_occurred:
                     break
 
             elif step.type == "report":

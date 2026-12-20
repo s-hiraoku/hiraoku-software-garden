@@ -1314,11 +1314,15 @@ def main(argv: list[str] | None = None) -> int:
             if args.mark_running is not None and args.clear_running is not None:
                 raise ValueError("--mark-running and --clear-running cannot be combined")
             if args.mark_running is not None:
-                marked = mark_github_running(args.mark_running, gh_repo=args.gh_repo)
+                marked = mark_github_running(
+                    args.mark_running, cwd=Path.cwd(), gh_repo=args.gh_repo
+                )
                 print(json.dumps(marked, ensure_ascii=False, indent=2))
                 return 0
             if args.clear_running is not None:
-                cleared = clear_github_running(args.clear_running, gh_repo=args.gh_repo)
+                cleared = clear_github_running(
+                    args.clear_running, cwd=Path.cwd(), gh_repo=args.gh_repo
+                )
                 print(json.dumps(cleared, ensure_ascii=False, indent=2))
                 return 0
             if args.run_dir is None:
@@ -1334,13 +1338,19 @@ def main(argv: list[str] | None = None) -> int:
                 return 0
             if args.notify_tracking_issues:
                 notified = notify_tracking_issues(
-                    args.run_dir, dry_run=args.dry_run, gh_repo=args.gh_repo
+                    args.run_dir,
+                    cwd=Path.cwd(),
+                    dry_run=args.dry_run,
+                    gh_repo=args.gh_repo,
                 )
                 print(json.dumps(notified, ensure_ascii=False, indent=2))
                 return 0
             if args.post_github_issue is not None:
                 posted = post_github_report(
-                    args.run_dir, args.post_github_issue, gh_repo=args.gh_repo
+                    args.run_dir,
+                    args.post_github_issue,
+                    cwd=Path.cwd(),
+                    gh_repo=args.gh_repo,
                 )
                 print(json.dumps(posted, ensure_ascii=False, indent=2))
                 return 0

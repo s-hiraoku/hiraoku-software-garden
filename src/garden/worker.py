@@ -85,6 +85,9 @@ from garden.pr_watch import (
 )
 from garden.report import (
     DEFAULT_CLAIM_TTL_SEC,
+    _fetch_issue_comments_graphql,
+    _resolve_github_target,
+    comments_need_author_type_enrichment,
     filter_trusted_claim_comments,
     find_earlier_foreign_active_claim,
     find_foreign_active_claim,
@@ -816,6 +819,32 @@ def _fetch_ready_issues(
     return issues, True, None
 
 
+def _enrich_typed_issue_comments_if_needed(
+    target: WorkerTarget,
+    issue_number: int,
+    raw_comments: list[Any],
+    *,
+    trusted_bots: frozenset[str],
+) -> list[Any] | None:
+    """Fetch GraphQL comments with exact `author.__typename` when `gh issue view` omits author types."""
+    if not comments_need_author_type_enrichment(raw_comments, trusted_bots=trusted_bots):
+        return raw_comments
+    resolved = _split_repo_identity(target) or _resolve_github_target(
+        target.root, target.gh_repo
+    )
+    if resolved is None:
+        return None
+    host, owner, repo = resolved
+    return _fetch_issue_comments_graphql(
+        owner,
+        repo,
+        issue_number,
+        cwd=target.root,
+        hostname=host,
+        gh_runner=_run_gh,
+    )
+
+
 def _fetch_issue_claim_comments(
     target: WorkerTarget,
     issue_number: int,
@@ -842,8 +871,13 @@ def _fetch_issue_claim_comments(
     raw_comments = data.get("comments") if isinstance(data, dict) else None
     if not isinstance(raw_comments, list):
         return None
+    enriched = _enrich_typed_issue_comments_if_needed(
+        target, issue_number, raw_comments, trusted_bots=trusted_bots
+    )
+    if enriched is None:
+        return None
     return filter_trusted_claim_comments(
-        raw_comments,
+        enriched,
         trusted_bots=trusted_bots,
         trusted_reviewers=trusted_reviewers,
     )
@@ -899,8 +933,13 @@ def _verify_issue_still_eligible(
 
     raw_comments = data.get("comments")
     if isinstance(raw_comments, list):
+        enriched = _enrich_typed_issue_comments_if_needed(
+            target, issue_number, raw_comments, trusted_bots=trusted_bots
+        )
+        if enriched is None:
+            return False, "pre_exec_typed_comments_fetch_failed", True
         trusted_bodies = filter_trusted_claim_comments(
-            raw_comments,
+            enriched,
             trusted_bots=trusted_bots,
             trusted_reviewers=trusted_reviewers,
         )
@@ -2743,19 +2782,28 @@ def poll_worker_once(
                             else None
                         )
                         if isinstance(raw_cmts, list):
-                            trusted_bodies = filter_trusted_claim_comments(
+                            enriched_cmts = _enrich_typed_issue_comments_if_needed(
+                                target,
+                                cand.number,
                                 raw_cmts,
                                 trusted_bots=effective_claim_bots,
-                                trusted_reviewers=trusted_reviewers,
                             )
-                            earlier_hub = find_earlier_foreign_active_claim(
-                                trusted_bodies,
-                                own_hub_id=target.hub_id,
-                                own_runner_id=runner_id,
-                                own_ts=claim_ts,
-                                now=clock(),
-                                ttl_sec=effective_claim_ttl,
-                            )
+                            if enriched_cmts is not None:
+                                trusted_bodies = filter_trusted_claim_comments(
+                                    enriched_cmts,
+                                    trusted_bots=effective_claim_bots,
+                                    trusted_reviewers=trusted_reviewers,
+                                )
+                                earlier_hub = find_earlier_foreign_active_claim(
+                                    trusted_bodies,
+                                    own_hub_id=target.hub_id,
+                                    own_runner_id=runner_id,
+                                    own_ts=claim_ts,
+                                    now=clock(),
+                                    ttl_sec=effective_claim_ttl,
+                                )
+                            else:
+                                earlier_hub = None
                             if earlier_hub is not None:
                                 skipped_issues.append(
                                     {

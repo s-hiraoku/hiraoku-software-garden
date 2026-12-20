@@ -71,6 +71,9 @@ from garden.issues import (
 )
 from garden.report import (
     MANAGED_LABEL_SPECS,
+    _fetch_issue_comments_graphql,
+    _resolve_github_target,
+    comments_need_author_type_enrichment,
     filter_trusted_claim_comments,
     parse_garden_markers,
 )
@@ -461,10 +464,13 @@ def _is_trusted_reviewer(
     bot_app_slugs = {b[:-5] for b in bot_app_entries}
     machine_user_entries = normalized_bots - bot_app_entries - bot_app_slugs
     if is_bot:
+        bare_login = login[:-5] if login.endswith("[bot]") and len(login) > 5 else login
         return (
             login in bot_app_entries
             or f"{login}[bot]" in bot_app_entries
             or login in bot_app_slugs
+            or login in machine_user_entries
+            or bare_login in machine_user_entries
         )
     if login in machine_user_entries:
         return True
@@ -1161,7 +1167,7 @@ def fetch_pr_snapshot(
     if repo_id:
         parts = repo_id.split("/")
         if len(parts) == 3:
-            hostname = parts[0] if parts[0] != "github.com" else None
+            hostname = parts[0]
             owner_repo = (parts[1], parts[2])
             threads, threads_complete, threads_error = _fetch_review_threads_graphql(
                 parts[1], parts[2], pr_number, cwd=cwd, hostname=hostname
@@ -1620,7 +1626,7 @@ def _resolve_pr_sandbox_prefix(
             raw_target = home_res / rel
             try:
                 resolved = raw_target.resolve(strict=True)
-            except OSError:
+            except (OSError, RuntimeError):
                 continue
             if (
                 resolved in masked_targets
@@ -2569,6 +2575,30 @@ def _hydrate_pr_watch_round_state(
     raw_comments = data.get("comments")
     if not isinstance(raw_comments, list):
         return 0, set(), None, False, "pr_watch_round_hydration_invalid_json: missing comments list"
+
+    if comments_need_author_type_enrichment(raw_comments, trusted_bots=claim_trusted_bots):
+        target = _resolve_github_target(cwd, gh_repo)
+        if target is None:
+            return (
+                0,
+                set(),
+                None,
+                False,
+                "pr_watch_round_hydration_failed: cannot resolve repository for typed comment enrichment",
+            )
+        t_host, t_owner, t_repo = target
+        typed_comments = _fetch_issue_comments_graphql(
+            t_owner, t_repo, pr_number, cwd=cwd, hostname=t_host, gh_runner=_run_gh
+        )
+        if typed_comments is None:
+            return (
+                0,
+                set(),
+                None,
+                False,
+                "pr_watch_round_hydration_failed: graphql typed comments lookup failed",
+            )
+        raw_comments = typed_comments
 
     trusted_bodies = _filter_pr_watch_round_comments(
         raw_comments,

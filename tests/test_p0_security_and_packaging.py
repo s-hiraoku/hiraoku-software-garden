@@ -152,9 +152,12 @@ class P0SecurityAndPackagingTests(unittest.TestCase):
             return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(graphql_payload), stderr="")
 
         with mock.patch("garden.report.subprocess.run", side_effect=_fake_gql):
-            fetched_gql = fetch_github_issue_comments(42, gh_repo="s-hiraoku/example")
+            fetched_gql = fetch_github_issue_comments(42, gh_repo="github.com/s-hiraoku/example")
         self.assertEqual(fetched_gql, ["real-gha-bot-marker"])
         self.assertEqual(calls[0][:3], ["gh", "api", "graphql"])
+        # Explicit github.com host-qualified selector MUST pass --hostname github.com (ignore GH_HOST)
+        self.assertIn("--hostname", calls[0])
+        self.assertEqual(calls[0][calls[0].index("--hostname") + 1], "github.com")
 
     def test_h3_linux_bwrap_masks_regular_credential_files_and_unshares_namespaces(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -453,6 +456,14 @@ check = "c1"
                 trusted_bots=DEFAULT_TRUSTED_REVIEW_BOTS,
             )
         )
+        # Bare configured review bot (--trusted-review-bot custom-reviewer) MUST match verified Bot
+        self.assertTrue(
+            _is_trusted_reviewer(
+                {"login": "custom-reviewer", "__typename": "Bot"},
+                "NONE",
+                trusted_bots=frozenset({"custom-reviewer"}),
+            )
+        )
         # Regular User cannot stall PR watch via fake "review in progress" comment!
         self.assertFalse(
             _detect_review_bot_pending(
@@ -713,6 +724,170 @@ check = "c1"
                 corrupt_bundle["files"],
             )
             self.assertNotIn("lease", after_corrupt[PROPOSAL_STORE_STATE_KEY])
+
+    def test_coderabbit_followups_check_step_tamper_and_typed_comment_enrichment(self) -> None:
+        from garden.engine import run_flow
+        from garden.pr_watch import _hydrate_pr_watch_round_state
+        from garden.worker import WorkerTarget, _fetch_issue_claim_comments
+
+        # 1) Check step creating a symlinked step.json must finalize cleanly as NEEDS_HUMAN (no crash)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            outside = root / "outside-step.json"
+            outside.write_text("KEEP", encoding="utf-8")
+            repo = init_target_repo(root / "repo")
+            (repo / "docs" / "specs").mkdir(parents=True)
+            (repo / "docs" / "specs" / "app.md").write_text(
+                sample_spec("approved"), encoding="utf-8"
+            )
+            (repo / ".garden").mkdir()
+            evil_chk_cmd = (
+                "import os, pathlib; "
+                "ev = pathlib.Path(os.environ['GARDEN_EVIDENCE_DIR']); "
+                f"(ev.parent / 'step.json').symlink_to({str(outside)!r})"
+            )
+            (repo / ".garden" / "garden.toml").write_text(
+                f"""
+schema_version = 1
+[template]
+name = "cli"
+version = 1
+[common_harness]
+name = "pstack"
+ref = "{PSTACK_SHA}"
+[target_harness]
+name = "h"
+version = 1
+[spec]
+paths = ["docs/specs/app.md"]
+approval_branch = "main"
+[delegation]
+mode = "observe_only"
+allowed_paths = []
+forbidden_paths = [".garden/**", "docs/specs/app.md"]
+max_retries = 1
+max_duration_sec = 120
+max_cost_usd = 0.0
+[checks.c_tamper]
+command = ["python3", "-c", {json.dumps(evil_chk_cmd)}]
+covers = ["AC-001"]
+[flows.verify]
+[[flows.verify.steps]]
+id = "s_chk"
+type = "check"
+check = "c_tamper"
+on_inconclusive = "retry"
+""",
+                encoding="utf-8",
+            )
+            commit_all(repo, "init check tamper flow")
+            res = run_flow(repo, "verify", force=True)
+            self.assertEqual(res.verdict, "NEEDS_HUMAN")
+            self.assertEqual(res.run_data["escalation"]["reason"], "step_artifact_tamper")
+            self.assertEqual(outside.read_text(encoding="utf-8"), "KEEP")
+
+        # 2) _hydrate_pr_watch_round_state & worker._fetch_issue_claim_comments enrich untyped gh comments via GraphQL
+        def _fake_untyped_then_graphql(args, *, cwd, gh_repo=None, timeout=30):
+            if args[:2] == ["pr", "view"]:
+                return subprocess.CompletedProcess(
+                    ["gh", *args],
+                    0,
+                    stdout=json.dumps(
+                        {
+                            "comments": [
+                                {
+                                    "author": {"login": "garden-runner"},
+                                    "authorAssociation": "NONE",
+                                    "body": "<!-- garden:v1 kind=pr_watch_round pr=99 hub=h1 round=2 -->",
+                                }
+                            ],
+                            "commits": [],
+                        }
+                    ),
+                    stderr="",
+                )
+            if args[:2] == ["issue", "view"]:
+                return subprocess.CompletedProcess(
+                    ["gh", *args],
+                    0,
+                    stdout=json.dumps(
+                        {
+                            "comments": [
+                                {
+                                    "author": {"login": "garden-runner"},
+                                    "authorAssociation": "NONE",
+                                    "body": "<!-- garden:claim v1 hub=other issue=5 status=active ts=100 -->",
+                                }
+                            ]
+                        }
+                    ),
+                    stderr="",
+                )
+            if args[:2] == ["api", "graphql"]:
+                return subprocess.CompletedProcess(
+                    ["gh", *args],
+                    0,
+                    stdout=json.dumps(
+                        {
+                            "data": {
+                                "repository": {
+                                    "issueOrPullRequest": {
+                                        "comments": {
+                                            "pageInfo": {"hasNextPage": False, "endCursor": None},
+                                            "nodes": [
+                                                {
+                                                    "body": "<!-- garden:v1 kind=pr_watch_round pr=99 hub=h1 round=2 -->\n<!-- garden:claim v1 hub=other issue=5 status=active ts=100 -->",
+                                                    "authorAssociation": "NONE",
+                                                    "viewerDidAuthor": False,
+                                                    "author": {"login": "garden-runner", "__typename": "Bot"},
+                                                },
+                                                {
+                                                    "body": "<!-- garden:v1 kind=pr_watch_round pr=99 hub=h1 round=99 -->\n<!-- garden:claim v1 hub=spoof issue=5 status=active ts=100 -->",
+                                                    "authorAssociation": "NONE",
+                                                    "viewerDidAuthor": False,
+                                                    "author": {"login": "garden-runner", "__typename": "User"},
+                                                },
+                                            ],
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    ),
+                    stderr="",
+                )
+            raise AssertionError(f"unexpected gh args: {args}")
+
+        with mock.patch("garden.pr_watch._run_gh", side_effect=_fake_untyped_then_graphql):
+            rounds, _, _, ok, err = _hydrate_pr_watch_round_state(
+                99,
+                cwd=REPO_ROOT,
+                gh_repo="github.com/s-hiraoku/example",
+                hub_id="h1",
+                claim_trusted_bots=frozenset({"garden-runner", "garden-runner[bot]"}),
+                trusted_reviewers=frozenset(),
+            )
+        self.assertTrue(ok, err)
+        self.assertEqual(rounds, 2)
+
+        target = WorkerTarget(
+            repo_id="app",
+            root=REPO_ROOT,
+            repo_identity="github.com/s-hiraoku/example",
+            gh_repo="github.com/s-hiraoku/example",
+            hub_id="h1",
+        )
+        with mock.patch("garden.worker._run_gh", side_effect=_fake_untyped_then_graphql):
+            claim_bodies = _fetch_issue_claim_comments(
+                target,
+                5,
+                trusted_bots=frozenset({"garden-runner", "garden-runner[bot]"}),
+            )
+        self.assertIsNotNone(claim_bodies)
+        assert claim_bodies is not None
+        self.assertEqual(len(claim_bodies), 1)
+        self.assertIn("hub=other", claim_bodies[0])
+        self.assertNotIn("hub=spoof", claim_bodies[0])
 
 
 if __name__ == "__main__":

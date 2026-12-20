@@ -187,7 +187,7 @@ jobs:
                 process.stdout.write("invalid\n");
                 process.exit(0);
               }
-              const m = raw.match(/^(npm|pnpm|yarn|bun)@([0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?)(?:\+sha(?:256|512)\.[0-9a-fA-F]+)?$/);
+              const m = raw.match(/^(npm|pnpm|yarn|bun)@([0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?)(?:\+sha(?:224|256|512)\.[0-9a-fA-F]+)?$/);
               if (!m) {
                 process.stdout.write("invalid\n");
                 process.exit(0);

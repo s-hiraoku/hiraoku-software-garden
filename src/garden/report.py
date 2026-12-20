@@ -568,7 +568,11 @@ query($owner: String!, $repo: String!, $number: Int!, $after: String) {
 def _resolve_github_target(
     cwd: Path | None, gh_repo: str | None
 ) -> tuple[str | None, str, str] | None:
-    """Resolve `(hostname, owner, repo)` using `garden.issues` single-owner parsers."""
+    """Resolve `(hostname, owner, repo)` using `garden.issues` single-owner parsers.
+
+    Preserves explicit hostnames (including `github.com`) from host-qualified selectors
+    and inferred remote URLs so an enterprise `GH_HOST` can never hijack queries.
+    """
     from garden.git_utils import list_remotes
     from garden.issues import parse_github_owner_repo, parse_repo_identity
 
@@ -586,8 +590,7 @@ def _resolve_github_target(
         if ident is not None:
             parts = ident.split("/")
             if len(parts) == 3:
-                host = parts[0] if parts[0] != "github.com" else None
-                return host, parts[1], parts[2]
+                return parts[0], parts[1], parts[2]
         return None
 
     if cwd is not None:
@@ -599,9 +602,40 @@ def _resolve_github_target(
         if ident is not None:
             parts = ident.split("/")
             if len(parts) == 3:
-                host = parts[0] if parts[0] != "github.com" else None
-                return host, parts[1], parts[2]
+                return parts[0], parts[1], parts[2]
     return None
+
+
+def comments_need_author_type_enrichment(
+    raw_comments: list[Any],
+    *,
+    trusted_bots: frozenset[str] = frozenset(),
+) -> bool:
+    """Return True if any comment dict carries an untyped bare `author.login` matching a configured `[bot]` slug.
+
+    Avoids extra GraphQL round-trips when comments are already typed or belong only to
+    logins that cannot match any configured GitHub App bot slug.
+    """
+    bot_app_slugs = {
+        b.strip().lower()[:-5]
+        for b in trusted_bots
+        if b.strip().lower().endswith("[bot]") and len(b.strip()) > 5
+    }
+    if not bot_app_slugs:
+        return False
+    for item in raw_comments:
+        if not isinstance(item, dict):
+            continue
+        author = item.get("author")
+        if not isinstance(author, dict):
+            continue
+        login = str(author.get("login") or "").strip().lower()
+        if not login or login.endswith("[bot]") or login not in bot_app_slugs:
+            continue
+        if any(key in author for key in ("__typename", "type", "is_bot")):
+            continue
+        return True
+    return False
 
 
 def _fetch_issue_comments_graphql(
@@ -611,13 +645,13 @@ def _fetch_issue_comments_graphql(
     *,
     cwd: Path | None = None,
     hostname: str | None = None,
+    gh_runner: Any | None = None,
 ) -> list[dict[str, Any]] | None:
     """Fetch paginated Issue/PR comments with exact `author.__typename` via GraphQL."""
     all_nodes: list[dict[str, Any]] = []
     cursor: str | None = None
     for _ in range(20):
-        cmd = [
-            "gh",
+        gh_args = [
             "api",
             "graphql",
             "-f",
@@ -630,19 +664,22 @@ def _fetch_issue_comments_graphql(
             f"number={issue_number}",
         ]
         if hostname:
-            cmd.extend(["--hostname", hostname])
+            gh_args.extend(["--hostname", hostname])
         if cursor:
-            cmd.extend(["-f", f"after={cursor}"])
+            gh_args.extend(["-f", f"after={cursor}"])
         try:
-            proc = subprocess.run(
-                cmd,
-                cwd=cwd,
-                capture_output=True,
-                text=True,
-                timeout=15,
-                check=False,
-            )
-        except (OSError, subprocess.TimeoutExpired):
+            if gh_runner is not None:
+                proc = gh_runner(gh_args, cwd=cwd, timeout=15)
+            else:
+                proc = subprocess.run(
+                    ["gh", *gh_args],
+                    cwd=cwd,
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
+                    check=False,
+                )
+        except (OSError, RuntimeError, subprocess.TimeoutExpired):
             return None
         if proc.returncode != 0:
             return None
