@@ -457,9 +457,17 @@ check = "c1"
             )
         )
         # Bare configured review bot (--trusted-review-bot custom-reviewer) MUST match verified Bot
+        # and MUST REJECT a regular User with the same login!
         self.assertTrue(
             _is_trusted_reviewer(
                 {"login": "custom-reviewer", "__typename": "Bot"},
+                "NONE",
+                trusted_bots=frozenset({"custom-reviewer"}),
+            )
+        )
+        self.assertFalse(
+            _is_trusted_reviewer(
+                {"login": "custom-reviewer", "__typename": "User"},
                 "NONE",
                 trusted_bots=frozenset({"custom-reviewer"}),
             )
@@ -888,6 +896,105 @@ on_inconclusive = "retry"
         self.assertEqual(len(claim_bodies), 1)
         self.assertIn("hub=other", claim_bodies[0])
         self.assertNotIn("hub=spoof", claim_bodies[0])
+
+        # 3) Post-claim race arbitration must stop launch if GraphQL author-type enrichment fails
+        from garden.worker import poll_worker_once
+
+        with tempfile.TemporaryDirectory() as tmp:
+            wt_repo = init_target_repo(Path(tmp) / "app", remote="https://github.com/s-hiraoku/example.git")
+            (wt_repo / "README.md").write_text("hi\n", encoding="utf-8")
+            commit_all(wt_repo, "init")
+            race_target = WorkerTarget(
+                repo_id="app",
+                root=wt_repo,
+                repo_identity="github.com/s-hiraoku/example",
+                gh_repo="github.com/s-hiraoku/example",
+                hub_id="h1",
+            )
+            claim_posted_flag = {"posted": False}
+            released_claims: list[dict[str, object]] = []
+
+            def _fake_race_gh(args, *, cwd, gh_repo=None, timeout=30):
+                if args[:2] == ["issue", "view"] and "state,labels,comments" in args:
+                    return subprocess.CompletedProcess(
+                        ["gh", *args],
+                        0,
+                        stdout=json.dumps(
+                            {"state": "OPEN", "labels": [{"name": "garden:ready"}], "comments": []}
+                        ),
+                        stderr="",
+                    )
+                if args[:2] == ["issue", "view"]:
+                    if not claim_posted_flag["posted"]:
+                        return subprocess.CompletedProcess(
+                            ["gh", *args], 0, stdout=json.dumps({"comments": []}), stderr=""
+                        )
+                    # Post-claim arbitration sees an untyped bot comment matching claim_trusted_bots
+                    return subprocess.CompletedProcess(
+                        ["gh", *args],
+                        0,
+                        stdout=json.dumps(
+                            {
+                                "comments": [
+                                    {
+                                        "author": {"login": "peer-bot"},
+                                        "authorAssociation": "NONE",
+                                        "body": "<!-- garden:claim v1 hub=h2 issue=11 status=active ts=50 -->",
+                                    }
+                                ]
+                            }
+                        ),
+                        stderr="",
+                    )
+                if args[:2] == ["api", "graphql"]:
+                    # Simulate GraphQL failure during post-claim enrichment
+                    return subprocess.CompletedProcess(["gh", *args], 1, stdout="", stderr="graphql 502")
+                return subprocess.CompletedProcess(["gh", *args], 0, stdout="{}", stderr="")
+
+            def _fake_post_claim(issue_num, **kwargs):
+                if kwargs.get("status") == "active":
+                    claim_posted_flag["posted"] = True
+                elif kwargs.get("status") == "released":
+                    released_claims.append(kwargs)
+                return ("https://github.com/s-hiraoku/example/issues/11#c", 100)
+
+            ready_issue = {
+                "number": 11,
+                "title": "Demo",
+                "body": "body",
+                "url": "https://github.com/s-hiraoku/example/issues/11",
+                "state": "OPEN",
+                "labels": ["garden:ready"],
+                "updatedAt": "2026-12-20T00:00:00Z",
+            }
+            with (
+                mock.patch("garden.worker._run_gh", side_effect=_fake_race_gh),
+                mock.patch("garden.worker._fetch_ready_issues", return_value=([ready_issue], True, None)),
+                mock.patch("garden.worker._fetch_open_linked_issue_numbers", return_value=(set(), True, None)),
+                mock.patch("garden.worker._fetch_open_prs_for_care", return_value=([], True, None)),
+                mock.patch("garden.worker._verify_ready_label_authorized", return_value=(True, "ok", {})),
+                mock.patch("garden.worker.post_github_claim_marker", side_effect=_fake_post_claim),
+                mock.patch("garden.worker.work_issue") as mock_work_issue,
+            ):
+                report = poll_worker_once(
+                    [race_target],
+                    max_issues=1,
+                    care_open_prs=False,
+                    max_prs_per_run=1,
+                    trusted_bots=frozenset({"peer-bot[bot]"}),
+                    claim_trusted_bots=frozenset({"peer-bot[bot]"}),
+                    clock=lambda: 100.0,
+                )
+            mock_work_issue.assert_not_called()
+            self.assertEqual(report["processed"], [])
+            self.assertTrue(
+                any(
+                    s.get("reason") == "post_claim_typed_comments_fetch_failed"
+                    for s in report["skipped_issues"]
+                ),
+                report["skipped_issues"],
+            )
+            self.assertEqual(len(released_claims), 1)
 
 
 if __name__ == "__main__":

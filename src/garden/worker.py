@@ -2788,22 +2788,28 @@ def poll_worker_once(
                                 raw_cmts,
                                 trusted_bots=effective_claim_bots,
                             )
-                            if enriched_cmts is not None:
-                                trusted_bodies = filter_trusted_claim_comments(
-                                    enriched_cmts,
-                                    trusted_bots=effective_claim_bots,
-                                    trusted_reviewers=trusted_reviewers,
+                            if enriched_cmts is None:
+                                skipped_issues.append(
+                                    {
+                                        "repo": target.repo_id,
+                                        "number": cand.number,
+                                        "reason": "post_claim_typed_comments_fetch_failed",
+                                    }
                                 )
-                                earlier_hub = find_earlier_foreign_active_claim(
-                                    trusted_bodies,
-                                    own_hub_id=target.hub_id,
-                                    own_runner_id=runner_id,
-                                    own_ts=claim_ts,
-                                    now=clock(),
-                                    ttl_sec=effective_claim_ttl,
-                                )
-                            else:
-                                earlier_hub = None
+                                continue
+                            trusted_bodies = filter_trusted_claim_comments(
+                                enriched_cmts,
+                                trusted_bots=effective_claim_bots,
+                                trusted_reviewers=trusted_reviewers,
+                            )
+                            earlier_hub = find_earlier_foreign_active_claim(
+                                trusted_bodies,
+                                own_hub_id=target.hub_id,
+                                own_runner_id=runner_id,
+                                own_ts=claim_ts,
+                                now=clock(),
+                                ttl_sec=effective_claim_ttl,
+                            )
                             if earlier_hub is not None:
                                 skipped_issues.append(
                                     {

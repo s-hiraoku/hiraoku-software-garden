@@ -460,20 +460,17 @@ def _is_trusted_reviewer(
         return False
     is_bot = _is_bot_author(author_raw)
     normalized_bots = {b.strip().lower() for b in trusted_bots if b.strip()}
-    bot_app_entries = {b for b in normalized_bots if b.endswith("[bot]") and len(b) > 5}
-    bot_app_slugs = {b[:-5] for b in bot_app_entries}
-    machine_user_entries = normalized_bots - bot_app_entries - bot_app_slugs
+    bot_slugs = {
+        b[:-5] if b.endswith("[bot]") and len(b) > 5 else b
+        for b in normalized_bots
+    }
     if is_bot:
         bare_login = login[:-5] if login.endswith("[bot]") and len(login) > 5 else login
         return (
-            login in bot_app_entries
-            or f"{login}[bot]" in bot_app_entries
-            or login in bot_app_slugs
-            or login in machine_user_entries
-            or bare_login in machine_user_entries
+            login in normalized_bots
+            or f"{login}[bot]" in normalized_bots
+            or bare_login in bot_slugs
         )
-    if login in machine_user_entries:
-        return True
     if trusted_humans is not None and login in trusted_humans:
         return True
     return author_association.strip().upper() == "OWNER"
