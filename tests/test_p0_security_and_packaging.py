@@ -998,9 +998,6 @@ on_inconclusive = "retry"
             self.assertEqual(len(released_claims), 1)
 
 
-if __name__ == "__main__":
-    unittest.main()
-
 
 class SandboxTempDirOutsideRepoTests(unittest.TestCase):
     """PR-care checks run with TMPDIR under the step dir, which usually sits in a git checkout."""
@@ -1019,12 +1016,22 @@ class SandboxTempDirOutsideRepoTests(unittest.TestCase):
 
             prefix = _resolve_pr_sandbox_prefix(worktree, step_dir, allow_network=False)
             assert prefix is not None
-            proc = subprocess.run(
-                [*prefix, "sh", "-c", 'cd "$(mktemp -d)" && git rev-parse --show-toplevel'],
-                capture_output=True,
-                text=True,
-                check=False,
-            )
+            starts = {
+                "child of TMPDIR": 'cd "$(mktemp -d)"',
+                "TMPDIR": 'cd "$TMPDIR"',
+                "step dir": f'cd "{step_dir}"',
+            }
+            for label, cd in starts.items():
+                with self.subTest(cwd=label):
+                    proc = subprocess.run(
+                        [*prefix, "sh", "-c", f"{cd} && git rev-parse --show-toplevel"],
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+                    self.assertNotEqual(proc.returncode, 0, proc.stdout)
+                    self.assertIn("not a git repository", proc.stderr)
 
-            self.assertNotEqual(proc.returncode, 0, proc.stdout)
-            self.assertIn("not a git repository", proc.stderr)
+
+if __name__ == "__main__":
+    unittest.main()

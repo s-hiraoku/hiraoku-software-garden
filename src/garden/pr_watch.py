@@ -1614,12 +1614,14 @@ def _resolve_pr_sandbox_prefix(
             "TMPDIR",
             str(sandbox_tmp),
             # The step dir usually sits inside the control plane checkout
-            # (gardens/<target>/runs/...), so without a ceiling git run from a
-            # temp dir finds that repository and code that expects to be
-            # outside any repository misbehaves.
+            # (gardens/<target>/runs/...), so without a ceiling git run from
+            # the step dir, TMPDIR or below finds that repository and code that
+            # expects to be outside any repository misbehaves. Git still checks
+            # a cwd equal to a ceiling and walks up from it, so the ceiling is
+            # the step dir's parent: cwd at step_res stops there too.
             "--setenv",
             "GIT_CEILING_DIRECTORIES",
-            str(sandbox_tmp),
+            str(step_res.parent),
         ]
         if gd is not None and gd.exists():
             cmd.extend(["--bind", str(gd), str(gd)])
