@@ -42,6 +42,13 @@ class TestWakeSenderWorkflow(unittest.TestCase):
         self.assertIn("startsWith(github.event.pull_request.head.ref, 'garden/')", text)
         self.assertIn("github.event.pull_request.head.repo.full_name == github.repository", text)
 
+    def test_unrelated_runs_cannot_cancel_a_wake(self) -> None:
+        # Workflow-level concurrency applies before the job `if`, so runs for other
+        # PRs would cancel a wake in progress.
+        text = render_wake_sender_workflow(control_plane="o/cp", ci_workflows=["CI"])
+        self.assertNotIn("\nconcurrency:\n", text)
+        self.assertIn("\n    concurrency:\n      group: garden-wake\n", text)
+
     def test_missing_secret_skips_without_failing(self) -> None:
         text = render_wake_sender_workflow(control_plane="o/cp", ci_workflows=[])
         self.assertIn('if [ -z "$GH_TOKEN" ] || [ -z "$CONTROL_PLANE" ]; then', text)
