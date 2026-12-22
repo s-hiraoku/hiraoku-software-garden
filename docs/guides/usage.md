@@ -282,7 +282,7 @@ garden --catalog garden.toml hub watch --flow verify --post-commit-status --json
 | `garden spec-diff --target <path> [--garden-dir <path>] [--base main] [--head REF] [--format json\|md]` | 承認済み仕様との条件単位差分と影響チェック・フローを解析する |
 | `garden plan validate\|apply\|replan --target <path> [--garden-dir <path>] ...` | 承認済み仕様の仕事分割計画（`plan.json`）を決定論的に検証（`validate`）、`garden:work` Issue 生成・要約投稿（`apply`、既定ドライラン）、仕様改定時の部分再計画スコープ算出（`replan`）を行う |
 | `garden hub init\|add\|watch ...` | 外部コントロールプレーンリポジトリの初期化（`init`）、対象リポジトリの External（無汚染）モード登録（`add`）、および登録済み対象の一括クリーン隔離同期・検証・Commit Status 書き戻し（`watch`）を行う |
-| `garden hub worker-workflow\|wake\|wake-workflow ...` | 既存のコントロールプレーンへクラウドワーカーの `worker.yml` を足す（`worker-workflow`）、クラウドワーカーへ起床通知を送る（`wake`）、対象リポジトリへ PR の変化で起床通知を送るワークフローを足す（`wake-workflow`）。手順は [クラウドワーカー運用ガイド](worker-cloud.md) |
+| `garden hub worker-workflow\|wake\|wake-workflow ...` | 既存のコントロールプレーンへクラウドワーカーの `worker.yml` を足す（`worker-workflow`）、クラウドワーカーへ起床通知を送る（`wake`）、対象リポジトリへ `garden:ready` の付与と PR の変化で起床通知を送るワークフローを足す（`wake-workflow`）。手順は [クラウドワーカー運用ガイド](worker-cloud.md) |
 | `garden template-gate (--type TYPE \| --all) [--version N] [--output PATH]` | テンプレート公開ゲートを実行し `release-evidence.json` を生成する（`--type` または `--all` のどちらか必須） |
 | `garden report <run-dir> [--post-github-issue N \| --post-commit-status \| --notify-tracking-issues] [--repo OWNER/REPO]` | 要約生成、Issue/PR 報告、Commit Status 書き戻し（`garden/<hub_id>/<flow>`）、仕様ごとの `tracking_issue` 結実通知・取り下げを行う |
 | `garden reflect <run-dir> [--base main] [--execute]` | 工程⑥の反映ゲートを評価する（既定はドライラン） |

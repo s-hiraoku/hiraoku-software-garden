@@ -4,13 +4,17 @@ from __future__ import annotations
 
 import io
 import json
+import re
 import tempfile
 import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
+from typing import Any
 
 from garden.cli import main as garden_main
+from garden.handoff.github_issue import DEFAULT_READY_LABEL
 from garden.wake import (
+    WAKE_READY_LABEL,
     WAKE_SENDER_WORKFLOW_PATH,
     discover_ci_workflow_names,
     render_wake_sender_workflow,
@@ -18,6 +22,33 @@ from garden.wake import (
 )
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
+
+
+def _would_wake(event_name: str, event: dict[str, Any]) -> bool:
+    """Evaluate the generated job `if` (only ==, &&, ||, startsWith) against an event."""
+    text = render_wake_sender_workflow(control_plane="o/cp", ci_workflows=["CI"])
+    match = re.search(r"    if: >-\n((?:      .*\n)+)", text)
+    assert match is not None
+    context = {"event_name": event_name, "repository": "o/target", "event": event}
+
+    def lookup(path: str) -> Any:
+        value: Any = context
+        for key in path.split("."):
+            value = value.get(key) if isinstance(value, dict) else None
+        return value
+
+    expr = " ".join(match.group(1).split()).replace("&&", "and").replace("||", "or")
+    expr = re.sub(r"github\.([a-z_.]+)", r"lookup('\1')", expr)
+    scope = {
+        "__builtins__": {},
+        "lookup": lookup,
+        "startsWith": lambda value, prefix: str(value or "").startswith(prefix),
+    }
+    return bool(eval(expr, scope))  # noqa: S307 - fixed expression from our own generator
+
+
+def _pr_event(ref: str, repo: str = "o/target") -> dict[str, Any]:
+    return {"pull_request": {"head": {"ref": ref, "repo": {"full_name": repo}}}}
 
 
 class TestWakeSenderWorkflow(unittest.TestCase):
@@ -31,7 +62,8 @@ class TestWakeSenderWorkflow(unittest.TestCase):
         self.assertIn("CONTROL_PLANE: o/cp", text)
         self.assertIn('gh api -X POST "repos/$CONTROL_PLANE/dispatches" -f event_type=garden-wake', text)
         self.assertNotIn("client_payload", text)
-        self.assertNotIn("github.event.pull_request.title", text)
+        for field in ("pull_request.title", "pull_request.body", "issue.title", "issue.body"):
+            self.assertNotIn(f"github.event.{field}", text)
         self.assertIn("permissions: {}", text)
         self.assertNotIn("actions/checkout", text)
 
@@ -41,6 +73,36 @@ class TestWakeSenderWorkflow(unittest.TestCase):
         self.assertIn("github.event.workflow_run.head_repository.full_name == github.repository", text)
         self.assertIn("startsWith(github.event.pull_request.head.ref, 'garden/')", text)
         self.assertIn("github.event.pull_request.head.repo.full_name == github.repository", text)
+
+    def test_ready_label_on_an_open_issue_wakes(self) -> None:
+        self.assertEqual(WAKE_READY_LABEL, DEFAULT_READY_LABEL)
+        text = render_wake_sender_workflow(control_plane="o/cp", ci_workflows=["CI"])
+        self.assertIn("  issues:\n    types: [labeled]\n", text)
+
+        def labeled(name: str, state: str = "open") -> dict[str, Any]:
+            return {"label": {"name": name}, "issue": {"state": state}}
+
+        self.assertTrue(_would_wake("issues", labeled("garden:ready")))
+        self.assertFalse(_would_wake("issues", labeled("garden:running")))
+        self.assertFalse(_would_wake("issues", labeled("enhancement")))
+        self.assertFalse(_would_wake("issues", labeled("garden:ready", state="closed")))
+
+    def test_merged_or_closed_worker_pr_wakes(self) -> None:
+        text = render_wake_sender_workflow(control_plane="o/cp", ci_workflows=["CI"])
+        self.assertIn("  pull_request:\n    types: [opened, reopened, closed]\n", text)
+        for event_name in ("pull_request", "pull_request_review"):
+            with self.subTest(event_name=event_name):
+                self.assertTrue(_would_wake(event_name, _pr_event("garden/run-1")))
+                self.assertFalse(_would_wake(event_name, _pr_event("feature/x")))
+                self.assertFalse(_would_wake(event_name, _pr_event("garden/run-1", repo="fork/target")))
+
+    def test_ci_completion_wakes_only_for_worker_branches(self) -> None:
+        def run(branch: str, repo: str = "o/target") -> dict[str, Any]:
+            return {"workflow_run": {"head_branch": branch, "head_repository": {"full_name": repo}}}
+
+        self.assertTrue(_would_wake("workflow_run", run("garden/run-1")))
+        self.assertFalse(_would_wake("workflow_run", run("main")))
+        self.assertFalse(_would_wake("workflow_run", run("garden/run-1", repo="fork/target")))
 
     def test_unrelated_runs_cannot_cancel_a_wake(self) -> None:
         # Workflow-level concurrency applies before the job `if`, so runs for other

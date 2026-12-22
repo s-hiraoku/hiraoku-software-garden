@@ -854,7 +854,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     hub_wwk = hub_sub.add_parser(
         "wake-workflow",
-        help="add a sender workflow (.github/workflows/garden-wake.yml) to a target repository that wakes the cloud worker when its PRs change",
+        help="add a sender workflow (.github/workflows/garden-wake.yml) to a target repository that wakes the cloud worker when an Issue gets garden:ready or a worker PR changes",
     )
     hub_wwk.add_argument(
         "--target",
