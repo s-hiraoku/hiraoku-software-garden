@@ -186,7 +186,7 @@ python3 garden.py --workspace "$PWD/../projects" --catalog my-garden.toml check 
 
 ```sh
 # 1. 空のコントロールプレーンリポジトリを初期化（[hub].id・gardens/・hub-watch.yml を生成）
-garden hub init --target . --hub-id personal-hub --nursery-ref v0.6.0
+garden hub init --target . --hub-id personal-hub --nursery-ref v0.6.4
 
 # 2. 対象リポジトリを External（無汚染）モードで登録
 garden hub add https://github.com/you/my-cli.git --type cli
@@ -198,6 +198,8 @@ garden --catalog garden.toml hub watch --flow verify --json
 # 4. 対象リポジトリへ Commit Status（garden/<hub_id>/<flow>）を書き戻す場合
 garden --catalog garden.toml hub watch --flow verify --post-commit-status --json
 ```
+
+クラウドのワーカーを使う場合は、`worker.yml` が求める版以上の `--nursery-ref` を指定する必要があります（詳しくは[クラウドワーカー運用ガイド](worker-cloud.md)）。
 
 `garden hub init` が生成する `.github/workflows/hub-watch.yml` は、実行記録（`gardens/*/runs/`）を Actions Artifact として 30 日間保存します。定期実行（`schedule`）での Commit Status 書き戻しは既定で無効ですが、コントロールプレーン側リポジトリ変数 `GARDEN_POST_COMMIT_STATUS=true` と書き込み用トークン `secrets.GARDEN_TARGET_TOKEN` を設定すると定期実行でも書き戻されます。
 
@@ -253,7 +255,7 @@ CI ワークフローの発火条件は次のとおりです。
 - [Nursery CI](../../.github/workflows/ci.yml) は、すべての PR と `main` への push で実行されます。
 - [CodeRabbit Trigger](../../.github/workflows/coderabbit-trigger.yml) は、PR を開いたとき（下書きは解除したとき）に CodeRabbit の「Trigger review」チェックボックスを自動で入れます。無料枠の上限に当たった場合は、枠が戻る時刻まで待って `@coderabbitai review` をコメントします。CodeRabbit は GitHub Actions のボット名義の操作に反応しないため、シークレット `CODERABBIT_TRIGGER_TOKEN`（このリポジトリだけを対象に Pull requests の Read and write を許可した、ユーザーの fine-grained PAT）が必要です。未設定なら警告を出して何もしません。フォークからの PR は対象外です。
 - [Garden Self-Dogfood](../../.github/workflows/garden-dogfood.yml) は、`main` への push、手動実行（`workflow_dispatch`）、および `.garden/**`、`docs/specs/**`、対象ワークフロー、形式検証スキルを変更する PR で実行されます。
-- [Release tag version](../../.github/workflows/version-tag.yml) は、`v*` タグの push 後に、タグ名から先頭の `v` を除いた文字列と `src/garden/__init__.py` の `__version__` を比べます。タグを打つ前に、その値へ合わせたコミットを `main` へマージします。いまの `__version__` は `0.6.0` なので、合わせる前に別バージョンのタグを push すると失敗します。失敗したタグは動かさず、同じ名前では打ち直さず、`--nursery-ref` にも使いません。`__version__` を次の版に合わせたコミットをマージしてから、その版の新しいタグを push します。
+- [Release tag version](../../.github/workflows/version-tag.yml) は、`v*` タグの push 後に、タグ名から先頭の `v` を除いた文字列と `src/garden/__init__.py` の `__version__` を比べます。タグを打つ前に、その値へ合わせたコミットを `main` へマージします。いまの `__version__` は `0.6.4` なので、合わせる前に別バージョンのタグを push すると失敗します。失敗したタグは動かさず、同じ名前では打ち直さず、`--nursery-ref` にも使いません。`__version__` を次の版に合わせたコミットをマージしてから、その版の新しいタグを push します。
 
 ---
 
