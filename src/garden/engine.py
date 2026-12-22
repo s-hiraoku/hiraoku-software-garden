@@ -18,6 +18,7 @@ from garden.adapters import (
     run_command_adapter,
     run_mock_adapter,
 )
+from garden.adapters.base import CriterionReport
 from garden.artifacts import detect_workflow_run_url, write_run_artifacts, write_step_json
 from garden.checks import CheckExecutionResult, run_check
 from garden.definition import (
@@ -48,6 +49,7 @@ from garden.harness import (
     resolve_flow_skill,
 )
 from garden.hub import resolve_garden_layout
+from garden.issue_criteria import extract_issue_criteria, match_criteria_reports
 from garden.issues import fetch_github_issue
 from garden.planner import PlanValidationError, validate_work_plan
 from garden.report import fetch_github_issue_comments, find_satisfied_marker
@@ -763,6 +765,10 @@ def run_flow(
                 "url": resolved_issue.get("url") or "",
                 "repository": resolved_issue.get("repository"),
             }
+            criteria = extract_issue_criteria(str(resolved_issue.get("body") or ""))
+            run_data["issue"]["criteria"] = (
+                None if criteria is None else match_criteria_reports(criteria, criteria_reports)
+            )
         if spec_diff_payload is not None:
             run_data["spec_diff"] = spec_diff_payload
         if spec_diff_error is not None:
@@ -792,6 +798,7 @@ def run_flow(
         )
 
     validated_plan: dict[str, Any] | None = None
+    criteria_reports: tuple[CriterionReport, ...] = ()
     usage_totals: dict[str, Any] = {
         "input_tokens": 0,
         "output_tokens": 0,
@@ -937,7 +944,7 @@ def run_flow(
     def _exec_agent(
         agent_step: StepConfig, context: dict[str, Any]
     ) -> tuple[AgentResponse, bool]:
-        nonlocal needs_human, inconclusive_occurred, escalation, validated_plan
+        nonlocal needs_human, inconclusive_occurred, escalation, validated_plan, criteria_reports
         assert agent_step.agent is not None
         agent_cfg = definition.agents[agent_step.agent]
         sdir, rel_step = _next_step_dir(agent_step.id)
@@ -1205,6 +1212,9 @@ def run_flow(
 
         if guard_res.changed_files:
             agent_changed_paths.update(guard_res.changed_files)
+        if guard_res.changed_files or response.issue_criteria:
+            # A later step may invalidate earlier claims, so only its own report counts.
+            criteria_reports = response.issue_criteria
         return response, True
 
     try:

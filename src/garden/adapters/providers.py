@@ -13,9 +13,11 @@ from garden.adapters.base import (
     AgentRequest,
     AgentResponse,
     AgentUsage,
+    parse_criteria_reports,
     parse_nonneg_float_field,
     parse_nonneg_int_field,
 )
+from garden.issue_criteria import extract_issue_criteria
 
 
 JSON_FENCE_RE = re.compile(r"```(?:json)?\s*\n(.*?)\n```", re.DOTALL | re.IGNORECASE)
@@ -398,6 +400,21 @@ def build_agent_prompt(request: AgentRequest) -> str:
                 if was_truncated:
                     sections.append("...(additional review findings deferred to next round)...")
 
+    criteria: list[str] = []
+    if isinstance(issue_ctx, dict) and request.purpose not in ("plan", "investigate"):
+        criteria = extract_issue_criteria(str(issue_ctx.get("body") or "")) or []
+    if criteria:
+        sections.extend(
+            [
+                "",
+                "### Issue Acceptance Criteria (Self-Report)",
+                "Return one `issue_criteria` entry per item below, with `criterion` copied verbatim.",
+                "Use status 'confirmed' only for what you actually verified in this run, and name the command or test in `evidence`. Otherwise use 'unconfirmed' and say why.",
+                "Unconfirmed criteria alone are not a reason to return 'blocked' or 'failed'.",
+                *_fence_block(json.dumps(criteria, ensure_ascii=False, indent=2), "json"),
+            ]
+        )
+
     has_failure_ctx = isinstance(request.context, dict) and any(
         request.context.get(k)
         for k in ("failed_step_id", "failed_check", "evidence_dir", "stderr_path")
@@ -434,7 +451,20 @@ def build_agent_prompt(request: AgentRequest) -> str:
                         "output_tokens": 0,
                         "cost_usd": 0.0,
                     },
-                },
+                }
+                | (
+                    {
+                        "issue_criteria": [
+                            {
+                                "criterion": "Text copied from the list above",
+                                "status": "confirmed | unconfirmed",
+                                "evidence": "Command or test that confirmed it, or why it is unconfirmed",
+                            }
+                        ]
+                    }
+                    if criteria
+                    else {}
+                ),
                 ensure_ascii=False,
                 indent=2,
             ),
@@ -691,6 +721,7 @@ def _build_response_from_payload(
         changed_files=changed,
         question=question if isinstance(question, dict) else None,
         usage=usage,
+        issue_criteria=parse_criteria_reports(payload.get("issue_criteria")),
     )
 
 
