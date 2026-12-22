@@ -26,6 +26,7 @@ from garden.definition import AgentConfig
 from garden.hub import IntakeConfig, IntakeHandoffConfig, IntakeSenderConfig, WorkerStateConfig
 from garden.pr_watch import (
     DEFAULT_TRUSTED_REVIEW_BOTS,
+    _bwrap_usable,
     _detect_review_bot_pending,
     _is_trusted_reviewer,
     _resolve_pr_sandbox_prefix,
@@ -995,6 +996,41 @@ on_inconclusive = "retry"
                 report["skipped_issues"],
             )
             self.assertEqual(len(released_claims), 1)
+
+
+
+class SandboxTempDirOutsideRepoTests(unittest.TestCase):
+    """PR-care checks run with TMPDIR under the step dir, which usually sits in a git checkout."""
+
+    def test_git_in_sandbox_temp_dir_does_not_find_enclosing_repository(self) -> None:
+        if not _bwrap_usable(allow_network=False):
+            self.skipTest("bwrap is not usable on this host")
+        with tempfile.TemporaryDirectory() as tmp:
+            control_plane = Path(tmp) / "control-plane"
+            control_plane.mkdir()
+            git(control_plane, "init", "-q")
+            step_dir = control_plane / "gardens" / "demo" / "runs" / "r1" / "steps" / "01"
+            step_dir.mkdir(parents=True)
+            worktree = Path(tmp) / "wt"
+            worktree.mkdir()
+
+            prefix = _resolve_pr_sandbox_prefix(worktree, step_dir, allow_network=False)
+            assert prefix is not None
+            starts = {
+                "child of TMPDIR": 'cd "$(mktemp -d)"',
+                "TMPDIR": 'cd "$TMPDIR"',
+                "step dir": f'cd "{step_dir}"',
+            }
+            for label, cd in starts.items():
+                with self.subTest(cwd=label):
+                    proc = subprocess.run(
+                        [*prefix, "sh", "-c", f"{cd} && git rev-parse --show-toplevel"],
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+                    self.assertNotEqual(proc.returncode, 0, proc.stdout)
+                    self.assertIn("not a git repository", proc.stderr)
 
 
 if __name__ == "__main__":
