@@ -17,10 +17,6 @@ on:
 
 permissions: {}
 
-concurrency:
-  group: garden-wake
-  cancel-in-progress: true
-
 jobs:
   wake:
     # Worker PRs only: head branch garden/... in this repository (never a fork).
@@ -31,6 +27,10 @@ jobs:
       || (github.event_name != 'workflow_run'
       && startsWith(github.event.pull_request.head.ref, 'garden/')
       && github.event.pull_request.head.repo.full_name == github.repository)
+    # Job level: a skipped run (other PRs) must not cancel a wake in progress.
+    concurrency:
+      group: garden-wake
+      cancel-in-progress: true
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
