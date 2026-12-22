@@ -14,7 +14,7 @@ spec-verified `garden:harvest-ready` label).
 from __future__ import annotations
 
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -78,6 +78,7 @@ from garden.report import (
     parse_garden_markers,
 )
 from garden.spec import verify_trust_anchor
+from garden.wake import WAKE_SENDER_JOB_NAME, WAKE_SENDER_WORKFLOW_NAME
 
 
 DEFAULT_TRUSTED_REVIEW_BOTS: frozenset[str] = frozenset(
@@ -107,13 +108,13 @@ _FAILED_CHECK_CONCLUSIONS = frozenset(
     {
         "FAILURE",
         "TIMED_OUT",
-        "CANCELLED",
         "ACTION_REQUIRED",
         "STARTUP_FAILURE",
         "STALE",
         "ERROR",
     }
 )
+_PASSING_CHECK_CONCLUSIONS = frozenset({"SUCCESS", "NEUTRAL", "SKIPPED"})
 _MERGE_READY_STATES = frozenset({"CLEAN", "HAS_HOOKS"})
 _PR_URL_NUM_RE = re.compile(r"/pull/(\d+)(?:[/?#].*)?$")
 _PR_WATCH_ROUND_COMMIT_RE = re.compile(
@@ -146,7 +147,8 @@ _DENIED_HOME_SUBDIRS: tuple[str, ...] = (
 @dataclass(frozen=True)
 class PrCheckItem:
     name: str
-    status: str  # passed | failed | pending
+    # passed | failed | pending | cancelled | ignored (superseded run or wake sender)
+    status: str
     conclusion: str
     details_url: str = ""
     log_excerpt: str = ""
@@ -476,10 +478,27 @@ def _is_trusted_reviewer(
     return author_association.strip().upper() == "OWNER"
 
 
+def _check_run_order(entry: dict[str, Any], status: str) -> str:
+    """Sortable ISO time of a check run; a pending run with no time yet is the newest."""
+    for key in ("startedAt", "completedAt"):
+        value = str(entry.get(key) or "")
+        if value and not value.startswith("0001-"):
+            return value
+    return "9999" if status == "pending" else ""
+
+
 def _parse_status_rollup(raw_rollup: Any) -> list[PrCheckItem]:
+    """Normalize `statusCheckRollup`.
+
+    Only the latest run of each (workflow, check name) counts. Older runs and the
+    `garden-wake` sender's check stay in the list as `ignored`. Runs with no
+    workflow name cannot be told apart by origin, so all of them count.
+    """
     items: list[PrCheckItem] = []
     if not isinstance(raw_rollup, list):
         return items
+    # (workflow, name) -> ((time, not passed), index into items); ties keep the non-pass.
+    latest: dict[tuple[str, str], tuple[tuple[str, bool], int]] = {}
     for entry in raw_rollup:
         if not isinstance(entry, dict):
             continue
@@ -490,6 +509,8 @@ def _parse_status_rollup(raw_rollup: Any) -> list[PrCheckItem]:
             url = str(entry.get("targetUrl") or "").strip()
             if state in _PENDING_CHECK_STATUSES or state == "EXPECTED":
                 status = "pending"
+            elif state == "CANCELLED":
+                status = "cancelled"
             elif state in _FAILED_CHECK_CONCLUSIONS:
                 status = "failed"
             else:
@@ -508,12 +529,28 @@ def _parse_status_rollup(raw_rollup: Any) -> list[PrCheckItem]:
         ):
             status = "pending"
             concl = raw_status or "PENDING"
+        elif conclusion == "CANCELLED":
+            status = "cancelled"
+            concl = conclusion
         elif conclusion in _FAILED_CHECK_CONCLUSIONS:
             status = "failed"
             concl = conclusion
         else:
             status = "passed"
             concl = conclusion or "SUCCESS"
+        workflow = str(entry.get("workflowName") or "").strip()
+        if workflow == WAKE_SENDER_WORKFLOW_NAME and name == WAKE_SENDER_JOB_NAME:
+            status = "ignored"
+        elif workflow:
+            order = (_check_run_order(entry, status), status != "passed")
+            previous = latest.get((workflow, name))
+            if previous is not None:
+                if order < previous[0]:
+                    status = "ignored"
+                else:
+                    items[previous[1]] = replace(items[previous[1]], status="ignored")
+            if status != "ignored":
+                latest[(workflow, name)] = (order, len(items))
         items.append(
             PrCheckItem(name=name, status=status, conclusion=concl, details_url=url)
         )
@@ -1266,10 +1303,12 @@ def classify_pr_snapshot(snapshot: PrSnapshot) -> dict[str, Any]:
       - closed: PR is closed without merge
       - needs_human: PR is draft, cross-repository, or blocked by branch/review policy
       - inconclusive: review threads could not be completely retrieved (never merge_ready)
-      - waiting: checks or review bots still running, or GitHub mergeability UNKNOWN
+      - waiting: checks or review bots still running, GitHub mergeability UNKNOWN,
+                 or cancelled checks are the only thing left
       - needs_fix: failed checks, merge conflict, behind base, or unresolved actionable reviews
-      - merge_ready: MERGEABLE, mergeStateStatus CLEAN/HAS_HOOKS, all checks green,
-                     complete review thread inspection with 0 unresolved findings
+      - merge_ready: MERGEABLE, mergeStateStatus CLEAN/HAS_HOOKS (or UNSTABLE explained
+                     by ignored checks), all checks green, complete review thread
+                     inspection with 0 unresolved findings
     """
     if snapshot.state == "MERGED":
         return {"status": "merged", "reasons": []}
@@ -1282,6 +1321,10 @@ def classify_pr_snapshot(snapshot: PrSnapshot) -> dict[str, Any]:
 
     pending_checks = [c for c in snapshot.checks if c.status == "pending"]
     failed_checks = [c for c in snapshot.checks if c.status == "failed"]
+    cancelled_names = sorted({c.name for c in snapshot.checks if c.status == "cancelled"})
+    cancelled_reasons = (
+        [f"cancelled_checks:{','.join(cancelled_names)}"] if cancelled_names else []
+    )
     has_conflict = (
         snapshot.mergeable == "CONFLICTING" or snapshot.merge_state_status == "DIRTY"
     )
@@ -1298,7 +1341,7 @@ def classify_pr_snapshot(snapshot: PrSnapshot) -> dict[str, Any]:
             reasons.append("review_in_progress")
         if mergeable_unknown:
             reasons.append("mergeable_unknown")
-        return {"status": "waiting", "reasons": reasons}
+        return {"status": "waiting", "reasons": reasons + cancelled_reasons}
 
     fix_reasons: list[str] = []
     if has_conflict:
@@ -1324,9 +1367,18 @@ def classify_pr_snapshot(snapshot: PrSnapshot) -> dict[str, Any]:
     if snapshot.review_decision == "REVIEW_REQUIRED":
         return {"status": "needs_human", "reasons": ["review_required"]}
 
-    if (
-        snapshot.mergeable != "MERGEABLE"
-        or snapshot.merge_state_status not in _MERGE_READY_STATES
+    # A cancelled check is neither a failure for the agent to fix nor a pass.
+    if cancelled_reasons:
+        return {"status": "waiting", "reasons": cancelled_reasons}
+
+    # GitHub reports UNSTABLE for any non-passing check, including ones ignored here.
+    unstable_from_ignored = snapshot.merge_state_status == "UNSTABLE" and any(
+        c.status == "ignored" and c.conclusion not in _PASSING_CHECK_CONCLUSIONS
+        for c in snapshot.checks
+    )
+    if snapshot.mergeable != "MERGEABLE" or (
+        snapshot.merge_state_status not in _MERGE_READY_STATES
+        and not unstable_from_ignored
     ):
         return {
             "status": "needs_human",
@@ -2992,7 +3044,7 @@ def watch_pr(
                 pr_number,
                 f"<!-- garden:v1 kind=pr_watch_awaiting_resolution pr={pr_number}{hub_marker_attr} -->\n"
                 f"### [Garden] 修正反映済み・レビュースレッドの解決待ちです（PR #{pr_number}）\n\n"
-                f"- CI は通過しており、未解決スレッド（{len(snapshot.findings)} 件）の最新版はすべて前回の修正ラウンドで対応済みです。\n"
+                f"- 失敗している CI はなく、未解決スレッド（{len(snapshot.findings)} 件）の最新版はすべて前回の修正ラウンドで対応済みです。\n"
                 f"- 内容を確認のうえ、スレッドの解決または再レビューをお願いします。\n",
                 cwd=root,
                 gh_repo=gh_repo,
