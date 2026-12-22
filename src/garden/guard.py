@@ -113,6 +113,27 @@ def collect_changes_since(
     return True, tuple(dict.fromkeys(changed))
 
 
+def hash_changes_since(
+    worktree: Path,
+    target_commit: str,
+    *,
+    baseline_untracked: dict[str, str] | None = None,
+    ignore_prefixes: tuple[str, ...] = (),
+) -> dict[str, str]:
+    """Return {rel_path: content_digest} of the changes since target_commit.
+
+    Two results differ exactly when files changed in between, which the cumulative
+    path list of `collect_changes_since` cannot tell.
+    """
+    _, changed = collect_changes_since(
+        worktree,
+        target_commit,
+        baseline_untracked=baseline_untracked,
+        ignore_prefixes=ignore_prefixes,
+    )
+    return {rel_path: _hash_path(worktree / rel_path) for rel_path in changed}
+
+
 def verify_post_agent_guard(
     worktree: Path,
     target_commit: str,

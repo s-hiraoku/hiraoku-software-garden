@@ -20,11 +20,25 @@ _CRITERIA_HEADINGS = frozenset({"受け入れ条件", "完了条件"})
 _FENCE_RE = re.compile(r"^\s*(`{3,}|~{3,})")
 _HEADING_RE = re.compile(r"^ {0,3}(#{1,6})\s+(.*?)\s*#*\s*$")
 _BULLET_RE = re.compile(r"^\s*(?:[-*+]|\d+[.)])(?:\s+(?:\[[ xX]\]\s+)?(.*))?$")
-_HTML_COMMENT_RE = re.compile(r"<!--.*?-->", re.DOTALL)
 
 
 def _normalize(text: str) -> str:
     return " ".join(text.split())[:MAX_CRITERION_CHARS]
+
+
+def _strip_comments(line: str, in_comment: bool) -> tuple[str, bool]:
+    """Remove HTML comments from a line; the flag says whether one stays open after it."""
+    kept = ""
+    while True:
+        if in_comment:
+            _, closed, line = line.partition("-->")
+            if not closed:
+                return kept, True
+        text, opened, line = line.partition("<!--")
+        kept += text
+        if not opened:
+            return kept, False
+        in_comment = True
 
 
 def extract_issue_criteria(body: str) -> list[str] | None:
@@ -38,12 +52,15 @@ def extract_issue_criteria(body: str) -> list[str] | None:
     fence: str | None = None
     items: list[list[str]] = []
     in_item = False
-    for line in _HTML_COMMENT_RE.sub("", body).splitlines():
-        fence_match = _FENCE_RE.match(line)
+    in_comment = False
+    for line in body.splitlines():
         if fence is not None:
-            if fence_match and fence_match[1].startswith(fence) and not line.strip(" `~"):
+            marker = line.strip()
+            if marker.startswith(fence) and not marker.strip(fence[0]):
                 fence = None
             continue
+        line, in_comment = _strip_comments(line, in_comment)
+        fence_match = _FENCE_RE.match(line)
         if fence_match:
             fence = fence_match[1]
             in_item = False

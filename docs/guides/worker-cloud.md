@@ -34,7 +34,7 @@
 require_review = true
 ```
 
-- レビューがまだの PR は `waiting`（理由は `awaiting_review`）になります。エージェントは動かず、修正の回数も使いません。理由は `pr_care.processed[].reasons` で確かめられます。
+- レビューがまだの PR は `waiting`（理由は `awaiting_review`）になります。待っている間、エージェントは動かず、修正の回数も使いません。CI の失敗やコンフリクトがあれば、レビューの前でも先に直します。理由は `pr_care.processed[].reasons` で確かめられます。
 - 信頼するレビュアー（リポジトリの所有者、書き込み権限のある人、信頼するボット）のレビューが付くと先へ進みます。CodeRabbit は、指摘が 0 件で要約コメントだけが更新された場合もレビュー済みと見なします。見送りや枠切れのコメントだけなら待ち続けます。
 - ずっと `awaiting_review` のままなら、レビュアーが動いていません。CodeRabbit なら、PR の「Trigger review」にチェックを入れるか、`@coderabbitai review` とコメントします。
 - 一度レビューが済めば、修正を push した後の再レビューは待ちません。

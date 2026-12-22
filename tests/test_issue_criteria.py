@@ -3,6 +3,7 @@
 import json
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -49,6 +50,14 @@ class ExtractTests(unittest.TestCase):
         self.assertIsNone(extract_issue_criteria("## やること\n- 直す\n"))
         self.assertIsNone(extract_issue_criteria("```\n## 完了条件\n- x\n```\n"))
         self.assertEqual(extract_issue_criteria("## 受け入れ条件\n\n-\n\n## 補足\n- x\n"), [])
+
+    def test_comment_markers_in_code_do_not_hide_criteria(self):
+        body = "```html\n<!--\n```\n## 完了条件\n- a <!-- x --> b\n<!--\n- c\n--> \n- d\n<!-- y -->\n"
+        self.assertEqual(extract_issue_criteria(body), ["a b", "d"])
+
+    def test_only_a_bare_marker_closes_a_fence(self):
+        body = "```\n```~~~\n## 完了条件\n- code\n````\t\n## 完了条件\n- real\n"
+        self.assertEqual(extract_issue_criteria(body), ["real"])
 
     def test_count_and_length_are_capped(self):
         body = "## 完了条件\n" + "".join(f"- {i} {'x' * 999}\n" for i in range(99))
@@ -97,8 +106,57 @@ class ResponseTests(unittest.TestCase):
         )
 
 
+class LaterStepTests(unittest.TestCase):
+    """The first agent edits src/app.txt and confirms `a`; the second one varies."""
+
+    def _confirmed_after(self, edit, outcome):
+        agent = (
+            "import json, os, pathlib; app = pathlib.Path('src/app.txt'); {edit}; "
+            "pathlib.Path(os.environ['GARDEN_AGENT_RESPONSE']).write_text(json.dumps({{"
+            "'schema_version': 1, 'outcome': '{outcome}', 'summary': 's', "
+            "'issue_criteria': {reports}}}))"
+        )
+        report = "[{'criterion': 'a', 'status': 'confirmed', 'evidence': 't'}]"
+        first = agent.format(edit="app.write_text('ONE')", outcome="completed", reports=report)
+        second = agent.format(edit=edit, outcome=outcome, reports="[]")
+        flows = "".join(
+            f"\n[agents.{name}]\nadapter = \"mock\"\ntimeout_sec = 30\n"
+            f"command = {json.dumps([sys.executable, '-c', code])}\n"
+            for name, code in (("first", first), ("second", second))
+        )
+        flows += "\n[flows.two]\nscope = \"flow_checks\"\n" + "".join(
+            f'\n[[flows.two.steps]]\nid = "{name}"\ntype = "agent"\nagent = "{name}"\n'
+            'purpose = "implement"\n'
+            for name in ("first", "second")
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = _build_fixture_repo(Path(tmp) / "repo", extra_flows_toml=flows)
+            issue = Path(tmp) / "issue.json"
+            issue.write_text(
+                json.dumps({"number": 7, "title": "t", "body": "## 完了条件\n- a\n"})
+            )
+            proc = run_cli(
+                "run", "two", "--target", str(repo), "--issue-file", str(issue), "--json"
+            )
+            run_dir = Path(json.loads(proc.stdout)["run_dir"])
+            run = json.loads((run_dir / "run.json").read_text())
+        self.assertEqual(len([s for s in run["steps"] if "first" in s or "second" in s]), 2)
+        return run["issue"]["criteria"][0]["confirmed"]
+
+    def test_only_a_step_that_changes_files_drops_earlier_reports(self):
+        baseline = "app.write_text('OK')"
+        for edit, outcome, expected in (
+            ("0", "completed", True),
+            ("app.write_text('TWO')", "completed", False),
+            (baseline, "completed", False),
+            ("app.write_text('TWO')", "failed", False),
+        ):
+            with self.subTest(edit=edit, outcome=outcome):
+                self.assertEqual(self._confirmed_after(edit, outcome), expected)
+
+
 class PullRequestBodyTests(unittest.TestCase):
-    def _pr_body(self, issue_body, reports):
+    def _pr_body(self, issue_body, reports, url="https://github.com/example/app/issues/7"):
         """Run the fix flow with an agent that returns `reports`; return (run.json, PR body)."""
         with tempfile.TemporaryDirectory() as tmp:
             repo = _build_fixture_repo(Path(tmp) / "repo", app_value="BROKEN")
@@ -126,7 +184,7 @@ class PullRequestBodyTests(unittest.TestCase):
                         "number": 7,
                         "title": "Fix app",
                         "body": issue_body,
-                        "url": "https://github.com/example/app/issues/7",
+                        "url": url,
                     }
                 )
             )
@@ -174,6 +232,13 @@ class PullRequestBodyTests(unittest.TestCase):
         run, body = self._pr_body(BODY, None)
         self.assertEqual(run["verdict"], "SATISFIED")
         self.assertIn("未確認 5 件、確認した 0 件", body)
+
+    def test_issue_of_unknown_or_other_repository(self):
+        _, body = self._pr_body(BODY, None, url="")
+        self.assertIn("未確認 5 件", body)
+        self.assertNotIn("Closes #7", body)
+        _, body = self._pr_body(BODY, None, url="https://github.com/other/private/issues/7")
+        self.assertNotIn("テストが通る", body)
 
     def test_all_confirmed(self):
         _, body = self._pr_body(

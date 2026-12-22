@@ -674,7 +674,7 @@ CLI は `.garden/runs/<run-id>/steps/<nn>-<step_id>/` 配下に `request.json` �
 - `purpose = "plan"` のステップでは、アダプターは `response.json` と同じディレクトリに §4.5 の `plan.json` を書き出す。
 - `outcome == "needs_spec_decision"` の場合、`question` オブジェクトに `prompt` を必須とし、`options`・`impact`・`blocked_work` を推奨項目として含める。CLI は即座に `NEEDS_HUMAN`（`spec_question`）へ遷移する。
 - `issue_criteria` は任意。Issue 本文の「受け入れ条件」または「完了条件」の見出しの下にある箇条書き（入れ子も含む）ごとの、エージェントの自己申告を入れる。`criterion` は箇条書きの文と同じ、`status` は `"confirmed"` | `"unconfirmed"`、`evidence` は実行したコマンドやテスト名、または確認できない理由。
-  - `run.json` の `issue.criteria` に、条件ごとの結果を残す。報告のない条件は未確認とし、Issue にない条件や形式の違う報告は捨てる。後のエージェントのステップがファイルを変えたら、前の報告は使わない。
+  - `run.json` の `issue.criteria` に、条件ごとの結果を残す。報告のない条件は未確認とし、Issue にない条件や形式の違う報告は捨てる。後のエージェントのステップがファイルの中身を変えたら、失敗で終わっても、前の報告は使わない。
   - **判定（`verdict`）と終了コードには影響しない。** ガーデンのチェックが確かめた結果ではないため、PR 本文でも欄を分けて出す。
 - アダプターが `response.json` を書き出せなかった場合、または JSON スキーマ不正の場合は `failed` 扱いとし、事後ガードで変更差分を検査する。
 

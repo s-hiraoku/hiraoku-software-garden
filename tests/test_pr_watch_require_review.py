@@ -134,6 +134,17 @@ class RequireReviewTests(unittest.TestCase):
         self.assert_waits(self._watch_required(comments=[_item(BOT, SKIPPED)]))
         self.assert_waits(self._watch_required(reviewDecision="REVIEW_REQUIRED"))
 
+    def test_broken_ci_is_fixed_before_the_review(self):
+        self._watch_required(statusCheckRollup=[_check("test", "FAILURE")])
+        self.assertEqual((self.fix_rounds, self.labels), (1, set()))
+
+    def test_first_review_in_progress_drops_pr_ready(self):
+        body = "<!-- This is an auto-generated comment: review in progress by coderabbit.ai -->"
+        labels = {"garden:pr-ready"}
+        outcome = self._watch_required(labels=labels, comments=[_item(BOT, body)])
+        self.assertEqual(outcome, ("waiting", ["review_in_progress", "awaiting_review"]))
+        self.assertEqual(labels, set())
+
     def test_only_trusted_reviewers_other_than_the_author_count(self):
         stranger = {"login": "someone", "__typename": "User"}
         impostor = {"login": "coderabbitai", "__typename": "User"}

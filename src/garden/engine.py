@@ -40,7 +40,11 @@ from garden.git_utils import (
     resolve_branch_commit,
 )
 from garden.fs_utils import read_regular_file_bytes
-from garden.guard import snapshot_untracked_files, verify_post_agent_guard
+from garden.guard import (
+    hash_changes_since,
+    snapshot_untracked_files,
+    verify_post_agent_guard,
+)
 from garden.harness import (
     FlowSkillError,
     build_step_skill_context,
@@ -1041,6 +1045,15 @@ def run_flow(
                     False,
                 )
 
+        def hash_worktree() -> dict[str, str]:
+            return hash_changes_since(
+                worktree_path,
+                target_commit,
+                baseline_untracked=baseline_untracked,
+                ignore_prefixes=guard_ignore_prefixes,
+            )
+
+        files_before = hash_worktree() if criteria_reports else {}
         if agent_cfg.adapter == "mock":
             response, exit_code = run_mock_adapter(
                 agent_cfg, request, worktree=worktree_path, step_dir=sdir
@@ -1049,6 +1062,10 @@ def run_flow(
             response, exit_code = run_command_adapter(
                 agent_cfg, request, worktree=worktree_path, step_dir=sdir
             )
+
+        if criteria_reports and hash_worktree() != files_before:
+            # The earlier claims were made about other file contents.
+            criteria_reports = ()
 
         step_cost_usd = response.usage.cost_usd
         if (
@@ -1212,8 +1229,7 @@ def run_flow(
 
         if guard_res.changed_files:
             agent_changed_paths.update(guard_res.changed_files)
-        if guard_res.changed_files or response.issue_criteria:
-            # A later step may invalidate earlier claims, so only its own report counts.
+        if response.issue_criteria:
             criteria_reports = response.issue_criteria
         return response, True
 

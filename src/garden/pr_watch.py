@@ -1475,6 +1475,8 @@ def classify_pr_snapshot(
             reasons.append("review_in_progress")
         if mergeable_unknown:
             reasons.append("mergeable_unknown")
+        if require_review and not snapshot.reviewed:
+            reasons.append(AWAITING_REVIEW_REASON)
         return {"status": "waiting", "reasons": reasons + cancelled_reasons}
 
     fix_reasons: list[str] = []
@@ -1501,6 +1503,7 @@ def classify_pr_snapshot(
             "status": "needs_human",
             "reasons": ["review_changes_requested", *cancelled_reasons],
         }
+    # After needs_fix: broken CI or a conflict is fixed first, so the reviewer sees working code.
     # Before REVIEW_REQUIRED: `garden:needs-human` would stop PR care ahead of the review.
     if require_review and not snapshot.reviewed:
         return {"status": "waiting", "reasons": [AWAITING_REVIEW_REASON, *cancelled_reasons]}

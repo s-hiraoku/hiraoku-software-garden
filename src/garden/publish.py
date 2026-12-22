@@ -508,15 +508,25 @@ def reflect_run(
         base_body = render_summary_markdown(run_data, requested_kind="verified")
     else:
         base_body = f"Automated Garden run `{decision.run_id}` (`{decision.verdict}`)."
+    # Runs recorded by older versions have no `criteria`. Text from an Issue in another
+    # repository stays out: that repository may be private.
+    criteria_section = (
+        _issue_criteria_section(issue_info["criteria"])
+        if issue_info and "criteria" in issue_info and not issue_repo_mismatch
+        else ""
+    )
     if issue_repo_matched and issue_number is not None:
         evidence = _issue_evidence(decision, run_data.get("criteria_results") or {})
-        if "criteria" in issue_info:  # absent in runs recorded by older versions
-            evidence += "\n" + _issue_criteria_section(issue_info["criteria"])
+        if criteria_section:
+            evidence += f"\n{criteria_section}"
         base_body = f"{evidence}\n\n{base_body}"
         if not re.search(rf"(?i)\bcloses\s+#{issue_number}\b", base_body):
             base_body = f"Closes #{issue_number}\n\n{base_body}"
-    elif issue_url and issue_url not in base_body:
-        base_body = f"Ref: {issue_url}\n\n{base_body}"
+    else:
+        if criteria_section:
+            base_body = f"{criteria_section}\n\n{base_body}"
+        if issue_url and issue_url not in base_body:
+            base_body = f"Ref: {issue_url}\n\n{base_body}"
     push_proc = subprocess.run(
         ["git", "push", "-u", "origin", decision.worktree_branch],
         cwd=git_root,
