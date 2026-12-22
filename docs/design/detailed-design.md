@@ -220,6 +220,9 @@ timeout_sec = 600
 max_cost_usd = 2.0                   # 省略可。allow_unknown_cost = true とは併用不可
 # allow_unknown_cost = false         # 費用を返さない CLI（例: Gemini CLI）で max_retries/max_duration_sec 制御に明示同意する場合のみ true
 
+[pr_watch]
+require_review = false               # true: 信頼するレビュアーのレビューが済むまで garden:pr-ready を付けない
+
 [[triggers]]
 id = "pr-verify"
 event = "pull_request"

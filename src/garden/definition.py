@@ -165,6 +165,11 @@ class WorkflowConfig:
 
 
 @dataclass(frozen=True)
+class PrWatchConfig:
+    require_review: bool = False
+
+
+@dataclass(frozen=True)
 class GardenDefinition:
     schema_version: int
     template: TemplateConfig
@@ -178,6 +183,7 @@ class GardenDefinition:
     triggers: tuple[TriggerConfig, ...]
     common_harnesses: tuple[CommonHarnessConfig, ...] = ()
     workflow: WorkflowConfig = WorkflowConfig()
+    pr_watch: PrWatchConfig = PrWatchConfig()
     flows_synthesized: bool = False
     triggers_synthesized: bool = False
 
@@ -1071,6 +1077,17 @@ def load_definition_bytes(raw: bytes, source: str = GARDEN_DEF_REL_PATH) -> Gard
             )
         workflow = WorkflowConfig(default_agent=default_agent, flow_skill=flow_skill)
 
+    pr_watch = PrWatchConfig()
+    if "pr_watch" in data:
+        pw_tbl = _require_table(data, "pr_watch")
+        unknown_keys = sorted(set(pw_tbl) - {"require_review"})
+        if unknown_keys:
+            raise DefinitionError(f"pr_watch: unknown key(s): {', '.join(unknown_keys)}")
+        require_review = pw_tbl.get("require_review", False)
+        if not isinstance(require_review, bool):
+            raise DefinitionError("pr_watch.require_review: expected boolean")
+        pr_watch = PrWatchConfig(require_review=require_review)
+
     flows_synthesized = False
     if "flows" not in data:
         flows = _synthesize_default_flows(
@@ -1129,6 +1146,7 @@ def load_definition_bytes(raw: bytes, source: str = GARDEN_DEF_REL_PATH) -> Gard
         triggers=tuple(triggers),
         common_harnesses=common_harnesses,
         workflow=workflow,
+        pr_watch=pr_watch,
         flows_synthesized=flows_synthesized,
         triggers_synthesized=triggers_synthesized,
     )

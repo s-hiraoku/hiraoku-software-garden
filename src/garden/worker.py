@@ -2253,6 +2253,7 @@ def _care_for_open_prs(
                     "cost_usd": wres.get("cost_usd"),
                     "cost_unknown": bool(wres.get("cost_unknown", False)),
                     "round_marker_warning": wres.get("round_marker_warning"),
+                    "label_warning": wres.get("label_warning"),
                     "exit_code": int(wres.get("exit_code", 0)),
                 }
             )

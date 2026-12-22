@@ -45,6 +45,8 @@ from garden.definition import (
     DelegationConfig,
     FlowConfig,
     GardenDefinition,
+    PrWatchConfig,
+    load_definition_bytes,
 )
 from garden.engine import (
     VERDICT_EXIT_CODES,
@@ -55,7 +57,15 @@ from garden.env_sanitize import (
     DEFAULT_ADAPTER_ALLOWED_ENV_KEYS as _ADAPTER_ALLOWED_ENV_KEYS,
     build_allowed_env,
 )
-from garden.git_utils import git_run, head_commit, list_remotes, read_file_at, repo_root
+from garden.git_utils import (
+    GitError,
+    git_run,
+    head_commit,
+    list_remotes,
+    read_file_at,
+    repo_root,
+    resolve_branch_commit,
+)
 from garden.guard import snapshot_untracked_files, verify_post_agent_guard
 from garden.harness import (
     FlowSkillError,
@@ -63,7 +73,7 @@ from garden.harness import (
     evaluate_harness_requirements,
     resolve_flow_skill,
 )
-from garden.hub import HUB_ID_RE, resolve_garden_layout
+from garden.hub import HUB_ID_RE, GardenLayout, resolve_garden_layout
 from garden.issues import (
     _is_bot_author,
     fetch_authenticated_gh_login,
@@ -100,6 +110,10 @@ _WRITE_PERMISSIONS = frozenset({"admin", "maintain", "write"})
 _CODEX_BOT_LOGINS = frozenset({"chatgpt-codex-connector", "chatgpt-codex-connector[bot]"})
 _CODERABBIT_BOT_LOGINS = frozenset({"coderabbitai", "coderabbitai[bot]"})
 _CODEX_STATE_RE = re.compile(r"<!--\s*codex-review-state:v1\s+(\{.*?\})\s*-->", re.DOTALL)
+# CodeRabbit edits this into its summary comment once a review has finished. It stays there
+# after later pushes, even when the same comment then says that the new push was skipped.
+_CODERABBIT_COVERAGE_RE = re.compile(r"<!--\s*final_review_risk_coverage:(\{.*?\})\s*-->")
+_CODERABBIT_NO_FINDINGS_TEXT = "No actionable comments were generated in the recent review."
 
 _PENDING_CHECK_STATUSES = frozenset(
     {"QUEUED", "IN_PROGRESS", "PENDING", "WAITING", "REQUESTED"}
@@ -116,6 +130,8 @@ _FAILED_CHECK_CONCLUSIONS = frozenset(
 )
 _PASSING_CHECK_CONCLUSIONS = frozenset({"SUCCESS", "NEUTRAL", "SKIPPED"})
 _MERGE_READY_STATES = frozenset({"CLEAN", "HAS_HOOKS"})
+AWAITING_REVIEW_REASON = "awaiting_review"
+_CANCELLED_CHECKS_REASON_PREFIX = "cancelled_checks:"
 _PR_URL_NUM_RE = re.compile(r"/pull/(\d+)(?:[/?#].*)?$")
 _PR_WATCH_ROUND_COMMIT_RE = re.compile(
     r"^fix\(garden\): address PR #(\d+) CI/review feedback \(round (\d+)\)"
@@ -209,6 +225,7 @@ class PrSnapshot:
     findings: tuple[PrReviewFinding, ...]
     review_decision: str = ""
     review_pending: bool = False
+    reviewed: bool = False
     review_threads_complete: bool = True
     review_threads_error: str | None = None
 
@@ -228,6 +245,7 @@ class PrSnapshot:
             "checks": [c.to_dict() for c in self.checks],
             "findings": [f.to_dict() for f in self.findings],
             "review_pending": self.review_pending,
+            "reviewed": self.reviewed,
             "review_threads_complete": self.review_threads_complete,
             "review_threads_error": self.review_threads_error,
         }
@@ -403,6 +421,51 @@ def _set_pr_managed_label(
         "removed_labels": removed,
         "label_warning": "; ".join(warnings) if warnings else None,
     }
+
+
+def _remove_stale_pr_ready_label(
+    pr_number: int, reasons: list[str], *, cwd: Path, gh_repo: str | None
+) -> dict[str, Any]:
+    """Drop `garden:pr-ready` when the PR now waits on a cancelled check or a review.
+
+    Other waits (running checks, unknown mergeability) pass by themselves and keep it.
+    """
+    result: dict[str, Any] = {"added_labels": [], "removed_labels": [], "label_warning": None}
+    if not any(
+        r == AWAITING_REVIEW_REASON or r.startswith(_CANCELLED_CHECKS_REASON_PREFIX)
+        for r in reasons
+    ):
+        return result
+    attached = _fetch_pr_attached_labels(pr_number, cwd=cwd, gh_repo=gh_repo)
+    if attached is None:
+        result["label_warning"] = "could not read labels to remove garden:pr-ready"
+    elif "garden:pr-ready" in attached:
+        proc = _run_gh(
+            ["issue", "edit", str(pr_number), "--remove-label", "garden:pr-ready"],
+            cwd=cwd,
+            gh_repo=gh_repo,
+        )
+        if proc.returncode == 0:
+            result["removed_labels"] = ["garden:pr-ready"]
+        else:
+            result["label_warning"] = proc.stderr.strip() or "remove-label failed"
+    return result
+
+
+def _read_pr_watch_config(layout: GardenLayout, approval_branch: str) -> PrWatchConfig:
+    """Read `[pr_watch]` from the approval branch, so a PR cannot change its own conditions."""
+    config_root = layout.config_repo_root
+    try:
+        try:
+            _, commit = resolve_branch_commit(config_root, approval_branch, prefer_remote=True)
+        except GitError:  # a Control Plane without a remote
+            _, commit = resolve_branch_commit(config_root, approval_branch)
+    except GitError:
+        return PrWatchConfig()
+    raw = read_file_at(config_root, commit, layout.definition_rel_path)
+    if raw is None:
+        return PrWatchConfig()
+    return load_definition_bytes(raw, f"{approval_branch}:{layout.definition_rel_path}").pr_watch
 
 
 def _fetch_user_repo_permission(
@@ -995,6 +1058,67 @@ def _detect_review_bot_pending(raw_comments: Any, head_oid: str) -> bool:
     return False
 
 
+def _is_pr_author(author_raw: Any, pr_author_raw: Any) -> bool:
+    """Compare logins across APIs: a bot is `app/x`, `x[bot]` or `x` depending on the source."""
+
+    def bare(raw: Any) -> str:
+        return _author_login_lower(raw).removeprefix("app/").removesuffix("[bot]")
+
+    return bool(bare(author_raw)) and bare(author_raw) == bare(pr_author_raw)
+
+
+def _has_completed_review(
+    raw_reviews: Any,
+    raw_comments: Any,
+    *,
+    pr_author: Any,
+    trusted_bots: frozenset[str],
+    trusted_humans: frozenset[str] | None,
+) -> bool:
+    """True once a trusted reviewer other than the PR author has reviewed the PR.
+
+    Not bound to the current HEAD: a push after the review does not require another one.
+    """
+
+    def trusted(item: dict[str, Any]) -> bool:
+        return not _is_pr_author(item.get("author"), pr_author) and _is_trusted_reviewer(
+            item.get("author"),
+            str(item.get("authorAssociation") or ""),
+            trusted_bots=trusted_bots,
+            trusted_humans=trusted_humans,
+        )
+
+    for review in raw_reviews if isinstance(raw_reviews, list) else []:
+        if (
+            isinstance(review, dict)
+            and str(review.get("state") or "").strip().upper() != "PENDING"
+            and not parse_garden_markers(str(review.get("body") or ""))
+            and trusted(review)
+        ):
+            return True
+
+    # CodeRabbit posts no review when it has no findings; it only edits its summary comment.
+    for comment in raw_comments if isinstance(raw_comments, list) else []:
+        if (
+            not isinstance(comment, dict)
+            or not _is_bot_author(comment.get("author"))
+            or _author_login_lower(comment.get("author")) not in _CODERABBIT_BOT_LOGINS
+            or not trusted(comment)
+        ):
+            continue
+        body = str(comment.get("body") or "")
+        if _CODERABBIT_NO_FINDINGS_TEXT in body:
+            return True
+        for match in _CODERABBIT_COVERAGE_RE.finditer(body):
+            try:
+                coverage = json.loads(match[1])
+            except json.JSONDecodeError:
+                continue
+            if coverage.get("kind") == "reviewed":
+                return True
+    return False
+
+
 def build_pr_snapshot(
     pr_view_data: dict[str, Any],
     *,
@@ -1150,6 +1274,13 @@ def build_pr_snapshot(
         checks=tuple(checks),
         findings=tuple(findings),
         review_pending=review_pending,
+        reviewed=_has_completed_review(
+            raw_reviews,
+            pr_view_data.get("comments"),
+            pr_author=pr_view_data.get("author"),
+            trusted_bots=trusted_bots,
+            trusted_humans=trusted_humans,
+        ),
         review_threads_complete=review_threads_complete,
         review_threads_error=review_threads_error,
     )
@@ -1175,7 +1306,7 @@ def fetch_pr_snapshot(
             "view",
             str(pr_number),
             "--json",
-            "number,url,state,isDraft,isCrossRepository,mergeable,mergeStateStatus,"
+            "number,url,author,state,isDraft,isCrossRepository,mergeable,mergeStateStatus,"
             "reviewDecision,headRefName,baseRefName,headRefOid,statusCheckRollup,reviews,comments",
         ],
         cwd=cwd,
@@ -1295,7 +1426,9 @@ def fetch_pr_snapshot(
     )
 
 
-def classify_pr_snapshot(snapshot: PrSnapshot) -> dict[str, Any]:
+def classify_pr_snapshot(
+    snapshot: PrSnapshot, *, require_review: bool = False
+) -> dict[str, Any]:
     """Deterministically classify a PrSnapshot into an action state.
 
     Status values:
@@ -1304,7 +1437,8 @@ def classify_pr_snapshot(snapshot: PrSnapshot) -> dict[str, Any]:
       - needs_human: PR is draft, cross-repository, or blocked by branch/review policy
       - inconclusive: review threads could not be completely retrieved (never merge_ready)
       - waiting: checks or review bots still running, GitHub mergeability UNKNOWN,
-                 or cancelled checks are the only thing left
+                 or cancelled checks or a missing review (`require_review`) are the
+                 only things left
       - needs_fix: failed checks, merge conflict, behind base, or unresolved actionable reviews
       - merge_ready: MERGEABLE, mergeStateStatus CLEAN/HAS_HOOKS (or UNSTABLE explained
                      by ignored checks), all checks green, complete review thread
@@ -1323,7 +1457,7 @@ def classify_pr_snapshot(snapshot: PrSnapshot) -> dict[str, Any]:
     failed_checks = [c for c in snapshot.checks if c.status == "failed"]
     cancelled_names = sorted({c.name for c in snapshot.checks if c.status == "cancelled"})
     cancelled_reasons = (
-        [f"cancelled_checks:{','.join(cancelled_names)}"] if cancelled_names else []
+        [f"{_CANCELLED_CHECKS_REASON_PREFIX}{','.join(cancelled_names)}"] if cancelled_names else []
     )
     has_conflict = (
         snapshot.mergeable == "CONFLICTING" or snapshot.merge_state_status == "DIRTY"
@@ -1354,18 +1488,24 @@ def classify_pr_snapshot(snapshot: PrSnapshot) -> dict[str, Any]:
         fix_reasons.append(f"unresolved_reviews:{len(snapshot.findings)}")
 
     if fix_reasons:
-        return {"status": "needs_fix", "reasons": fix_reasons}
+        return {"status": "needs_fix", "reasons": fix_reasons + cancelled_reasons}
 
     if not snapshot.review_threads_complete:
         return {
             "status": "inconclusive",
-            "reasons": ["review_threads_incomplete"],
+            "reasons": ["review_threads_incomplete", *cancelled_reasons],
         }
 
     if snapshot.review_decision == "CHANGES_REQUESTED":
-        return {"status": "needs_human", "reasons": ["review_changes_requested"]}
+        return {
+            "status": "needs_human",
+            "reasons": ["review_changes_requested", *cancelled_reasons],
+        }
+    # Before REVIEW_REQUIRED: `garden:needs-human` would stop PR care ahead of the review.
+    if require_review and not snapshot.reviewed:
+        return {"status": "waiting", "reasons": [AWAITING_REVIEW_REASON, *cancelled_reasons]}
     if snapshot.review_decision == "REVIEW_REQUIRED":
-        return {"status": "needs_human", "reasons": ["review_required"]}
+        return {"status": "needs_human", "reasons": ["review_required", *cancelled_reasons]}
 
     # A cancelled check is neither a failure for the agent to fix nor a pass.
     if cancelled_reasons:
@@ -2750,6 +2890,7 @@ def watch_pr(
     )
     hub_marker_attr = f" hub={effective_hub_id}" if effective_hub_id else ""
     origin_repo_id, gh_repo = _resolve_origin_repo(root)
+    require_review = _read_pr_watch_config(layout, approval_branch).require_review
     started_mono = time.monotonic()
     deadline_mono = started_mono + max_wait_sec
     rounds_used = 0
@@ -2831,8 +2972,13 @@ def watch_pr(
                 "exit_code": VERDICT_EXIT_CODES["NEEDS_HUMAN"],
             }
 
-        classification = classify_pr_snapshot(snapshot)
+        classification = classify_pr_snapshot(snapshot, require_review=require_review)
         status = classification["status"]
+        cancelled_reasons = [
+            r
+            for r in classification["reasons"]
+            if r.startswith(_CANCELLED_CHECKS_REASON_PREFIX)
+        ]
 
         if dry_run:
             return {
@@ -2948,6 +3094,9 @@ def watch_pr(
             }
 
         if status == "waiting":
+            label_res = _remove_stale_pr_ready_label(
+                pr_number, classification["reasons"], cwd=root, gh_repo=gh_repo
+            )
             if once:
                 return {
                     "pr_number": pr_number,
@@ -2959,6 +3108,8 @@ def watch_pr(
                     "cost_usd": None if cost_unknown else cumulative_cost_known,
                     "cost_unknown": cost_unknown,
                     "fallback_max_cost_usd": last_round_max_cost,
+                    "labels": label_res,
+                    "label_warning": label_res["label_warning"],
                     "exit_code": 0,
                 }
             if time.monotonic() >= deadline_mono:
@@ -3053,7 +3204,10 @@ def watch_pr(
                 "pr_number": pr_number,
                 "pr_url": snapshot.url,
                 "status": "needs_human",
-                "reasons": ["awaiting_review_thread_resolution"],
+                "reasons": [
+                    "awaiting_review_thread_resolution",
+                    *cancelled_reasons,
+                ],
                 "rounds_used": rounds_used,
                 "rounds": round_history,
                 "cost_usd": None if cost_unknown else cumulative_cost_known,
@@ -3240,7 +3394,7 @@ def watch_pr(
                     "pr_number": pr_number,
                     "pr_url": snapshot.url,
                     "status": "waiting",
-                    "reasons": [str(round_res.get("reason") or "waiting")],
+                    "reasons": [str(round_res.get("reason") or "waiting"), *cancelled_reasons],
                     "rounds_used": rounds_used,
                     "rounds": round_history,
                     "cost_usd": None if cost_unknown else cumulative_cost_known,
@@ -3259,7 +3413,7 @@ def watch_pr(
                 "pr_number": pr_number,
                 "pr_url": snapshot.url,
                 "status": "inconclusive",
-                "reasons": [str(round_res.get("reason") or "inconclusive")],
+                "reasons": [str(round_res.get("reason") or "inconclusive"), *cancelled_reasons],
                 "detail": round_res.get("detail"),
                 "rounds_used": rounds_used,
                 "rounds": round_history,
@@ -3293,7 +3447,7 @@ def watch_pr(
                     "pr_number": pr_number,
                     "pr_url": snapshot.url,
                     "status": "needs_human",
-                    "reasons": [str(round_res.get("reason") or "local_check_failed")],
+                    "reasons": [str(round_res.get("reason") or "local_check_failed"), *cancelled_reasons],
                     "detail": round_res.get("detail"),
                     "rounds_used": rounds_used,
                     "rounds": round_history,
@@ -3331,7 +3485,7 @@ def watch_pr(
             "pr_number": pr_number,
             "pr_url": snapshot.url,
             "status": "needs_human",
-            "reasons": [str(round_res.get("reason") or "needs_human")],
+            "reasons": [str(round_res.get("reason") or "needs_human"), *cancelled_reasons],
             "detail": round_res.get("detail"),
             "rounds_used": rounds_used,
             "rounds": round_history,
