@@ -1,0 +1,86 @@
+name: CodeRabbit Trigger
+
+# CodeRabbit does not review this repository automatically (fewer than 10 stars).
+# It posts a comment with an unticked "Trigger review" checkbox instead; this
+# workflow ticks it once when a PR opens, whoever opened the PR. If ticking does
+# not start a review, it falls back to an `@coderabbitai review` comment.
+on:
+  pull_request:
+    types: [opened, reopened, ready_for_review]
+
+permissions:
+  pull-requests: write
+
+concurrency:
+  group: coderabbit-trigger-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  trigger:
+    # Fork PRs only get a read-only token.
+    if: >-
+      !github.event.pull_request.draft
+      && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Tick CodeRabbit's "Trigger review" checkbox
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+          unticked='- \[ \] (?<id><!-- \{"checkboxId":"[^"]+"\} --> Trigger review)'
+
+          # Prints CodeRabbit's summary comment as JSON, or nothing.
+          summary_comment() {
+            gh api "repos/$REPO/issues/$PR/comments?per_page=100" | jq -c '
+              [.[] | select(.user.login == "coderabbitai[bot]"
+                and (.body | contains("summarize by coderabbit.ai")))][0] // empty'
+          }
+          # True while CodeRabbit still waits for a manual trigger, ticked or not.
+          waiting() {
+            jq -e '.body | contains("--> Trigger review")' <<<"$1" >/dev/null
+          }
+          # Waits up to $1 x 10 seconds for CodeRabbit to replace the checkbox.
+          started() {
+            local i current
+            for ((i = 0; i < $1; i++)); do
+              sleep 10
+              current=$(summary_comment)
+              if [ -n "$current" ] && ! waiting "$current"; then return 0; fi
+            done
+            return 1
+          }
+
+          comment=""
+          for ((i = 0; i < 18; i++)); do
+            comment=$(summary_comment)
+            [ -n "$comment" ] && break
+            sleep 10
+          done
+          if [ -z "$comment" ]; then
+            echo "::warning::CodeRabbit did not comment on this PR within 3 minutes"
+          elif ! waiting "$comment"; then
+            echo "CodeRabbit is not waiting for a manual trigger"
+            exit 0
+          else
+            id=$(jq -r .id <<<"$comment")
+            jq --arg re "$unticked" '{body: (.body | sub($re; "- [x] \(.id)"))}' <<<"$comment" |
+              gh api -X PATCH "repos/$REPO/issues/comments/$id" --input - --silent
+            echo "Ticked the checkbox in comment $id"
+            if started 9; then
+              echo "CodeRabbit picked up the checkbox"
+              exit 0
+            fi
+            echo "::warning::Ticking the checkbox did not start a review; commenting instead"
+          fi
+
+          gh api -X POST "repos/$REPO/issues/$PR/comments" -f body='@coderabbitai review' --silent
+          if started 9; then
+            echo "CodeRabbit picked up the comment"
+            exit 0
+          fi
+          echo "::error::CodeRabbit did not start a review; trigger it by hand"
+          exit 1
