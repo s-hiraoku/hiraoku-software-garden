@@ -1,0 +1,99 @@
+name: CodeRabbit Trigger
+
+# CodeRabbit does not review this repository automatically (fewer than 10 stars).
+# It posts a comment with an unticked "Trigger review" checkbox instead; this
+# workflow ticks it when a PR opens, whoever opened the PR.
+#
+# CodeRabbit ignores github-actions[bot] (checked on PR #103), so this needs a
+# user's token: secret CODERABBIT_TRIGGER_TOKEN, a fine-grained PAT for this
+# repository with "Pull requests: Read and write".
+#
+# Problems are warnings, never failures: a failed check on a worker PR would make
+# `garden pr-watch` try to fix the code.
+on:
+  pull_request:
+    types: [opened, reopened, ready_for_review]
+
+permissions: {}
+
+concurrency:
+  group: coderabbit-trigger-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  trigger:
+    # Fork PRs do not receive secrets.
+    if: >-
+      !github.event.pull_request.draft
+      && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    steps:
+      - name: Tick CodeRabbit's "Trigger review" checkbox
+        env:
+          GH_TOKEN: ${{ secrets.CODERABBIT_TRIGGER_TOKEN }}
+          REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+          if [ -z "$GH_TOKEN" ]; then
+            echo "::warning::CODERABBIT_TRIGGER_TOKEN is not set; trigger the CodeRabbit review by hand"
+            exit 0
+          fi
+          unticked='- \[ \] (?<box><!-- \{"checkboxId":"[^"]+"\} --> Trigger review)'
+
+          # Sets $id and $body from CodeRabbit's summary comment (empty if none).
+          read_summary() {
+            local comment
+            comment=$(gh api "repos/$REPO/issues/$PR/comments?per_page=100" | jq -c '
+              [.[] | select(.user.login == "coderabbitai[bot]"
+                and (.body | contains("summarize by coderabbit.ai")))][0] // empty')
+            id=$(jq -r '.id' <<<"$comment")
+            body=$(jq -r '.body' <<<"$comment")
+          }
+
+          for ((i = 0; i < 18; i++)); do
+            read_summary
+            [ -n "$id" ] && break
+            sleep 10
+          done
+          if [ -z "$id" ]; then
+            echo "::warning::CodeRabbit did not comment on this PR within 3 minutes"
+            exit 0
+          fi
+
+          if [[ "$body" == *"--> Trigger review"* ]]; then
+            jq -n --arg body "$body" --arg re "$unticked" \
+              '{body: ($body | sub($re; "- [x] \(.box)"))}' |
+              gh api -X PATCH "repos/$REPO/issues/comments/$id" --input - --silent
+            echo "Ticked the checkbox in comment $id"
+            for ((i = 0; i < 9; i++)); do
+              sleep 10
+              read_summary
+              # "Running review..." shows for a few seconds before a rate limit does.
+              [[ "$body" == *"--> Trigger review"* || "$body" == *"Running review..."* ]] || break
+            done
+            if [[ "$body" == *"--> Trigger review"* ]]; then
+              echo "::warning::CodeRabbit did not react to the checkbox; trigger the review by hand"
+              exit 0
+            fi
+          fi
+
+          # The free plan allows few reviews per hour. CodeRabbit does not retry by
+          # itself, so wait for the time it names and ask again, at most twice.
+          for ((try = 0; try < 2; try++)); do
+            [[ "$body" == *"rate limited by coderabbit.ai"* ]] || break
+            minutes=60
+            if [[ "$body" =~ available\ in\ ([0-9]+)\ minute ]]; then minutes=${BASH_REMATCH[1]}; fi
+            if ((minutes > 60)); then minutes=60; fi
+            echo "Rate limited; asking again in $((minutes + 1)) minutes"
+            sleep $(((minutes + 1) * 60))
+            gh api -X POST "repos/$REPO/issues/$PR/comments" -f body='@coderabbitai review' --silent
+            sleep 60
+            read_summary
+          done
+          if [[ "$body" == *"rate limited by coderabbit.ai"* ]]; then
+            echo "::warning::CodeRabbit is still rate limited; trigger the review by hand later"
+          else
+            echo "CodeRabbit accepted the review request"
+          fi
