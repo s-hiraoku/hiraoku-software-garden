@@ -70,7 +70,8 @@ jobs:
             for ((i = 0; i < 9; i++)); do
               sleep 10
               read_summary
-              [[ "$body" == *"--> Trigger review"* ]] || break
+              # "Running review..." shows for a few seconds before a rate limit does.
+              [[ "$body" == *"--> Trigger review"* || "$body" == *"Running review..."* ]] || break
             done
             if [[ "$body" == *"--> Trigger review"* ]]; then
               echo "::warning::CodeRabbit did not react to the checkbox; trigger the review by hand"
