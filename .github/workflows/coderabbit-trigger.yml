@@ -88,6 +88,11 @@ jobs:
             if ((minutes > 60)); then minutes=60; fi
             echo "Rate limited; asking again in $((minutes + 1)) minutes"
             sleep $(((minutes + 1) * 60))
+            # Do not spend a review on a PR that was merged or closed meanwhile.
+            if [ "$(gh api "repos/$REPO/pulls/$PR" --jq .state)" != "open" ]; then
+              echo "The PR is no longer open; not asking again"
+              exit 0
+            fi
             gh api -X POST "repos/$REPO/issues/$PR/comments" -f body='@coderabbitai review' --silent
             sleep 60
             read_summary
