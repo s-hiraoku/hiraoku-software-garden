@@ -1214,7 +1214,8 @@ def init_hub(
 # catch up. scripts/check_repo_invariants.py rejects a hand-written tuple and
 # stale operative pins in that guide. Why each bump was required is recorded
 # there (v0.6.1 approval-branch fetch, v0.6.2 identity-less commits, v0.6.3
-# review-thread resolve, v0.6.4 git ceiling in the PR-care sandbox).
+# review-thread resolve, v0.6.4 git ceiling in the PR-care sandbox, v0.7.0 [pr_watch] require_review,
+# which older versions silently ignore).
 _SEMVER_TAG_RE = re.compile(r"^v(\d+)\.(\d+)\.(\d+)$")
 
 
