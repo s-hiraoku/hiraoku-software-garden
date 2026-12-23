@@ -3,7 +3,9 @@
 import contextlib
 import io
 import json
+import os
 from pathlib import Path
+import signal
 import subprocess
 import tempfile
 import unittest
@@ -11,6 +13,7 @@ from unittest import mock
 
 from garden.cli import main as cli_main
 from garden.hub import read_worker_config
+from garden.planner import render_work_marker
 from garden.state_store import (
     DirectoryStateStore,
     StateStoreError,
@@ -52,6 +55,12 @@ def _pr(number: int, ref: str, *, repo: str | None = "org/app", body: str = "") 
         "body": body,
         "head": {"ref": ref, "repo": {"full_name": repo} if repo else None},
     }
+
+
+def _work_marker(*depends_on: int) -> str:
+    return render_work_marker(
+        spec_id="s", spec_version=1, criteria=("c1",), depends_on=depends_on
+    )
 
 
 class _Fixture:
@@ -99,7 +108,8 @@ class _Fixture:
         if self.on_schedule_call is not None:
             self.on_schedule_call(path)
         if path.count("/") == 1 and path.startswith("issues/"):
-            dep = self.work_deps[int(path.split("/")[1])]
+            number = int(path.split("/")[1])
+            dep = self.work_deps.get(number) or next(i for i in self.issues if i["number"] == number)
             return subprocess.CompletedProcess(["gh"], 0, json.dumps(dep), "")
         if path == "pulls":
             payload: object = self.prs
@@ -150,12 +160,15 @@ class _Fixture:
 
     def run_worker(self) -> dict:
         with self.github():
-            return run_worker(
-                catalog_path=self.catalog,
-                workspace=self.root,
-                once=True,
-                lock_file=self.root / "worker.lock",
-            )
+            return self.call_worker()
+
+    def call_worker(self) -> dict:
+        return run_worker(
+            catalog_path=self.catalog,
+            workspace=self.root,
+            once=True,
+            lock_file=self.root / "worker.lock",
+        )
 
     def started(self) -> list[int]:
         return [call.kwargs["issue_number"] for call in self.work.call_args_list]
@@ -384,12 +397,9 @@ class ScheduledLaunchTests(unittest.TestCase):
         self.assertEqual(result["exit_code"], 0)
 
     def test_work_marker_dependency_is_read_again(self) -> None:
-        self.fx.issues = [_issue(2)]
-        with (
-            mock.patch("garden.worker.parse_work_marker", return_value={"depends_on": (1,)}),
-            mock.patch(
-                "garden.worker._inspect_work_issue_gates", return_value=(set(), set(), [])
-            ),
+        self.fx.issues = [_issue(2, body=_work_marker(1))]
+        with mock.patch(
+            "garden.worker._inspect_work_issue_gates", return_value=(set(), set(), [])
         ):
             self.fx.work_deps = {1: _dep(1)}
             result = self.fx.run_worker()
@@ -397,6 +407,51 @@ class ScheduledLaunchTests(unittest.TestCase):
             self.fx.work_deps = {1: _dep(1, state="closed", reason="completed")}
             self.fx.run_worker()
             self.assertEqual(self.fx.started(), [2])
+
+    def test_work_dependency_added_after_planning_stops_the_launch(self) -> None:
+        self.fx.issues = [_issue(2, body=_work_marker())]
+        self.fx.work_deps = {1: _dep(1)}
+
+        def add_dependency(path: str) -> None:
+            if path == "issues/2":
+                self.fx.issues = [_issue(2, body=_work_marker(1))]
+
+        self.fx.on_schedule_call = add_dependency
+        result = self.fx.run_worker()
+        self.assertEqual(self.fx.started(), [])
+        self.assertEqual(self._skipped(result), {2: "schedule_recheck:waiting_dependency:#1"})
+
+    def test_label_removed_or_stop_requested_during_the_recheck_stops_the_launch(self) -> None:
+        self.fx.issues = [_issue(1)]
+        admitted = {"now": True}
+
+        def remove_label(item, **_kwargs):
+            admitted["now"] = False
+            return ()
+
+        with (
+            self.fx.github(),
+            mock.patch("garden.worker.recheck_before_launch", side_effect=remove_label),
+            mock.patch(
+                "garden.worker._admit_issue_for_launch",
+                side_effect=lambda *a, **k: (admitted["now"], "pre_exec_missing_ready_label", False),
+            ),
+        ):
+            result = self.fx.call_worker()
+            self.assertEqual(self.fx.started(), [])
+        self.assertEqual(self._skipped(result), {1: "pre_exec_missing_ready_label"})
+
+        def request_stop(item, **_kwargs):
+            os.kill(os.getpid(), signal.SIGTERM)
+            return ()
+
+        with (
+            self.fx.github(),
+            mock.patch("garden.worker.recheck_before_launch", side_effect=request_stop),
+        ):
+            result = self.fx.call_worker()
+            self.assertEqual(self.fx.started(), [])
+        self.assertEqual(self._skipped(result), {1: "stop_requested"})
 
     def test_new_worker_pr_or_failed_lookup_after_planning_stops_the_launch(self) -> None:
         self.fx.issues = [_issue(1)]
@@ -437,12 +492,7 @@ class ScheduledLaunchTests(unittest.TestCase):
             "garden.worker._admit_issue_for_launch",
             return_value=(False, "pre_exec_unauthorized_labeler", False),
         ):
-            result = run_worker(
-                catalog_path=self.fx.catalog,
-                workspace=self.fx.root,
-                once=True,
-                lock_file=self.fx.root / "worker.lock",
-            )
+            result = self.fx.call_worker()
             self.assertEqual(self.fx.started(), [])
         self.assertEqual([lane["issues"] for lane in result["schedule"]["lanes"]], [[1]])
         self.assertEqual(self._skipped(result), {1: "pre_exec_unauthorized_labeler"})

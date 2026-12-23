@@ -2366,7 +2366,7 @@ def poll_worker_once(
     dependency, the unmet dependencies per garden, and the runs left today. Its result is
     reported as `schedule`. Without `confirm_launch` it does not change what is launched. With it,
     only the planned Issues launch, in plan order, and none do when the plan failed. It is called
-    after every existing check with the item and the number already launched, and returns
+    before the admission checks with the item and the number already launched, and returns
     `(reason, is_error)` to refuse.
     """
     if runner_id is not None:
@@ -2766,6 +2766,22 @@ def poll_worker_once(
                 {"repo": target.repo_id, "number": cand.number, "reason": "stop_requested"}
             )
             continue
+        # These lookups are slow, so the admission and stop checks below come after them.
+        refusal = (
+            confirm_launch(ScheduleItem(target, cand), launched)
+            if confirm_launch is not None
+            else None
+        )
+        if refusal is not None:
+            refusal_reason, refusal_is_error = refusal
+            skipped_issues.append(
+                {"repo": target.repo_id, "number": cand.number, "reason": refusal_reason}
+            )
+            if refusal_is_error:
+                repo_errors.append(
+                    {"repo": target.repo_id, "error": f"issue #{cand.number} {refusal_reason}"}
+                )
+            continue
         verified_proposal: dict[str, Any] = {}
         admit_kwargs: dict[str, Any] = {
             "ready_label": ready_label,
@@ -2829,21 +2845,6 @@ def poll_worker_once(
             skipped_issues.append(
                 {"repo": target.repo_id, "number": cand.number, "reason": "stop_requested"}
             )
-            continue
-        refusal = (
-            confirm_launch(ScheduleItem(target, cand), launched)
-            if confirm_launch is not None
-            else None
-        )
-        if refusal is not None:
-            refusal_reason, refusal_is_error = refusal
-            skipped_issues.append(
-                {"repo": target.repo_id, "number": cand.number, "reason": refusal_reason}
-            )
-            if refusal_is_error:
-                repo_errors.append(
-                    {"repo": target.repo_id, "error": f"issue #{cand.number} {refusal_reason}"}
-                )
             continue
         key = _failure_key(target, cand.number)
         prior_claim_failures = claim_failures_by_key.get(key, 0)

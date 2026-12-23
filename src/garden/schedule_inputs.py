@@ -16,6 +16,7 @@ from typing import Any, Protocol
 import uuid
 
 from garden.fs_utils import is_strict_int
+from garden.planner import parse_work_marker
 from garden.pr_watch import _run_gh
 from garden.schedule import (
     IssueRef,
@@ -85,6 +86,13 @@ def _get_list(target: _Target, path: str) -> list[dict[str, Any]]:
     if not all(isinstance(entry, dict) for entry in entries):
         raise ScheduleInputError(f"{path}: expected a list of objects")
     return entries
+
+
+def _get_issue(target: _Target, number: int) -> dict[str, Any]:
+    issue = _get(target, f"issues/{number}")
+    if not isinstance(issue, dict):
+        raise ScheduleInputError(f"issues/{number}: expected an object")
+    return issue
 
 
 def _is_completed(issue: Mapping[str, Any]) -> bool:
@@ -290,10 +298,10 @@ def recheck_before_launch(
     """
     target = item.target
     completed = fetch_issue_dependencies(target, item.candidate.number, garden_ids=garden_ids)
-    for number in _work_dependencies(item):
-        issue = _get(target, f"issues/{number}")
-        if not isinstance(issue, dict):
-            raise ScheduleInputError(f"issues/{number}: expected an object")
+    # The marker may have gained dependencies since the candidates were collected.
+    marker = parse_work_marker(str(_get_issue(target, item.candidate.number).get("body") or ""))
+    for number in (marker or {}).get("depends_on", ()):
+        issue = _get_issue(target, number)
         dep = IssueRef(target.repo_id, number)
         completed[dep] = completed.get(dep, True) and _is_completed(issue)
     plan = build_schedule(
