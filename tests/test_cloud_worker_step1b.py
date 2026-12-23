@@ -345,6 +345,13 @@ class TestCloudWorkerPrCareAndNoWatchSplit(unittest.TestCase):
                     "body": "<!-- garden:v1 kind=work_pr_created run_id=r5 pr=105 hub=other-hub -->\n",
                 }
             ],
+            13: [
+                {
+                    "author": {"login": "garden-runner", "is_bot": True},
+                    "authorAssociation": "NONE",
+                    "body": "<!-- garden:v1 kind=work_pr_created run_id=r3 pr=103 hub=personal-hub -->\n",
+                }
+            ],
             16: [
                 {
                     "author": {"login": "outsider", "is_bot": False},
@@ -370,8 +377,9 @@ class TestCloudWorkerPrCareAndNoWatchSplit(unittest.TestCase):
                 return subprocess.CompletedProcess(["gh", *args], 0, json.dumps(payload), "")
             raise AssertionError(f"unexpected gh call: {args}")
 
-        def fake_watch_pr(root, pr_number, *, once=False, **kwargs):
-            call_order.append(("pr_watch", pr_number, once))
+        def fake_watch_pr(root, pr_number, *, once=False, dry_run=False, **kwargs):
+            if not dry_run:
+                call_order.append(("pr_watch", pr_number, once))
             return {
                 "pr_number": pr_number,
                 "pr_url": f"https://github.com/s-hiraoku/app/pull/{pr_number}",
