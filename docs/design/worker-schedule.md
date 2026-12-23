@@ -3,7 +3,7 @@
 この文書は、`garden worker` が `garden:ready` の Issue をまとめて調べ、効率のよい順番と、直列・並列の分け方を自分で決めて処理するための設計を定義します。用語は [用語集（ユビキタス言語）](../../GLOSSARY.md) に従います。
 
 > **文書の状態（設計・一部実装）**
-> 計画の経緯は Issue #112 にあります。実装は §11 の段階ごとに進めます。実装済みなのは §5 の計画を作る関数（`src/garden/schedule.py`）だけで、`garden worker` はまだ使いません。起動・排他・状態ストアの土台は [ワーカーのクラウド実行設計書](cloud-worker.md) が定めており、この文書はその上に足す部分だけを扱います。
+> 計画の経緯は Issue #112 にあります。実装は §11 の段階ごとに進めます。実装済みなのは段階 1（計画の作成、`garden schedule`、`shadow` での保存）です。`garden worker` は、まだ計画に従って着手しません。起動・排他・状態ストアの土台は [ワーカーのクラウド実行設計書](cloud-worker.md) が定めており、この文書はその上に足す部分だけを扱います。
 
 ---
 
@@ -169,6 +169,7 @@ Issue の本文は信頼できない入力です。本文に細工があって�
 | `waiting_dependency:<Issue>` | 依存先が完了していない |
 | `waiting_merge:<PR>` | 重なる PR が、まだマージも閉じられもしていない |
 | `overlaps_selected:<Issue>` | 今回選んだ Issue と重なる |
+| `dependencies_unreadable` | 依存先の一覧を読めない |
 | `dependency_cycle:<Issue 一覧>` | 依存が循環している |
 | `run_limit` / `daily_limit` | 件数か一日の上限に達した |
 
@@ -363,6 +364,8 @@ max_parallel = 2              # 同時に動かすレーンの上限
 max_parallel_per_garden = 1   # 一つのガーデンのレーンの上限
 overlap_ignore = []           # 重なりの判定で無視するパス
 ```
+
+今の版が受け付けるのは、`mode` の `off` と `shadow`、`analysis = "none"`（既定）、`overlap_ignore` です。残りは、使う段階（§11）で足します。
 
 | `mode` | 動き |
 | --- | --- |

@@ -135,6 +135,7 @@ def build_schedule(
     pr_care_repos: Collection[str] = (),
     allowed_paths: Mapping[str, Sequence[str]] | None = None,
     deferred: Collection[IssueRef] = (),
+    unreadable_dependencies: Collection[IssueRef] = (),
 ) -> SchedulePlan:
     """Choose this run's Issues, explain the waiting ones, and split them into lanes.
 
@@ -142,6 +143,7 @@ def build_schedule(
     completed; a missing entry means its state is unreadable, so it is waited for.
     `remaining_runs` is what is left of the daily run limit (None: no limit).
     `deferred` are Issues the previous run passed over; they are ordered last.
+    `unreadable_dependencies` are candidates whose dependency list could not be read; they wait.
     """
     completed = completed_dependencies or {}
     by_ref = {c.ref: c for c in candidates}
@@ -203,6 +205,9 @@ def build_schedule(
                 reasons.append(f"waiting_dependency:{_label(dep, ref.repo)}")
             if dep not in by_ref and dep not in pr_issues:
                 warnings.add(f"dependency_not_in_candidates:{name}:{_label(dep, ref.repo)}")
+
+        if ref in unreadable_dependencies:
+            reasons.append("dependencies_unreadable")
 
         for pr in prs:
             if pr.repo != ref.repo:

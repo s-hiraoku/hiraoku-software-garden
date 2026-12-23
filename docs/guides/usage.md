@@ -280,6 +280,7 @@ garden --catalog garden.toml hub watch --flow verify --post-commit-status --json
 | `garden harness sync [--name <名前> \| --all] [--target <path>] [--adapter auto\|antigravity\|cursor\|claude\|codex\|gemini\|repo] [--dest <path>] [--apply] [--json]` | `harnesses/<名前>.toml` の固定 SHA 版共通の開発ハーネスを検証付きで同期する（既定はドライラン。`sync-pstack` は `pstack` 専用の後方互換エイリアス） |
 | `garden upgrade --target <path> [--to <版>] [--apply]` | テンプレートの新しい版との差分を示し、`--apply` で独自の設定を保ったまま更新する |
 | `garden spec-diff --target <path> [--garden-dir <path>] [--base main] [--head REF] [--format json\|md]` | 承認済み仕様との条件単位差分と影響チェック・フローを解析する |
+| `garden schedule [--repo <ID>] [--max-issues N] [--json]` | 着手せずに、`garden:ready` の Issue の実行計画（次に着手する Issue、待っている Issue とその理由、注意）を表示する（後述） |
 | `garden plan validate\|apply\|replan --target <path> [--garden-dir <path>] ...` | 承認済み仕様の仕事分割計画（`plan.json`）を決定論的に検証（`validate`）、`garden:work` Issue 生成・要約投稿（`apply`、既定ドライラン）、仕様改定時の部分再計画スコープ算出（`replan`）を行う |
 | `garden hub init\|add\|watch ...` | 外部コントロールプレーンリポジトリの初期化（`init`）、対象リポジトリの External（無汚染）モード登録（`add`）、および登録済み対象の一括クリーン隔離同期・検証・Commit Status 書き戻し（`watch`）を行う |
 | `garden hub worker-workflow\|wake\|wake-workflow ...` | 既存のコントロールプレーンへクラウドワーカーの `worker.yml` を足す（`worker-workflow`）、クラウドワーカーへ起床通知を送る（`wake`）、対象リポジトリへ `garden:ready` の付与と PR の変化で起床通知を送るワークフローを足す（`wake-workflow`）。手順は [クラウドワーカー運用ガイド](worker-cloud.md) |
@@ -289,6 +290,35 @@ garden --catalog garden.toml hub watch --flow verify --post-commit-status --json
 | `garden feedback add\|from-comment\|update\|summary --target <path> [--garden-dir <path>]` | 人の介入レコードの記録、状態更新、集計を行う |
 | `garden metrics --target <path> [--garden-dir <path>] [--limit N \| --work-items <JSON>]` | [実行・仕事単位の集計](operational-metrics.md)で再検証の判定変化、介入、費用を確認する |
 | `garden metrics --proposals [--catalog <garden.toml>] [--sender ID]` | 提案ストアから送り手ごとの受付数・入力の不備率・採用率・却下理由・重複率・再発数・判断までの時間・完了率を集計する（外部エージェント連携） |
+
+### 実行計画を見る（`garden schedule`）
+
+`garden schedule` は、登録済みのガーデンから `garden:ready` の Issue を集め、どれに着手できて、どれが何を待っているかを表示します。GitHub にも状態ストアにも書き込みません。コントロールプレーンの `garden.toml` を `--catalog` で指定します。
+
+```sh
+garden --catalog path/to/control-plane/garden.toml schedule
+```
+
+```text
+start=1 waiting=2
+  - start [my-app] #12
+  - wait [my-app] #13 waiting_dependency:#12, overlaps_selected:#12
+  - wait [my-cli] #20 waiting_merge:#18
+```
+
+- 依存先は、GitHub の Issue の「Blocked by」と、`garden plan` が作った Issue の `depends_on` から読みます。依存先が完了として閉じるまで待ちます。依存先を読めないときも待ちます（`dependencies_unreadable`）。
+- 同じガーデンにワーカーの PR が開いている間は、ファイルの重なりが分からないため、次の Issue を待たせます（`waiting_merge`）。人やほかのボットの PR は待ちません。
+- 計画を作れないか、読めないリポジトリがあれば、終了コード `1` を返します。
+
+ワーカーに計画を作らせるには、コントロールプレーンの `garden.toml` に次を足します。`[worker.state]` が必要です。
+
+```toml
+[worker.schedule]
+mode = "shadow"        # off（既定）| shadow
+overlap_ignore = []    # 重なりの判定で無視するファイルかディレクトリ
+```
+
+`shadow` では、実行のたびに計画を作って状態ストアの `schedule` に保存し、結果の JSON にも出します。着手する Issue と順番は `off` のときと同じです。待ち理由の一覧は [ワーカーの実行計画設計書 §5.3](../design/worker-schedule.md#53-今回着手する-issue-の選び方) にあります。
 
 全サブコマンドの仕様と終了コードは [詳細設計書 §8 CLI リファレンス](../design/detailed-design.md#8-cli-リファレンスgarden-サブコマンド一覧) を参照してください。
 

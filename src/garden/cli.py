@@ -6,6 +6,7 @@ import argparse
 import json
 from pathlib import Path
 import sys
+from typing import Any
 
 from garden import __version__
 from garden.catalog import check_repository, read_catalog, register_repository
@@ -91,6 +92,36 @@ from garden.worker import (
 
 def _default_nursery_home() -> Path:
     return Path(__file__).resolve().parents[2]
+
+
+def _schedule_lines(result: dict[str, Any]) -> list[str]:
+    """Render `garden schedule`: what would start, what waits and why, then what is left out."""
+    plan = result.get("schedule") or {}
+    if "lanes" not in plan:
+        detail = plan.get("error") or result.get("detail") or "no plan was built"
+        lines = [f"status={result['status']} error={detail}"]
+    else:
+        starts = [(lane["repo"], number) for lane in plan["lanes"] for number in lane["issues"]]
+        lines = [f"start={len(starts)} waiting={len(plan['waiting'])}"]
+        lines += [f"  - start [{repo}] #{number}" for repo, number in starts]
+        lines += [
+            f"  - wait [{item['repo']}] #{item['issue']} {', '.join(item['reasons'])}"
+            for item in plan["waiting"]
+        ]
+        lines += [f"  - warning {warning}" for warning in plan["warnings"]]
+    lines += [
+        f"  - excluded [{item.get('repo')}] #{item.get('number')} {item.get('reason')}"
+        for item in result.get("skipped_issues") or []
+    ]
+    lines += [
+        f"  - skipped target [{item.get('repo')}] {item.get('reason')}"
+        for item in result.get("skipped_targets") or []
+    ]
+    lines += [
+        f"  - error [{item.get('repo')}] {item.get('error')}"
+        for item in result.get("repo_errors") or []
+    ]
+    return lines
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -559,6 +590,27 @@ def build_parser() -> argparse.ArgumentParser:
         help="run `garden proposal scan` and `garden proposal sync` before each worker cycle (MVP-10)",
     )
     worker_cmd.add_argument("--json", action="store_true", dest="as_json")
+
+    schedule_cmd = commands.add_parser(
+        "schedule",
+        help="show which garden:ready Issues the worker would start, and why the others wait (read-only)",
+    )
+    schedule_cmd.add_argument(
+        "--repo",
+        action="append",
+        default=[],
+        dest="repo_ids",
+        help="only plan these repository ID(s) from garden.toml (repeatable)",
+    )
+    schedule_cmd.add_argument(
+        "--clean-clone-cache",
+        type=Path,
+        default=None,
+        help="directory for clean isolated target clones used by External Control Plane entries",
+    )
+    schedule_cmd.add_argument("--approval-branch", default="main")
+    schedule_cmd.add_argument("--max-issues", type=int, default=None)
+    schedule_cmd.add_argument("--json", action="store_true", dest="as_json")
 
     # Phase-7 intervention feedback
     fb_cmd = commands.add_parser("feedback", help="record or summarize human interventions")
@@ -1985,6 +2037,55 @@ def main(argv: list[str] | None = None) -> int:
                 f"pr={work_res.get('pr_url') or '-'} watch={watch_status}"
             )
         return int(work_res.get("exit_code", 0))
+
+    if args.action == "schedule":
+        try:
+            schedule_res = run_worker(
+                catalog_path=args.catalog,
+                workspace=args.workspace,
+                repo_ids=args.repo_ids or None,
+                approval_branch=args.approval_branch,
+                once=True,
+                max_issues=args.max_issues,
+                dry_run=True,
+                clean_clone_cache=args.clean_clone_cache,
+                schedule_preview=True,
+            )
+        except (DefinitionError, GitError, ValueError, OSError) as error:
+            print(f"error: {error}", file=sys.stderr)
+            return 2
+        except RuntimeError as error:
+            print(f"error: {error}", file=sys.stderr)
+            return 1
+        plan = schedule_res.get("schedule") or {}
+        plan_failed = "lanes" not in plan
+        # Issues the plan already explains are not repeated as excluded ones.
+        planned = {
+            (lane["repo"], number) for lane in plan.get("lanes", []) for number in lane["issues"]
+        } | {(item["repo"], item["issue"]) for item in plan.get("waiting", [])}
+        schedule_res["skipped_issues"] = [
+            item
+            for item in schedule_res.get("skipped_issues") or []
+            if (item.get("repo"), item.get("number")) not in planned
+        ]
+        if args.as_json:
+            print(
+                json.dumps(
+                    {
+                        "status": schedule_res["status"],
+                        "schedule": plan or None,
+                        "excluded": schedule_res.get("skipped_issues") or [],
+                        "skipped_targets": schedule_res.get("skipped_targets") or [],
+                        "repo_errors": schedule_res.get("repo_errors") or [],
+                    },
+                    ensure_ascii=False,
+                    indent=2,
+                )
+            )
+        else:
+            for line in _schedule_lines(schedule_res):
+                print(line)
+        return 1 if plan_failed else int(schedule_res.get("exit_code", 0))
 
     if args.action == "worker":
         trusted_bots = DEFAULT_TRUSTED_REVIEW_BOTS | frozenset(
