@@ -57,7 +57,7 @@ require_review = true
 ```toml
 [hub]
 id = "personal-hub"
-nursery_ref = "v0.7.0"
+nursery_ref = "v0.8.0"
 
 [worker]
 runner_id = "cloud-ci"
@@ -110,10 +110,10 @@ garden proposal migrate-store
 
 ```sh
 garden hub worker-workflow --hub .                       # [hub].nursery_ref の版で固定する
-garden hub worker-workflow --hub . --nursery-ref v0.7.0  # 版を明示する
+garden hub worker-workflow --hub . --nursery-ref v0.8.0  # 版を明示する
 ```
 
-`worker.yml` が使うオプション（`--repo` など）は v0.6.0 で、非公開のコントロールプレーンから承認ブランチを取り直すための `GARDEN_CONTROL_PLANE_TOKEN` は v0.6.1 で、作者情報のない CI ランナーで PR の世話が commit するための代わりの作者は v0.6.2 で、対応したレビュー会話の resolve は v0.6.3 で、PR の世話のサンドボックスで一時フォルダやステップのフォルダから親の git リポジトリを見つけない設定は v0.6.4 で、レビューを待つ `[pr_watch] require_review` は v0.7.0 で入ったため、`v0.7.0` より古い版のタグは拒否します。ブランチ名やコミットは確かめずに使います。
+`worker.yml` が使うオプション（`--repo` など）は v0.6.0 で、非公開のコントロールプレーンから承認ブランチを取り直すための `GARDEN_CONTROL_PLANE_TOKEN` は v0.6.1 で、作者情報のない CI ランナーで PR の世話が commit するための代わりの作者は v0.6.2 で、対応したレビュー会話の resolve は v0.6.3 で、PR の世話のサンドボックスで一時フォルダやステップのフォルダから親の git リポジトリを見つけない設定は v0.6.4 で、レビューを待つ `[pr_watch] require_review` は v0.7.0 で、順番を決める `[worker.schedule]` は v0.8.0 で入ったため、`v0.8.0` より古い版のタグは拒否します。ブランチ名やコミットは確かめずに使います。
 
 ### 2.6 秘密と変数を登録する
 
@@ -177,6 +177,29 @@ garden hub wake-workflow --target . --repository-from-variable --ci-workflow "CI
 - **設置済みのファイルを更新する**: 新しい版のナーサリーで、設置したときと同じ引数に `--force` を付けて作り直し、既定ブランチへマージします。Issue のイベントは、既定ブランチにあるファイルで動きます。
 - 公開の対象リポジトリでは、非公開のコントロールプレーン名を出さないよう `--repository-from-variable` を使います。
 
+### 3.2 順番をワーカーに任せる
+
+`[worker.schedule]`（v0.8.0 以降）を使うと、ワーカーが `garden:ready` の Issue をまとめて見て、依存先が終わっていない Issue や、開いている自分の PR と重なる Issue を待たせます。人は、着手させたい Issue に `garden:ready` を付けるだけで済みます。順番があるときは、Issue の「Blocked by」に依存先を設定します。
+
+次の順に進めます。どの段階でも、`mode` を `off` に戻せば元の動きになります。
+
+1. `garden.toml` に次を足して、承認ブランチへマージします。着手する Issue は変わりません。
+
+   ```toml
+   [worker.schedule]
+   mode = "shadow"
+   ```
+
+2. 次の実行の要約（Actions の実行ページ）で「実行計画」を見ます。着手できる Issue、待ち理由、マージすると動く Issue が、自分の考えと合っているか確かめます。
+3. 合っていれば `mode = "on"` に変えてマージします。
+
+`on` の動きは次のとおりです。
+
+- 計画が選んだ Issue だけに着手します。着手の直前に、計画が最新か、依存先、ワーカーの PR、残り時間を確かめ直します。どれかを満たさなければ見送り、次の実行で計画を作り直します。
+- 計画を作れないか、状態ストアに保存できなければ、着手しません。
+- Issue が変えるファイルは着手前には分からないため、**一つのガーデンで開くワーカーの PR は一つだけ**です。次の Issue は、その PR がマージされるか閉じるまで待ちます。別のガーデンの Issue は待ちません。
+- `max_runtime_sec` の残りが、ガーデン定義の `max_duration_sec` 以下なら、次の Issue を始めません。`max_issues_per_run` を 2 以上にするときは、`worker.yml` の準備の時間を見込んで、`max_runtime_sec` を `timeout-minutes` より短くします。
+
 ## 4. 常駐ホストで動かす（任意）
 
 CI の実行時間や起動間隔が合わない場合は、同じ契約の上で常駐ホスト（VPS など）でも動かせます。違うのは起動・秘密の注入・同時実行の制御のつなぎ方だけです。
@@ -205,7 +228,7 @@ CI の実行時間や起動間隔が合わない場合は、同じ契約の上�
 
 - [ ] 機械用の身元が、対象リポジトリと状態ストアの協力者（Write）になっている
 - [ ] 承認ブランチで、機械用の身元の直接 push が拒否される
-- [ ] `garden.toml` の `[hub].nursery_ref` と `worker.yml` の版が、クラウドワーカーを含む版（`v0.7.0` 以降）になっている
+- [ ] `garden.toml` の `[hub].nursery_ref` と `worker.yml` の版が、クラウドワーカーを含む版（`v0.8.0` 以降）になっている
 - [ ] 秘密 `GARDEN_TARGET_TOKEN`・`GARDEN_STATE_TOKEN`・Claude Code の認証（`CLAUDE_CODE_OAUTH_TOKEN` か `ANTHROPIC_API_KEY` の一方）と、変数 `GARDEN_AGENT_NPM_PACKAGES`・`GARDEN_PSTACK_ADAPTER`・`GARDEN_WORKER_REPOS`・`GARDEN_TRUST_PR_CODE` を登録した
 
 ### 5.2 書き込みなしの確認

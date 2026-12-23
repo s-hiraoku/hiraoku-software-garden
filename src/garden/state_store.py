@@ -30,6 +30,9 @@ STATE_SCHEMA_VERSION = 1
 STATE_FILENAME = "state.json"
 # Mirrored Proposal Store bundle (MVP-11 Step 3); validated by garden.proposal_store_sync.
 PROPOSAL_STORE_STATE_KEY = "proposal_store"
+# Latest execution plan (worker-schedule design §6.1). Unlike the ledger it can be rebuilt.
+SCHEDULE_STATE_KEY = "schedule"
+SCHEDULE_STATE_SCHEMA = "garden-schedule/1"
 _GH_SLUG_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 
 
@@ -57,6 +60,24 @@ def empty_worker_state(*, hub_id: str | None = None) -> dict[str, Any]:
         "pr_care": {},
         "last_run": None,
     }
+
+
+def normalize_schedule_section(raw: Any) -> dict[str, Any]:
+    """Return a usable `schedule` section; anything malformed becomes an empty one.
+
+    Losing it never loosens a limit, so a broken section must not block the ledger (§6.1).
+    """
+    section: dict[str, Any] = {"schema": SCHEDULE_STATE_SCHEMA, "plan": None}
+    if isinstance(raw, dict) and raw.get("schema") == SCHEDULE_STATE_SCHEMA:
+        plan = raw.get("plan")
+        if (
+            isinstance(plan, dict)
+            and isinstance(plan.get("plan_id"), str)
+            and isinstance(plan.get("lanes"), list)
+            and isinstance(plan.get("waiting"), list)
+        ):
+            section["plan"] = dict(plan)
+    return section
 
 
 def _normalize_state_payload(raw: Any, *, hub_id: str | None = None) -> dict[str, Any]:
@@ -188,6 +209,9 @@ def _normalize_state_payload(raw: Any, *, hub_id: str | None = None) -> dict[str
                 f"state store '{PROPOSAL_STORE_STATE_KEY}' must be an object or absent"
             )
         base[PROPOSAL_STORE_STATE_KEY] = dict(raw_proposal_store)
+
+    if raw.get(SCHEDULE_STATE_KEY) is not None:
+        base[SCHEDULE_STATE_KEY] = normalize_schedule_section(raw[SCHEDULE_STATE_KEY])
     return base
 
 
@@ -1024,6 +1048,28 @@ def reconcile_state_store_usage(
         except StateStoreConflictError as err:
             last_conflict = err
             continue
+    assert last_conflict is not None
+    raise last_conflict
+
+
+def save_schedule_plan(
+    store: DirectoryStateStore | GitBranchStateStore | CommandStateStore,
+    plan: dict[str, Any],
+    *,
+    max_retries: int = 3,
+) -> StateSnapshot:
+    """Replace the stored execution plan via CAS, leaving every other section untouched."""
+    last_conflict: StateStoreConflictError | None = None
+    for _ in range(max(max_retries, 1)):
+        snap = store.read()
+        section = normalize_schedule_section(snap.data.get(SCHEDULE_STATE_KEY))
+        section["plan"] = dict(plan)
+        snap.data[SCHEDULE_STATE_KEY] = section
+        try:
+            new_ver = store.write(snap.data, expected_version=snap.version)
+            return StateSnapshot(data=snap.data, version=new_ver)
+        except StateStoreConflictError as err:
+            last_conflict = err
     assert last_conflict is not None
     raise last_conflict
 

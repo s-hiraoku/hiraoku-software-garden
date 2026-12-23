@@ -73,8 +73,11 @@ _WORKER_ALLOWED_KEYS = frozenset(
         "trusted_reviewers",
         "trusted_bots",
         "state",
+        "schedule",
     }
 )
+_WORKER_SCHEDULE_ALLOWED_KEYS = frozenset({"mode", "analysis", "overlap_ignore"})
+SCHEDULE_MODES: tuple[str, ...] = ("off", "shadow", "on")
 _WORKER_STATE_ALLOWED_KEYS = frozenset(
     {
         "backend",
@@ -105,6 +108,14 @@ class WorkerStateConfig:
 
 
 @dataclass(frozen=True)
+class WorkerScheduleConfig:
+    """`[worker.schedule]` (worker-schedule design §10). Off unless the operator opts in."""
+
+    mode: str = "off"
+    overlap_ignore: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
 class WorkerConfig:
     hub_id: str | None = None
     runner_id: str | None = None
@@ -117,6 +128,7 @@ class WorkerConfig:
     trusted_reviewers: tuple[str, ...] = ()
     trusted_bots: tuple[str, ...] = ()
     state: WorkerStateConfig | None = None
+    schedule: WorkerScheduleConfig = WorkerScheduleConfig()
     declared: bool = False
 
     @property
@@ -339,8 +351,37 @@ def _parse_worker_state_config(raw_state: Any, *, source: Path) -> WorkerStateCo
     )
 
 
+def _parse_worker_schedule_config(raw: Any, *, source: Path) -> WorkerScheduleConfig:
+    if not isinstance(raw, dict):
+        raise ValueError(f"{source}: [worker.schedule] must be a table")
+    unknown = sorted(set(raw) - _WORKER_SCHEDULE_ALLOWED_KEYS)
+    if unknown:
+        raise ValueError(f"{source}: unknown [worker.schedule] key(s): {', '.join(unknown)}")
+    mode = raw.get("mode", "off")
+    if mode not in SCHEDULE_MODES:
+        raise ValueError(
+            f"{source}: [worker.schedule].mode must be one of {', '.join(SCHEDULE_MODES)}, got {mode!r}"
+        )
+    analysis = raw.get("analysis", "none")
+    if analysis != "none":
+        raise ValueError(
+            f"{source}: [worker.schedule].analysis must be \"none\" in this version, got {analysis!r}"
+        )
+    raw_ignore = raw.get("overlap_ignore", [])
+    if not isinstance(raw_ignore, list):
+        raise ValueError(f"{source}: [worker.schedule].overlap_ignore must be a list of paths")
+    overlap_ignore: list[str] = []
+    for item in raw_ignore:
+        field = "[worker.schedule].overlap_ignore"
+        if isinstance(item, str) and any(ch in item for ch in "*?["):
+            raise ValueError(f"{source}: {field} does not support wildcards, got {item!r}")
+        cleaned = _validate_rel_subpath(item, field=field, source=str(source))
+        overlap_ignore.append(cleaned + "/" if str(item).strip().endswith("/") else cleaned)
+    return WorkerScheduleConfig(mode=mode, overlap_ignore=tuple(overlap_ignore))
+
+
 def read_worker_config(catalog_path: Path) -> WorkerConfig:
-    """Read optional `[worker]` and `[worker.state]` configuration from a catalog `garden.toml`."""
+    """Read optional `[worker]`, `[worker.state]` and `[worker.schedule]` from a catalog `garden.toml`."""
     resolved = catalog_path.resolve()
     if not resolved.is_file():
         return WorkerConfig()
@@ -447,6 +488,14 @@ def read_worker_config(catalog_path: Path) -> WorkerConfig:
     if worker_tbl.get("state") is not None:
         state_cfg = _parse_worker_state_config(worker_tbl["state"], source=resolved)
 
+    schedule_cfg = WorkerScheduleConfig()
+    if worker_tbl.get("schedule") is not None:
+        schedule_cfg = _parse_worker_schedule_config(worker_tbl["schedule"], source=resolved)
+        if schedule_cfg.mode != "off" and state_cfg is None:
+            raise ValueError(
+                f"{resolved}: [worker.schedule].mode = {schedule_cfg.mode!r} requires [worker.state]"
+            )
+
     return WorkerConfig(
         hub_id=hub_id,
         runner_id=runner_id,
@@ -459,6 +508,7 @@ def read_worker_config(catalog_path: Path) -> WorkerConfig:
         trusted_reviewers=trusted_reviewers,
         trusted_bots=trusted_bots,
         state=state_cfg,
+        schedule=schedule_cfg,
         declared=True,
     )
 
@@ -1215,7 +1265,7 @@ def init_hub(
 # stale operative pins in that guide. Why each bump was required is recorded
 # there (v0.6.1 approval-branch fetch, v0.6.2 identity-less commits, v0.6.3
 # review-thread resolve, v0.6.4 git ceiling in the PR-care sandbox, v0.7.0 [pr_watch] require_review,
-# which older versions silently ignore).
+# which older versions silently ignore, v0.8.0 [worker.schedule]).
 _SEMVER_TAG_RE = re.compile(r"^v(\d+)\.(\d+)\.(\d+)$")
 
 

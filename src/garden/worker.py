@@ -95,16 +95,26 @@ from garden.report import (
     parse_garden_markers,
     post_github_claim_marker,
 )
+from garden.schedule import ScheduleSettings
+from garden.schedule_inputs import (
+    ScheduleInputError,
+    ScheduleItem,
+    plan_worker_run,
+    recheck_before_launch,
+)
 from garden.spec import verify_trust_anchor
 from garden.state_store import (
+    SCHEDULE_STATE_KEY,
     StateSnapshot,
     StateStoreError,
     check_daily_budget,
     get_daily_ledger_entry,
     open_state_store,
+    normalize_schedule_section,
     reconcile_state_store_usage,
     record_ledger_usage,
     reserve_state_store_run,
+    save_schedule_plan,
 )
 from garden.work import work_issue
 
@@ -2273,6 +2283,23 @@ def _care_for_open_prs(
     return processed, selected_summary, skipped, errors, stop_requested
 
 
+def _garden_max_duration_sec(target: WorkerTarget, *, approval_branch: str) -> int | None:
+    """The approved garden definition's `max_duration_sec`; flows cannot exceed it.
+
+    None for a target without a garden definition.
+    """
+    if target.garden_dir is None and not (target.root / ".garden" / "garden.toml").is_file():
+        return None
+    layout = resolve_garden_layout(target.root, garden_dir=target.garden_dir)
+    anchor = verify_trust_anchor(
+        layout.config_repo_root,
+        layout.definition_rel_path,
+        approval_branch=approval_branch,
+        spec_base_rel_dir=layout.spec_base_rel_dir,
+    )
+    return anchor.active_definition.delegation.max_duration_sec
+
+
 def poll_worker_once(
     resolved_targets: list[WorkerTarget],
     *,
@@ -2316,6 +2343,11 @@ def poll_worker_once(
     intake_catalog_path: Path | None = None,
     intake_bot_logins: frozenset[str] = frozenset(),
     workspace: Path | None = None,
+    plan_schedule: Callable[
+        [list[ScheduleItem], dict[str, set[int]], int | None], dict[str, Any]
+    ]
+    | None = None,
+    confirm_launch: Callable[[ScheduleItem, int], tuple[str, bool] | None] | None = None,
 ) -> dict[str, Any]:
     """Execute a single poll cycle across resolved_targets, processing up to max_issues.
 
@@ -2329,6 +2361,13 @@ def poll_worker_once(
     read from and written to `garden:claim` release markers so stateless/cloud runners honor
     exponential backoff across fresh environments, while re-applying `garden:ready` after
     the failure timestamp clears backoff immediately. `should_stop` is checked before every launch.
+
+    `plan_schedule` receives the authorized candidates, those only waiting for a `garden:work`
+    dependency, the unmet dependencies per garden, and the runs left today. Its result is
+    reported as `schedule`. Without `confirm_launch` it does not change what is launched. With it,
+    only the planned Issues launch, in plan order, and none do when the plan failed. It is called
+    before the admission checks with the item and the number already launched, and returns
+    `(reason, is_error)` to refuse.
     """
     if runner_id is not None:
         if not isinstance(runner_id, str) or not RUNNER_ID_RE.match(runner_id):
@@ -2408,6 +2447,8 @@ def poll_worker_once(
 
     all_candidates: list[dict[str, Any]] = []
     investigate_only_targets: dict[str, str] = {}
+    dependency_waiting: list[ScheduleItem] = []
+    unresolved_work_deps: dict[str, set[int]] = {}
     for target in resolved_targets:
         readiness = _check_worker_target_flow_ready(
             target,
@@ -2460,6 +2501,22 @@ def poll_worker_once(
             skipped_issues.append({"repo": target.repo_id, **sk})
         for cand in candidates:
             all_candidates.append({"target": target, "candidate": cand})
+        if plan_schedule is not None and unresolved_deps:
+            unresolved_work_deps[target.repo_id] = unresolved_deps
+            eligible_numbers = {cand.number for cand in candidates}
+            with_waiting, _ = select_candidate_issues(
+                raw_issues,
+                open_pr_issue_numbers=linked_prs,
+                ready_label=ready_label,
+                priority_label=priority_label,
+                paused_label=paused_label,
+                paused_tracking_issues=paused_tracking,
+            )
+            dependency_waiting.extend(
+                ScheduleItem(target, cand)
+                for cand in with_waiting
+                if cand.number not in eligible_numbers
+            )
 
     # Global priority sort across all polled repositories before authorization API calls
     all_candidates.sort(
@@ -2601,6 +2658,35 @@ def poll_worker_once(
         if not within_budget:
             budget_exhausted_reason = b_reason
 
+    schedule_result: dict[str, Any] | None = None
+    if plan_schedule is not None:
+        remaining_runs: int | None = None
+        if budget_exhausted_reason is not None:
+            remaining_runs = 0
+        elif daily_max_runs is not None and state_data is not None:
+            today = datetime.fromtimestamp(clock(), tz=timezone.utc).strftime("%Y-%m-%d")
+            used = get_daily_ledger_entry(state_data, date_str=today)["runs"]
+            remaining_runs = max(daily_max_runs - used, 0)
+        schedule_result = plan_schedule(
+            [
+                *(ScheduleItem(item["target"], item["candidate"]) for item in discovered),
+                *dependency_waiting,
+            ],
+            unresolved_work_deps,
+            remaining_runs,
+        )
+        if confirm_launch is not None:
+            by_issue = {(i["target"].repo_id, i["candidate"].number): i for i in discovered}
+            if "error" in schedule_result:
+                discovered = []
+                repo_errors.append({"repo": "*", "error": schedule_result["error"]})
+            else:
+                discovered = [
+                    by_issue[(lane["repo"], number)]
+                    for lane in schedule_result["lanes"]
+                    for number in lane["issues"]
+                ]
+
     if dry_run:
         if budget_exhausted_reason is not None:
             for item in discovered:
@@ -2637,6 +2723,8 @@ def poll_worker_once(
                 "skipped": pr_care_skipped,
                 "processed": [],
             }
+        if schedule_result is not None:
+            dry_payload["schedule"] = schedule_result
         if budget_exhausted_reason is not None:
             dry_payload["budget_exhausted"] = True
             dry_payload["budget_reason"] = budget_exhausted_reason
@@ -2677,6 +2765,22 @@ def poll_worker_once(
             skipped_issues.append(
                 {"repo": target.repo_id, "number": cand.number, "reason": "stop_requested"}
             )
+            continue
+        # These lookups are slow, so the admission and stop checks below come after them.
+        refusal = (
+            confirm_launch(ScheduleItem(target, cand), launched)
+            if confirm_launch is not None
+            else None
+        )
+        if refusal is not None:
+            refusal_reason, refusal_is_error = refusal
+            skipped_issues.append(
+                {"repo": target.repo_id, "number": cand.number, "reason": refusal_reason}
+            )
+            if refusal_is_error:
+                repo_errors.append(
+                    {"repo": target.repo_id, "error": f"issue #{cand.number} {refusal_reason}"}
+                )
             continue
         verified_proposal: dict[str, Any] = {}
         admit_kwargs: dict[str, Any] = {
@@ -3142,6 +3246,8 @@ def poll_worker_once(
             "processed": pr_care_processed,
             "skipped": pr_care_skipped,
         }
+    if schedule_result is not None:
+        res_payload["schedule"] = schedule_result
     if budget_exhausted_reason is not None:
         res_payload["budget_exhausted"] = True
         res_payload["budget_reason"] = budget_exhausted_reason
@@ -3245,8 +3351,15 @@ def run_worker(
     failure_retry_sec: int = DEFAULT_FAILURE_RETRY_SEC,
     runner_id: str | None = None,
     intake_enabled: bool = False,
+    schedule_preview: bool = False,
 ) -> dict[str, Any]:
-    """Run the Garden label-polling worker once or continuously until SIGINT/SIGTERM."""
+    """Run the Garden label-polling worker once or continuously until SIGINT/SIGTERM.
+
+    `schedule_preview` (`garden schedule`) builds the execution plan whatever
+    `[worker.schedule].mode` says. It requires `dry_run`, so nothing is written.
+    """
+    if schedule_preview and not dry_run:
+        raise ValueError("schedule_preview requires dry_run")
     started = time.monotonic()
     worker_cfg = (
         read_worker_config(catalog_path)
@@ -3414,7 +3527,10 @@ def run_worker(
                 else:
                     self_logins_by_host[host] = frozenset()
         claim_trusted_bots = frozenset(worker_cfg.trusted_bots) | frozenset(self_logins)
-        disallowed_ready_labelers = frozenset(self_logins) if cloud_mode else frozenset()
+        # A preview runs as the operator, whose own labels are the ones that count.
+        disallowed_ready_labelers = (
+            frozenset(self_logins) if cloud_mode and not schedule_preview else frozenset()
+        )
 
         stop = _StopRequest()
         # Persisted next to the lock so the recommended launchd `--once` schedule
@@ -3436,6 +3552,8 @@ def run_worker(
         )
 
         def _cycle(*, is_dry_run: bool) -> dict[str, Any]:
+            # A one-shot run is bounded from process start, a resident worker per cycle.
+            run_started = started if once or dry_run else time.monotonic()
             # Refresh `[intake]` from `approval_branch` on every cycle so continuous
             # workers observe updated `bot_logins` and fail closed if `[intake]` breaks.
             cycle_intake_catalog = intake_catalog_path
@@ -3592,6 +3710,81 @@ def run_worker(
 
                 reserve_cb = _reserve_remote_slot
 
+            garden_ids = {t.repo_identity.lower(): t.repo_id for t in resolved_targets}
+            schedule_settings = ScheduleSettings(
+                max_issues_per_run=effective_max_issues,
+                overlap_ignore=worker_cfg.schedule.overlap_ignore,
+            )
+            current_plan_id: str | None = None
+
+            def _plan_schedule(
+                items: list[ScheduleItem],
+                unresolved: dict[str, set[int]],
+                remaining_runs: int | None,
+            ) -> dict[str, Any]:
+                nonlocal current_plan_id
+                # Failing to build or save a plan is reported, not raised: `shadow` ignores it,
+                # and `on` starts nothing.
+                try:
+                    plan = plan_worker_run(
+                        items,
+                        garden_ids=garden_ids,
+                        unresolved_work_dependencies=unresolved,
+                        remaining_runs=remaining_runs,
+                        settings=schedule_settings,
+                        mode="preview" if schedule_preview else worker_cfg.schedule.mode,
+                        now=time.time(),
+                    )
+                except ScheduleInputError as error:
+                    return {"error": f"schedule_inputs_failed: {error}"}
+                if not is_dry_run and remote_state_store is not None and state_read_err is None:
+                    try:
+                        save_schedule_plan(remote_state_store, plan)
+                    except StateStoreError as error:
+                        return plan | {"error": f"schedule_save_failed: {error}"}
+                current_plan_id = plan["plan_id"]
+                return plan
+
+            def _confirm_launch(item: ScheduleItem, launched: int) -> tuple[str, bool] | None:
+                """The checks right before a launch (worker-schedule design §7.3)."""
+                target = item.target
+                try:
+                    if remote_state_store is None:
+                        raise StateStoreError("no state store")
+                    stored = remote_state_store.read().data.get(SCHEDULE_STATE_KEY)
+                    stored_plan = normalize_schedule_section(stored)["plan"] or {}
+                    if stored_plan.get("plan_id") != current_plan_id:
+                        return "schedule_superseded", False
+                    reasons = recheck_before_launch(
+                        item, garden_ids=garden_ids, settings=schedule_settings
+                    )
+                    if reasons:
+                        return f"schedule_recheck:{','.join(reasons)}", False
+                    if launched and clean_clone_cache is not None and target.garden_dir is not None:
+                        # Earlier work in this run may have taken long enough for `main` to move.
+                        sync_clean_clone(
+                            read_catalog(catalog_path)[target.repo_id]["remote"],
+                            clean_clone_cache / hub_cfg.local_namespace,
+                            target.repo_id,
+                            branch=base_branch,
+                        )
+                    if worker_cfg.max_runtime_sec is not None:
+                        needed = _garden_max_duration_sec(target, approval_branch=approval_branch)
+                        remaining = worker_cfg.max_runtime_sec - (time.monotonic() - run_started)
+                        if needed is not None and remaining <= needed:
+                            return "schedule_time_limit", False
+                except (
+                    StateStoreError,
+                    ScheduleInputError,
+                    DefinitionError,
+                    GitError,
+                    ValueError,
+                    OSError,
+                ) as error:
+                    return f"schedule_recheck_failed: {error}", True
+                return None
+
+            schedule_enabled = schedule_preview or worker_cfg.schedule.mode != "off"
             result = poll_worker_once(
                 resolved_targets,
                 ready_label=ready_label,
@@ -3619,7 +3812,7 @@ def run_worker(
                 claim_ttl_sec=effective_claim_ttl_sec,
                 claim_trusted_bots=claim_trusted_bots,
                 disallowed_ready_labelers=disallowed_ready_labelers,
-                care_open_prs=cloud_mode,
+                care_open_prs=cloud_mode and not schedule_preview,
                 max_prs_per_run=effective_max_prs_per_run,
                 own_pr_authors=frozenset(self_logins),
                 own_pr_authors_by_host=self_logins_by_host if cloud_mode else None,
@@ -3627,12 +3820,20 @@ def run_worker(
                 state_data=state_snapshot.data if state_snapshot is not None else None,
                 daily_cost_usd=worker_cfg.daily_cost_usd,
                 daily_max_runs=worker_cfg.daily_max_runs,
-                budget_blocked_reason="state_store_unreadable" if state_read_err else None,
+                budget_blocked_reason=(
+                    "state_store_unreadable" if state_read_err and not schedule_preview else None
+                ),
                 reserve_agent_run=reserve_cb,
                 cycle_usage_entries=cycle_usage_entries,
                 intake_catalog_path=cycle_intake_catalog,
                 intake_bot_logins=cycle_intake_bots,
                 workspace=workspace,
+                plan_schedule=_plan_schedule if schedule_enabled else None,
+                confirm_launch=(
+                    _confirm_launch
+                    if worker_cfg.schedule.mode == "on" and not schedule_preview
+                    else None
+                ),
             )
             if intake_summary is not None:
                 result = result | {"intake": intake_summary}
