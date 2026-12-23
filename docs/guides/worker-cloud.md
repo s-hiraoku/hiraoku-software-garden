@@ -149,12 +149,12 @@ garden hub worker-workflow --hub . --nursery-ref v0.7.0  # 版を明示する
 - **定期起動**: 30 分ごと。`worker.yml` の `cron` で変えられます。
 - **手動起動**: Actions → Garden Cloud Worker → Run workflow。`repo` に対象リポジトリ ID、`dry_run` で書き込みなしの確認ができます。
 - **起床通知**: `garden hub wake`（コントロールプレーンの `origin` へ `repository_dispatch` の `garden-wake` を送る）で一回早く起こします。中身は運ばないので、偽の起床通知が届いても余分に一回動くだけです。届かなかった分は定期起動が拾います。送る側には、コントロールプレーンへのワークフロー起動権限（Contents の書き込み）が要ります。
-- **PR の変化で起こす（任意）**: 対象リポジトリに送信用のワークフローを置くと、ワーカーが作った PR の CI が終わったとき、レビューが付いたとき、PR が開かれたときに起床通知を送り、次の定期起動を待たずに「PR の世話」が動きます。詳しくは §3.1。
+- **Issue と PR の変化で起こす（任意）**: 対象リポジトリに送信用のワークフローを置くと、Issue に `garden:ready` が付いたときと、ワーカーの PR が変化したとき（開かれた、CI が終わった、レビューが付いた、マージされた、閉じられた）に起床通知を送ります。次の定期起動を待たずに、着手と「PR の世話」が動きます。詳しくは §3.1。
 - **止める**: Actions の画面で `worker.yml` を Disable にします。実行中の一回は最後まで進みます。着手マーカーは期限（`max_runtime_sec` ＋余裕）で切れます。
 
 同じコントロールプレーンの実行は `garden-worker-<hub_id>` の同時実行グループで一本になります。手元のワーカーと同じ対象・同じ受付ラベルを定常的に両方で動かす構成は採りません。手元から移すときは、クラウドを `dry_run` で動かして候補が手元と一致することを確かめ、手元の定期起動を止めてから、クラウドの書き込みを有効にします。
 
-### 3.1 PR の変化で起こす送信ワークフロー
+### 3.1 Issue と PR の変化で起こす送信ワークフロー
 
 対象リポジトリで次を実行し、できた `.github/workflows/garden-wake.yml` を対象リポジトリの既定ブランチへマージします。
 
@@ -163,14 +163,18 @@ garden hub wake-workflow --target . --repository owner/control-plane --ci-workfl
 garden hub wake-workflow --target . --repository-from-variable --ci-workflow "CI"   # コントロールプレーン名をファイルに書かない
 ```
 
-- **起こす条件はイベントの値だけで決まる**: 次のどれかで、PR の head ブランチが `garden/` で始まり、同じリポジトリのもの（フォークではない）のときだけ送ります。AI や PR の本文は判断に使いません。
+- **起こす条件はイベントの値だけで決まる**: AI や、Issue と PR の本文は判断に使いません。
+- **Issue で起こす条件**: 開いている Issue に `garden:ready` が付いたとき。ほかのラベルでは送りません。付けた人の権限は、起きたワーカーが着手の前に確かめます。
+- **PR で起こす条件**: 次のどれかで、PR の head ブランチが `garden/` で始まり、同じリポジトリのもの（フォークではない）のとき。
   - `--ci-workflow` に挙げたワークフローの実行が終わった（成否を問わない）。省略すると、対象リポジトリの `.github/workflows/` にある全ワークフローの `name:` を使います
   - PR にレビューが付いた
-  - PR が開かれた、または開き直された
+  - PR が開かれた、開き直された、マージされた、または閉じられた
+- **すぐには起きない操作**: 対象リポジトリの GitHub Actions が、標準の `GITHUB_TOKEN` でラベルを付けたり PR をマージしたりしたときは、このワークフロー自体が起動しません（[GitHub の仕様](https://docs.github.com/en/actions/how-tos/write-workflows/choose-when-workflows-run/trigger-a-workflow#triggering-a-workflow-from-a-workflow)）。`GARDEN_WAKE_TOKEN` を登録しても変わらず、次の定期起動が拾います。すぐに起こしたい場合は、その操作に GitHub App のトークンか個人のアクセストークンを使うか、操作の後に `garden hub wake` を実行します。
 - **送るもの**: 固定の `garden-wake` だけで、中身は付けません。ワーカーは通知の内容ではなく GitHub の今の状態から、PR の世話と着手を決めます。同じ入力からは常に同じファイルが生成されます。
 - **秘密と変数**（対象リポジトリに登録）:
   - `GARDEN_WAKE_TOKEN`: コントロールプレーンだけを対象にした細かい権限のトークン（Contents: Read and write）。未登録なら警告だけ出して終わり、定期起動が拾います
   - `GARDEN_CONTROL_PLANE`（`--repository-from-variable` のときだけ）: コントロールプレーンの `owner/repo`
+- **設置済みのファイルを更新する**: 新しい版のナーサリーで、設置したときと同じ引数に `--force` を付けて作り直し、既定ブランチへマージします。Issue のイベントは、既定ブランチにあるファイルで動きます。
 - 公開の対象リポジトリでは、非公開のコントロールプレーン名を出さないよう `--repository-from-variable` を使います。
 
 ## 4. 常駐ホストで動かす（任意）
@@ -224,6 +228,7 @@ CI の実行時間や起動間隔が合わない場合は、同じ契約の上�
 - [ ] 失敗した Issue は、解放マーカーの `retry_after` まで次の実行で選ばれない。`garden:ready` を付け直すと保留が解ける
 - [ ] `daily_max_runs` を 1 にすると、その日の 2 回目の着手をしない
 - [ ] `garden hub wake` で Garden Cloud Worker が一回起動し、定期起動と同じ規則で候補を選ぶ
+- [ ] §3.1 の送信ワークフローを置いた対象で、`garden:ready` を付けてから 10 分以内に着手する（ほかの実行がなく、一日の上限に達していないとき）
 
 ### 5.5 外部エージェント連携を使う場合
 
