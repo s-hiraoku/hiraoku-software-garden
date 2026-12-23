@@ -161,7 +161,14 @@ def build_schedule(
 
     upstream = {ref: _reachable(ref, waits_on) for ref in by_ref}
     downstream = {ref: _reachable(ref, waited_by) for ref in by_ref}
-    in_cycle = {ref for ref in by_ref if ref in upstream[ref]}
+
+    # Each cycle once, keyed by its first member; `cycle_of` maps every member to that key.
+    cycles: dict[IssueRef, tuple[IssueRef, ...]] = {}
+    cycle_of: dict[IssueRef, IssueRef] = {}
+    for ref in sorted(by_ref):
+        if ref in upstream[ref] and ref not in cycle_of:
+            cycles[ref] = tuple(sorted(m for m in upstream[ref] if ref in upstream[m]))
+            cycle_of.update(dict.fromkeys(cycles[ref], ref))
 
     def _order(ref: IssueRef) -> tuple[bool, int, int, str, str, int]:
         inherited = min(by_ref[r].priority_rank for r in downstream[ref] | {ref})
@@ -188,16 +195,11 @@ def build_schedule(
         name = f"{ref.repo}#{ref.number}"
         reasons: list[str] = []
 
-        cycles = {
-            tuple(sorted(m for m in upstream[node] if node in upstream[m]))
-            for node in upstream[ref] | {ref}
-            if node in in_cycle
-        }
-        for members in sorted(cycles):
-            listed = ",".join(_label(m, ref.repo) for m in members)
+        for key in sorted({cycle_of[n] for n in upstream[ref] | {ref} if n in cycle_of}):
+            listed = ",".join(_label(m, ref.repo) for m in cycles[key])
             reasons.append(f"dependency_cycle:{listed}")
         for dep in unmet[ref]:
-            if ref not in in_cycle:
+            if ref not in cycle_of:
                 reasons.append(f"waiting_dependency:{_label(dep, ref.repo)}")
             if dep not in by_ref and dep not in pr_issues:
                 warnings.add(f"dependency_not_in_candidates:{name}:{_label(dep, ref.repo)}")

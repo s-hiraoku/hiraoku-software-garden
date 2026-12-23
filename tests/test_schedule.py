@@ -98,6 +98,22 @@ class DependencyTests(unittest.TestCase):
         )
         self.assertNotIn(ref(5), got)
 
+    def test_issue_behind_two_cycles_names_each_once_in_order(self) -> None:
+        plan = build_schedule(
+            [
+                candidate(1, deps=(ref(4), ref(2))),
+                candidate(2, deps=(ref(3),)),
+                candidate(3, deps=(ref(2),)),
+                candidate(4, deps=(ref(5),)),
+                candidate(5, deps=(ref(4),)),
+            ],
+            settings=settings(),
+        )
+        self.assertEqual(
+            reasons(plan)[ref(1)][:2],
+            ("dependency_cycle:#2,#3", "dependency_cycle:#4,#5"),
+        )
+
 
 class OverlapTests(unittest.TestCase):
     def assert_overlap(self, left: ScheduleCandidate, right: ScheduleCandidate) -> None:
