@@ -1,0 +1,261 @@
+"""Deterministic worker execution plan (docs/design/worker-schedule.md §5).
+
+Pure functions only: the caller collects candidates, dependency states, open PRs
+and budgets. The same input, in any order, yields the same plan. A plan never
+authorizes work; launch checks stay with the worker.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Collection, Mapping, Sequence
+from dataclasses import dataclass
+from typing import Any
+
+from garden.fs_utils import is_strict_int
+from garden.guard import match_glob
+
+
+@dataclass(frozen=True, order=True)
+class IssueRef:
+    """An Issue. `repo` is the garden ID, or any repository name outside the gardens."""
+
+    repo: str
+    number: int
+
+
+@dataclass(frozen=True)
+class ScheduleCandidate:
+    ref: IssueRef
+    created_at: str
+    priority_rank: int  # smaller is higher, as in `worker.PRIORITY_LEVEL_RANKS`
+    depends_on: tuple[IssueRef, ...] = ()
+    paths: tuple[str, ...] | None = None  # None or empty: scope unknown
+
+
+@dataclass(frozen=True)
+class OpenPullRequest:
+    repo: str
+    number: int
+    files: tuple[str, ...] | None  # None: changed files could not be read
+    by_worker: bool
+    issues: tuple[IssueRef, ...] = ()  # Issues this PR closes
+
+
+@dataclass(frozen=True)
+class ScheduleSettings:
+    max_issues_per_run: int = 1
+    max_parallel_per_garden: int = 1
+    overlap_ignore: tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        for name in ("max_issues_per_run", "max_parallel_per_garden"):
+            value = getattr(self, name)
+            if not is_strict_int(value) or value < 1:
+                raise ValueError(f"{name} must be an integer >= 1")
+
+
+@dataclass(frozen=True)
+class Lane:
+    id: str
+    repo: str
+    issues: tuple[int, ...]  # empty for a lane that only cares for PRs
+
+
+@dataclass(frozen=True)
+class WaitingIssue:
+    ref: IssueRef
+    reasons: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class SchedulePlan:
+    lanes: tuple[Lane, ...]
+    waiting: tuple[WaitingIssue, ...]
+    warnings: tuple[str, ...]
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "lanes": [
+                {"id": lane.id, "repo": lane.repo, "issues": list(lane.issues)}
+                for lane in self.lanes
+            ],
+            "waiting": [
+                {"repo": w.ref.repo, "issue": w.ref.number, "reasons": list(w.reasons)}
+                for w in self.waiting
+            ],
+            "warnings": list(self.warnings),
+        }
+
+
+def _label(ref: IssueRef, repo: str) -> str:
+    """Name `ref` as seen from `repo`: `#12`, or `other#12`."""
+    return f"#{ref.number}" if ref.repo == repo else f"{ref.repo}#{ref.number}"
+
+
+def _contains(outer: str, inner: str) -> bool:
+    """True when `inner` is `outer` or lies under the directory `outer`."""
+    base = outer.rstrip("/")
+    return inner.rstrip("/") == base or inner.startswith(base + "/")
+
+
+def _scope(
+    paths: tuple[str, ...] | None, ignore: tuple[str, ...]
+) -> tuple[str, ...] | None:
+    if paths is None:
+        return None
+    return tuple(p for p in paths if not any(_contains(i, p) for i in ignore))
+
+
+def _overlaps(left: tuple[str, ...] | None, right: tuple[str, ...] | None) -> bool:
+    """None is an unknown scope, which overlaps everything in the same garden."""
+    if left is None or right is None:
+        return True
+    return any(_contains(a, b) or _contains(b, a) for a in left for b in right)
+
+
+def _reachable(start: IssueRef, edges: Mapping[IssueRef, set[IssueRef]]) -> set[IssueRef]:
+    """Nodes reachable from `start` by one or more edges."""
+    seen: set[IssueRef] = set()
+    stack = list(edges[start])
+    while stack:
+        node = stack.pop()
+        if node not in seen:
+            seen.add(node)
+            stack.extend(edges[node])
+    return seen
+
+
+def build_schedule(
+    candidates: Sequence[ScheduleCandidate],
+    *,
+    completed_dependencies: Mapping[IssueRef, bool] | None = None,
+    open_prs: Sequence[OpenPullRequest] = (),
+    remaining_runs: int | None = None,
+    settings: ScheduleSettings = ScheduleSettings(),
+    pr_care_repos: Collection[str] = (),
+    allowed_paths: Mapping[str, Sequence[str]] | None = None,
+    deferred: Collection[IssueRef] = (),
+) -> SchedulePlan:
+    """Choose this run's Issues, explain the waiting ones, and split them into lanes.
+
+    `completed_dependencies[ref]` is True only when that dependency is closed as
+    completed; a missing entry means its state is unreadable, so it is waited for.
+    `remaining_runs` is what is left of the daily run limit (None: no limit).
+    `deferred` are Issues the previous run passed over; they are ordered last.
+    """
+    completed = completed_dependencies or {}
+    by_ref = {c.ref: c for c in candidates}
+    if len(by_ref) != len(candidates):
+        raise ValueError("candidates must not contain the same Issue twice")
+
+    # A candidate is still open, so depending on one is always unmet.
+    unmet = {
+        ref: sorted(d for d in set(c.depends_on) if d in by_ref or completed.get(d) is not True)
+        for ref, c in by_ref.items()
+    }
+    waits_on = {ref: {d for d in deps if d in by_ref} for ref, deps in unmet.items()}
+    waited_by: dict[IssueRef, set[IssueRef]] = {ref: set() for ref in by_ref}
+    for ref, deps in waits_on.items():
+        for dep in deps:
+            waited_by[dep].add(ref)
+
+    upstream = {ref: _reachable(ref, waits_on) for ref in by_ref}
+    downstream = {ref: _reachable(ref, waited_by) for ref in by_ref}
+
+    # Each cycle once, keyed by its first member; `cycle_of` maps every member to that key.
+    cycles: dict[IssueRef, tuple[IssueRef, ...]] = {}
+    cycle_of: dict[IssueRef, IssueRef] = {}
+    for ref in sorted(by_ref):
+        if ref in upstream[ref] and ref not in cycle_of:
+            cycles[ref] = tuple(sorted(m for m in upstream[ref] if ref in upstream[m]))
+            cycle_of.update(dict.fromkeys(cycles[ref], ref))
+
+    def _order(ref: IssueRef) -> tuple[bool, int, int, str, str, int]:
+        inherited = min(by_ref[r].priority_rank for r in downstream[ref] | {ref})
+        return (
+            ref in deferred,
+            inherited,
+            -len(downstream[ref] - {ref}),
+            by_ref[ref].created_at,
+            ref.repo,
+            ref.number,
+        )
+
+    scopes = {
+        ref: _scope(c.paths or None, settings.overlap_ignore) for ref, c in by_ref.items()
+    }
+    prs = sorted(open_prs, key=lambda pr: (pr.repo, pr.number))
+    pr_issues = {issue for pr in prs for issue in pr.issues}
+
+    selected: list[IssueRef] = []
+    waiting: list[WaitingIssue] = []
+    warnings: set[str] = set()
+
+    for ref in sorted(by_ref, key=_order):
+        name = f"{ref.repo}#{ref.number}"
+        reasons: list[str] = []
+
+        for key in sorted({cycle_of[n] for n in upstream[ref] | {ref} if n in cycle_of}):
+            listed = ",".join(_label(m, ref.repo) for m in cycles[key])
+            reasons.append(f"dependency_cycle:{listed}")
+        for dep in unmet[ref]:
+            if ref not in cycle_of:
+                reasons.append(f"waiting_dependency:{_label(dep, ref.repo)}")
+            if dep not in by_ref and dep not in pr_issues:
+                warnings.add(f"dependency_not_in_candidates:{name}:{_label(dep, ref.repo)}")
+
+        for pr in prs:
+            if pr.repo != ref.repo:
+                continue
+            if not _overlaps(scopes[ref], _scope(pr.files, settings.overlap_ignore)):
+                continue
+            if pr.by_worker:
+                reasons.append(f"waiting_merge:#{pr.number}")
+            else:
+                warnings.add(f"overlaps_external_pr:{name}:#{pr.number}")
+
+        reasons.extend(
+            f"overlaps_selected:#{other.number}"
+            for other in selected
+            if other.repo == ref.repo and _overlaps(scopes[ref], scopes[other])
+        )
+
+        patterns = (allowed_paths or {}).get(ref.repo)
+        if patterns is not None:
+            for path in by_ref[ref].paths or ():
+                if not any(match_glob(path, pattern) for pattern in patterns):
+                    warnings.add(f"outside_allowed_paths:{name}:{path}")
+
+        if not reasons:
+            if len(selected) >= settings.max_issues_per_run:
+                reasons.append("run_limit")
+            if remaining_runs is not None and len(selected) >= remaining_runs:
+                reasons.append("daily_limit")
+
+        if reasons:
+            waiting.append(WaitingIssue(ref, tuple(reasons)))
+        else:
+            selected.append(ref)
+
+    return SchedulePlan(
+        lanes=_build_lanes(selected, pr_care_repos, settings.max_parallel_per_garden),
+        waiting=tuple(waiting),
+        warnings=tuple(sorted(warnings)),
+    )
+
+
+def _build_lanes(
+    selected: Sequence[IssueRef], pr_care_repos: Collection[str], per_garden: int
+) -> tuple[Lane, ...]:
+    """Deal each garden's Issues round-robin into lanes, most urgent garden first."""
+    by_repo: dict[str, list[int]] = {}
+    for ref in selected:
+        by_repo.setdefault(ref.repo, []).append(ref.number)
+    for repo in sorted(set(pr_care_repos)):
+        by_repo.setdefault(repo, [])
+
+    lanes: list[Lane] = []
+    for repo, numbers in by_repo.items():
+        for index in range(max(1, min(per_garden, len(numbers)))):
+            lanes.append(Lane(f"{repo}-{index + 1}", repo, tuple(numbers[index::per_garden])))
+    return tuple(lanes)
