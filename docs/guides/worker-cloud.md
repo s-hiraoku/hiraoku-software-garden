@@ -57,7 +57,7 @@ require_review = true
 ```toml
 [hub]
 id = "personal-hub"
-nursery_ref = "v0.7.0"
+nursery_ref = "v0.8.0"
 
 [worker]
 runner_id = "cloud-ci"
@@ -110,7 +110,7 @@ garden proposal migrate-store
 
 ```sh
 garden hub worker-workflow --hub .                       # [hub].nursery_ref の版で固定する
-garden hub worker-workflow --hub . --nursery-ref v0.7.0  # 版を明示する
+garden hub worker-workflow --hub . --nursery-ref v0.8.0  # 版を明示する
 ```
 
 `worker.yml` が使うオプション（`--repo` など）は v0.6.0 で、非公開のコントロールプレーンから承認ブランチを取り直すための `GARDEN_CONTROL_PLANE_TOKEN` は v0.6.1 で、作者情報のない CI ランナーで PR の世話が commit するための代わりの作者は v0.6.2 で、対応したレビュー会話の resolve は v0.6.3 で、PR の世話のサンドボックスで一時フォルダやステップのフォルダから親の git リポジトリを見つけない設定は v0.6.4 で、レビューを待つ `[pr_watch] require_review` は v0.7.0 で入ったため、`v0.7.0` より古い版のタグは拒否します。ブランチ名やコミットは確かめずに使います。
@@ -179,7 +179,7 @@ garden hub wake-workflow --target . --repository-from-variable --ci-workflow "CI
 
 ### 3.2 順番をワーカーに任せる
 
-`[worker.schedule]` を使うと、ワーカーが `garden:ready` の Issue をまとめて見て、依存先が終わっていない Issue や、開いている自分の PR と重なる Issue を待たせます。人は、着手させたい Issue に `garden:ready` を付けるだけで済みます。順番があるときは、Issue の「Blocked by」に依存先を設定します。
+`[worker.schedule]`（v0.8.0 以降）を使うと、ワーカーが `garden:ready` の Issue をまとめて見て、依存先が終わっていない Issue や、開いている自分の PR と重なる Issue を待たせます。人は、着手させたい Issue に `garden:ready` を付けるだけで済みます。順番があるときは、Issue の「Blocked by」に依存先を設定します。
 
 次の順に進めます。どの段階でも、`mode` を `off` に戻せば元の動きになります。
 
