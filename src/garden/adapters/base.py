@@ -101,6 +101,46 @@ class AgentRequest:
         }
 
 
+MAX_CRITERION_EVIDENCE_CHARS = 1000
+
+
+@dataclass(frozen=True)
+class CriterionReport:
+    """The agent's own claim about one Issue acceptance criterion."""
+
+    criterion: str
+    confirmed: bool
+    evidence: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "criterion": self.criterion,
+            "status": "confirmed" if self.confirmed else "unconfirmed",
+            "evidence": self.evidence,
+        }
+
+
+def parse_criteria_reports(raw: Any) -> tuple[CriterionReport, ...]:
+    """Read the optional `issue_criteria` field. Malformed entries are ignored, never an error."""
+    if not isinstance(raw, list):
+        return ()
+    reports: list[CriterionReport] = []
+    for item in raw:
+        if not isinstance(item, dict) or not isinstance(item.get("criterion"), str):
+            continue
+        evidence = item.get("evidence")
+        reports.append(
+            CriterionReport(
+                criterion=item["criterion"],
+                confirmed=item.get("status") == "confirmed",
+                evidence=(
+                    evidence[:MAX_CRITERION_EVIDENCE_CHARS] if isinstance(evidence, str) else ""
+                ),
+            )
+        )
+    return tuple(reports)
+
+
 @dataclass(frozen=True)
 class AgentResponse:
     outcome: str
@@ -108,6 +148,7 @@ class AgentResponse:
     changed_files: tuple[str, ...] = ()
     question: dict[str, Any] | None = None
     usage: AgentUsage = field(default_factory=AgentUsage)
+    issue_criteria: tuple[CriterionReport, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -117,6 +158,7 @@ class AgentResponse:
             "changed_files": list(self.changed_files),
             "question": self.question,
             "usage": self.usage.to_dict(),
+            "issue_criteria": [report.to_dict() for report in self.issue_criteria],
         }
 
 
@@ -192,4 +234,5 @@ def load_agent_response(path: Path) -> AgentResponse:
         changed_files=changed,
         question=question if isinstance(question, dict) else None,
         usage=usage,
+        issue_criteria=parse_criteria_reports(data.get("issue_criteria")),
     )

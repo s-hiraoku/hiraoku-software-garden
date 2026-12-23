@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 import json
 import os
 from pathlib import Path
@@ -177,12 +178,8 @@ def run_command_adapter(
                     usage=AgentUsage(cost_usd=None),
                 )
             elif cli_usage is not None:
-                response = AgentResponse(
-                    outcome=response.outcome,
-                    summary=response.summary,
-                    changed_files=response.changed_files,
-                    question=response.question,
-                    usage=merge_authoritative_usage(response.usage, cli_usage),
+                response = replace(
+                    response, usage=merge_authoritative_usage(response.usage, cli_usage)
                 )
                 write_err = _safe_write_step_file(
                     step_dir,

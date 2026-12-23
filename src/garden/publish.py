@@ -319,13 +319,40 @@ def _verify_branch_in_git(
     return replace(decision, verified_files=diff_files)
 
 
-def _issue_evidence(decision: ReflectDecision, criteria: dict[str, Any]) -> str:
-    def label(value: str) -> str:
-        text = sanitize_markdown_inline(value).replace("@", "＠").replace("#", "＃")
-        return f"`{text}`" if len(text) <= 120 else f"`{text[:120]}…`"
+def _label(value: str, limit: int = 120) -> str:
+    text = sanitize_markdown_inline(value).replace("@", "＠").replace("#", "＃")
+    return f"`{text}`" if len(text) <= limit else f"`{text[:limit]}…`"
 
+
+def _issue_criteria_section(criteria: list[dict[str, Any]] | None) -> str:
+    """Render the agent's self-report on the Issue's acceptance criteria, unconfirmed first."""
+
+    def label(value: str) -> str:
+        # `Closes <Issue URL>` in quoted text must not read as a closing keyword.
+        return _label(value.replace("://", "：//"), 200)
+
+    if criteria is None:
+        return "- **Issue の受け入れ条件**: Issue に受け入れ条件の記載なし"
+    if not criteria:
+        return "- **Issue の受け入れ条件**: 見出しの下に箇条書きなし"
+    ordered = sorted(criteria, key=lambda item: item["confirmed"])
+    unconfirmed = sum(not item["confirmed"] for item in criteria)
+    lines = [
+        "- **Issue の受け入れ条件**（エージェントの自己申告。ガーデンのチェック結果ではなく、判定に影響しない）",
+        f"  - 未確認 {unconfirmed} 件、確認した {len(criteria) - unconfirmed} 件",
+    ]
+    for item in ordered[:20]:
+        status = "確認した" if item["confirmed"] else "未確認"
+        evidence = label(item["evidence"]) if item["evidence"].strip() else "根拠の報告なし"
+        lines.append(f"  - **{status}**: {label(item['criterion'])} — {evidence}")
+    if len(ordered) > 20:
+        lines.append(f"  - ほか {len(ordered) - 20} 件は run.json を参照してください。")
+    return "\n".join(lines)
+
+
+def _issue_evidence(decision: ReflectDecision, criteria: dict[str, Any]) -> str:
     files = decision.verified_files
-    paths = ", ".join(label(path) for path in files[:20])
+    paths = ", ".join(_label(path) for path in files[:20])
     lines = [
         f"- **検証済みコミット**: `{decision.verified_commit}`",
         f"- **変更ファイル（{len(files)} 件）**: {paths}" + (" ほか" if len(files) > 20 else ""),
@@ -346,8 +373,8 @@ def _issue_evidence(decision: ReflectDecision, criteria: dict[str, Any]) -> str:
         )
     for cid, case in cases[:20]:
         lines.append(
-            f"  - {label(cid)} / {label(case['check'])} / {label(case['name'])} "
-            f"({label(case['status'])})"
+            f"  - {_label(cid)} / {_label(case['check'])} / {_label(case['name'])} "
+            f"({_label(case['status'])})"
         )
     if any(info.get("test_cases_truncated") for info in criteria.values()):
         lines.append("  - 条件ごとの記録は最大 100 件です。集計は保存したケースを対象とします。")
@@ -481,13 +508,25 @@ def reflect_run(
         base_body = render_summary_markdown(run_data, requested_kind="verified")
     else:
         base_body = f"Automated Garden run `{decision.run_id}` (`{decision.verdict}`)."
+    # Runs recorded by older versions have no `criteria`. Text from an Issue in another
+    # repository stays out: that repository may be private.
+    criteria_section = (
+        _issue_criteria_section(issue_info["criteria"])
+        if issue_info and "criteria" in issue_info and not issue_repo_mismatch
+        else ""
+    )
     if issue_repo_matched and issue_number is not None:
         evidence = _issue_evidence(decision, run_data.get("criteria_results") or {})
+        if criteria_section:
+            evidence += f"\n{criteria_section}"
         base_body = f"{evidence}\n\n{base_body}"
         if not re.search(rf"(?i)\bcloses\s+#{issue_number}\b", base_body):
             base_body = f"Closes #{issue_number}\n\n{base_body}"
-    elif issue_url and issue_url not in base_body:
-        base_body = f"Ref: {issue_url}\n\n{base_body}"
+    else:
+        if criteria_section:
+            base_body = f"{criteria_section}\n\n{base_body}"
+        if issue_url and issue_url not in base_body:
+            base_body = f"Ref: {issue_url}\n\n{base_body}"
     push_proc = subprocess.run(
         ["git", "push", "-u", "origin", decision.worktree_branch],
         cwd=git_root,

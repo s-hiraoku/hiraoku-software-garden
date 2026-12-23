@@ -25,6 +25,19 @@
 - 同じワークフローの同じ名前のチェックは、最新の実行だけを見ます。
 - 起床通知のチェック（ワークフロー `Garden Wake` の `wake`）は合否の判定に使いません。
 - 判定から外したチェック（起床通知と古い実行）のせいで GitHub の `mergeStateStatus` が `UNSTABLE` のときは、ほかの条件がそろえば `garden:pr-ready` を付けます。`BLOCKED` は今までどおり人の確認に回します。
+- 取り消されたチェックの名前は、`needs_fix` や `needs_human` など、ほかの理由で止まったときも `reasons` に残ります。
+
+レビューが付く前に `garden:pr-ready` を付けたくないときは、対象のガーデン定義（`gardens/<対象>/garden.toml`）に次を足します。既定は無効です。
+
+```toml
+[pr_watch]
+require_review = true
+```
+
+- レビューがまだの PR は `waiting`（理由は `awaiting_review`）になります。待っている間、エージェントは動かず、修正の回数も使いません。CI の失敗やコンフリクトがあれば、レビューの前でも先に直します。理由は `pr_care.processed[].reasons` で確かめられます。
+- 信頼するレビュアー（リポジトリの所有者、書き込み権限のある人、信頼するボット）のレビューが付くと先へ進みます。CodeRabbit は、指摘が 0 件で要約コメントだけが更新された場合もレビュー済みと見なします。見送りや枠切れのコメントだけなら待ち続けます。
+- ずっと `awaiting_review` のままなら、レビュアーが動いていません。CodeRabbit なら、PR の「Trigger review」にチェックを入れるか、`@coderabbitai review` とコメントします。
+- 一度レビューが済めば、修正を push した後の再レビューは待ちません。
 
 ## 2. 準備
 
