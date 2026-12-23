@@ -169,6 +169,7 @@ garden hub wake-workflow --target . --repository-from-variable --ci-workflow "CI
   - `--ci-workflow` に挙げたワークフローの実行が終わった（成否を問わない）。省略すると、対象リポジトリの `.github/workflows/` にある全ワークフローの `name:` を使います
   - PR にレビューが付いた
   - PR が開かれた、開き直された、マージされた、または閉じられた
+- **すぐには起きない操作**: 対象リポジトリの GitHub Actions が、標準の `GITHUB_TOKEN` でラベルを付けたり PR をマージしたりしたときは、このワークフロー自体が起動しません（[GitHub の仕様](https://docs.github.com/en/actions/how-tos/write-workflows/choose-when-workflows-run/trigger-a-workflow#triggering-a-workflow-from-a-workflow)）。`GARDEN_WAKE_TOKEN` を登録しても変わらず、次の定期起動が拾います。すぐに起こしたい場合は、その操作に GitHub App のトークンか個人のアクセストークンを使うか、操作の後に `garden hub wake` を実行します。
 - **送るもの**: 固定の `garden-wake` だけで、中身は付けません。ワーカーは通知の内容ではなく GitHub の今の状態から、PR の世話と着手を決めます。同じ入力からは常に同じファイルが生成されます。
 - **秘密と変数**（対象リポジトリに登録）:
   - `GARDEN_WAKE_TOKEN`: コントロールプレーンだけを対象にした細かい権限のトークン（Contents: Read and write）。未登録なら警告だけ出して終わり、定期起動が拾います
