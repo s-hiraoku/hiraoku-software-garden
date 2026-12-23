@@ -304,6 +304,7 @@ start=1 waiting=2
   - start [my-app] #12
   - wait [my-app] #13 waiting_dependency:#12, overlaps_selected:#12
   - wait [my-cli] #20 waiting_merge:#18
+  - merge [my-cli] PR #18 to start [my-cli] #20
 ```
 
 - 依存先は、GitHub の Issue の「Blocked by」と、`garden plan` が作った Issue の `depends_on` から読みます。依存先が完了として閉じるまで待ちます。依存先を読めないときも待ちます（`dependencies_unreadable`）。
@@ -314,11 +315,11 @@ start=1 waiting=2
 
 ```toml
 [worker.schedule]
-mode = "shadow"        # off（既定）| shadow
+mode = "shadow"        # off（既定）| shadow | on
 overlap_ignore = []    # 重なりの判定で無視するファイルかディレクトリ
 ```
 
-`shadow` では、実行のたびに計画を作って状態ストアの `schedule` に保存し、結果の JSON にも出します。着手する Issue と順番は `off` のときと同じです。待ち理由の一覧は [ワーカーの実行計画設計書 §5.3](../design/worker-schedule.md#53-今回着手する-issue-の選び方) にあります。
+`shadow` では、実行のたびに計画を作って状態ストアの `schedule` に保存し、結果の JSON にも出します。着手する Issue と順番は `off` のときと同じです。`on` では、計画が選んだ Issue だけに、計画の順で着手します。`shadow` から `on` へ進める手順は [クラウドワーカー運用ガイド §3.2](worker-cloud.md#32-順番をワーカーに任せる) にあります。待ち理由の一覧は [ワーカーの実行計画設計書 §5.3](../design/worker-schedule.md#53-今回着手する-issue-の選び方) にあります。
 
 全サブコマンドの仕様と終了コードは [詳細設計書 §8 CLI リファレンス](../design/detailed-design.md#8-cli-リファレンスgarden-サブコマンド一覧) を参照してください。
 

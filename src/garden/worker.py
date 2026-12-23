@@ -96,14 +96,21 @@ from garden.report import (
     post_github_claim_marker,
 )
 from garden.schedule import ScheduleSettings
-from garden.schedule_inputs import ScheduleInputError, ScheduleItem, plan_worker_run
+from garden.schedule_inputs import (
+    ScheduleInputError,
+    ScheduleItem,
+    plan_worker_run,
+    recheck_before_launch,
+)
 from garden.spec import verify_trust_anchor
 from garden.state_store import (
+    SCHEDULE_STATE_KEY,
     StateSnapshot,
     StateStoreError,
     check_daily_budget,
     get_daily_ledger_entry,
     open_state_store,
+    normalize_schedule_section,
     reconcile_state_store_usage,
     record_ledger_usage,
     reserve_state_store_run,
@@ -2276,6 +2283,23 @@ def _care_for_open_prs(
     return processed, selected_summary, skipped, errors, stop_requested
 
 
+def _garden_max_duration_sec(target: WorkerTarget, *, approval_branch: str) -> int | None:
+    """The approved garden definition's `max_duration_sec`; flows cannot exceed it.
+
+    None for a target without a garden definition.
+    """
+    if target.garden_dir is None and not (target.root / ".garden" / "garden.toml").is_file():
+        return None
+    layout = resolve_garden_layout(target.root, garden_dir=target.garden_dir)
+    anchor = verify_trust_anchor(
+        layout.config_repo_root,
+        layout.definition_rel_path,
+        approval_branch=approval_branch,
+        spec_base_rel_dir=layout.spec_base_rel_dir,
+    )
+    return anchor.active_definition.delegation.max_duration_sec
+
+
 def poll_worker_once(
     resolved_targets: list[WorkerTarget],
     *,
@@ -2323,6 +2347,7 @@ def poll_worker_once(
         [list[ScheduleItem], dict[str, set[int]], int | None], dict[str, Any]
     ]
     | None = None,
+    confirm_launch: Callable[[ScheduleItem, int], tuple[str, bool] | None] | None = None,
 ) -> dict[str, Any]:
     """Execute a single poll cycle across resolved_targets, processing up to max_issues.
 
@@ -2339,7 +2364,10 @@ def poll_worker_once(
 
     `plan_schedule` receives the authorized candidates, those only waiting for a `garden:work`
     dependency, the unmet dependencies per garden, and the runs left today. Its result is
-    reported as `schedule` and does not change what is launched.
+    reported as `schedule`. Without `confirm_launch` it does not change what is launched. With it,
+    only the planned Issues launch, in plan order, and none do when the plan failed. It is called
+    after every existing check with the item and the number already launched, and returns
+    `(reason, is_error)` to refuse.
     """
     if runner_id is not None:
         if not isinstance(runner_id, str) or not RUNNER_ID_RE.match(runner_id):
@@ -2647,6 +2675,17 @@ def poll_worker_once(
             unresolved_work_deps,
             remaining_runs,
         )
+        if confirm_launch is not None:
+            by_issue = {(i["target"].repo_id, i["candidate"].number): i for i in discovered}
+            if "error" in schedule_result:
+                discovered = []
+                repo_errors.append({"repo": "*", "error": schedule_result["error"]})
+            else:
+                discovered = [
+                    by_issue[(lane["repo"], number)]
+                    for lane in schedule_result["lanes"]
+                    for number in lane["issues"]
+                ]
 
     if dry_run:
         if budget_exhausted_reason is not None:
@@ -2790,6 +2829,21 @@ def poll_worker_once(
             skipped_issues.append(
                 {"repo": target.repo_id, "number": cand.number, "reason": "stop_requested"}
             )
+            continue
+        refusal = (
+            confirm_launch(ScheduleItem(target, cand), launched)
+            if confirm_launch is not None
+            else None
+        )
+        if refusal is not None:
+            refusal_reason, refusal_is_error = refusal
+            skipped_issues.append(
+                {"repo": target.repo_id, "number": cand.number, "reason": refusal_reason}
+            )
+            if refusal_is_error:
+                repo_errors.append(
+                    {"repo": target.repo_id, "error": f"issue #{cand.number} {refusal_reason}"}
+                )
             continue
         key = _failure_key(target, cand.number)
         prior_claim_failures = claim_failures_by_key.get(key, 0)
@@ -3497,6 +3551,8 @@ def run_worker(
         )
 
         def _cycle(*, is_dry_run: bool) -> dict[str, Any]:
+            # A one-shot run is bounded from process start, a resident worker per cycle.
+            run_started = started if once or dry_run else time.monotonic()
             # Refresh `[intake]` from `approval_branch` on every cycle so continuous
             # workers observe updated `bot_logins` and fail closed if `[intake]` breaks.
             cycle_intake_catalog = intake_catalog_path
@@ -3653,22 +3709,28 @@ def run_worker(
 
                 reserve_cb = _reserve_remote_slot
 
+            garden_ids = {t.repo_identity.lower(): t.repo_id for t in resolved_targets}
+            schedule_settings = ScheduleSettings(
+                max_issues_per_run=effective_max_issues,
+                overlap_ignore=worker_cfg.schedule.overlap_ignore,
+            )
+            current_plan_id: str | None = None
+
             def _plan_schedule(
                 items: list[ScheduleItem],
                 unresolved: dict[str, set[int]],
                 remaining_runs: int | None,
             ) -> dict[str, Any]:
-                # A plan only orders work. Failing to build or save one is reported, not raised.
+                nonlocal current_plan_id
+                # Failing to build or save a plan is reported, not raised: `shadow` ignores it,
+                # and `on` starts nothing.
                 try:
                     plan = plan_worker_run(
                         items,
-                        garden_ids={t.repo_identity.lower(): t.repo_id for t in resolved_targets},
+                        garden_ids=garden_ids,
                         unresolved_work_dependencies=unresolved,
                         remaining_runs=remaining_runs,
-                        settings=ScheduleSettings(
-                            max_issues_per_run=effective_max_issues,
-                            overlap_ignore=worker_cfg.schedule.overlap_ignore,
-                        ),
+                        settings=schedule_settings,
                         mode="preview" if schedule_preview else worker_cfg.schedule.mode,
                         now=time.time(),
                     )
@@ -3679,7 +3741,47 @@ def run_worker(
                         save_schedule_plan(remote_state_store, plan)
                     except StateStoreError as error:
                         return plan | {"error": f"schedule_save_failed: {error}"}
+                current_plan_id = plan["plan_id"]
                 return plan
+
+            def _confirm_launch(item: ScheduleItem, launched: int) -> tuple[str, bool] | None:
+                """The checks right before a launch (worker-schedule design §7.3)."""
+                target = item.target
+                try:
+                    if remote_state_store is None:
+                        raise StateStoreError("no state store")
+                    stored = remote_state_store.read().data.get(SCHEDULE_STATE_KEY)
+                    stored_plan = normalize_schedule_section(stored)["plan"] or {}
+                    if stored_plan.get("plan_id") != current_plan_id:
+                        return "schedule_superseded", False
+                    reasons = recheck_before_launch(
+                        item, garden_ids=garden_ids, settings=schedule_settings
+                    )
+                    if reasons:
+                        return f"schedule_recheck:{','.join(reasons)}", False
+                    if launched and clean_clone_cache is not None and target.garden_dir is not None:
+                        # Earlier work in this run may have taken long enough for `main` to move.
+                        sync_clean_clone(
+                            read_catalog(catalog_path)[target.repo_id]["remote"],
+                            clean_clone_cache / hub_cfg.local_namespace,
+                            target.repo_id,
+                            branch=base_branch,
+                        )
+                    if worker_cfg.max_runtime_sec is not None:
+                        needed = _garden_max_duration_sec(target, approval_branch=approval_branch)
+                        remaining = worker_cfg.max_runtime_sec - (time.monotonic() - run_started)
+                        if needed is not None and remaining <= needed:
+                            return "schedule_time_limit", False
+                except (
+                    StateStoreError,
+                    ScheduleInputError,
+                    DefinitionError,
+                    GitError,
+                    ValueError,
+                    OSError,
+                ) as error:
+                    return f"schedule_recheck_failed: {error}", True
+                return None
 
             schedule_enabled = schedule_preview or worker_cfg.schedule.mode != "off"
             result = poll_worker_once(
@@ -3726,6 +3828,11 @@ def run_worker(
                 intake_bot_logins=cycle_intake_bots,
                 workspace=workspace,
                 plan_schedule=_plan_schedule if schedule_enabled else None,
+                confirm_launch=(
+                    _confirm_launch
+                    if worker_cfg.schedule.mode == "on" and not schedule_preview
+                    else None
+                ),
             )
             if intake_summary is not None:
                 result = result | {"intake": intake_summary}

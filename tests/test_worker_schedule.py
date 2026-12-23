@@ -18,7 +18,7 @@ from garden.state_store import (
     normalize_schedule_section,
     save_schedule_plan,
 )
-from garden.worker import run_worker
+from garden.worker import WorkerTarget, run_worker
 from tests.helpers import commit_all, init_target_repo
 
 READ_ERROR = object()
@@ -46,9 +46,10 @@ def _dep(number: int, *, state: str = "open", reason: str | None = None, repo: s
     }
 
 
-def _pr(number: int, ref: str, *, repo: str | None = "org/app") -> dict:
+def _pr(number: int, ref: str, *, repo: str | None = "org/app", body: str = "") -> dict:
     return {
         "number": number,
+        "body": body,
         "head": {"ref": ref, "repo": {"full_name": repo} if repo else None},
     }
 
@@ -70,6 +71,8 @@ class _Fixture:
         self.pr_files: dict[int, object] = {}
         self.gh_calls: list[tuple[str, ...]] = []
         self.schedule_calls: list[tuple[str, ...]] = []
+        self.work_deps: dict[int, dict] = {}
+        self.on_schedule_call = None
 
     def store(self) -> DirectoryStateStore:
         return DirectoryStateStore(self.state_dir, hub_id="cloud-hub")
@@ -93,6 +96,11 @@ class _Fixture:
     def _schedule_gh(self, args, **_kwargs):
         self.schedule_calls.append(tuple(args))
         path = args[1].removeprefix("repos/org/app/").partition("?")[0]
+        if self.on_schedule_call is not None:
+            self.on_schedule_call(path)
+        if path.count("/") == 1 and path.startswith("issues/"):
+            dep = self.work_deps[int(path.split("/")[1])]
+            return subprocess.CompletedProcess(["gh"], 0, json.dumps(dep), "")
         if path == "pulls":
             payload: object = self.prs
         elif path.startswith("pulls/"):
@@ -151,6 +159,9 @@ class _Fixture:
 
     def started(self) -> list[int]:
         return [call.kwargs["issue_number"] for call in self.work.call_args_list]
+
+    def turn_on(self) -> None:
+        self.write_catalog('[worker.schedule]\nmode = "on"\n')
 
     def run_schedule(self, *args: str) -> tuple[int, str]:
         out = io.StringIO()
@@ -315,6 +326,222 @@ class WorkerScheduleTests(unittest.TestCase):
                 self.assertEqual(data["ledger"], ledger)
 
 
+class ScheduledLaunchTests(unittest.TestCase):
+    """`mode = "on"` (Issue #117)."""
+
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.fx = _Fixture(Path(tmp.name))
+        self.fx.turn_on()
+
+    def _skipped(self, result: dict) -> dict[int, str]:
+        return {s["number"]: s["reason"] for s in result["skipped_issues"]}
+
+    def test_overlapping_issue_waits_until_the_worker_pr_is_gone(self) -> None:
+        self.fx.issues = [_issue(1), _issue(2)]
+        result = self.fx.run_worker()
+        self.assertEqual(self.fx.started(), [1])
+        self.assertEqual(result["schedule"]["waiting"][0]["reasons"], ["overlaps_selected:#1"])
+
+        self.fx.issues = [_issue(2)]
+        self.fx.prs = [_pr(70, "garden/a", body="Closes #1\n")]
+        result = self.fx.run_worker()
+        self.assertEqual(self.fx.started(), [])
+        self.assertEqual(
+            result["schedule"]["after_merge"],
+            [{"repo": "app", "pr": 70, "issues": [{"repo": "app", "issue": 2}]}],
+        )
+
+        self.fx.prs = []
+        self.fx.run_worker()
+        self.assertEqual(self.fx.started(), [2])
+
+    def test_after_merge_counts_the_issue_the_pr_closes_as_completed(self) -> None:
+        self.fx.issues = [_issue(2), _issue(3)]
+        self.fx.blocked_by = {2: [_dep(1)], 3: [_dep(9)]}
+        self.fx.prs = [_pr(70, "garden/a", body="Closes #1\n\nCloses #9 is quoted text")]
+        result = self.fx.run_worker()
+        self.assertEqual(
+            result["schedule"]["after_merge"][0]["issues"], [{"repo": "app", "issue": 2}]
+        )
+
+    def test_dependency_reopened_after_planning_stops_the_launch(self) -> None:
+        self.fx.issues = [_issue(1)]
+        self.fx.blocked_by = {1: [_dep(9, state="closed", reason="completed")]}
+        seen = []
+
+        def reopen(path: str) -> None:
+            seen.append(path)
+            if seen.count("issues/1/dependencies/blocked_by") == 2:
+                self.fx.blocked_by = {1: [_dep(9)]}
+
+        self.fx.on_schedule_call = reopen
+        result = self.fx.run_worker()
+        self.assertEqual(self.fx.started(), [])
+        self.fx.claim.assert_not_called()
+        self.assertEqual(self._skipped(result), {1: "schedule_recheck:waiting_dependency:#9"})
+        self.assertEqual(result["exit_code"], 0)
+
+    def test_work_marker_dependency_is_read_again(self) -> None:
+        self.fx.issues = [_issue(2)]
+        with (
+            mock.patch("garden.worker.parse_work_marker", return_value={"depends_on": (1,)}),
+            mock.patch(
+                "garden.worker._inspect_work_issue_gates", return_value=(set(), set(), [])
+            ),
+        ):
+            self.fx.work_deps = {1: _dep(1)}
+            result = self.fx.run_worker()
+            self.assertEqual(self._skipped(result), {2: "schedule_recheck:waiting_dependency:#1"})
+            self.fx.work_deps = {1: _dep(1, state="closed", reason="completed")}
+            self.fx.run_worker()
+            self.assertEqual(self.fx.started(), [2])
+
+    def test_new_worker_pr_or_failed_lookup_after_planning_stops_the_launch(self) -> None:
+        self.fx.issues = [_issue(1)]
+        for prs, expected, exit_code in (
+            ([_pr(70, "garden/a")], "schedule_recheck:waiting_merge:#70", 0),
+            (READ_ERROR, "schedule_recheck_failed: repos/org/app/pulls", 1),
+        ):
+            with self.subTest(expected=expected):
+                self.fx.prs = []
+                seen = []
+
+                def change(path: str) -> None:
+                    seen.append(path)
+                    if seen.count("pulls") == 2:
+                        self.fx.prs = prs
+
+                self.fx.on_schedule_call = change
+                result = self.fx.run_worker()
+                self.assertEqual(self.fx.started(), [])
+                self.assertTrue(self._skipped(result)[1].startswith(expected), result)
+                self.assertEqual(result["exit_code"], exit_code)
+
+    def test_superseded_plan_starts_nothing(self) -> None:
+        self.fx.issues = [_issue(1)]
+
+        def save_then_replace(store, plan):
+            save_schedule_plan(store, plan)
+            save_schedule_plan(store, plan | {"plan_id": "newer"})
+
+        with mock.patch("garden.worker.save_schedule_plan", side_effect=save_then_replace):
+            result = self.fx.run_worker()
+        self.assertEqual(self.fx.started(), [])
+        self.assertEqual(self._skipped(result), {1: "schedule_superseded"})
+
+    def test_plan_does_not_authorize_an_unauthorized_label(self) -> None:
+        self.fx.issues = [_issue(1)]
+        with self.fx.github(), mock.patch(
+            "garden.worker._admit_issue_for_launch",
+            return_value=(False, "pre_exec_unauthorized_labeler", False),
+        ):
+            result = run_worker(
+                catalog_path=self.fx.catalog,
+                workspace=self.fx.root,
+                once=True,
+                lock_file=self.fx.root / "worker.lock",
+            )
+            self.assertEqual(self.fx.started(), [])
+        self.assertEqual([lane["issues"] for lane in result["schedule"]["lanes"]], [[1]])
+        self.assertEqual(self._skipped(result), {1: "pre_exec_unauthorized_labeler"})
+
+    def test_short_remaining_time_stops_the_next_launch(self) -> None:
+        self.fx.issues = [_issue(1)]
+        text = self.fx.catalog.read_text(encoding="utf-8")
+        self.fx.catalog.write_text(
+            text.replace("[worker]\n", "[worker]\nmax_runtime_sec = 3600\n"), encoding="utf-8"
+        )
+        for needed, started in ((3600, []), (1200, [1]), (None, [1])):
+            with (
+                self.subTest(needed=needed),
+                mock.patch("garden.worker._garden_max_duration_sec", return_value=needed),
+            ):
+                result = self.fx.run_worker()
+                self.assertEqual(self.fx.started(), started)
+                if not started:
+                    self.assertEqual(self._skipped(result), {1: "schedule_time_limit"})
+
+    def test_unsaved_or_unreadable_state_starts_nothing(self) -> None:
+        self.fx.issues = [_issue(1)]
+        with mock.patch("garden.worker.save_schedule_plan", side_effect=StateStoreError("down")):
+            result = self.fx.run_worker()
+        self.assertEqual(self.fx.started(), [])
+        self.assertEqual(result["exit_code"], 1)
+
+        with mock.patch.object(DirectoryStateStore, "read", side_effect=StateStoreError("down")):
+            result = self.fx.run_worker()
+        self.assertEqual(self.fx.started(), [])
+        self.assertEqual(result["exit_code"], 1)
+
+    def test_run_summary_leads_with_the_merge_that_unblocks_work(self) -> None:
+        self.fx.issues = [_issue(1), _issue(2)]
+        self.fx.prs = [_pr(70, "garden/a")]
+        summary = self.fx.root / "summary.md"
+        with (
+            self.fx.github(),
+            mock.patch.dict("os.environ", {"GITHUB_STEP_SUMMARY": str(summary)}),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            cli_main(
+                [
+                    "--catalog", str(self.fx.catalog), "--workspace", str(self.fx.root),
+                    "worker", "--once", "--lock-file", str(self.fx.root / "worker.lock"),
+                ]
+            )
+        lines = summary.read_text(encoding="utf-8").splitlines()
+        self.assertEqual(
+            lines[2], "- **app の PR #70 をマージすると、次の 1 件が動く**: #1"
+        )
+        self.assertIn("| app | #1 | 待ち: `waiting_merge:#70` |", lines)
+
+
+class SecondLaunchRefreshTests(unittest.TestCase):
+    def test_external_clone_is_refreshed_before_the_second_issue(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            fx = _Fixture(Path(tmp))
+            fx.turn_on()
+            text = fx.catalog.read_text(encoding="utf-8")
+            external = ""
+            targets = []
+            for name in ("one", "two"):
+                garden_dir = fx.catalog.parent / "gardens" / name
+                garden_dir.mkdir(parents=True)
+                (garden_dir / "garden.toml").write_text("", encoding="utf-8")
+                external += (
+                    f'[repositories.{name}]\nmode = "external"\ndescription = "{name}"\n'
+                    f'garden_dir = "gardens/{name}"\nremote = "https://github.com/org/app.git"\n'
+                )
+                targets.append(
+                    WorkerTarget(
+                        repo_id=name,
+                        root=fx.root / "app",
+                        repo_identity="github.com/org/app",
+                        gh_repo="org/app",
+                        garden_dir=garden_dir,
+                        hub_id="cloud-hub",
+                    )
+                )
+            fx.catalog.write_text(text.split("[repositories.app]")[0] + external, encoding="utf-8")
+            fx.issues = [_issue(1)]
+            with (
+                fx.github(),
+                mock.patch("garden.worker.resolve_worker_targets", return_value=(targets, [])),
+                mock.patch("garden.worker._check_worker_target_flow_ready", return_value=None),
+                mock.patch("garden.worker.sync_clean_clone") as sync,
+            ):
+                run_worker(
+                    catalog_path=fx.catalog,
+                    workspace=fx.root,
+                    once=True,
+                    clean_clone_cache=fx.root / "clones",
+                    lock_file=fx.root / "worker.lock",
+                )
+                self.assertEqual(len(fx.started()), 2)
+            self.assertEqual([call.args[2] for call in sync.call_args_list], ["two"])
+
+
 class WorkerScheduleConfigTests(unittest.TestCase):
     def test_config_defaults_and_rejections(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -326,7 +553,7 @@ class WorkerScheduleConfigTests(unittest.TestCase):
             )
             self.assertEqual(read_worker_config(fx.catalog).schedule.overlap_ignore, ("docs/",))
             for bad in (
-                'mode = "on"',
+                'mode = "auto"',
                 'analysis = "agent"',
                 "max_parallel = 2",
                 'overlap_ignore = ["src/*.py"]',

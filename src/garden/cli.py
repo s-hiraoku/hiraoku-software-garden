@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 from pathlib import Path
 import sys
 from typing import Any
@@ -77,6 +78,7 @@ from garden.report import (
     post_github_commit_status,
     post_github_report,
 )
+from garden.schedule import render_schedule_markdown
 from garden.spec import SpecError, verify_trust_anchor
 from garden.spec_diff import analyze_spec_diff, render_spec_diff_markdown
 from garden.templates import apply_upgrade, init_garden, plan_upgrade
@@ -108,6 +110,9 @@ def _schedule_lines(result: dict[str, Any]) -> list[str]:
             f"  - wait [{item['repo']}] #{item['issue']} {', '.join(item['reasons'])}"
             for item in plan["waiting"]
         ]
+        for merge in plan["after_merge"]:
+            issues = ", ".join(f"[{i['repo']}] #{i['issue']}" for i in merge["issues"])
+            lines.append(f"  - merge [{merge['repo']}] PR #{merge['pr']} to start {issues}")
         lines += [f"  - warning {warning}" for warning in plan["warnings"]]
     lines += [
         f"  - excluded [{item.get('repo')}] #{item.get('number')} {item.get('reason')}"
@@ -2131,6 +2136,13 @@ def main(argv: list[str] | None = None) -> int:
         except RuntimeError as error:
             print(f"error: {error}", file=sys.stderr)
             return 1
+        summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
+        if summary_path and worker_res.get("schedule"):
+            try:
+                with open(summary_path, "a", encoding="utf-8") as summary:
+                    summary.write(render_schedule_markdown(worker_res))
+            except OSError as error:
+                print(f"warning: could not write the run summary: {error}", file=sys.stderr)
         if args.as_json:
             print(json.dumps(worker_res, ensure_ascii=False, indent=2))
         else:

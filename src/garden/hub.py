@@ -77,7 +77,7 @@ _WORKER_ALLOWED_KEYS = frozenset(
     }
 )
 _WORKER_SCHEDULE_ALLOWED_KEYS = frozenset({"mode", "analysis", "overlap_ignore"})
-SCHEDULE_MODES: tuple[str, ...] = ("off", "shadow")
+SCHEDULE_MODES: tuple[str, ...] = ("off", "shadow", "on")
 _WORKER_STATE_ALLOWED_KEYS = frozenset(
     {
         "backend",

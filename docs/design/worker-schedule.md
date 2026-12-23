@@ -3,7 +3,7 @@
 この文書は、`garden worker` が `garden:ready` の Issue をまとめて調べ、効率のよい順番と、直列・並列の分け方を自分で決めて処理するための設計を定義します。用語は [用語集（ユビキタス言語）](../../GLOSSARY.md) に従います。
 
 > **文書の状態（設計・一部実装）**
-> 計画の経緯は Issue #112 にあります。実装は §11 の段階ごとに進めます。実装済みなのは段階 1（計画の作成、`garden schedule`、`shadow` での保存）です。`garden worker` は、まだ計画に従って着手しません。起動・排他・状態ストアの土台は [ワーカーのクラウド実行設計書](cloud-worker.md) が定めており、この文書はその上に足す部分だけを扱います。
+> 計画の経緯は Issue #112 にあります。実装は §11 の段階ごとに進めます。実装済みなのは段階 1（計画の作成、`garden schedule`、`shadow`）と段階 2（`on` で計画に従う直列の着手）です。段階 3 の起床通知は別の PR で進めています。起動・排他・状態ストアの土台は [ワーカーのクラウド実行設計書](cloud-worker.md) が定めており、この文書はその上に足す部分だけを扱います。
 
 ---
 
@@ -239,7 +239,8 @@ Issue の本文は信頼できない入力です。本文に細工があって�
       "mode": "on",
       "lanes": [{"id": "example-1", "repo": "example", "issues": [12, 15]}],
       "waiting": [{"repo": "example", "issue": 13, "reasons": ["waiting_merge:#20"]}],
-      "warnings": []
+      "warnings": [],
+      "after_merge": [{"repo": "example", "pr": 20, "issues": [{"repo": "example", "issue": 13}]}]
     },
     "replan": {"count": 0, "deferred": []},
     "accuracy": []
@@ -249,6 +250,7 @@ Issue の本文は信頼できない入力です。本文に細工があって�
 
 - `analysis` は、開いている候補とワーカーのオープン PR の分だけを残します。
 - `plan` は最新の一つだけを残します。過去の計画は実行記録にあります。
+- `after_merge` は、ワーカーの PR ごとに、それをマージすると着手できるようになる Issue です。件数と一日の上限は考えに入れません。
 - `replan` は、1 件も着手できずに計画を作り直した連続回数（`count`）と、その間に着手を見送った Issue（`deferred`）です（§7.4）。
 - `accuracy` は、見込みと実際の変更ファイルの比較を直近 50 件まで残します。
 - `schedule` の区画が壊れていれば、空として扱い、作り直します。費用の台帳とは違い、失っても上限を超えないためです。
@@ -365,7 +367,7 @@ max_parallel_per_garden = 1   # 一つのガーデンのレーンの上限
 overlap_ignore = []           # 重なりの判定で無視するパス
 ```
 
-今の版が受け付けるのは、`mode` の `off` と `shadow`、`analysis = "none"`（既定）、`overlap_ignore` です。残りは、使う段階（§11）で足します。
+今の版が受け付けるのは、`mode`、`analysis = "none"`（既定）、`overlap_ignore` です。残りは、使う段階（§11）で足します。
 
 | `mode` | 動き |
 | --- | --- |

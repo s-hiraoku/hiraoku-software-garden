@@ -249,6 +249,55 @@ def build_schedule(
     )
 
 
+def _code(text: Any) -> str:
+    """Inline code on one line that also survives inside a table cell."""
+    return "`" + " ".join(str(text).split()).replace("`", "'").replace("|", "/") + "`"
+
+
+def render_schedule_markdown(result: Mapping[str, Any]) -> str:
+    """Summarize a worker result that has a `schedule` for the CI run page (§6.2)."""
+    plan = result["schedule"]
+    lines = ["## 実行計画", ""]
+    if "error" in plan:
+        lines += [f"計画に失敗しました: {_code(plan['error'])}", ""]
+    if "lanes" not in plan:
+        return "\n".join(lines)
+
+    for merge in plan["after_merge"]:
+        issues = "、".join(_label(IssueRef(i["repo"], i["issue"]), merge["repo"]) for i in merge["issues"])
+        lines.append(
+            f"- **{merge['repo']} の PR #{merge['pr']} をマージすると、"
+            f"次の {len(merge['issues'])} 件が動く**: {issues}"
+        )
+    if plan["after_merge"]:
+        lines.append("")
+
+    processed = {(p.get("repo"), p.get("issue_number")): p for p in result.get("processed") or []}
+    skipped = {(s.get("repo"), s.get("number")): s for s in result.get("skipped_issues") or []}
+    rows = []
+    for lane in plan["lanes"]:
+        for number in lane["issues"]:
+            key = (lane["repo"], number)
+            if key in processed:
+                outcome = f"着手した（{processed[key].get('verdict')}）"
+            elif key in skipped:
+                outcome = f"見送った: {_code(skipped[key].get('reason'))}"
+            else:
+                outcome = "着手しなかった"
+            rows.append(f"| {lane['repo']} | #{number} | {outcome} |")
+    rows += [
+        f"| {w['repo']} | #{w['issue']} | 待ち: {_code(', '.join(w['reasons']))} |" for w in plan["waiting"]
+    ]
+    if rows:
+        lines += ["| ガーデン | Issue | 状態 |", "| --- | --- | --- |", *rows, ""]
+    else:
+        lines += ["着手できる Issue はありません。", ""]
+    if plan["mode"] == "shadow":
+        lines += ["`shadow` のため、着手はこの計画に従っていません。", ""]
+    lines += [f"- 注意: {_code(warning)}" for warning in plan["warnings"]]
+    return "\n".join(lines) + "\n"
+
+
 def _build_lanes(
     selected: Sequence[IssueRef], pr_care_repos: Collection[str], per_garden: int
 ) -> tuple[Lane, ...]:
