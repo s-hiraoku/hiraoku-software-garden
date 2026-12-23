@@ -241,6 +241,7 @@ CI の実行時間や起動間隔が合わない場合は、同じ契約の上�
 - [ ] 人（書き込み権限者）が対象の Issue に `garden:ready` を付ける
 - [ ] Run workflow（`dry_run` = false）で、Issue に `runner=cloud-ci` 付きの着手マーカーが付き、機械用の身元が作った修正 PR ができる
 - [ ] 次の実行（定期起動または Run workflow）の「PR の世話」で、PR に `garden:pr-ready` が付く（CI 失敗やレビュー指摘があれば一回分直して push する）
+- [ ] `garden:pr-ready` の付いた PR に後からレビュー指摘が付くと、次の「PR の世話」で `garden:pr-ready` が外れ、指摘に対応する（JSON 出力の `pr_care.processed[].pr_ready_removed` に理由が残る）
 - [ ] 状態ストアのブランチに `state.json` ができ、その日の `runs` と費用が増えている
 - [ ] PR は自動でマージされず、人がマージする
 
