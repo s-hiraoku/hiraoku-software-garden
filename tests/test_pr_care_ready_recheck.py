@@ -34,6 +34,8 @@ class ReadyRecheckTests(unittest.TestCase):
         self.labels: dict[int, set[str]] = {}
         self.states: dict[int, tuple[str, list[str]]] = {}
         self.remove_fails = False
+        self.added_after_check: set[str] = set()
+        self.added_after_removal: set[str] = set()
         self.checked: list[int] = []
         self.watched: list[int] = []
 
@@ -48,10 +50,13 @@ class ReadyRecheckTests(unittest.TestCase):
         if self.remove_fails:
             return subprocess.CompletedProcess(["gh"], 1, "", "HTTP 403")
         self.labels[int(args[2])].discard("garden:pr-ready")
+        self.labels[int(args[2])] |= self.added_after_removal
         return subprocess.CompletedProcess(["gh"], 0, "", "")
 
     def _watch(self, _root, number, *, dry_run, **_kwargs):
         (self.checked if dry_run else self.watched).append(number)
+        if dry_run:
+            self.labels[number] |= self.added_after_check
         status, reasons = self.states.get(number, ("merge_ready", []))
         if status == "error":
             raise RuntimeError("HTTP 500")
@@ -123,6 +128,25 @@ class ReadyRecheckTests(unittest.TestCase):
         # Over the limit, the label still comes off: the PR is not ready to merge.
         self.assertEqual(self.labels[4], set())
         self.assertEqual(self._skipped(result)[4], "max_prs_per_run_reached")
+
+    def test_label_stays_when_a_person_takes_the_pr_during_the_check(self) -> None:
+        self.states = {1: ("needs_fix", ["merge_conflict"])}
+        self.added_after_check = {"garden:needs-human"}
+        result = self._care([_pr(1, "garden:pr-ready")])
+        self.assertEqual(self.labels[1], {"garden:pr-ready", "garden:needs-human"})
+        self.assertEqual(self.watched, [])
+        self.assertEqual(
+            self._skipped(result), {1: "pr_pre_exec_blocked_by_labels:garden:needs-human"}
+        )
+
+    def test_removal_reason_is_kept_when_the_pr_is_skipped_afterwards(self) -> None:
+        self.states = {1: ("needs_fix", ["merge_conflict"])}
+        self.added_after_removal = {"garden:needs-human"}
+        result = self._care([_pr(1, "garden:pr-ready")])
+        self.assertEqual(self.watched, [])
+        self.assertEqual(
+            result["pr_care"]["skipped"][0]["pr_ready_removed"], ["merge_conflict"]
+        )
 
     def test_dry_run_reports_but_keeps_the_label(self) -> None:
         self.states = {1: ("needs_fix", ["merge_conflict"])}

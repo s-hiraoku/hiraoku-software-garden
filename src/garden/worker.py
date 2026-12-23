@@ -1738,8 +1738,12 @@ def _verify_pr_still_care_eligible(
     pr_number: int,
     *,
     paused_label: str,
+    allow_pr_ready: bool = False,
 ) -> tuple[bool, str, bool]:
-    """Re-fetch live PR state and blocking labels immediately before launching `watch_pr`."""
+    """Re-fetch live PR state and blocking labels immediately before changing the PR.
+
+    `allow_pr_ready` is for the check just before `garden:pr-ready` itself comes off.
+    """
     try:
         proc = _run_gh(
             ["pr", "view", str(pr_number), "--json", "state,labels"],
@@ -1763,6 +1767,8 @@ def _verify_pr_still_care_eligible(
         return False, f"pr_pre_exec_state_{state.lower() or 'unknown'}", False
     labels = set(_extract_label_names(data.get("labels")))
     blocking = _PR_CARE_BLOCKING_LABELS | {paused_label}
+    if allow_pr_ready:
+        blocking -= {PR_READY_LABEL}
     blocked_by = sorted(labels & blocking)
     if blocked_by:
         return False, f"pr_pre_exec_blocked_by_labels:{','.join(blocked_by)}", False
@@ -2145,6 +2151,14 @@ def _care_for_open_prs(
                         )
                     )
                     if stale_reasons and not dry_run:
+                        still_ok, pre_reason, pre_is_err = _verify_pr_still_care_eligible(
+                            target, pr_num, paused_label=paused_label, allow_pr_ready=True
+                        )
+                        if pre_is_err:
+                            raise RuntimeError(pre_reason)
+                        if not still_ok:
+                            skipped.append(blocked_skip | {"reason": pre_reason})
+                            continue
                         _remove_pr_ready_label(target, pr_num)
                 except (DefinitionError, GitError, ValueError, RuntimeError, OSError) as error:
                     detail = f"pr_ready_check_failed: {error}"
@@ -2200,7 +2214,12 @@ def _care_for_open_prs(
         if should_stop is not None and should_stop():
             stop_requested = True
             skipped.append(
-                {"repo": target.repo_id, "pr_number": pr_num, "reason": "stop_requested"}
+                {
+                    "repo": target.repo_id,
+                    "pr_number": pr_num,
+                    "reason": "stop_requested",
+                    **_pr_ready_removed(pr),
+                }
             )
             continue
         still_ok, pre_reason, pre_is_err = _verify_pr_still_care_eligible(
@@ -2208,7 +2227,12 @@ def _care_for_open_prs(
         )
         if not still_ok:
             skipped.append(
-                {"repo": target.repo_id, "pr_number": pr_num, "reason": pre_reason}
+                {
+                    "repo": target.repo_id,
+                    "pr_number": pr_num,
+                    "reason": pre_reason,
+                    **_pr_ready_removed(pr),
+                }
             )
             if pre_is_err:
                 errors.append(
