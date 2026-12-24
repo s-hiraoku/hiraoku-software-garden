@@ -3,6 +3,7 @@
 import contextlib
 import io
 import json
+from datetime import datetime
 from pathlib import Path
 import subprocess
 import sys
@@ -587,6 +588,36 @@ class LaneTests(_Case):
                 reservation_id="r",
             )
         self.assertTrue(ok)
+
+    def test_a_short_lease_starts_when_the_reservation_is_written(self) -> None:
+        clock = [1000.0]
+        conflicts = 1
+
+        class SlowStore(DirectoryStateStore):
+            def write(self, data, *, expected_version):  # type: ignore[no-untyped-def]
+                nonlocal conflicts
+                if conflicts:
+                    conflicts -= 1
+                    clock[0] += 300.0
+                    raise StateStoreConflictError("busy")
+                return super().write(data, expected_version=expected_version)
+
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            mock.patch("garden.state_store.time.sleep"),
+            mock.patch("garden.state_store.datetime") as fake,
+        ):
+            fake.now.side_effect = lambda tz=None: datetime.fromtimestamp(clock[0], tz)
+            _, _, snap = reserve_state_store_run(
+                SlowStore(Path(tmp), hub_id="h"),
+                daily_cost_usd=10.0,
+                daily_max_runs=5,
+                date_str="2026-12-24",
+                reservation_id="r",
+                reserved_cost_usd=1.0,
+                lease_ttl_sec=60,
+            )
+        self.assertEqual(snap.data["in_flight_reservations"]["r"]["expires_at"], 1360.0)
 
 
 class FinishTests(_Case):
