@@ -36,7 +36,12 @@ python3 garden.py worker --dry-run --json
 
 # 特定の対象リポジトリだけを指定して 1 回だけ処理する
 python3 garden.py worker --target ~/ghq/github.com/s-hiraoku/<repo> --once --max-issues 1 --json
+
+# 既定エージェントとフォールバック先を指定して実行する（例: gemini -> claude）
+python3 garden.py worker --once --agent gemini --fallback-agent claude --json
 ```
+
+> **エージェントの既定設定とフォールバック**: 対象定義の `[workflow]`（`default_agent` / `fallback_agents`）またはコントロールプレーンの `[worker]`（`default_agent` / `fallback_agents`）で既定エージェントとフォールバック順を設定できます。レート制限（429）・利用上限・過負荷（503/529）・認証エラー・CLI 不在で primary エージェントが動作できなかった場合、ワークツリーに変更がないことを確認したうえでフォールバック先へ自動で切り替えます（`needs_spec_decision`・`blocked`・事後ガード違反・日次上限到達ではフォールバックしません）。
 
 ### 安全上の前提チェック
 

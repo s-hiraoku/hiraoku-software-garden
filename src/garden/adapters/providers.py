@@ -778,11 +778,15 @@ def parse_provider_stdout(
             )
         return resp
 
+    from garden.adapters.fallback import extract_provider_error_text
+
+    err_excerpt = extract_provider_error_text(adapter, stdout, "")
+    detail_suffix = f": {err_excerpt}" if err_excerpt else ""
     return AgentResponse(
         outcome="failed",
         summary=(
             f"{adapter} adapter did not emit a valid Garden JSON response "
-            f"(exit_code={exit_code})"
+            f"(exit_code={exit_code}){detail_suffix}"
         ),
         usage=cli_usage or AgentUsage(),
     )

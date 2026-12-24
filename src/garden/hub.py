@@ -64,6 +64,8 @@ _WORKER_ALLOWED_KEYS = frozenset(
     {
         "hub_id",
         "runner_id",
+        "default_agent",
+        "fallback_agents",
         "max_runtime_sec",
         "claim_ttl_sec",
         "max_issues_per_run",
@@ -135,6 +137,8 @@ class WorkerScheduleConfig:
 class WorkerConfig:
     hub_id: str | None = None
     runner_id: str | None = None
+    default_agent: str | None = None
+    fallback_agents: tuple[str, ...] = ()
     max_runtime_sec: int | None = None
     claim_ttl_sec: int | None = None
     max_issues_per_run: int | None = None
@@ -446,6 +450,26 @@ def read_worker_config(catalog_path: Path) -> WorkerConfig:
             )
         runner_id = raw_runner.strip()
 
+    default_agent: str | None = None
+    if worker_tbl.get("default_agent") is not None:
+        raw_default_agent = worker_tbl["default_agent"]
+        if not isinstance(raw_default_agent, str) or not raw_default_agent.strip():
+            raise ValueError(
+                f"{resolved}: [worker].default_agent must be a non-empty string, got {raw_default_agent!r}"
+            )
+        default_agent = raw_default_agent.strip()
+
+    fallback_agents = (
+        _require_string_list(
+            worker_tbl["fallback_agents"],
+            field="[worker].fallback_agents",
+            source=resolved,
+            normalize_lower=False,
+        )
+        if worker_tbl.get("fallback_agents") is not None
+        else ()
+    )
+
     max_runtime_sec = (
         _require_positive_int(worker_tbl["max_runtime_sec"], field="[worker].max_runtime_sec", source=resolved)
         if worker_tbl.get("max_runtime_sec") is not None
@@ -531,6 +555,8 @@ def read_worker_config(catalog_path: Path) -> WorkerConfig:
     return WorkerConfig(
         hub_id=hub_id,
         runner_id=runner_id,
+        default_agent=default_agent,
+        fallback_agents=fallback_agents,
         max_runtime_sec=max_runtime_sec,
         claim_ttl_sec=claim_ttl_sec,
         max_issues_per_run=max_issues_per_run,
@@ -1078,6 +1104,10 @@ on:
         description: 'Optional flow name override'
         required: false
         default: ''
+      agent:
+        description: 'Optional primary agent override (e.g. gemini or claude; empty = GARDEN_WORKER_AGENT or [worker].default_agent)'
+        required: false
+        default: ''
       dry_run:
         description: 'Preview PR care and Issue selection without writing'
         required: false
@@ -1108,6 +1138,7 @@ jobs:
 @CHECKOUT@
 @AGENT_CLIS@
 @PSTACK@
+@GEMINI_OAUTH@
 @PREFLIGHT@
       - name: Plan the lanes
         id: plan
@@ -1115,6 +1146,8 @@ jobs:
 @RUN_ENV@
           WORKER_REPOS: ${{ inputs.repo || vars.GARDEN_WORKER_REPOS }}
           WORKER_FLOW: ${{ inputs.flow }}
+          WORKER_AGENT: ${{ inputs.agent || vars.GARDEN_WORKER_AGENT }}
+          WORKER_FALLBACK_AGENTS: ${{ vars.GARDEN_WORKER_FALLBACK_AGENTS }}
           WORKER_DRY_RUN: ${{ inputs.dry_run || 'false' }}
         run: |
           if [ -n "$GH_TOKEN" ]; then
@@ -1126,6 +1159,11 @@ jobs:
           if [ -n "$WORKER_FLOW" ]; then
             ARGS+=("--flow=$WORKER_FLOW")
           fi
+          if [ -n "$WORKER_AGENT" ]; then
+            ARGS+=("--agent=$WORKER_AGENT")
+          fi
+          read -r -a FALLBACKS <<< "$WORKER_FALLBACK_AGENTS"
+          for fb in "${FALLBACKS[@]}"; do ARGS+=("--fallback-agent=$fb"); done
           if [ "$WORKER_DRY_RUN" = "true" ]; then
             ARGS+=(--dry-run)
           else
@@ -1159,6 +1197,7 @@ jobs:
 @CHECKOUT@
 @AGENT_CLIS@
 @PSTACK@
+@GEMINI_OAUTH@
 @LANE_PREFLIGHT@
       - name: Run Garden cloud worker (--once)
         env:
@@ -1167,6 +1206,8 @@ jobs:
           PLAN_ID: ${{ needs.plan.outputs.plan_id }}
           WORKER_REPOS: ${{ matrix.lane.repo || inputs.repo || vars.GARDEN_WORKER_REPOS }}
           WORKER_FLOW: ${{ inputs.flow }}
+          WORKER_AGENT: ${{ inputs.agent || vars.GARDEN_WORKER_AGENT }}
+          WORKER_FALLBACK_AGENTS: ${{ vars.GARDEN_WORKER_FALLBACK_AGENTS }}
           # Disposable VM opt-in (§9.4): set repository variable GARDEN_TRUST_PR_CODE=true
           # only on ephemeral CI runners when OS bwrap is restricted, or pass --sandbox-cmd.
           GARDEN_TRUST_PR_CODE: ${{ vars.GARDEN_TRUST_PR_CODE || 'false' }}
@@ -1182,6 +1223,11 @@ jobs:
           if [ -n "$WORKER_FLOW" ]; then
             ARGS+=("--flow=$WORKER_FLOW")
           fi
+          if [ -n "$WORKER_AGENT" ]; then
+            ARGS+=("--agent=$WORKER_AGENT")
+          fi
+          read -r -a FALLBACKS <<< "$WORKER_FALLBACK_AGENTS"
+          for fb in "${FALLBACKS[@]}"; do ARGS+=("--fallback-agent=$fb"); done
           if [ "$GARDEN_TRUST_PR_CODE" = "true" ]; then
             ARGS+=(--trust-pr-code)
           fi
@@ -1259,7 +1305,7 @@ _WORKER_WORKFLOW_PARTS = {
 """,
     "AGENT_CLIS": """\
       # Agent CLIs: set repository variable GARDEN_AGENT_NPM_PACKAGES
-      # (e.g. '@anthropic-ai/claude-code') to install them on the runner.
+      # (e.g. '@google/gemini-cli @anthropic-ai/claude-code') to install them on the runner.
       - name: Set up Node.js for agent CLIs
         if: ${{ vars.GARDEN_AGENT_NPM_PACKAGES != '' }}
         uses: actions/setup-node@v5
@@ -1277,13 +1323,82 @@ _WORKER_WORKFLOW_PARTS = {
 """,
     "PSTACK": """\
       # Common harness skills: set repository variable GARDEN_PSTACK_ADAPTER
-      # (e.g. 'claude') to install the pinned pstack skills for that agent.
+      # (e.g. 'gemini claude', space-separated) to install the pinned pstack skills for each agent.
       - name: Sync pinned pstack skills
         if: ${{ vars.GARDEN_PSTACK_ADAPTER != '' }}
         env:
           PSTACK_ADAPTER: ${{ vars.GARDEN_PSTACK_ADAPTER }}
         run: |
-          python3 .garden/nursery-cli/garden.py harness sync-pstack --adapter "$PSTACK_ADAPTER" --apply
+          read -r -a ADAPTERS <<< "$PSTACK_ADAPTER"
+          for ad in "${ADAPTERS[@]}"; do
+            python3 .garden/nursery-cli/garden.py harness sync-pstack --adapter "$ad" --apply
+          done
+""",
+    "GEMINI_OAUTH": """\
+      # Gemini CLI subscription quota (OAuth): set secret GEMINI_OAUTH_CREDS_JSON
+      # (contents of local ~/.gemini/oauth_creds.json) and omit GEMINI_API_KEY /
+      # GOOGLE_API_KEY so Gemini CLI uses your subscription quota instead of API billing.
+      - name: Restore Gemini OAuth credentials
+        env:
+          GEMINI_OAUTH_CREDS_JSON: ${{ secrets.GEMINI_OAUTH_CREDS_JSON }}
+          GEMINI_GOOGLE_ACCOUNTS_JSON: ${{ secrets.GEMINI_GOOGLE_ACCOUNTS_JSON }}
+        run: |
+          python3 - <<'PY'
+          import json, os
+          from pathlib import Path
+
+          creds_raw = os.environ.get('GEMINI_OAUTH_CREDS_JSON', '').strip()
+          if not creds_raw:
+              raise SystemExit(0)
+          try:
+              creds = json.loads(creds_raw)
+          except json.JSONDecodeError:
+              raise SystemExit('GEMINI_OAUTH_CREDS_JSON is not valid JSON')
+          if not isinstance(creds, dict):
+              raise SystemExit('GEMINI_OAUTH_CREDS_JSON must be a JSON object')
+
+          gdir = Path.home() / '.gemini'
+          gdir.mkdir(mode=0o700, parents=True, exist_ok=True)
+          os.chmod(gdir, 0o700)
+
+          def write_private(path: Path, payload: str) -> None:
+              fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+              with os.fdopen(fd, 'w', encoding='utf-8') as fh:
+                  fh.write(payload)
+              os.chmod(path, 0o600)
+
+          write_private(gdir / 'oauth_creds.json', json.dumps(creds, indent=2) + '\\n')
+
+          acct_raw = os.environ.get('GEMINI_GOOGLE_ACCOUNTS_JSON', '').strip()
+          if acct_raw:
+              try:
+                  acct = json.loads(acct_raw)
+              except json.JSONDecodeError:
+                  raise SystemExit('GEMINI_GOOGLE_ACCOUNTS_JSON is not valid JSON')
+              if not isinstance(acct, dict):
+                  raise SystemExit('GEMINI_GOOGLE_ACCOUNTS_JSON must be a JSON object')
+              write_private(gdir / 'google_accounts.json', json.dumps(acct, indent=2) + '\\n')
+
+          settings_path = gdir / 'settings.json'
+          settings = {}
+          if settings_path.is_file():
+              try:
+                  loaded = json.loads(settings_path.read_text(encoding='utf-8'))
+                  if isinstance(loaded, dict):
+                      settings = loaded
+              except Exception:
+                  settings = {}
+          security = settings.setdefault('security', {})
+          if not isinstance(security, dict):
+              security = {}
+              settings['security'] = security
+          auth = security.setdefault('auth', {})
+          if not isinstance(auth, dict):
+              auth = {}
+              security['auth'] = auth
+          auth['selectedType'] = 'oauth-personal'
+          write_private(settings_path, json.dumps(settings, indent=2) + '\\n')
+          PY
 """,
     "PREFLIGHT": """\
       - name: Preflight cloud worker diagnostics
@@ -1292,10 +1407,17 @@ _WORKER_WORKFLOW_PARTS = {
           # Targets for this run: the dispatch input, else repository variable
           # GARDEN_WORKER_REPOS (space-separated IDs), else every registered target.
           WORKER_REPOS: ${{ inputs.repo || vars.GARDEN_WORKER_REPOS }}
+          WORKER_AGENT: ${{ inputs.agent || vars.GARDEN_WORKER_AGENT }}
+          WORKER_FALLBACK_AGENTS: ${{ vars.GARDEN_WORKER_FALLBACK_AGENTS }}
         run: |
           ARGS=(--catalog garden.toml doctor --cloud-worker --json)
           read -r -a REPOS <<< "$WORKER_REPOS"
           for r in "${REPOS[@]}"; do ARGS+=("--repo=$r"); done
+          if [ -n "$WORKER_AGENT" ]; then
+            ARGS+=("--agent=$WORKER_AGENT")
+          fi
+          read -r -a FALLBACKS <<< "$WORKER_FALLBACK_AGENTS"
+          for fb in "${FALLBACKS[@]}"; do ARGS+=("--fallback-agent=$fb"); done
           python3 .garden/nursery-cli/garden.py "${ARGS[@]}"
 """,
     "RUN_ENV": """\
@@ -1312,6 +1434,8 @@ _WORKER_WORKFLOW_PARTS = {
           CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
           OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          GOOGLE_API_KEY: ${{ secrets.GOOGLE_API_KEY }}
+          GOOGLE_CLOUD_PROJECT: ${{ vars.GOOGLE_CLOUD_PROJECT }}
 """,
 }
 
@@ -1360,6 +1484,8 @@ def init_hub(
     worker_toml_block = (
         "\n[worker]\n"
         'runner_id = "cloud-ci"\n'
+        'default_agent = "gemini"\n'
+        'fallback_agents = ["claude"]\n'
         "max_runtime_sec = 3600\n"
         "claim_ttl_sec = 4500\n"
         "max_issues_per_run = 1\n"

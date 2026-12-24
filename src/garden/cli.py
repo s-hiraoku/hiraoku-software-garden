@@ -292,6 +292,18 @@ def build_parser() -> argparse.ArgumentParser:
         default=[],
         help="with --cloud-worker: only check these repository ID(s) from garden.toml (repeatable)",
     )
+    doc_cmd.add_argument(
+        "--agent",
+        default=None,
+        help="with --cloud-worker: primary agent name or adapter override to verify",
+    )
+    doc_cmd.add_argument(
+        "--fallback-agent",
+        dest="fallback_agents",
+        action="append",
+        default=[],
+        help="with --cloud-worker: fallback agent name or adapter (repeatable, ordered)",
+    )
 
     har_cmd = commands.add_parser(
         "harness",
@@ -425,6 +437,18 @@ def build_parser() -> argparse.ArgumentParser:
     run_cmd.add_argument("--trigger-label", default=None)
     run_cmd.add_argument("--issue", type=int, default=None)
     run_cmd.add_argument(
+        "--agent",
+        default=None,
+        help="override agent name or adapter defined in .garden/garden.toml",
+    )
+    run_cmd.add_argument(
+        "--fallback-agent",
+        dest="fallback_agents",
+        action="append",
+        default=[],
+        help="ordered fallback agent name or adapter on rate-limit/unavailable errors (repeatable)",
+    )
+    run_cmd.add_argument(
         "--fetch-issue",
         action="store_true",
         help="fetch GitHub Issue title/body/comments for --issue and pass as task context to agent steps",
@@ -499,7 +523,14 @@ def build_parser() -> argparse.ArgumentParser:
         help="external Control Plane garden directory (External mode; keeps target repository unpolluted)",
     )
     pw_cmd.add_argument("--flow", default=None, help="flow used for delegation policy and local verification")
-    pw_cmd.add_argument("--agent", default=None, help="agent name in .garden/garden.toml")
+    pw_cmd.add_argument("--agent", default=None, help="agent name or adapter in .garden/garden.toml")
+    pw_cmd.add_argument(
+        "--fallback-agent",
+        dest="fallback_agents",
+        action="append",
+        default=[],
+        help="ordered fallback agent name or adapter on rate-limit/unavailable errors (repeatable)",
+    )
     pw_cmd.add_argument("--approval-branch", default="main")
     pw_cmd.add_argument("--poll-interval", type=int, default=30)
     pw_cmd.add_argument("--max-rounds", type=int, default=3)
@@ -546,6 +577,13 @@ def build_parser() -> argparse.ArgumentParser:
     work_cmd.add_argument("--issue-file", type=Path, default=None)
     work_cmd.add_argument("--flow", default=None)
     work_cmd.add_argument("--agent", default=None)
+    work_cmd.add_argument(
+        "--fallback-agent",
+        dest="fallback_agents",
+        action="append",
+        default=[],
+        help="ordered fallback agent name or adapter on rate-limit/unavailable errors (repeatable)",
+    )
     work_cmd.add_argument("--base", default="main")
     work_cmd.add_argument("--approval-branch", default="main")
     work_cmd.add_argument("--no-watch", action="store_true")
@@ -608,6 +646,13 @@ def build_parser() -> argparse.ArgumentParser:
     worker_cmd.add_argument("--paused-label", default=DEFAULT_PAUSED_LABEL)
     worker_cmd.add_argument("--flow", default=None)
     worker_cmd.add_argument("--agent", default=None)
+    worker_cmd.add_argument(
+        "--fallback-agent",
+        dest="fallback_agents",
+        action="append",
+        default=[],
+        help="ordered fallback agent name or adapter on rate-limit/unavailable errors (repeatable)",
+    )
     worker_cmd.add_argument("--base", default="main")
     worker_cmd.add_argument("--approval-branch", default="main")
     worker_cmd.add_argument("--interval", type=int, default=60)
@@ -1268,6 +1313,8 @@ def main(argv: list[str] | None = None) -> int:
                 workspace=args.workspace,
                 repo_ids=tuple(args.repo_ids or ()),
                 approval_branch=args.approval_branch,
+                agent_name=args.agent,
+                fallback_agents=tuple(args.fallback_agents or ()),
             )
         else:
             code, items = run_doctor(
@@ -1434,6 +1481,9 @@ def main(argv: list[str] | None = None) -> int:
                 issue_context=issue_context,
                 fetch_issue=args.fetch_issue,
                 garden_dir=args.garden_dir,
+                agent_name=args.agent,
+                fallback_agents=tuple(args.fallback_agents or ()),
+                fallback_agents_strict=bool(args.fallback_agents),
             )
         except (DefinitionError, GitError, ValueError, OSError) as error:
             print(f"error: {error}", file=sys.stderr)
@@ -2069,6 +2119,8 @@ def main(argv: list[str] | None = None) -> int:
                 args.pr_number,
                 flow_name=args.flow,
                 agent_name=args.agent,
+                fallback_agents=tuple(args.fallback_agents or ()),
+                fallback_agents_strict=bool(args.fallback_agents),
                 approval_branch=args.approval_branch,
                 poll_interval_sec=args.poll_interval,
                 max_rounds=args.max_rounds,
@@ -2113,6 +2165,8 @@ def main(argv: list[str] | None = None) -> int:
                 issue_file=args.issue_file,
                 flow_name=args.flow,
                 agent_name=args.agent,
+                fallback_agents=tuple(args.fallback_agents or ()),
+                fallback_agents_strict=bool(args.fallback_agents),
                 base_branch=args.base,
                 approval_branch=args.approval_branch,
                 watch=not args.no_watch,
@@ -2215,6 +2269,7 @@ def main(argv: list[str] | None = None) -> int:
                 paused_label=args.paused_label,
                 flow_name=args.flow,
                 agent_name=args.agent,
+                fallback_agents=tuple(args.fallback_agents or ()),
                 base_branch=args.base,
                 approval_branch=args.approval_branch,
                 interval_sec=args.interval,

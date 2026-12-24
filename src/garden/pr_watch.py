@@ -34,6 +34,8 @@ from urllib.parse import quote as _url_quote, unquote as _url_unquote
 from garden.adapters import (
     AgentRequest,
     AgentResponse,
+    classify_agent_fallback_reason,
+    resolve_agent_candidates,
     run_command_adapter,
     run_mock_adapter,
 )
@@ -157,6 +159,10 @@ _DENIED_HOME_SUBDIRS: tuple[str, ...] = (
     ".npmrc",
     ".pypirc",
     ".docker",
+)
+_GEMINI_OAUTH_HOME_FILES: tuple[str, ...] = (
+    ".gemini/oauth_creds.json",
+    ".gemini/google_accounts.json",
 )
 
 
@@ -1533,12 +1539,16 @@ def classify_pr_snapshot(
     return {"status": "merge_ready", "reasons": []}
 
 
-def _select_flow_and_agent(
+def _select_flow_and_agents(
     definition: GardenDefinition,
     *,
     flow_name: str | None,
     agent_name: str | None,
-) -> tuple[str, FlowConfig, AgentConfig]:
+    worker_default_agent: str | None = None,
+    fallback_agents: tuple[str, ...] = (),
+    agent_override_strict: bool = True,
+    fallback_agents_strict: bool = False,
+) -> tuple[str, FlowConfig, tuple[AgentConfig, ...]]:
     if flow_name:
         if flow_name not in definition.flows:
             raise ValueError(
@@ -1557,34 +1567,47 @@ def _select_flow_and_agent(
         chosen_flow_name = ranked[0][0]
 
     flow_cfg = definition.flows[chosen_flow_name]
+    if not definition.agents:
+        if agent_name:
+            raise ValueError(f"unknown agent '{agent_name}'; available: ")
+        raise ValueError(
+            "no [agents.<name>] configured in .garden/garden.toml for pr-watch fixes"
+        )
 
-    if agent_name:
-        if agent_name not in definition.agents:
-            raise ValueError(
-                f"unknown agent '{agent_name}'; available: {', '.join(sorted(definition.agents))}"
-            )
-        chosen_agent = definition.agents[agent_name]
-    else:
-        flow_agents = [
-            definition.agents[s.agent]
-            for s in flow_cfg.steps
-            if s.type == "agent" and s.agent and s.agent in definition.agents
-        ]
-        if flow_agents:
-            chosen_agent = flow_agents[0]
-        elif (
-            definition.workflow.default_agent
-            and definition.workflow.default_agent in definition.agents
-        ):
-            chosen_agent = definition.agents[definition.workflow.default_agent]
-        elif definition.agents:
-            chosen_agent = definition.agents[sorted(definition.agents.keys())[0]]
-        else:
-            raise ValueError(
-                "no [agents.<name>] configured in .garden/garden.toml for pr-watch fixes"
-            )
+    flow_agents = [
+        s.agent
+        for s in flow_cfg.steps
+        if s.type == "agent" and s.agent and s.agent in definition.agents
+    ]
+    step_agent = flow_agents[0] if flow_agents else None
+    candidates = resolve_agent_candidates(
+        definition,
+        primary_ref=agent_name,
+        step_agent=step_agent,
+        worker_default_agent=worker_default_agent,
+        fallback_refs=fallback_agents,
+        strict_primary=agent_override_strict,
+        strict_fallbacks=fallback_agents_strict,
+    )
+    if not candidates:
+        raise ValueError(
+            "no [agents.<name>] configured in .garden/garden.toml for pr-watch fixes"
+        )
+    return chosen_flow_name, flow_cfg, candidates
 
-    return chosen_flow_name, flow_cfg, chosen_agent
+
+def _select_flow_and_agent(
+    definition: GardenDefinition,
+    *,
+    flow_name: str | None,
+    agent_name: str | None,
+) -> tuple[str, FlowConfig, AgentConfig]:
+    chosen_flow_name, flow_cfg, candidates = _select_flow_and_agents(
+        definition,
+        flow_name=flow_name,
+        agent_name=agent_name,
+    )
+    return chosen_flow_name, flow_cfg, candidates[0]
 
 
 def _checks_to_verify_before_push(
@@ -1746,6 +1769,11 @@ def _resolve_pr_sandbox_prefix(
     step_res = step_dir.resolve()
     home_res = Path.home().resolve()
     gd = _worktree_gitdir(wt_res)
+    denied_home_rels = (
+        _DENIED_HOME_SUBDIRS
+        if (allow_network and adapter == "gemini")
+        else (*_DENIED_HOME_SUBDIRS, *_GEMINI_OAUTH_HOME_FILES)
+    )
 
     if platform.system() == "Darwin" and shutil.which("sandbox-exec"):
         write_allow_paths = [
@@ -1767,7 +1795,7 @@ def _resolve_pr_sandbox_prefix(
         )
         deny_clauses = " ".join(
             f'(subpath "{_seatbelt_escape(home_res / rel)}")'
-            for rel in _DENIED_HOME_SUBDIRS
+            for rel in denied_home_rels
         )
         net_rule = "" if allow_network else "(deny network*)\n"
         profile = (
@@ -1823,7 +1851,7 @@ def _resolve_pr_sandbox_prefix(
         if not allow_network:
             cmd.append("--unshare-net")
         masked_targets: set[Path] = set()
-        for rel in _DENIED_HOME_SUBDIRS:
+        for rel in denied_home_rels:
             raw_target = home_res / rel
             try:
                 resolved = raw_target.resolve(strict=True)
@@ -1924,6 +1952,10 @@ def _run_pr_fix_round(
     garden_dir: Path | None = None,
     before_agent_invoke: Callable[[float], bool | tuple[bool, str | None]] | None = None,
     on_agent_usage: Callable[[dict[str, Any]], None] | None = None,
+    worker_default_agent: str | None = None,
+    fallback_agents: tuple[str, ...] = (),
+    agent_override_strict: bool = True,
+    fallback_agents_strict: bool = False,
 ) -> dict[str, Any]:
     """Execute one isolated, sandboxed, commit-before-verify fix round for a PR."""
     round_started_mono = time.monotonic()
@@ -2067,9 +2099,16 @@ def _run_pr_fix_round(
             }
 
         definition = anchor.active_definition
-        chosen_flow_name, flow_cfg, agent_cfg = _select_flow_and_agent(
-            definition, flow_name=flow_name, agent_name=agent_name
+        chosen_flow_name, flow_cfg, candidate_agents = _select_flow_and_agents(
+            definition,
+            flow_name=flow_name,
+            agent_name=agent_name,
+            worker_default_agent=worker_default_agent,
+            fallback_agents=fallback_agents,
+            agent_override_strict=agent_override_strict,
+            fallback_agents_strict=fallback_agents_strict,
         )
+        agent_cfg = candidate_agents[0]
         eff_delegation = _apply_effective_delegation(flow_cfg.delegation, anchor)
 
         if anchor.evaluation_criteria_changed:
@@ -2101,15 +2140,18 @@ def _run_pr_fix_round(
         # Fail-closed sandbox check BEFORE executing any PR-branch agent or check!
         agent_step_dir = round_dir / "agent"
         agent_step_dir.mkdir(parents=True, exist_ok=True)
-        agent_sandbox = _resolve_pr_sandbox_prefix(
-            wt_path,
-            agent_step_dir,
-            allow_network=agent_cfg.adapter != "mock",
-            adapter=agent_cfg.adapter,
-            sandbox_cmd=sandbox_cmd,
-            trust_pr_code=trust_pr_code,
-        )
-        if agent_sandbox is None:
+        candidate_sandboxes: dict[str, tuple[str, ...] | None] = {
+            cand.name: _resolve_pr_sandbox_prefix(
+                wt_path,
+                agent_step_dir,
+                allow_network=cand.adapter != "mock",
+                adapter=cand.adapter,
+                sandbox_cmd=sandbox_cmd,
+                trust_pr_code=trust_pr_code,
+            )
+            for cand in candidate_agents
+        }
+        if all(sbx is None for sbx in candidate_sandboxes.values()):
             return {
                 "outcome": "needs_human",
                 "reason": "pr_sandbox_unavailable",
@@ -2122,23 +2164,38 @@ def _run_pr_fix_round(
                 "agent_invoked": False,
             }
 
-        if agent_cfg.adapter != "mock":
+        candidate_harness_errors: dict[str, str | None] = {}
+        for cand in candidate_agents:
+            if cand.adapter == "mock":
+                candidate_harness_errors[cand.name] = None
+                continue
             harness_eval = evaluate_harness_requirements(
                 wt_path,
                 definition,
                 enforce_core=True,
-                adapters=(agent_cfg.adapter,),
+                adapters=(cand.adapter,),
             )
-            if harness_eval.has_blocking_missing:
-                return {
-                    "outcome": "inconclusive",
-                    "reason": "harness_requirements_missing",
-                    "detail": "; ".join(harness_eval.remedy_hints)
-                    or "missing required skills or MCP servers",
-                    "pushed": False,
-                    "cost_usd": 0.0,
-                    "agent_invoked": False,
-                }
+            candidate_harness_errors[cand.name] = (
+                ("; ".join(harness_eval.remedy_hints) or "missing required skills or MCP servers")
+                if harness_eval.has_blocking_missing
+                else None
+            )
+        if all(
+            candidate_sandboxes[c.name] is None or candidate_harness_errors[c.name] is not None
+            for c in candidate_agents
+        ):
+            first_err = next(
+                (candidate_harness_errors[c.name] for c in candidate_agents if candidate_harness_errors[c.name]),
+                "missing required skills or MCP servers",
+            )
+            return {
+                "outcome": "inconclusive",
+                "reason": "harness_requirements_missing",
+                "detail": first_err,
+                "pushed": False,
+                "cost_usd": 0.0,
+                "agent_invoked": False,
+            }
 
         baseline_untracked = snapshot_untracked_files(wt_path)
         has_conflict = (
@@ -2205,28 +2262,8 @@ def _run_pr_fix_round(
         step_cost_usd: float | None = 0.0
         agent_invoked = False
         agent_response: AgentResponse | None = None
+        fallback_attempts: list[dict[str, Any]] = []
         if needs_agent:
-            remaining_budget = max(0.0, eff_delegation.max_cost_usd - cumulative_cost_known)
-            effective_step_cap = (
-                min(agent_cfg.max_cost_usd, remaining_budget)
-                if agent_cfg.max_cost_usd is not None
-                else remaining_budget
-            )
-            if before_agent_invoke is not None:
-                inv_gate = before_agent_invoke(effective_step_cap)
-                if isinstance(inv_gate, tuple):
-                    inv_ok, inv_reason = bool(inv_gate[0]), inv_gate[1]
-                else:
-                    inv_ok, inv_reason = bool(inv_gate), None
-                if not inv_ok:
-                    return {
-                        "outcome": "waiting",
-                        "reason": str(inv_reason or "agent_fixes_deferred_budget_or_state"),
-                        "detail": "PR fix agent blocked by live daily budget/reservation gate",
-                        "pushed": False,
-                        "cost_usd": 0.0,
-                        "agent_invoked": False,
-                    }
             specs_block: list[dict[str, Any]] = []
             approved_specs_dir: Path | None = None
             if layout.mode == "external" and anchor.approval_commit:
@@ -2251,121 +2288,301 @@ def _run_pr_fix_round(
                         entry["resolved_path"] = str(snap_path.resolve())
                         entry["content"] = spec_text
                 specs_block.append(entry)
-            try:
-                flow_skill_res = resolve_flow_skill(
-                    layout.config_repo_root if layout.mode == "external" else wt_path,
-                    definition,
-                    anchor,
-                    step_dir=agent_step_dir,
-                    adapter=agent_cfg.adapter,
-                )
-            except FlowSkillError as error:
-                return {
-                    "outcome": "inconclusive",
-                    "reason": "flow_skill_unavailable",
-                    "detail": str(error),
-                    "pushed": False,
-                    "cost_usd": 0.0,
-                    "agent_invoked": False,
-                }
-            toolbox_skills = collect_skill_catalog(
-                wt_path,
-                definition,
-                adapter=agent_cfg.adapter,
-                trusted_flow_skill=flow_skill_res,
-            )
-            request = AgentRequest(
-                run_id=round_dir.name,
-                step_id=f"pr_fix_r{round_num}",
-                purpose="pr_fix",
-                skill=None,
-                flow_skill=flow_skill_res.to_dict(),
-                available_skills=tuple(entry.to_dict() for entry in toolbox_skills),
-                worktree_path=str(wt_path.resolve()),
-                specs=specs_block,
-                delegation={
-                    "mode": eff_delegation.mode,
-                    "allowed_paths": list(eff_delegation.allowed_paths),
-                    "forbidden_paths": list(eff_delegation.forbidden_paths),
-                    "max_cost_usd": effective_step_cap,
-                },
-                context={
-                    "pr_fix": {
-                        "pr_number": snapshot.number,
-                        "pr_url": snapshot.url,
-                        "base_branch": snapshot.base_ref_name,
-                        "head_branch": snapshot.head_ref_name,
-                        "conflict_files": conflict_files,
-                        "failed_checks": failed_checks,
-                        "review_findings": selected_findings_dicts,
-                        "previous_local_failure": previous_local_failure,
-                    }
-                },
-            )
-            scrubbed_agent_env = _build_scrubbed_env(
-                kind="agent",
-                adapter=agent_cfg.adapter,
-                env_allow=agent_cfg.env_allow,
-                env_allow_declared=agent_cfg.env_allow_declared,
-            )
-            if agent_cfg.adapter == "mock":
-                agent_response, _ = run_mock_adapter(
-                    agent_cfg,
-                    request,
-                    worktree=wt_path,
-                    step_dir=agent_step_dir,
-                    env_override=scrubbed_agent_env,
-                    command_prefix=agent_sandbox,
-                )
-            else:
-                agent_response, _ = run_command_adapter(
-                    agent_cfg,
-                    request,
-                    worktree=wt_path,
-                    step_dir=agent_step_dir,
-                    env_override=scrubbed_agent_env,
-                    command_prefix=agent_sandbox,
-                )
-            step_cost_usd = agent_response.usage.cost_usd
-            if (
-                agent_response.outcome == "timeout"
-                and step_cost_usd == 0.0
-                and agent_response.usage.input_tokens == 0
-                and agent_response.usage.output_tokens == 0
-            ):
-                step_cost_usd = None
-            agent_invoked = True
-            if on_agent_usage is not None:
-                on_agent_usage(
-                    {
-                        "cost_usd": step_cost_usd,
-                        "cost_unknown": step_cost_usd is None,
-                        "max_cost_usd": round_max_cost_usd,
-                        "agent_invoked": True,
-                    }
-                )
 
-            if agent_response.outcome == "needs_spec_decision":
-                return {
-                    "outcome": "needs_human",
-                    "reason": "needs_spec_decision",
-                    "detail": agent_response.summary,
-                    "question": agent_response.question,
-                    "pushed": False,
-                    "cost_usd": step_cost_usd,
-                    "max_cost_usd": round_max_cost_usd,
-                    "agent_invoked": agent_invoked,
-                }
-            if agent_response.outcome != "completed":
-                return {
-                    "outcome": "needs_human",
-                    "reason": f"agent_{agent_response.outcome}",
-                    "detail": agent_response.summary,
-                    "pushed": False,
-                    "cost_usd": step_cost_usd,
-                    "max_cost_usd": round_max_cost_usd,
-                    "agent_invoked": agent_invoked,
-                }
+            pre_agent_diff_paths = set(_list_diff_paths_z(wt_path, actual_head))
+            pre_agent_untracked = snapshot_untracked_files(wt_path)
+            pre_agent_hashes = {
+                rel: _hash_worktree_entry(wt_path / rel) for rel in pre_agent_diff_paths
+            }
+
+            for cand_idx, cand_cfg in enumerate(candidate_agents):
+                is_last_candidate = cand_idx == len(candidate_agents) - 1
+                agent_cfg = cand_cfg
+                round_max_cost_usd = (
+                    cand_cfg.max_cost_usd
+                    if cand_cfg.max_cost_usd is not None
+                    else eff_delegation.max_cost_usd
+                )
+                attempt_dir = (
+                    agent_step_dir
+                    if cand_idx == 0
+                    else (agent_step_dir / f"fallback-{cand_idx:02d}-{cand_cfg.name}")
+                )
+                attempt_dir.mkdir(parents=True, exist_ok=True)
+                attempt_sandbox = (
+                    candidate_sandboxes[cand_cfg.name]
+                    if cand_idx == 0
+                    else _resolve_pr_sandbox_prefix(
+                        wt_path,
+                        attempt_dir,
+                        allow_network=cand_cfg.adapter != "mock",
+                        adapter=cand_cfg.adapter,
+                        sandbox_cmd=sandbox_cmd,
+                        trust_pr_code=trust_pr_code,
+                    )
+                )
+                if attempt_sandbox is None:
+                    if not is_last_candidate:
+                        fallback_attempts.append(
+                            {
+                                "agent": cand_cfg.name,
+                                "adapter": cand_cfg.adapter,
+                                "outcome": "skipped",
+                                "exit_code": None,
+                                "fallback_reason": "pr_sandbox_unavailable",
+                                "summary": "sandbox unavailable for adapter",
+                            }
+                        )
+                        continue
+                    return {
+                        "outcome": "needs_human",
+                        "reason": "pr_sandbox_unavailable",
+                        "detail": "no sandbox available for agent",
+                        "pushed": False,
+                        "cost_usd": step_cost_usd,
+                        "max_cost_usd": round_max_cost_usd,
+                        "agent_invoked": agent_invoked,
+                    }
+
+                harness_err = candidate_harness_errors.get(cand_cfg.name)
+                if harness_err is not None:
+                    if not is_last_candidate:
+                        fallback_attempts.append(
+                            {
+                                "agent": cand_cfg.name,
+                                "adapter": cand_cfg.adapter,
+                                "outcome": "skipped",
+                                "exit_code": None,
+                                "fallback_reason": "harness_requirements_missing",
+                                "summary": harness_err,
+                            }
+                        )
+                        continue
+                    return {
+                        "outcome": "inconclusive",
+                        "reason": "harness_requirements_missing",
+                        "detail": harness_err,
+                        "pushed": False,
+                        "cost_usd": step_cost_usd,
+                        "max_cost_usd": round_max_cost_usd,
+                        "agent_invoked": agent_invoked,
+                    }
+
+                remaining_budget = max(0.0, eff_delegation.max_cost_usd - cumulative_cost_known)
+                effective_step_cap = (
+                    min(cand_cfg.max_cost_usd, remaining_budget)
+                    if cand_cfg.max_cost_usd is not None
+                    else remaining_budget
+                )
+                if before_agent_invoke is not None:
+                    inv_gate = before_agent_invoke(effective_step_cap)
+                    if isinstance(inv_gate, tuple):
+                        inv_ok, inv_reason = bool(inv_gate[0]), inv_gate[1]
+                    else:
+                        inv_ok, inv_reason = bool(inv_gate), None
+                    if not inv_ok:
+                        return {
+                            "outcome": "waiting",
+                            "reason": str(inv_reason or "agent_fixes_deferred_budget_or_state"),
+                            "detail": "PR fix agent blocked by live daily budget/reservation gate",
+                            "pushed": False,
+                            "cost_usd": 0.0,
+                            "agent_invoked": agent_invoked,
+                        }
+
+                try:
+                    flow_skill_res = resolve_flow_skill(
+                        layout.config_repo_root if layout.mode == "external" else wt_path,
+                        definition,
+                        anchor,
+                        step_dir=attempt_dir,
+                        adapter=cand_cfg.adapter,
+                    )
+                except FlowSkillError as error:
+                    if not is_last_candidate:
+                        fallback_attempts.append(
+                            {
+                                "agent": cand_cfg.name,
+                                "adapter": cand_cfg.adapter,
+                                "outcome": "skipped",
+                                "exit_code": None,
+                                "fallback_reason": "flow_skill_unavailable",
+                                "summary": str(error),
+                            }
+                        )
+                        continue
+                    return {
+                        "outcome": "inconclusive",
+                        "reason": "flow_skill_unavailable",
+                        "detail": str(error),
+                        "pushed": False,
+                        "cost_usd": step_cost_usd,
+                        "max_cost_usd": round_max_cost_usd,
+                        "agent_invoked": agent_invoked,
+                    }
+
+                toolbox_skills = collect_skill_catalog(
+                    wt_path,
+                    definition,
+                    adapter=cand_cfg.adapter,
+                    trusted_flow_skill=flow_skill_res,
+                )
+                request = AgentRequest(
+                    run_id=round_dir.name,
+                    step_id=f"pr_fix_r{round_num}",
+                    purpose="pr_fix",
+                    skill=None,
+                    flow_skill=flow_skill_res.to_dict(),
+                    available_skills=tuple(entry.to_dict() for entry in toolbox_skills),
+                    worktree_path=str(wt_path.resolve()),
+                    specs=specs_block,
+                    delegation={
+                        "mode": eff_delegation.mode,
+                        "allowed_paths": list(eff_delegation.allowed_paths),
+                        "forbidden_paths": list(eff_delegation.forbidden_paths),
+                        "max_cost_usd": effective_step_cap,
+                    },
+                    context={
+                        "pr_fix": {
+                            "pr_number": snapshot.number,
+                            "pr_url": snapshot.url,
+                            "base_branch": snapshot.base_ref_name,
+                            "head_branch": snapshot.head_ref_name,
+                            "conflict_files": conflict_files,
+                            "failed_checks": failed_checks,
+                            "review_findings": selected_findings_dicts,
+                            "previous_local_failure": previous_local_failure,
+                        }
+                    },
+                )
+                scrubbed_agent_env = _build_scrubbed_env(
+                    kind="agent",
+                    adapter=cand_cfg.adapter,
+                    env_allow=cand_cfg.env_allow,
+                    env_allow_declared=cand_cfg.env_allow_declared,
+                )
+                if cand_cfg.adapter == "mock":
+                    agent_response, attempt_exit_code = run_mock_adapter(
+                        cand_cfg,
+                        request,
+                        worktree=wt_path,
+                        step_dir=attempt_dir,
+                        env_override=scrubbed_agent_env,
+                        command_prefix=attempt_sandbox,
+                    )
+                else:
+                    agent_response, attempt_exit_code = run_command_adapter(
+                        cand_cfg,
+                        request,
+                        worktree=wt_path,
+                        step_dir=attempt_dir,
+                        env_override=scrubbed_agent_env,
+                        command_prefix=attempt_sandbox,
+                    )
+                attempt_cost_usd = agent_response.usage.cost_usd
+                if (
+                    agent_response.outcome == "timeout"
+                    and attempt_cost_usd == 0.0
+                    and agent_response.usage.input_tokens == 0
+                    and agent_response.usage.output_tokens == 0
+                ):
+                    attempt_cost_usd = None
+                agent_invoked = True
+
+                fallback_reason: str | None = None
+                if agent_response.outcome == "failed" and not is_last_candidate:
+                    post_diff_paths = set(_list_diff_paths_z(wt_path, actual_head))
+                    post_untracked = snapshot_untracked_files(wt_path)
+                    mutated_worktree = (
+                        post_diff_paths != pre_agent_diff_paths
+                        or post_untracked != pre_agent_untracked
+                        or any(
+                            _hash_worktree_entry(wt_path / rel) != prev_h
+                            for rel, prev_h in pre_agent_hashes.items()
+                        )
+                    )
+                    if not mutated_worktree:
+                        fallback_reason = classify_agent_fallback_reason(
+                            adapter=cand_cfg.adapter,
+                            response=agent_response,
+                            exit_code=attempt_exit_code,
+                            step_dir=attempt_dir,
+                        )
+
+                reported_cost = attempt_cost_usd
+                if (
+                    fallback_reason is not None
+                    and reported_cost is None
+                    and agent_response.usage.input_tokens == 0
+                    and agent_response.usage.output_tokens == 0
+                ):
+                    reported_cost = 0.0
+
+                if reported_cost is None:
+                    step_cost_usd = None
+                elif step_cost_usd is not None:
+                    step_cost_usd = round(step_cost_usd + reported_cost, 6)
+
+                if on_agent_usage is not None:
+                    on_agent_usage(
+                        {
+                            "agent": cand_cfg.name,
+                            "cost_usd": reported_cost,
+                            "cost_unknown": reported_cost is None,
+                            "max_cost_usd": round_max_cost_usd,
+                            "agent_invoked": True,
+                        }
+                    )
+
+                if fallback_reason is not None:
+                    fallback_attempts.append(
+                        {
+                            "agent": cand_cfg.name,
+                            "adapter": cand_cfg.adapter,
+                            "outcome": agent_response.outcome,
+                            "exit_code": attempt_exit_code,
+                            "fallback_reason": fallback_reason,
+                            "summary": agent_response.summary,
+                        }
+                    )
+                    continue
+
+                if agent_response.outcome == "needs_spec_decision":
+                    res_nsd: dict[str, Any] = {
+                        "outcome": "needs_human",
+                        "reason": "needs_spec_decision",
+                        "detail": agent_response.summary,
+                        "question": agent_response.question,
+                        "pushed": False,
+                        "cost_usd": step_cost_usd,
+                        "max_cost_usd": round_max_cost_usd,
+                        "agent_invoked": agent_invoked,
+                        "agent": cand_cfg.name,
+                        "adapter": cand_cfg.adapter,
+                    }
+                    if fallback_attempts:
+                        res_nsd["primary_agent"] = candidate_agents[0].name
+                        res_nsd["fallback_used"] = True
+                        res_nsd["fallback_attempts"] = fallback_attempts
+                    return res_nsd
+                if agent_response.outcome != "completed":
+                    res_fail: dict[str, Any] = {
+                        "outcome": "needs_human",
+                        "reason": f"agent_{agent_response.outcome}",
+                        "detail": agent_response.summary,
+                        "pushed": False,
+                        "cost_usd": step_cost_usd,
+                        "max_cost_usd": round_max_cost_usd,
+                        "agent_invoked": agent_invoked,
+                        "agent": cand_cfg.name,
+                        "adapter": cand_cfg.adapter,
+                    }
+                    if fallback_attempts:
+                        res_fail["primary_agent"] = candidate_agents[0].name
+                        res_fail["fallback_used"] = True
+                        res_fail["fallback_attempts"] = fallback_attempts
+                    return res_fail
+                break
 
         remaining_unmerged = _list_unmerged_files(wt_path)
         still_conflicted = [
@@ -2648,7 +2865,7 @@ def _run_pr_fix_round(
                 "agent_invoked": agent_invoked,
             }
 
-        return {
+        pushed_payload: dict[str, Any] = {
             "outcome": "pushed",
             "reason": "fix_pushed",
             "detail": (
@@ -2664,7 +2881,14 @@ def _run_pr_fix_round(
             "cost_usd": step_cost_usd,
             "max_cost_usd": round_max_cost_usd,
             "agent_invoked": agent_invoked,
+            "agent": agent_cfg.name,
+            "adapter": agent_cfg.adapter,
         }
+        if fallback_attempts:
+            pushed_payload["primary_agent"] = candidate_agents[0].name
+            pushed_payload["fallback_used"] = True
+            pushed_payload["fallback_attempts"] = fallback_attempts
+        return pushed_payload
     finally:
         for path_to_clean in (verify_wt_path, wt_path):
             git_run(root, "worktree", "remove", "--force", str(path_to_clean))
@@ -2859,6 +3083,10 @@ def watch_pr(
     *,
     flow_name: str | None = None,
     agent_name: str | None = None,
+    worker_default_agent: str | None = None,
+    fallback_agents: tuple[str, ...] = (),
+    agent_override_strict: bool = True,
+    fallback_agents_strict: bool = False,
     approval_branch: str = "main",
     poll_interval_sec: int = 30,
     max_rounds: int = 3,
@@ -3308,6 +3536,10 @@ def watch_pr(
             sandbox_cmd=sandbox_cmd,
             trust_pr_code=trust_pr_code,
             garden_dir=garden_dir,
+            worker_default_agent=worker_default_agent,
+            fallback_agents=fallback_agents,
+            agent_override_strict=agent_override_strict,
+            fallback_agents_strict=fallback_agents_strict,
             **round_extra,
         )
         if usage_emitted_in_round:

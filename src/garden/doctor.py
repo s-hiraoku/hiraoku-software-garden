@@ -12,9 +12,10 @@ import subprocess
 import sys
 from typing import Any
 
+from garden.adapters import resolve_agent_candidates
 from garden.catalog import read_catalog
 from garden.resources import nursery_root as _resolve_nursery_root
-from garden.definition import GARDEN_DEF_REL_PATH, DefinitionError, load_definition
+from garden.definition import AgentConfig, GARDEN_DEF_REL_PATH, DefinitionError, load_definition
 from garden.env_sanitize import DEFAULT_ADAPTER_ALLOWED_ENV_KEYS
 from garden.git_utils import GitError, list_remotes, repo_root
 from garden.hub import (
@@ -669,6 +670,72 @@ def _check_parallel_schedule(catalog_dir: Path, worker_cfg: WorkerConfig) -> str
     return None
 
 
+def _has_gemini_oauth_credentials() -> bool:
+    """Return True when Gemini CLI OAuth subscription credentials exist at ~/.gemini/oauth_creds.json."""
+    creds_path = Path.home() / ".gemini" / "oauth_creds.json"
+    if creds_path.is_symlink() or not creds_path.is_file():
+        return False
+    try:
+        data = json.loads(creds_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return False
+    if not isinstance(data, dict):
+        return False
+    return any(
+        isinstance(data.get(key), str) and bool(data[key].strip())
+        for key in ("refresh_token", "access_token")
+    )
+
+
+def _check_single_agent_availability(
+    repo_id: str, agent_cfg: AgentConfig
+) -> list[str]:
+    issues: list[str] = []
+    if agent_cfg.adapter == "mock":
+        return issues
+    if agent_cfg.command and shutil.which(agent_cfg.command[0]) is None:
+        issues.append(f"{repo_id}.{agent_cfg.name} CLI not found: {agent_cfg.command[0]}")
+    required_any = _REQUIRED_ADAPTER_AUTH_ENV_ANY.get(agent_cfg.adapter, ())
+    allow_gemini_oauth_file = False
+    if agent_cfg.env_allow_declared:
+        declared_keys = tuple(agent_cfg.env_allow)
+        overlap_auth = tuple(k for k in required_any if k in declared_keys)
+        if overlap_auth:
+            required_candidates = overlap_auth
+        else:
+            required_candidates = tuple(
+                k
+                for k in declared_keys
+                if not k.upper().endswith(_OPTIONAL_ENV_ALLOW_SUFFIXES)
+            )
+            if agent_cfg.adapter == "gemini" and not required_candidates:
+                allow_gemini_oauth_file = True
+    else:
+        required_candidates = required_any
+        if agent_cfg.adapter == "gemini":
+            allow_gemini_oauth_file = True
+
+    has_env_auth = bool(required_candidates) and any(
+        (os.environ.get(k) or "").strip() for k in required_candidates
+    )
+    has_oauth_file = allow_gemini_oauth_file and _has_gemini_oauth_credentials()
+    if (required_candidates or allow_gemini_oauth_file) and not (
+        has_env_auth or has_oauth_file
+    ):
+        if allow_gemini_oauth_file:
+            opts = [*required_candidates, "~/.gemini/oauth_creds.json"]
+            issues.append(
+                f"{repo_id}.{agent_cfg.name} missing required auth "
+                f"(any of: {', '.join(opts)})"
+            )
+        else:
+            issues.append(
+                f"{repo_id}.{agent_cfg.name} missing required auth env "
+                f"(any of: {', '.join(required_candidates)})"
+            )
+    return issues
+
+
 def run_cloud_worker_doctor(
     catalog_path: Path,
     *,
@@ -676,6 +743,8 @@ def run_cloud_worker_doctor(
     workspace: Path | None = None,
     repo_ids: tuple[str, ...] = (),
     approval_branch: str = "main",
+    agent_name: str | None = None,
+    fallback_agents: tuple[str, ...] = (),
 ) -> tuple[int, list[DiagnosticItem]]:
     """Run cloud worker preflight diagnostics against a Control Plane catalog (§11.2).
 
@@ -998,10 +1067,23 @@ def run_cloud_worker_doctor(
         )
 
     # 6. Registered targets' agent env_allow & CLI executable availability
-    missing_env_notes: list[str] = []
-    missing_cli_notes: list[str] = []
+    blocking_agent_notes: list[str] = []
+    degraded_agent_notes: list[str] = []
     def_error_notes: list[str] = []
     checked_agents = 0
+    cli_agent = agent_name.strip() if isinstance(agent_name, str) and agent_name.strip() else None
+    env_agent = (os.environ.get("GARDEN_WORKER_AGENT") or "").strip() or None
+    effective_agent_override = cli_agent or env_agent
+    cli_fallbacks = tuple(
+        item.strip() for item in fallback_agents if isinstance(item, str) and item.strip()
+    )
+    env_fallbacks_raw = (os.environ.get("GARDEN_WORKER_FALLBACK_AGENTS") or "").strip()
+    env_fallbacks = (
+        tuple(tok for tok in env_fallbacks_raw.split() if tok) if env_fallbacks_raw else ()
+    )
+    effective_fallbacks = cli_fallbacks or env_fallbacks or worker_cfg.fallback_agents
+    effective_fallbacks_strict = bool(cli_fallbacks)
+
     unknown_repo_ids = sorted(set(repo_ids) - set(repositories))
     if unknown_repo_ids:
         def_error_notes.append(f"unknown repository ID(s): {', '.join(unknown_repo_ids)}")
@@ -1022,51 +1104,76 @@ def run_cloud_worker_doctor(
         except (DefinitionError, OSError) as error:
             def_error_notes.append(f"{repo_id}: {error}")
             continue
-        # Only agents that a flow actually runs need a CLI and credentials on the
-        # runner; spare `[agents.*]` entries (kept for switching) must not block preflight.
-        used_agents = {
-            step.agent
-            for flow in definition.flows.values()
-            for step in flow.steps
-            if step.type == "agent" and step.agent
-        }
-        # `pr-watch` (PR care) falls back, for a flow without an agent step, to the
-        # default agent and then to the first agent by name (same rule as pr_watch).
-        if definition.workflow.default_agent in definition.agents:
-            used_agents.add(definition.workflow.default_agent)
-        elif definition.agents:
-            used_agents.add(sorted(definition.agents)[0])
-        for agent_name, agent_cfg in definition.agents.items():
-            if agent_cfg.adapter == "mock":
-                continue
-            if used_agents and agent_name not in used_agents:
-                continue
-            checked_agents += 1
-            if agent_cfg.command and shutil.which(agent_cfg.command[0]) is None:
-                missing_cli_notes.append(
-                    f"{repo_id}.{agent_name} CLI not found: {agent_cfg.command[0]}"
+
+        if not definition.agents:
+            if effective_agent_override:
+                def_error_notes.append(
+                    f"{repo_id}: unknown agent '{effective_agent_override}'; available: (none)"
                 )
-            required_any = _REQUIRED_ADAPTER_AUTH_ENV_ANY.get(agent_cfg.adapter, ())
-            if agent_cfg.env_allow_declared:
-                declared_keys = tuple(agent_cfg.env_allow)
-                overlap_auth = tuple(k for k in required_any if k in declared_keys)
-                if overlap_auth:
-                    required_candidates = overlap_auth
-                else:
-                    non_optional = tuple(
-                        k
-                        for k in declared_keys
-                        if not k.upper().endswith(_OPTIONAL_ENV_ALLOW_SUFFIXES)
-                    )
-                    required_candidates = non_optional
-            else:
-                required_candidates = required_any
-            if required_candidates and not any(
-                (os.environ.get(k) or "").strip() for k in required_candidates
-            ):
-                missing_env_notes.append(
-                    f"{repo_id}.{agent_name} missing required auth env (any of: {', '.join(required_candidates)})"
+            continue
+
+        # Collect distinct candidate chains that flows or PR care will actually run;
+        # spare `[agents.*]` entries not referenced by any chain do not block preflight.
+        step_agent_names: list[str | None] = []
+        for flow in definition.flows.values():
+            for step in flow.steps:
+                if step.type == "agent" and step.agent and step.agent not in step_agent_names:
+                    step_agent_names.append(step.agent)
+        # Also include the PR-care fallback selection (flow without explicit agent step).
+        step_agent_names.append(None)
+
+        seen_chains: set[tuple[str, ...]] = set()
+        chains: list[tuple[AgentConfig, ...]] = []
+        chain_err = False
+        for sa in step_agent_names:
+            try:
+                chain = resolve_agent_candidates(
+                    definition,
+                    primary_ref=effective_agent_override,
+                    step_agent=sa,
+                    worker_default_agent=worker_cfg.default_agent,
+                    fallback_refs=effective_fallbacks,
+                    strict_primary=bool(effective_agent_override),
+                    strict_fallbacks=effective_fallbacks_strict,
                 )
+            except ValueError as error:
+                def_error_notes.append(f"{repo_id}: {error}")
+                chain_err = True
+                break
+            chain_key = tuple(c.name for c in chain)
+            if chain and chain_key not in seen_chains:
+                seen_chains.add(chain_key)
+                chains.append(chain)
+        if chain_err:
+            continue
+
+        seen_agent_names: set[str] = set()
+        agent_issues: dict[str, list[str]] = {}
+        for chain in chains:
+            for cfg in chain:
+                if cfg.name not in agent_issues:
+                    agent_issues[cfg.name] = _check_single_agent_availability(repo_id, cfg)
+                if cfg.adapter != "mock" and cfg.name not in seen_agent_names:
+                    seen_agent_names.add(cfg.name)
+                    checked_agents += 1
+
+            ready_in_chain = [cfg.name for cfg in chain if not agent_issues[cfg.name]]
+            unready_notes: list[str] = []
+            for cfg in chain:
+                unready_notes.extend(agent_issues[cfg.name])
+            if not ready_in_chain:
+                for note in unready_notes:
+                    if note not in blocking_agent_notes:
+                        blocking_agent_notes.append(note)
+            elif unready_notes:
+                ready_desc = ", ".join(ready_in_chain)
+                note = (
+                    f"{'; '.join(unready_notes)} "
+                    f"(fallback/alternate agent ready: {ready_desc})"
+                )
+                if note not in degraded_agent_notes:
+                    degraded_agent_notes.append(note)
+
     if def_error_notes:
         items.append(
             DiagnosticItem(
@@ -1075,13 +1182,21 @@ def run_cloud_worker_doctor(
                 detail=f"invalid target garden definition(s): {'; '.join(def_error_notes)}",
             )
         )
-    elif missing_env_notes or missing_cli_notes:
-        details = [*missing_cli_notes, *missing_env_notes]
+    elif blocking_agent_notes:
+        details = [*blocking_agent_notes, *degraded_agent_notes]
         items.append(
             DiagnosticItem(
                 id="agent_env_allow",
                 status="warn" if skip_network else "error",
                 detail="; ".join(details),
+            )
+        )
+    elif degraded_agent_notes:
+        items.append(
+            DiagnosticItem(
+                id="agent_env_allow",
+                status="warn",
+                detail="; ".join(degraded_agent_notes),
             )
         )
     else:

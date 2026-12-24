@@ -225,6 +225,10 @@ def work_issue(
     issue_file: Path | None = None,
     flow_name: str | None = None,
     agent_name: str | None = None,
+    worker_default_agent: str | None = None,
+    fallback_agents: tuple[str, ...] = (),
+    agent_override_strict: bool = True,
+    fallback_agents_strict: bool = False,
     base_branch: str = "main",
     approval_branch: str = "main",
     watch: bool = True,
@@ -317,6 +321,16 @@ def work_issue(
         run_flow_extra: dict[str, Any] = {}
         if before_agent_step is not None:
             run_flow_extra["before_agent_step"] = before_agent_step
+        if agent_name is not None:
+            run_flow_extra["agent_name"] = agent_name
+        if worker_default_agent is not None:
+            run_flow_extra["worker_default_agent"] = worker_default_agent
+        if fallback_agents:
+            run_flow_extra["fallback_agents"] = tuple(fallback_agents)
+        if not agent_override_strict:
+            run_flow_extra["agent_override_strict"] = False
+        if fallback_agents_strict:
+            run_flow_extra["fallback_agents_strict"] = True
         if on_usage is not None:
             def _engine_usage_cb(step_info: dict[str, Any]) -> None:
                 nonlocal reported_via_engine
@@ -500,6 +514,14 @@ def work_issue(
         watch_extra: dict[str, Any] = {}
         if garden_dir is not None:
             watch_extra["garden_dir"] = garden_dir
+        if worker_default_agent is not None:
+            watch_extra["worker_default_agent"] = worker_default_agent
+        if fallback_agents:
+            watch_extra["fallback_agents"] = tuple(fallback_agents)
+        if not agent_override_strict:
+            watch_extra["agent_override_strict"] = False
+        if fallback_agents_strict:
+            watch_extra["fallback_agents_strict"] = True
         if on_pr_watch_round is not None:
             watch_extra["on_round_complete"] = on_pr_watch_round
         if on_pr_watch_agent_usage is not None:
