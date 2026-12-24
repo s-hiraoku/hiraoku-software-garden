@@ -107,8 +107,14 @@ class TestHubWatchOrchestrator(unittest.TestCase):
                 wf,
             )
             self.assertIn("actions/upload-artifact@v4", wf)
-            self.assertIn("gardens/*/runs/*/run.json", wf)
-            self.assertNotIn("path: gardens/*/runs/\n", wf)
+            # Exactly these two files are uploaded: no agent or check output, and no missing summary.
+            self.assertIn(
+                "          path: |\n"
+                "            gardens/*/runs/*/run.json\n"
+                "            gardens/*/runs/*/summary.md\n"
+                "          if-no-files-found: ignore\n",
+                wf,
+            )
 
     def test_hub_watch_rejects_non_garden_toml_catalog_before_lock_and_clone(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

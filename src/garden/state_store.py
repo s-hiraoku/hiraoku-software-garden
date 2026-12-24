@@ -1066,10 +1066,12 @@ def reserve_state_store_run(
                 exec_id=reservation_id,
             )
         if safe_reserved_cost > 0.0:
+            # Retries can take longer than a short lease, so it starts at this write, not before them.
+            lease_start = now_ts if now_ts is not None else datetime.now(timezone.utc).timestamp()
             in_flight[reservation_id] = {
                 "date": date_str,
                 "cost_usd": safe_reserved_cost,
-                "expires_at": float(eff_now + max(int(lease_ttl_sec), 60)),
+                "expires_at": float(lease_start + max(int(lease_ttl_sec), 60)),
             }
         try:
             new_ver = store.write(snap.data, expected_version=snap.version)

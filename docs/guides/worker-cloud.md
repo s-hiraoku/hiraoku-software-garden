@@ -202,7 +202,7 @@ garden hub wake-workflow --target . --repository-from-variable --ci-workflow "CI
 
 ### 3.3 Issue を並列に動かす
 
-`mode = "on"` にした後、v0.9.0 以降の `worker.yml` で使えます。`worker.yml` は三つのジョブに分かれています。
+`mode = "on"` にした後、v0.9.1 以降の `worker.yml` で使えます。古い版から上げるときは、先に `[hub].nursery_ref` を v0.9.1 以降にしてから `worker.yml` を作り直します。`worker.yml` は三つのジョブに分かれています。
 
 | ジョブ | すること |
 | --- | --- |
