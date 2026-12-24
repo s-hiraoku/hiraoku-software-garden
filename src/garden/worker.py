@@ -2033,6 +2033,9 @@ def _care_for_open_prs(
     paused_label: str,
     flow_name: str | None,
     agent_name: str | None,
+    worker_default_agent: str | None = None,
+    fallback_agents: tuple[str, ...] = (),
+    fallback_agents_strict: bool = False,
     approval_branch: str,
     watch_poll_sec: int,
     watch_max_rounds: int,
@@ -2291,6 +2294,12 @@ def _care_for_open_prs(
             watch_extra["hub_id"] = target.hub_id
         if claim_trusted_bots:
             watch_extra["claim_trusted_bots"] = claim_trusted_bots
+        if worker_default_agent is not None:
+            watch_extra["worker_default_agent"] = worker_default_agent
+        if fallback_agents:
+            watch_extra["fallback_agents"] = tuple(fallback_agents)
+        if fallback_agents_strict:
+            watch_extra["fallback_agents_strict"] = True
         today_utc = datetime.fromtimestamp(clock(), tz=timezone.utc).strftime("%Y-%m-%d")
         allow_fixes = budget_blocked_reason is None
         if allow_fixes and state_data is not None:
@@ -2447,6 +2456,9 @@ def poll_worker_once(
     paused_label: str = DEFAULT_PAUSED_LABEL,
     flow_name: str | None = None,
     agent_name: str | None = None,
+    worker_default_agent: str | None = None,
+    fallback_agents: tuple[str, ...] = (),
+    fallback_agents_strict: bool = False,
     base_branch: str = "main",
     approval_branch: str = "main",
     max_issues: int = 1,
@@ -2564,6 +2576,9 @@ def poll_worker_once(
             paused_label=paused_label,
             flow_name=flow_name,
             agent_name=agent_name,
+            worker_default_agent=worker_default_agent,
+            fallback_agents=fallback_agents,
+            fallback_agents_strict=fallback_agents_strict,
             approval_branch=approval_branch,
             watch_poll_sec=watch_poll_sec,
             watch_max_rounds=watch_max_rounds,
@@ -3209,6 +3224,12 @@ def poll_worker_once(
                     work_extra["can_run_pr_agent_fix"] = _can_run_nested_pr_fix
                     work_extra["on_pr_watch_agent_usage"] = _on_nested_agent_usage
                     work_extra["on_pr_watch_round"] = _on_nested_watch_round
+            if worker_default_agent is not None:
+                work_extra["worker_default_agent"] = worker_default_agent
+            if fallback_agents:
+                work_extra["fallback_agents"] = tuple(fallback_agents)
+            if fallback_agents_strict:
+                work_extra["fallback_agents_strict"] = True
             work_res = work_issue(
                 target.root,
                 issue_number=cand.number,
@@ -3493,6 +3514,7 @@ def run_worker(
     paused_label: str = DEFAULT_PAUSED_LABEL,
     flow_name: str | None = None,
     agent_name: str | None = None,
+    fallback_agents: tuple[str, ...] = (),
     base_branch: str = "main",
     approval_branch: str = "main",
     interval_sec: int = 60,
@@ -3589,6 +3611,22 @@ def run_worker(
     effective_base_runner_id = effective_runner_id
     if planned_lane is not None:
         effective_runner_id = lane_runner_id(effective_runner_id, planned_lane)
+
+    cli_agent = agent_name.strip() if isinstance(agent_name, str) and agent_name.strip() else None
+    env_agent = (os.environ.get("GARDEN_WORKER_AGENT") or "").strip() or None
+    effective_agent_name = cli_agent or env_agent
+    effective_worker_default_agent = worker_cfg.default_agent
+    cli_fallbacks = tuple(
+        item.strip() for item in fallback_agents if isinstance(item, str) and item.strip()
+    )
+    env_fallbacks_raw = (os.environ.get("GARDEN_WORKER_FALLBACK_AGENTS") or "").strip()
+    env_fallbacks = (
+        tuple(tok for tok in env_fallbacks_raw.split() if tok) if env_fallbacks_raw else ()
+    )
+    effective_fallback_agents = (
+        cli_fallbacks or env_fallbacks or worker_cfg.fallback_agents
+    )
+    effective_fallback_agents_strict = bool(cli_fallbacks)
 
     effective_max_issues = (
         max_issues
@@ -4181,7 +4219,10 @@ def run_worker(
                 priority_label=priority_label,
                 paused_label=paused_label,
                 flow_name=flow_name,
-                agent_name=agent_name,
+                agent_name=effective_agent_name,
+                worker_default_agent=effective_worker_default_agent,
+                fallback_agents=effective_fallback_agents,
+                fallback_agents_strict=effective_fallback_agents_strict,
                 base_branch=base_branch,
                 approval_branch=approval_branch,
                 max_issues=(

@@ -161,6 +161,7 @@ class TriggerConfig:
 @dataclass(frozen=True)
 class WorkflowConfig:
     default_agent: str | None = None
+    fallback_agents: tuple[str, ...] = ()
     flow_skill: str | None = None
 
 
@@ -1069,13 +1070,29 @@ def load_definition_bytes(raw: bytes, source: str = GARDEN_DEF_REL_PATH) -> Gard
             raise DefinitionError(
                 f"workflow.default_agent: unknown agent '{default_agent}'"
             )
+        fallback_agents: tuple[str, ...] = ()
+        if "fallback_agents" in wf_tbl:
+            raw_fallbacks = _validate_str_list(
+                wf_tbl["fallback_agents"], "workflow.fallback_agents", allow_empty=True
+            )
+            cleaned_fallbacks = _dedupe_preserve(tuple(item.strip() for item in raw_fallbacks))
+            for fb_name in cleaned_fallbacks:
+                if fb_name not in agents:
+                    raise DefinitionError(
+                        f"workflow.fallback_agents: unknown agent '{fb_name}'"
+                    )
+            fallback_agents = cleaned_fallbacks
         raw_flow_skill = _optional_str(wf_tbl, "flow_skill", "workflow", None)
         flow_skill = raw_flow_skill.strip() if raw_flow_skill is not None else None
         if flow_skill is not None and not SKILL_NAME_RE.match(flow_skill):
             raise DefinitionError(
                 f"workflow.flow_skill: invalid skill name {flow_skill!r}"
             )
-        workflow = WorkflowConfig(default_agent=default_agent, flow_skill=flow_skill)
+        workflow = WorkflowConfig(
+            default_agent=default_agent,
+            fallback_agents=fallback_agents,
+            flow_skill=flow_skill,
+        )
 
     pr_watch = PrWatchConfig()
     if "pr_watch" in data:

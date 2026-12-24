@@ -95,6 +95,8 @@ FORBIDDEN_ENV_ALLOW_KEYS: frozenset[str] = frozenset(
         "SSH_AGENT_PID",
         "ACTIONS_RUNTIME_TOKEN",
         "ACTIONS_ID_TOKEN_REQUEST_TOKEN",
+        "GEMINI_OAUTH_CREDS_JSON",
+        "GEMINI_GOOGLE_ACCOUNTS_JSON",
     }
 )
 
