@@ -186,7 +186,7 @@ python3 garden.py --workspace "$PWD/../projects" --catalog my-garden.toml check 
 
 ```sh
 # 1. 空のコントロールプレーンリポジトリを初期化（[hub].id・gardens/・hub-watch.yml を生成）
-garden hub init --target . --hub-id personal-hub --nursery-ref v0.9.0
+garden hub init --target . --hub-id personal-hub --nursery-ref v0.9.1
 
 # 2. 対象リポジトリを External（無汚染）モードで登録
 garden hub add https://github.com/you/my-cli.git --type cli
@@ -318,8 +318,8 @@ start=1 waiting=2
 mode = "shadow"               # off（既定）| shadow | on
 analysis = "none"             # none（既定）| agent（変えるファイルをエージェントに見積もらせる）
 analysis_max_issues = 10      # 1 回の見積もりで見る Issue の上限
-max_parallel = 2              # 同時に動かすレーンの上限（クラウドワーカーだけ）
-max_parallel_per_garden = 1   # 一つのガーデンのレーンの上限（2 まで）
+max_parallel = 2              # 同時に動かすレーンの上限（25 まで。クラウドワーカーだけ）
+max_parallel_per_garden = 1   # 一つのガーデンのレーンの上限（5 まで）
 overlap_ignore = []           # 重なりの判定で無視するファイルかディレクトリ
 ```
 

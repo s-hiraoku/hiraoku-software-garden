@@ -88,8 +88,8 @@ _WORKER_SCHEDULE_ALLOWED_KEYS = frozenset(
 )
 SCHEDULE_MODES: tuple[str, ...] = ("off", "shadow", "on")
 SCHEDULE_ANALYSES: tuple[str, ...] = ("none", "agent")
-MAX_PARALLEL_LANES = 10
-MAX_PARALLEL_PER_GARDEN = 2
+MAX_PARALLEL_LANES = 25
+MAX_PARALLEL_PER_GARDEN = 5
 _WORKER_STATE_ALLOWED_KEYS = frozenset(
     {
         "backend",
