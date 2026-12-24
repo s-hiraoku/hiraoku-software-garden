@@ -1,0 +1,133 @@
+name: Codex Trigger
+
+# Triggers ChatGPT Codex (`chatgpt-codex-connector`) PR code review by posting
+# `@codex review` when a non-draft PR opens, reopens, or becomes ready for review,
+# regardless of who opened the PR (including worker PRs opened by `s-hiraoku-bot`).
+#
+# Codex requires a mention from a GitHub user linked to ChatGPT rather than
+# `github-actions[bot]`, so this uses `CODEX_TRIGGER_TOKEN` (falling back to
+# `CODERABBIT_TRIGGER_TOKEN` if already configured): a fine-grained PAT for this
+# repository with "Pull requests: Read and write".
+#
+# Problems are warnings, never failures: a failed check on a worker PR would make
+# `garden pr-watch` try to fix the code.
+on:
+  pull_request:
+    types: [opened, reopened, ready_for_review]
+
+permissions: {}
+
+concurrency:
+  group: codex-trigger-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  trigger:
+    # Fork PRs do not receive secrets.
+    if: >-
+      !github.event.pull_request.draft
+      && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Post "@codex review" comment
+        env:
+          GH_TOKEN: ${{ secrets.CODEX_TRIGGER_TOKEN || secrets.CODERABBIT_TRIGGER_TOKEN }}
+          REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -uo pipefail
+          if [ -z "$GH_TOKEN" ]; then
+            echo "::warning::CODEX_TRIGGER_TOKEN is not set; comment \"@codex review\" by hand"
+            exit 0
+          fi
+
+          # Give repositories with automatic Codex review enabled a short window
+          # to post their own summary comment so we do not double-trigger.
+          sleep 20
+
+          pr_json=$(gh api "repos/$REPO/pulls/$PR" 2>/dev/null) || {
+            echo "::warning::Failed to read PR #$PR; comment \"@codex review\" by hand"
+            exit 0
+          }
+          pr_state=$(jq -r '.state // ""' <<<"$pr_json")
+          pr_draft=$(jq -r '.draft // false' <<<"$pr_json")
+          current_head=$(jq -r '.head.sha // ""' <<<"$pr_json")
+          if [ "$pr_state" != "open" ] || [ "$pr_draft" = "true" ]; then
+            echo "PR #$PR is no longer open and ready for review; skipping"
+            exit 0
+          fi
+          if [ -n "$current_head" ]; then
+            HEAD_SHA="$current_head"
+          fi
+
+          comments=$(gh api --paginate --slurp "repos/$REPO/issues/$PR/comments?per_page=100" 2>/dev/null | jq -c 'add // []') || {
+            echo "::warning::Failed to list comments on PR #$PR; comment \"@codex review\" by hand"
+            exit 0
+          }
+          reviews=$(gh api --paginate --slurp "repos/$REPO/pulls/$PR/reviews?per_page=100" 2>/dev/null | jq -c 'add // []') || {
+            echo "::warning::Failed to list reviews on PR #$PR; comment \"@codex review\" by hand"
+            exit 0
+          }
+
+          # Skip if Codex already started or completed a review for this commit.
+          codex_has_state=$(jq -r --arg sha "$HEAD_SHA" '
+            [
+              .[]
+              | select((.user.login // "") == "chatgpt-codex-connector[bot]" or (.user.login // "") == "chatgpt-codex-connector")
+              | .body // ""
+              | scan("<!--\\s*codex-review-state:v1\\s+(\\{.*?\\})\\s*-->"; "s")
+              | (.[0] | fromjson?) // empty
+              | .code_review?
+              | select(
+                  type == "object"
+                  and (.commit_sha // "") == $sha
+                  and ((.status // "") | length > 0)
+                )
+            ] | length > 0
+          ' <<<"$comments")
+          if [ "$codex_has_state" = "true" ]; then
+            echo "Codex already has review state for $HEAD_SHA; skipping"
+            exit 0
+          fi
+
+          codex_has_review=$(jq -r --arg sha "$HEAD_SHA" '
+            [
+              .[]
+              | select((.user.login // "") == "chatgpt-codex-connector[bot]" or (.user.login // "") == "chatgpt-codex-connector")
+              | select((.commit_id // "") == $sha)
+            ] | length > 0
+          ' <<<"$reviews")
+          if [ "$codex_has_review" = "true" ]; then
+            echo "Codex already submitted a review for $HEAD_SHA; skipping"
+            exit 0
+          fi
+
+          # Skip if someone already commented "@codex review" at or after the current HEAD commit.
+          commit_date=$(gh api "repos/$REPO/commits/$HEAD_SHA" --jq '.commit.committer.date // ""' 2>/dev/null || true)
+          since_epoch=""
+          if [ -n "$commit_date" ]; then
+            since_epoch=$(date -u -d "$commit_date" +%s 2>/dev/null || true)
+          fi
+          already_requested=$(jq -r --arg since "$since_epoch" '
+            (($since | tonumber?) // null) as $since_ts
+            | [
+                .[]
+                | select((.body // "") | test("(^|\\s)@codex\\s+review(\\s|$)"; "i"))
+                | select(
+                    $since_ts == null
+                    or (((.created_at // "" | fromdateiso8601?) // null) as $ts | $ts != null and $ts >= $since_ts)
+                  )
+              ] | length > 0
+          ' <<<"$comments")
+          if [ "$already_requested" = "true" ]; then
+            echo "Codex review was already requested for $HEAD_SHA; skipping"
+            exit 0
+          fi
+
+          if ! gh api -X POST "repos/$REPO/issues/$PR/comments" -f body='@codex review' --silent 2>/dev/null; then
+            echo "::warning::Failed to post \"@codex review\" on PR #$PR; check CODEX_TRIGGER_TOKEN permissions"
+            exit 0
+          fi
+          echo "Posted \"@codex review\" on PR #$PR ($HEAD_SHA)"
