@@ -607,13 +607,17 @@ class WorkerScheduleConfigTests(unittest.TestCase):
             schedule = read_worker_config(fx.catalog).schedule
             self.assertEqual(schedule.overlap_ignore, ("docs/",))
             self.assertEqual((schedule.max_parallel, schedule.max_parallel_per_garden), (2, 1))
+            fx.write_catalog("[worker.schedule]\nmax_parallel = 25\nmax_parallel_per_garden = 5\n")
+            schedule = read_worker_config(fx.catalog).schedule
+            self.assertEqual((schedule.max_parallel, schedule.max_parallel_per_garden), (25, 5))
             for bad in (
                 'mode = "auto"',
                 'analysis = "auto"',
                 "analysis_max_issues = 0",
                 "max_parallel = 0",
                 "max_parallel = true",
-                "max_parallel_per_garden = 3",
+                "max_parallel = 26",
+                "max_parallel_per_garden = 6",
                 'overlap_ignore = ["src/*.py"]',
             ):
                 with self.subTest(bad=bad), self.assertRaises(ValueError):

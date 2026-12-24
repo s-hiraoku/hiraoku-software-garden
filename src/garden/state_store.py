@@ -37,7 +37,7 @@ SCHEDULE_STATE_KEY = "schedule"
 SCHEDULE_STATE_SCHEMA = "garden-schedule/1"
 MAX_ACCURACY_RECORDS = 50
 # Lanes of one run write the store at the same time, so conflicts are expected (§8).
-CAS_ATTEMPTS = 8
+CAS_ATTEMPTS = 16
 _GH_SLUG_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 
 
@@ -986,7 +986,7 @@ def _apply_usage_entries(state_data: dict[str, Any], entries: list[dict[str, Any
 def _wait_before_retry(attempt: int) -> None:
     """Spread out writers that just conflicted; the first attempt does not wait."""
     if attempt:
-        time.sleep(random.uniform(0.05, min(0.25 * 2**attempt, 5.0)))
+        time.sleep(random.uniform(0.05, min(0.25 * 2**attempt, 10.0)))
 
 
 def reserve_state_store_run(

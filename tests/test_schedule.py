@@ -238,6 +238,18 @@ class LaneTests(unittest.TestCase):
             lanes(plan), [("g1-1", (1, 3)), ("g1-2", (2,)), ("g2-1", ())]
         )
 
+    def test_garden_uses_as_many_lanes_as_it_has_issues_up_to_the_limit(self) -> None:
+        for count, expected in (
+            (2, [("g1-1", (1,)), ("g1-2", (2,))]),
+            (4, [("g1-1", (1, 4)), ("g1-2", (2,)), ("g1-3", (3,))]),
+        ):
+            with self.subTest(count=count):
+                plan = build_schedule(
+                    [candidate(n) for n in range(1, count + 1)],
+                    settings=settings(max_parallel_per_garden=3),
+                )
+                self.assertEqual(lanes(plan), expected)
+
     def test_input_order_does_not_change_the_plan(self) -> None:
         items = self.design_example() + [
             candidate(5, deps=(ref(6),)),

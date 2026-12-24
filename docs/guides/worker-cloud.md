@@ -57,7 +57,7 @@ require_review = true
 ```toml
 [hub]
 id = "personal-hub"
-nursery_ref = "v0.9.0"
+nursery_ref = "v0.9.1"
 
 [worker]
 runner_id = "cloud-ci"
@@ -110,10 +110,10 @@ garden proposal migrate-store
 
 ```sh
 garden hub worker-workflow --hub .                       # [hub].nursery_ref の版で固定する
-garden hub worker-workflow --hub . --nursery-ref v0.9.0  # 版を明示する
+garden hub worker-workflow --hub . --nursery-ref v0.9.1  # 版を明示する
 ```
 
-`worker.yml` が使うオプション（`--repo` など）は v0.6.0 で、非公開のコントロールプレーンから承認ブランチを取り直すための `GARDEN_CONTROL_PLANE_TOKEN` は v0.6.1 で、作者情報のない CI ランナーで PR の世話が commit するための代わりの作者は v0.6.2 で、対応したレビュー会話の resolve は v0.6.3 で、PR の世話のサンドボックスで一時フォルダやステップのフォルダから親の git リポジトリを見つけない設定は v0.6.4 で、レビューを待つ `[pr_watch] require_review` は v0.7.0 で、順番を決める `[worker.schedule]` は v0.8.0 で、`garden:pr-ready` の後に付いた指摘を拾う PR の世話は v0.8.1 で、レーンに分ける `--plan`・`--lane`・`--finish` は v0.9.0 で入ったため、`v0.9.0` より古い版のタグは拒否します。ブランチ名やコミットは確かめずに使います。
+`worker.yml` が使うオプション（`--repo` など）は v0.6.0 で、非公開のコントロールプレーンから承認ブランチを取り直すための `GARDEN_CONTROL_PLANE_TOKEN` は v0.6.1 で、作者情報のない CI ランナーで PR の世話が commit するための代わりの作者は v0.6.2 で、対応したレビュー会話の resolve は v0.6.3 で、PR の世話のサンドボックスで一時フォルダやステップのフォルダから親の git リポジトリを見つけない設定は v0.6.4 で、レビューを待つ `[pr_watch] require_review` は v0.7.0 で、順番を決める `[worker.schedule]` は v0.8.0 で、`garden:pr-ready` の後に付いた指摘を拾う PR の世話は v0.8.1 で、レーンに分ける `--plan`・`--lane`・`--finish` は v0.9.0 で入ったため、`v0.9.1` より古い版のタグは拒否します。ブランチ名やコミットは確かめずに使います。
 
 ### 2.6 秘密と変数を登録する
 
@@ -226,12 +226,12 @@ garden hub wake-workflow --target . --repository-from-variable --ci-workflow "CI
    ```
 
 3. **見積もりの一致率を見ます。** ワーカーの PR ができるたびに、見込みと実際の変更ファイルを比べます。結果は実行の要約と `garden schedule` の `accuracy` に出ます。
-4. **同じガーデンの中も並列にします。** 一致率に納得できたら `max_parallel_per_garden = 2` を足します。見込みが重ならない Issue だけを、二つまで同時に進めます。
+4. **同じガーデンの中も並列にします。** 一致率に納得できたら `max_parallel_per_garden = 2` を足します。見込みが重ならない Issue だけを、二つまで同時に進めます。PR の競合が増えなければ、5 まで上げられます。そのときは `max_issues_per_run` と `max_parallel` も、動かしたいレーンの数以上にします。
 
 知っておくこと:
 
 - **一日の上限は増えません。** `daily_max_runs` と `daily_cost_usd` は、全ガーデンの実装、PR の世話、見積もりの合計です。見積もりは、新しい Issue か本文の変わった Issue があるときに、ガーデンごとに 1 回分を使います。並列にすると上限に早く届くので、`daily_max_runs` を見直してください。
-- **CI の実行時間は増えます。** レーンごとに準備の手順が動きます。着手も PR の世話もない起動では、`plan` だけが動きます。
+- **CI の実行時間は増えます。** レーンごとに準備の手順が動きます。GitHub Actions では、非公開リポジトリの無料枠と、アカウント全体で同時に動かせるジョブの数（プランで決まる。[制限の一覧](https://docs.github.com/en/actions/reference/limits)）にも注意してください。ジョブの数を超えたレーンは、空きを待って動きます。着手も PR の世話もない起動では、`plan` だけが動きます。
 - **見積もれなかった Issue は、今までどおり 1 件ずつ進みます。** 見積もりの失敗で実行が止まることはありません。
 - **元に戻すとき**は `mode` を `off` にします。`worker.yml` はそのままで、一本のレーンが今までと同じように動きます。
 - `garden doctor --cloud-worker` は、設定と `worker.yml` が食い違って並列にならないときに `worker_schedule` の警告を出します。
@@ -264,7 +264,7 @@ CI の実行時間や起動間隔が合わない場合は、同じ契約の上�
 
 - [ ] 機械用の身元が、対象リポジトリと状態ストアの協力者（Write）になっている
 - [ ] 承認ブランチで、機械用の身元の直接 push が拒否される
-- [ ] `garden.toml` の `[hub].nursery_ref` と `worker.yml` の版が、クラウドワーカーを含む版（`v0.9.0` 以降）になっている
+- [ ] `garden.toml` の `[hub].nursery_ref` と `worker.yml` の版が、クラウドワーカーを含む版（`v0.9.1` 以降）になっている
 - [ ] 秘密 `GARDEN_TARGET_TOKEN`・`GARDEN_STATE_TOKEN`・Claude Code の認証（`CLAUDE_CODE_OAUTH_TOKEN` か `ANTHROPIC_API_KEY` の一方）と、変数 `GARDEN_AGENT_NPM_PACKAGES`・`GARDEN_PSTACK_ADAPTER`・`GARDEN_WORKER_REPOS`・`GARDEN_TRUST_PR_CODE` を登録した
 
 ### 5.2 書き込みなしの確認

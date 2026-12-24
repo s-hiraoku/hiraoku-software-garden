@@ -21,6 +21,7 @@ from garden.schedule_analysis import ANALYSIS_SCHEMA, IssueText, parse_analysis
 from garden.schedule_lanes import finish_worker_run, lane_runner_id, split_lane_id
 from garden.state_store import (
     DirectoryStateStore,
+    StateStoreConflictError,
     StateStoreError,
     get_daily_ledger_entry,
     normalize_schedule_section,
@@ -565,6 +566,27 @@ class LaneTests(_Case):
                 for thread in threads:
                     thread.join()
                 self.assertEqual((len(granted), sum(granted)), (10, expected))
+
+    def test_a_lane_outlasts_the_conflicts_of_many_others(self) -> None:
+        conflicts = 12
+
+        class BusyStore(DirectoryStateStore):
+            def write(self, data, *, expected_version):  # type: ignore[no-untyped-def]
+                nonlocal conflicts
+                if conflicts:
+                    conflicts -= 1
+                    raise StateStoreConflictError("busy")
+                return super().write(data, expected_version=expected_version)
+
+        with tempfile.TemporaryDirectory() as tmp, mock.patch("garden.state_store.time.sleep"):
+            ok, _, _ = reserve_state_store_run(
+                BusyStore(Path(tmp), hub_id="h"),
+                daily_cost_usd=None,
+                daily_max_runs=5,
+                date_str="2026-12-24",
+                reservation_id="r",
+            )
+        self.assertTrue(ok)
 
 
 class FinishTests(_Case):

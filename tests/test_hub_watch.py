@@ -107,7 +107,8 @@ class TestHubWatchOrchestrator(unittest.TestCase):
                 wf,
             )
             self.assertIn("actions/upload-artifact@v4", wf)
-            self.assertIn("path: gardens/*/runs/", wf)
+            self.assertIn("gardens/*/runs/*/run.json", wf)
+            self.assertNotIn("path: gardens/*/runs/\n", wf)
 
     def test_hub_watch_rejects_non_garden_toml_catalog_before_lock_and_clone(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
