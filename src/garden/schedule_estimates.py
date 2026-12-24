@@ -130,8 +130,12 @@ def estimate_scopes(
             entry = result.analysis.get(analysis_key(repo, item.candidate.number))
             if entry is None:
                 continue
-            paths = tuple(entry["paths"]) if _current(item) else ()
-            result.scopes[item_ref(item)] = IssueScope(paths or None, tuple(entry["depends_on"]))
+            current = _current(item)
+            result.scopes[item_ref(item)] = IssueScope(
+                (tuple(entry["paths"]) or None) if current else None,
+                tuple(entry["depends_on"]),
+                entry["digest"] if current else None,
+            )
     return result
 
 

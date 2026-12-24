@@ -34,6 +34,8 @@ from garden.wake import send_wake
 LANE_RESULT_SCHEMA = "garden-lane-result/1"
 # The one "lane" of a run without a plan to follow (`mode` is not "on"): an ordinary worker run.
 UNPLANNED_LANE = "all"
+# Stands for a lane ID in what `--plan` leaves for `--finish`: the usage of its estimates.
+PLAN_RESULT = "plan"
 MAX_IDLE_REPLANS = 2
 _LANE_ID_RE = re.compile(r"^(?P<repo>[A-Za-z0-9][A-Za-z0-9._-]*)-(?P<index>[1-9]\d?)$")
 _RUNNER_ID_MAX = 63
@@ -134,6 +136,8 @@ def _read_lane_results(
             or not isinstance(raw.get("result"), dict)
         ):
             errors.append(f"{path.name}: not a lane result")
+        elif raw["lane"] == PLAN_RESULT:
+            results[PLAN_RESULT] = raw  # usage counts whether or not its plan was saved
         elif raw.get("plan_id") != plan_id:
             errors.append(f"{path.name}: belongs to plan {raw.get('plan_id')}")
         else:
@@ -151,15 +155,15 @@ def finish_worker_run(
     runner_id: str | None,
 ) -> dict[str, Any]:
     """Record the lanes' usage and results, and wake the worker when more can start (§7.4)."""
-    if worker_cfg.state is None:
-        raise ValueError("--finish requires [worker.state]")
-    store = open_state_store(
-        worker_cfg.state, hub_id=hub_id, base_dir=catalog_path.resolve().parent
+    # Without a state store there is no plan and no ledger, only the outcome to report.
+    store = (
+        open_state_store(worker_cfg.state, hub_id=hub_id, base_dir=catalog_path.resolve().parent)
+        if worker_cfg.state is not None
+        else None
     )
-    planned = worker_cfg.schedule.mode == "on" and plan_id != UNPLANNED_LANE
-    expected = plan_id if planned else None
-    lanes, errors = _read_lane_results(results_dir, expected)
-    merged = summarize_lanes([lane["result"] for lane in lanes.values()])
+    # An empty plan ID: the plan could not be saved, and only its usage is left to record.
+    planned = worker_cfg.schedule.mode == "on" and plan_id not in ("", UNPLANNED_LANE)
+    lanes, errors = _read_lane_results(results_dir, plan_id if planned else None)
     usage = [
         entry
         for lane in lanes.values()
@@ -167,18 +171,21 @@ def finish_worker_run(
         if _usable_usage(entry)
     ]
 
-    snapshot = store.read()
-    section = normalize_schedule_section(snapshot.data.get(SCHEDULE_STATE_KEY))
+    lanes.pop(PLAN_RESULT, None)
+    merged = summarize_lanes([lane["result"] for lane in lanes.values()])
+
+    snapshot = store.read() if store is not None else None
+    section = normalize_schedule_section(
+        snapshot.data.get(SCHEDULE_STATE_KEY) if snapshot is not None else None
+    )
     plan = section["plan"] if planned else None
     if plan is not None and plan.get("plan_id") != plan_id:
         errors.append(f"the stored plan is {plan.get('plan_id')}, not {plan_id}")
         plan = None
     wanted = [lane["id"] for lane in plan["lanes"]] if plan is not None else []
-    if not planned:
+    if plan_id == UNPLANNED_LANE:
         wanted = [UNPLANNED_LANE]
     lost = [lane_id for lane_id in wanted if lane_id not in lanes]
-    exit_code = 1 if errors or lost else 0
-
     lane_summaries = []
     for lane_id in wanted:
         outcome = lanes[lane_id]["result"] if lane_id in lanes else {"status": "lost"}
@@ -191,20 +198,24 @@ def finish_worker_run(
                 "issues_processed": len(_dicts(outcome.get("processed"))),
             }
         )
-    worked = bool(merged["processed"] or merged["pr_care"]["processed"])
-    snapshot = reconcile_state_store_usage(
-        store,
-        usage,
-        last_run={
-            "runner_id": runner_id,
-            "finished_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-            "status": "processed" if worked else "idle",
-            "exit_code": max([exit_code, *(lane["exit_code"] for lane in lane_summaries)]),
-            "issues_processed": len(merged["processed"]),
-            "prs_cared": len(merged["pr_care"]["processed"]),
-            "lanes": lane_summaries,
-        },
+    exit_code = max(
+        [1 if errors or lost or not plan_id else 0, *(lane["exit_code"] for lane in lane_summaries)]
     )
+    worked = bool(merged["processed"] or merged["pr_care"]["processed"])
+    if store is not None:
+        snapshot = reconcile_state_store_usage(
+            store,
+            usage,
+            last_run={
+                "runner_id": runner_id,
+                "finished_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "status": "processed" if worked else "idle",
+                "exit_code": exit_code,
+                "issues_processed": len(merged["processed"]),
+                "prs_cared": len(merged["pr_care"]["processed"]),
+                "lanes": lane_summaries,
+            },
+        )
 
     result: dict[str, Any] = {
         "status": "finished",
@@ -214,11 +225,11 @@ def finish_worker_run(
             {"lane": lane_id, "repo": lane_id.rpartition("-")[0] or "*"} for lane_id in lost
         ],
         "finish_errors": errors,
-        "daily_ledger": get_daily_ledger_entry(snapshot.data),
+        "daily_ledger": get_daily_ledger_entry(snapshot.data) if snapshot is not None else None,
         "wake": {"sent": False, "reason": "no_plan"},
         "exit_code": exit_code,
     }
-    if plan is not None:
+    if plan is not None and snapshot is not None:
         result["schedule"] = plan
         accuracy = summarize_accuracy(
             normalize_schedule_section(snapshot.data.get(SCHEDULE_STATE_KEY))["accuracy"]

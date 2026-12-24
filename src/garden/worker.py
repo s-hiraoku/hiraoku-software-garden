@@ -110,6 +110,7 @@ from garden.schedule_inputs import (
     recheck_before_launch,
 )
 from garden.schedule_lanes import (
+    PLAN_RESULT,
     UNPLANNED_LANE,
     lane_matrix,
     lane_runner_id,
@@ -377,7 +378,7 @@ def _resolve_effective_hub_id(
     return resolved
 
 
-def _resolve_runner_id(
+def resolve_runner_id(
     cli_runner_id: str | None, worker_cfg: WorkerConfig
 ) -> str | None:
     candidate: str | None = None
@@ -3536,8 +3537,8 @@ def run_worker(
         raise ValueError("--plan and --lane require --once and a Control Plane catalog")
     if lane is not None and dry_run:
         raise ValueError("--lane cannot be combined with --dry-run")
-    if result_file is not None and lane is None:
-        raise ValueError("--result-file requires --lane")
+    if result_file is not None and lane is None and not plan_only:
+        raise ValueError("--result-file requires --lane or --plan")
     started = time.monotonic()
     worker_cfg = (
         read_worker_config(catalog_path)
@@ -3553,7 +3554,7 @@ def run_worker(
         hub_cfg.hub_id if hub_cfg is not None else None,
         worker_cfg,
     )
-    effective_runner_id = _resolve_runner_id(runner_id, worker_cfg)
+    effective_runner_id = resolve_runner_id(runner_id, worker_cfg)
     cloud_mode = effective_runner_id is not None
     if (plan_only or lane is not None) and not cloud_mode:
         raise ValueError("--plan and --lane require a runner ID")
@@ -4087,11 +4088,15 @@ def run_worker(
                 return None
 
             def _leave_lane_result(result: dict[str, Any]) -> None:
-                if result_file is not None and lane is not None:
+                if result_file is not None:
                     write_lane_result(
                         result_file,
-                        lane_id=lane,
-                        plan_id=plan_id if planned_lane is not None else None,
+                        lane_id=PLAN_RESULT if lane is None else lane,
+                        plan_id=(
+                            current_plan_id
+                            if lane is None
+                            else plan_id if planned_lane is not None else None
+                        ),
                         result=result,
                         usage_entries=cycle_usage_entries,
                     )
@@ -4316,6 +4321,7 @@ def run_worker(
                                 *(result.get("repo_errors") or []),
                                 {"repo": "*", "error": f"state_store_write_failed: {error}"},
                             ],
+                            "usage_unsaved": bool(cycle_usage_entries),
                             "exit_code": 1,
                         }
             _leave_lane_result(result)

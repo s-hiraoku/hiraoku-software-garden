@@ -652,7 +652,8 @@ def _check_parallel_schedule(catalog_dir: Path, worker_cfg: WorkerConfig) -> str
         return None
     workflow = catalog_dir / ".github" / "workflows" / "worker.yml"
     try:
-        has_lanes = "--lane" in workflow.read_text(encoding="utf-8")
+        lines = workflow.read_text(encoding="utf-8").splitlines()
+        has_lanes = any("--lane" in line.partition("#")[0] for line in lines)
     except OSError:
         return None  # not a CI worker
     if not has_lanes:

@@ -14,6 +14,7 @@ import hashlib
 import json
 import os
 from pathlib import Path, PurePosixPath
+import re
 import subprocess
 import tempfile
 from typing import Any
@@ -48,7 +49,8 @@ class IssueText:
 
     @property
     def digest(self) -> str:
-        raw = json.dumps([PROMPT_VERSION, self.title, self.body], ensure_ascii=False)
+        title = " ".join(self.title.split())
+        raw = json.dumps([PROMPT_VERSION, title, self.body], ensure_ascii=False)
         return "sha256:" + hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
 
@@ -72,7 +74,7 @@ def _clean_path(raw: Any) -> str | None:
     text = raw.strip().removeprefix("./")
     if not text or len(text) > MAX_PATH_CHARS or not text.isprintable():
         return None
-    if any(ch in text for ch in "*?\\") or text.startswith(("/", "~")):
+    if any(ch in text for ch in "*?\\") or re.match(r"/|~|[A-Za-z]:", text):
         return None
     parts = PurePosixPath(text).parts
     if not parts or ".." in parts or parts[0] == ".git":
@@ -223,6 +225,9 @@ def run_analysis(
         env_allow_declared=agent.env_allow_declared,
     )
     argv, stdin_text = prepare_provider_command(agent.adapter, agent.command, prompt)
+    if agent.adapter == "codex" and "exec" in argv and "--skip-git-repo-check" not in argv:
+        # `codex exec` refuses a directory outside Git, which the copy is on purpose.
+        argv.insert(argv.index("exec") + 1, "--skip-git-repo-check")
     unknown = AgentUsage(cost_usd=None)
     with tempfile.TemporaryDirectory(prefix="garden-analysis-") as tmp:
         tree = Path(tmp).resolve() / "tree"

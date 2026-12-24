@@ -134,7 +134,7 @@ def normalize_schedule_section(raw: Any) -> dict[str, Any]:
                 dict(a)
                 for a in accuracy
                 if isinstance(a, dict)
-                and all(is_strict_int(a.get(k)) for k in ("pr", "changed", "predicted"))
+                and all(is_strict_int(a.get(k)) for k in ("pr", "changed", "foreseen", "predicted"))
             ][-MAX_ACCURACY_RECORDS:]
     return section
 

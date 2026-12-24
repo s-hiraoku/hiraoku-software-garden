@@ -91,6 +91,7 @@ from garden.worker import (
     DEFAULT_PAUSED_LABEL,
     DEFAULT_PRIORITY_LABEL,
     DEFAULT_READY_LABEL,
+    resolve_runner_id,
     run_worker,
 )
 
@@ -122,6 +123,8 @@ def _write_lane_outputs(result: dict[str, Any]) -> None:
             f"has_lanes={'true' if lanes else 'false'}\n"
             f"plan_id={result.get('plan_id') or ''}\n"
             f"max_parallel={result.get('max_parallel') or 1}\n"
+            # `--finish` also records what the plan used but could not save.
+            f"needs_finish={'true' if lanes or result.get('usage_unsaved') else 'false'}\n"
         )
 
 
@@ -138,7 +141,7 @@ def _finish_worker(args: argparse.Namespace) -> int:
         hub_id=hub_cfg.hub_id or worker_cfg.hub_id,
         plan_id=args.plan_id,
         results_dir=args.finish,
-        runner_id=args.runner_id or worker_cfg.runner_id,
+        runner_id=resolve_runner_id(args.runner_id, worker_cfg),
     )
     _append_run_summary(result)
     if args.as_json:
@@ -690,7 +693,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--result-file",
         type=Path,
         default=None,
-        help="with --lane: leave the outcome and the usage here for --finish",
+        help="with --plan or --lane: leave the outcome and the usage here for --finish",
     )
     worker_cmd.add_argument("--json", action="store_true", dest="as_json")
 

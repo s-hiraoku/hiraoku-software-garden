@@ -1100,6 +1100,7 @@ jobs:
       has_lanes: ${{ steps.plan.outputs.has_lanes }}
       plan_id: ${{ steps.plan.outputs.plan_id }}
       max_parallel: ${{ steps.plan.outputs.max_parallel }}
+      needs_finish: ${{ steps.plan.outputs.needs_finish }}
     steps:
 @CHECKOUT@
 @AGENT_CLIS@
@@ -1124,8 +1125,19 @@ jobs:
           fi
           if [ "$WORKER_DRY_RUN" = "true" ]; then
             ARGS+=(--dry-run)
+          else
+            ARGS+=("--result-file=$RUNNER_TEMP/lane-result/plan.json")
           fi
           python3 .garden/nursery-cli/garden.py "${ARGS[@]}"
+
+      - name: Upload plan result
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: garden-lane-result-plan
+          path: ${{ runner.temp }}/lane-result/
+          if-no-files-found: ignore
+          retention-days: 7
 
   # Each lane is its own machine with its own runner ID. `plan` can end in an error because of
   # one target and still name lanes for the others.
@@ -1190,12 +1202,12 @@ jobs:
           if-no-files-found: ignore
           retention-days: 30
 
-  # Records what the lanes used, also when one was lost, and wakes the worker once more when
+  # Records what the plan and the lanes used, also when one was lost, and wakes the worker once more when
   # another Issue can start. The only job that may write to this repository (to send that wake);
   # it runs no agent and gets no token for the targets.
   finish:
     needs: [plan, lane]
-    if: ${{ always() && needs.plan.outputs.has_lanes == 'true' }}
+    if: ${{ always() && needs.plan.outputs.needs_finish == 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:

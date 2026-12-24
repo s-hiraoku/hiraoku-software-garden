@@ -25,6 +25,7 @@ from garden.schedule import (
     ScheduleSettings,
     build_schedule,
 )
+from garden.schedule_analysis import IssueText
 from garden.wake import WORKER_BRANCH_PREFIX
 
 NEEDS_HUMAN_LABEL = "garden:needs-human"
@@ -195,6 +196,7 @@ class IssueScope:
 
     paths: tuple[str, ...] | None = None
     depends_on: tuple[int, ...] = ()  # Issues of the same repository
+    digest: str | None = None  # `IssueText.digest` of the text it was estimated from
 
 
 def item_ref(item: ScheduleItem) -> IssueRef:
@@ -341,12 +343,13 @@ def plan_worker_run(
             {
                 "repo": lane.repo,
                 "issue": number,
-                "paths": list(paths) if paths else None,
+                "paths": list(scope.paths) if scope.paths else None,
                 "depends_on": list(estimated[IssueRef(lane.repo, number)]),
+                "digest": scope.digest,
             }
             for lane in plan.lanes
             for number in lane.issues
-            for paths in [scopes.get(IssueRef(lane.repo, number), IssueScope()).paths]
+            for scope in [scopes.get(IssueRef(lane.repo, number), IssueScope())]
         ],
         "after_merge": _startable_after_merge(
             candidates, completed, inputs.unreadable, inputs.open_prs, settings
@@ -359,7 +362,11 @@ def planned_scope(plan: Mapping[str, Any], ref: IssueRef) -> IssueScope:
     for entry in plan.get("scopes") or ():
         if entry.get("repo") == ref.repo and entry.get("issue") == ref.number:
             paths = entry.get("paths")
-            return IssueScope(tuple(paths) if paths else None, tuple(entry.get("depends_on") or ()))
+            return IssueScope(
+                tuple(paths) if paths else None,
+                tuple(entry.get("depends_on") or ()),
+                entry.get("digest"),
+            )
     return IssueScope()
 
 
@@ -433,12 +440,17 @@ def recheck_before_launch(
     """
     target = item.target
     completed = fetch_issue_dependencies(target, item.candidate.number, garden_ids=garden_ids)
+    issue = _get_issue(target, item.candidate.number)
+    body = str(issue.get("body") or "")
+    text = IssueText(item.candidate.number, str(issue.get("title") or ""), body)
+    if scope.digest is not None and scope.digest != text.digest:
+        # The estimate describes the old text, so it cannot rule out an overlap any more.
+        return ("issue_changed",)
     # The marker may have gained dependencies since the candidates were collected.
-    marker = parse_work_marker(str(_get_issue(target, item.candidate.number).get("body") or ""))
+    marker = parse_work_marker(body)
     for number in {*(marker or {}).get("depends_on", ()), *scope.depends_on}:
-        issue = _get_issue(target, number)
         dep = IssueRef(target.repo_id, number)
-        completed[dep] = completed.get(dep, True) and _is_completed(issue)
+        completed[dep] = completed.get(dep, True) and _is_completed(_get_issue(target, number))
     plan = build_schedule(
         [_schedule_candidate(item, completed.keys(), scope.paths)],
         completed_dependencies=completed,
