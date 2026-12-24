@@ -697,9 +697,10 @@ class EngineAndPrWatchFallbackTests(unittest.TestCase):
             tmp_path = Path(tmp)
             claude_stub = tmp_path / "claude_rl.py"
             gemini_stub = tmp_path / "gemini_ok.py"
-            gemini_marker = tmp_path / "gemini_pr.ran"
             _write_claude_rate_limit_stub(claude_stub)
-            _write_gemini_success_stub(gemini_stub, marker_file=gemini_marker)
+            # Keep the stub's writes strictly inside the PR worktree so it works under
+            # Linux bwrap (--ro-bind / /) as well as macOS sandbox-exec.
+            _write_gemini_success_stub(gemini_stub)
 
             origin = tmp_path / "origin.git"
             _git(tmp_path, "init", "--bare", str(origin))
@@ -758,7 +759,14 @@ class EngineAndPrWatchFallbackTests(unittest.TestCase):
                 fallback_agents=("gemini",),
             )
             self.assertEqual(round_res["outcome"], "pushed", round_res)
-            self.assertTrue(gemini_marker.is_file())
+            self.assertEqual(
+                _git(origin, "show", "garden/pr-fix-test:src/app.py"),
+                "VALUE = 'after'",
+            )
+            pr_runs = list((repo / ".garden" / "runs").glob("pr-watch-7-*"))
+            self.assertTrue(pr_runs)
+            fb_response = pr_runs[0] / "agent" / "fallback-01-gemini" / "response.json"
+            self.assertTrue(fb_response.is_file())
             self.assertEqual(round_res["agent"], "gemini")
             self.assertEqual(round_res["primary_agent"], "claude")
             self.assertTrue(round_res["fallback_used"])
