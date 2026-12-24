@@ -24,7 +24,7 @@ from __future__ import annotations
 
 from collections import Counter
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import json
 import os
@@ -35,7 +35,7 @@ import signal
 import tempfile
 import threading
 import time
-from typing import Any, Callable, Iterator
+from typing import Any, Callable, Collection, Iterator
 from urllib.parse import urlencode
 import uuid
 
@@ -44,8 +44,9 @@ try:
 except ImportError:  # pragma: no cover - non-POSIX fallback
     fcntl = None  # type: ignore[assignment]
 
+from garden.adapters.base import AgentUsage
 from garden.catalog import read_catalog
-from garden.definition import DefinitionError, ensure_flow_available
+from garden.definition import DefinitionError, GardenDefinition, ensure_flow_available
 from garden.fs_utils import atomic_write_private_bytes, is_finite_number, is_strict_int
 from garden.git_utils import GitError, repo_root
 from garden.handoff import parse_proposal_origin_marker
@@ -95,12 +96,25 @@ from garden.report import (
     parse_garden_markers,
     post_github_claim_marker,
 )
-from garden.schedule import ScheduleSettings
+from garden.schedule import IssueRef, ScheduleSettings
+from garden.schedule_analysis import analysis_key, measure_accuracy, summarize_accuracy
+from garden.schedule_estimates import Estimates, estimate_scopes
 from garden.schedule_inputs import (
     ScheduleInputError,
     ScheduleItem,
+    collect_plan_inputs,
+    fetch_pr_files,
+    item_ref,
     plan_worker_run,
+    planned_scope,
     recheck_before_launch,
+)
+from garden.schedule_lanes import (
+    UNPLANNED_LANE,
+    lane_matrix,
+    lane_runner_id,
+    split_lane_id,
+    write_lane_result,
 )
 from garden.spec import verify_trust_anchor
 from garden.state_store import (
@@ -115,6 +129,7 @@ from garden.state_store import (
     record_ledger_usage,
     reserve_state_store_run,
     save_schedule_plan,
+    update_schedule_section,
 )
 from garden.work import work_issue
 
@@ -223,6 +238,7 @@ class CandidateIssue:
     priority_level: str | None = None
     priority_rank: int = PRIORITY_LEVEL_RANKS[None]
     work_marker: dict[str, Any] | None = None
+    body: str = field(default="", repr=False)
 
     def sort_key(self) -> tuple[int, str, int]:
         return self.priority_rank, self.created_at, self.number
@@ -645,6 +661,7 @@ def select_candidate_issues(
                 priority_level=prio_level,
                 priority_rank=prio_rank,
                 work_marker=work_marker,
+                body=str(item.get("body") or ""),
             )
         )
 
@@ -2037,13 +2054,15 @@ def _care_for_open_prs(
     budget_blocked_reason: str | None = None,
     reserve_agent_run: Callable[..., tuple[bool, str | None, bool, str | None]] | None = None,
     cycle_usage_entries: list[dict[str, Any]] | None = None,
+    skip_waiting: bool = False,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]], list[dict[str, str]], bool]:
     """Run one `watch_pr(..., once=True)` pass over this plane's open PRs before Issue pickup (§6.6).
 
     A PR labeled `garden:pr-ready` only has its state read, without an agent. When that finds a
     conflict, a failed check or an unresolved review, the label comes off and the PR joins the
     pass, with the reasons in `pr_ready_removed`. `max_prs_per_run` counts the PRs in the pass,
-    not the ones whose state was read.
+    not the ones whose state was read. `skip_waiting` (planning only) leaves out PRs that only wait
+    for a check or a review, so that they alone do not start a lane.
 
     Returns `(processed, selected, skipped, errors, stop_requested)`.
     """
@@ -2171,6 +2190,31 @@ def _care_for_open_prs(
                     skipped.append(blocked_skip)
                     continue
                 pr = pr | {"pr_ready_removed": stale_reasons}
+            elif skip_waiting:
+                try:
+                    status = watch_pr(
+                        target.root,
+                        pr_num,
+                        approval_branch=approval_branch,
+                        dry_run=True,
+                        once=True,
+                        trusted_bots=trusted_bots,
+                        trusted_reviewers=trusted_reviewers,
+                        garden_dir=target.garden_dir,
+                        hub_id=target.hub_id,
+                    )
+                except (DefinitionError, GitError, ValueError, RuntimeError, OSError):
+                    status = {}  # the lane reports the failure
+                if status.get("status") == "waiting":
+                    reasons = ",".join(str(r) for r in status.get("reasons") or [])
+                    skipped.append(
+                        {
+                            "repo": target.repo_id,
+                            "pr_number": pr_num,
+                            "reason": f"pr_waiting:{reasons}",
+                        }
+                    )
+                    continue
             eligible.append({"target": target, "pr": pr})
 
     care_state = pr_care_state if pr_care_state is not None else {}
@@ -2374,11 +2418,8 @@ def _care_for_open_prs(
     return processed, selected_summary, skipped, errors, stop_requested
 
 
-def _garden_max_duration_sec(target: WorkerTarget, *, approval_branch: str) -> int | None:
-    """The approved garden definition's `max_duration_sec`; flows cannot exceed it.
-
-    None for a target without a garden definition.
-    """
+def _approved_definition(target: WorkerTarget, *, approval_branch: str) -> GardenDefinition | None:
+    """The approved garden definition; None for a target without one."""
     if target.garden_dir is None and not (target.root / ".garden" / "garden.toml").is_file():
         return None
     layout = resolve_garden_layout(target.root, garden_dir=target.garden_dir)
@@ -2388,7 +2429,13 @@ def _garden_max_duration_sec(target: WorkerTarget, *, approval_branch: str) -> i
         approval_branch=approval_branch,
         spec_base_rel_dir=layout.spec_base_rel_dir,
     )
-    return anchor.active_definition.delegation.max_duration_sec
+    return anchor.active_definition
+
+
+def _garden_max_duration_sec(target: WorkerTarget, *, approval_branch: str) -> int | None:
+    """The approved garden definition's `max_duration_sec`; flows cannot exceed it."""
+    definition = _approved_definition(target, approval_branch=approval_branch)
+    return definition.delegation.max_duration_sec if definition is not None else None
 
 
 def poll_worker_once(
@@ -2435,9 +2482,12 @@ def poll_worker_once(
     intake_bot_logins: frozenset[str] = frozenset(),
     workspace: Path | None = None,
     plan_schedule: Callable[
-        [list[ScheduleItem], dict[str, set[int]], int | None], dict[str, Any]
+        [list[ScheduleItem], dict[str, set[int]], int | None, list[str]], dict[str, Any]
     ]
     | None = None,
+    planning_only: bool = False,
+    only_issues: Collection[int] | None = None,
+    lane_runner_ids: Callable[[str], Collection[str]] | None = None,
     confirm_launch: Callable[[ScheduleItem, int], tuple[str, bool] | None] | None = None,
 ) -> dict[str, Any]:
     """Execute a single poll cycle across resolved_targets, processing up to max_issues.
@@ -2454,11 +2504,15 @@ def poll_worker_once(
     the failure timestamp clears backoff immediately. `should_stop` is checked before every launch.
 
     `plan_schedule` receives the authorized candidates, those only waiting for a `garden:work`
-    dependency, the unmet dependencies per garden, and the runs left today. Its result is
-    reported as `schedule`. Without `confirm_launch` it does not change what is launched. With it,
+    dependency, the unmet dependencies per garden, the runs left today, and (in a dry run) the
+    gardens whose PRs need care. Its result is reported as `schedule`. Without `confirm_launch` it does not change what is launched. With it,
     only the planned Issues launch, in plan order, and none do when the plan failed. It is called
     before the admission checks with the item and the number already launched, and returns
     `(reason, is_error)` to refuse.
+
+    `planning_only` goes with `dry_run`: the lanes do the work later. `only_issues` limits a lane
+    to its own Issues. `lane_runner_ids` names a garden's lanes, whose leftover claims do not keep
+    an Issue out of a new plan.
     """
     if runner_id is not None:
         if not isinstance(runner_id, str) or not RUNNER_ID_RE.match(runner_id):
@@ -2531,6 +2585,7 @@ def poll_worker_once(
             budget_blocked_reason=budget_blocked_reason,
             reserve_agent_run=reserve_agent_run,
             cycle_usage_entries=cycle_usage_entries,
+            skip_waiting=planning_only,
         )
         repo_errors.extend(pr_care_errors)
         if pr_stop_requested:
@@ -2590,6 +2645,9 @@ def poll_worker_once(
         )
         for sk in skipped:
             skipped_issues.append({"repo": target.repo_id, **sk})
+        if only_issues is not None:
+            candidates = [cand for cand in candidates if cand.number in only_issues]
+            unresolved_deps = set()  # the plan and the check before each launch cover these
         for cand in candidates:
             all_candidates.append({"target": target, "candidate": cand})
         if plan_schedule is not None and unresolved_deps:
@@ -2633,6 +2691,9 @@ def poll_worker_once(
                     claim_comments,
                     own_hub_id=target.hub_id,
                     own_runner_id=runner_id,
+                    own_lane_runner_ids=(
+                        lane_runner_ids(target.repo_id) if lane_runner_ids is not None else ()
+                    ),
                     now=now,
                     ttl_sec=effective_claim_ttl,
                 )
@@ -2765,6 +2826,7 @@ def poll_worker_once(
             ],
             unresolved_work_deps,
             remaining_runs,
+            sorted({item["repo"] for item in pr_care_selected}) if dry_run else [],
         )
         if confirm_launch is not None:
             by_issue = {(i["target"].repo_id, i["candidate"].number): i for i in discovered}
@@ -2772,11 +2834,19 @@ def poll_worker_once(
                 discovered = []
                 repo_errors.append({"repo": "*", "error": schedule_result["error"]})
             else:
-                discovered = [
-                    by_issue[(lane["repo"], number)]
+                planned = [
+                    (lane["repo"], number)
                     for lane in schedule_result["lanes"]
                     for number in lane["issues"]
                 ]
+                discovered = [by_issue[key] for key in planned if key in by_issue]
+                # Only a lane can miss one: its plan is older than this look at the Issues.
+                explained = {(s.get("repo"), s.get("number")) for s in skipped_issues}
+                skipped_issues.extend(
+                    {"repo": repo, "number": number, "reason": "schedule_no_longer_eligible"}
+                    for repo, number in planned
+                    if (repo, number) not in by_issue and (repo, number) not in explained
+                )
 
     if dry_run:
         if budget_exhausted_reason is not None:
@@ -3443,14 +3513,31 @@ def run_worker(
     runner_id: str | None = None,
     intake_enabled: bool = False,
     schedule_preview: bool = False,
+    plan_only: bool = False,
+    lane: str | None = None,
+    plan_id: str | None = None,
+    result_file: Path | None = None,
 ) -> dict[str, Any]:
     """Run the Garden label-polling worker once or continuously until SIGINT/SIGTERM.
 
     `schedule_preview` (`garden schedule`) builds the execution plan whatever
     `[worker.schedule].mode` says. It requires `dry_run`, so nothing is written.
+
+    `plan_only` saves the plan and starts nothing; `lane` then works that one lane of plan
+    `plan_id` under its own runner ID and leaves `result_file` for `finish_worker_run`
+    (worker-schedule design §7). When `mode` is not "on" there is no plan to follow, and the lane
+    `UNPLANNED_LANE` is an ordinary run.
     """
     if schedule_preview and not dry_run:
         raise ValueError("schedule_preview requires dry_run")
+    if plan_only and lane is not None:
+        raise ValueError("--plan and --lane cannot be combined")
+    if (plan_only or lane is not None) and not (once and catalog_path is not None and not targets):
+        raise ValueError("--plan and --lane require --once and a Control Plane catalog")
+    if lane is not None and dry_run:
+        raise ValueError("--lane cannot be combined with --dry-run")
+    if result_file is not None and lane is None:
+        raise ValueError("--result-file requires --lane")
     started = time.monotonic()
     worker_cfg = (
         read_worker_config(catalog_path)
@@ -3468,6 +3555,39 @@ def run_worker(
     )
     effective_runner_id = _resolve_runner_id(runner_id, worker_cfg)
     cloud_mode = effective_runner_id is not None
+    if (plan_only or lane is not None) and not cloud_mode:
+        raise ValueError("--plan and --lane require a runner ID")
+    if plan_only and worker_cfg.schedule.mode != "on":
+        if not dry_run:
+            return {
+                "status": "planned",
+                "lanes": [{"id": UNPLANNED_LANE, "repo": ""}],
+                "plan_id": UNPLANNED_LANE,
+                "max_parallel": 1,
+                "targets_checked": [],
+                "exit_code": 0,
+            }
+        plan_only = False  # an ordinary preview
+    planned_lane = lane if lane != UNPLANNED_LANE else None
+    lane_index = 1
+    if planned_lane is not None:
+        if plan_id is None:
+            raise ValueError("--lane requires --plan-id")
+        if worker_cfg.schedule.mode != "on":
+            raise ValueError('--lane requires [worker.schedule] mode = "on"')
+        lane_repo, lane_index = split_lane_id(planned_lane)
+        repo_ids = [lane_repo]
+
+    def _lane_runner_ids(repo_id: str) -> tuple[str, ...]:
+        assert effective_base_runner_id is not None
+        return tuple(
+            lane_runner_id(effective_base_runner_id, f"{repo_id}-{index + 1}")
+            for index in range(worker_cfg.schedule.max_parallel_per_garden)
+        )
+
+    effective_base_runner_id = effective_runner_id
+    if planned_lane is not None:
+        effective_runner_id = lane_runner_id(effective_runner_id, planned_lane)
 
     effective_max_issues = (
         max_issues
@@ -3804,36 +3924,124 @@ def run_worker(
             garden_ids = {t.repo_identity.lower(): t.repo_id for t in resolved_targets}
             schedule_settings = ScheduleSettings(
                 max_issues_per_run=effective_max_issues,
+                # Without lanes the Issues run one after another anyway.
+                max_parallel_per_garden=(
+                    worker_cfg.schedule.max_parallel_per_garden if plan_only else 1
+                ),
                 overlap_ignore=worker_cfg.schedule.overlap_ignore,
             )
             current_plan_id: str | None = None
+            current_plan: dict[str, Any] = {}
+
+            def _load_definition(target: WorkerTarget) -> GardenDefinition:
+                definition = _approved_definition(target, approval_branch=approval_branch)
+                if definition is None:
+                    raise DefinitionError(f"{target.repo_id}: no garden definition")
+                return definition
+
+            def _estimate(inputs: Any, section: dict[str, Any], remaining: int | None) -> Estimates:
+                reserved_ids: list[str] = []
+                credit = [0]
+
+                def _reserve(max_cost: float) -> tuple[bool, str | None]:
+                    if stop():
+                        return False, "stop_requested"
+                    if reserve_cb is None:
+                        return True, None
+                    ok, reason, _is_error, res_id = reserve_cb(
+                        "schedule_analysis", reserved_cost_usd=max_cost
+                    )
+                    if ok:
+                        credit[0] += 1
+                        if res_id and max_cost > 0.0:
+                            reserved_ids.append(res_id)
+                    return ok, reason
+
+                def _record(usage: AgentUsage, max_cost: float) -> None:
+                    if state_snapshot is None:
+                        return
+                    _record_watch_round_usage(
+                        state_snapshot.data,
+                        {
+                            "agent_invoked": True,
+                            "cost_usd": usage.cost_usd,
+                            "max_cost_usd": max_cost,
+                        },
+                        date_str=datetime.now(timezone.utc).strftime("%Y-%m-%d"),
+                        reserved_credit=credit,
+                        reserved_ids=reserved_ids,
+                        cycle_usage_entries=cycle_usage_entries,
+                    )
+
+                return estimate_scopes(
+                    inputs,
+                    section,
+                    load_definition=_load_definition,
+                    base_branch=base_branch,
+                    agent_name=agent_name,
+                    max_issues=worker_cfg.schedule.analysis_max_issues,
+                    remaining_runs=remaining,
+                    now=time.time(),
+                    reserve=None if is_dry_run or state_snapshot is None else _reserve,
+                    record=_record,
+                )
 
             def _plan_schedule(
                 items: list[ScheduleItem],
                 unresolved: dict[str, set[int]],
                 remaining_runs: int | None,
+                pr_care_repos: list[str],
             ) -> dict[str, Any]:
-                nonlocal current_plan_id
+                nonlocal current_plan_id, current_plan
+                if planned_lane is not None:
+                    return current_plan | {"lanes": lane_plan, "waiting": [], "after_merge": []}
+                section = normalize_schedule_section(
+                    state_snapshot.data.get(SCHEDULE_STATE_KEY) if state_snapshot else None
+                )
+                estimates: Estimates | None = None
                 # Failing to build or save a plan is reported, not raised: `shadow` ignores it,
                 # and `on` starts nothing.
                 try:
+                    inputs = collect_plan_inputs(
+                        items, garden_ids=garden_ids, unresolved_work_dependencies=unresolved
+                    )
+                    if worker_cfg.schedule.analysis == "agent":
+                        estimates = _estimate(inputs, section, remaining_runs)
+                        if remaining_runs is not None:
+                            remaining_runs = max(remaining_runs - estimates.runs_used, 0)
                     plan = plan_worker_run(
-                        items,
-                        garden_ids=garden_ids,
-                        unresolved_work_dependencies=unresolved,
+                        inputs,
                         remaining_runs=remaining_runs,
                         settings=schedule_settings,
                         mode="preview" if schedule_preview else worker_cfg.schedule.mode,
                         now=time.time(),
+                        scopes=estimates.scopes if estimates is not None else None,
+                        pr_care_repos=pr_care_repos,
+                        allowed_paths=estimates.allowed_paths if estimates is not None else None,
+                        deferred=[
+                            IssueRef(d["repo"], d["issue"]) for d in section["replan"]["deferred"]
+                        ],
                     )
                 except ScheduleInputError as error:
                     return {"error": f"schedule_inputs_failed: {error}"}
                 if not is_dry_run and remote_state_store is not None and state_read_err is None:
                     try:
-                        save_schedule_plan(remote_state_store, plan)
+                        if estimates is None:
+                            save_schedule_plan(remote_state_store, plan)
+                        else:
+                            found = estimates
+                            update_schedule_section(
+                                remote_state_store,
+                                lambda stored: stored.update(
+                                    plan=plan, analysis=found.analysis, analysis_retry=found.retry
+                                ),
+                            )
                     except StateStoreError as error:
                         return plan | {"error": f"schedule_save_failed: {error}"}
                 current_plan_id = plan["plan_id"]
+                current_plan = plan
+                if estimates is not None and estimates.runs:
+                    return plan | {"analysis_runs": estimates.runs}
                 return plan
 
             def _confirm_launch(item: ScheduleItem, launched: int) -> tuple[str, bool] | None:
@@ -3847,7 +4055,10 @@ def run_worker(
                     if stored_plan.get("plan_id") != current_plan_id:
                         return "schedule_superseded", False
                     reasons = recheck_before_launch(
-                        item, garden_ids=garden_ids, settings=schedule_settings
+                        item,
+                        garden_ids=garden_ids,
+                        settings=schedule_settings,
+                        scope=planned_scope(current_plan, item_ref(item)),
                     )
                     if reasons:
                         return f"schedule_recheck:{','.join(reasons)}", False
@@ -3875,6 +4086,89 @@ def run_worker(
                     return f"schedule_recheck_failed: {error}", True
                 return None
 
+            def _leave_lane_result(result: dict[str, Any]) -> None:
+                if result_file is not None and lane is not None:
+                    write_lane_result(
+                        result_file,
+                        lane_id=lane,
+                        plan_id=plan_id if planned_lane is not None else None,
+                        result=result,
+                        usage_entries=cycle_usage_entries,
+                    )
+
+            lane_plan: list[dict[str, Any]] = []
+            if planned_lane is not None:
+                stored_plan = (
+                    normalize_schedule_section(state_snapshot.data.get(SCHEDULE_STATE_KEY))["plan"]
+                    if state_snapshot is not None
+                    else None
+                ) or {}
+                lane_plan = [
+                    entry for entry in stored_plan.get("lanes") or [] if entry.get("id") == planned_lane
+                ]
+                if stored_plan.get("plan_id") != plan_id or not lane_plan:
+                    detail = state_read_err or f"lane {planned_lane} is not in the stored plan"
+                    superseded = {
+                        "status": "error",
+                        "dry_run": False,
+                        "targets_checked": [t.repo_id for t in resolved_targets],
+                        "processed": [],
+                        "skipped_issues": [],
+                        "repo_errors": [
+                            {"repo": "*", "error": f"schedule_superseded: {detail}"}
+                        ],
+                        "exit_code": 1,
+                    }
+                    _leave_lane_result(superseded)
+                    return superseded
+                current_plan_id, current_plan = plan_id, stored_plan
+
+            def _record_accuracy(result: dict[str, Any], *, is_dry_run: bool) -> dict[str, Any] | None:
+                """Compare the new PRs with what was expected of them (§6.1). Never fails the run."""
+                assert remote_state_store is not None
+                section = normalize_schedule_section(
+                    state_snapshot.data.get(SCHEDULE_STATE_KEY) if state_snapshot else None
+                )
+                by_id = {t.repo_id: t for t in resolved_targets}
+                records: list[dict[str, Any]] = []
+                opened = [
+                    done
+                    for done in result.get("processed") or []
+                    if not is_dry_run and is_strict_int(done.get("pr_number"))
+                ]
+                if opened:
+                    try:
+                        # A plan made in this cycle may have stored new estimates.
+                        section = normalize_schedule_section(
+                            remote_state_store.read().data.get(SCHEDULE_STATE_KEY)
+                        )
+                    except StateStoreError:
+                        return None
+                for done in opened:
+                    entry = section["analysis"].get(analysis_key(done["repo"], done["issue_number"]))
+                    if entry is None or not entry["paths"]:
+                        continue
+                    changed = fetch_pr_files(by_id[done["repo"]], done["pr_number"])
+                    if changed is not None:
+                        records.append(
+                            {
+                                "repo": done["repo"],
+                                "issue": done["issue_number"],
+                                "pr": done["pr_number"],
+                                **measure_accuracy(entry["paths"], changed),
+                            }
+                        )
+                if records:
+                    try:
+                        saved = update_schedule_section(
+                            remote_state_store,
+                            lambda stored: stored["accuracy"].extend(records),
+                        )
+                    except StateStoreError:
+                        return None
+                    section = normalize_schedule_section(saved.data.get(SCHEDULE_STATE_KEY))
+                return summarize_accuracy(section["accuracy"])
+
             schedule_enabled = schedule_preview or worker_cfg.schedule.mode != "off"
             result = poll_worker_once(
                 resolved_targets,
@@ -3885,12 +4179,17 @@ def run_worker(
                 agent_name=agent_name,
                 base_branch=base_branch,
                 approval_branch=approval_branch,
-                max_issues=effective_max_issues,
+                max_issues=(
+                    max(len(lane_plan[0]["issues"]), 1) if lane_plan else effective_max_issues
+                ),
                 watch=watch,
                 watch_poll_sec=watch_poll_sec,
                 watch_max_rounds=watch_max_rounds,
                 watch_max_wait_sec=watch_max_wait_sec,
-                dry_run=is_dry_run,
+                dry_run=is_dry_run or plan_only,
+                planning_only=plan_only,
+                only_issues=lane_plan[0]["issues"] if lane_plan else None,
+                lane_runner_ids=_lane_runner_ids if plan_only else None,
                 trusted_bots=effective_trusted_bots,
                 trusted_reviewers=effective_trusted_reviewers,
                 sandbox_cmd=sandbox_cmd,
@@ -3903,7 +4202,7 @@ def run_worker(
                 claim_ttl_sec=effective_claim_ttl_sec,
                 claim_trusted_bots=claim_trusted_bots,
                 disallowed_ready_labelers=disallowed_ready_labelers,
-                care_open_prs=cloud_mode and not schedule_preview,
+                care_open_prs=cloud_mode and not schedule_preview and lane_index == 1,
                 max_prs_per_run=effective_max_prs_per_run,
                 own_pr_authors=frozenset(self_logins),
                 own_pr_authors_by_host=self_logins_by_host if cloud_mode else None,
@@ -3928,6 +4227,20 @@ def run_worker(
             )
             if intake_summary is not None:
                 result = result | {"intake": intake_summary}
+            if plan_only:
+                plan_result = result.get("schedule") or {}
+                plan_ready = "error" not in plan_result
+                result = result | {
+                    "status": "planned",
+                    "dry_run": is_dry_run,
+                    "lanes": lane_matrix(plan_result) if plan_ready and not is_dry_run else [],
+                    "plan_id": current_plan_id,
+                    "max_parallel": worker_cfg.schedule.max_parallel,
+                }
+            if worker_cfg.schedule.analysis == "agent" and remote_state_store is not None:
+                accuracy = _record_accuracy(result, is_dry_run=is_dry_run)
+                if accuracy is not None:
+                    result = result | {"schedule_accuracy": accuracy}
             if intake_cycle_errors:
                 result = result | {
                     "repo_errors": [
@@ -3980,7 +4293,10 @@ def run_worker(
                             remote_state_store,
                             cycle_usage_entries,
                             pr_care_updates=pruned_pr_care,
-                            last_run=last_run_payload,
+                            # `--finish` records a run that has lanes.
+                            last_run=(
+                                None if lane is not None or result.get("lanes") else last_run_payload
+                            ),
                         )
                     except StateStoreError as error:
                         if cycle_usage_entries:
@@ -4002,6 +4318,7 @@ def run_worker(
                             ],
                             "exit_code": 1,
                         }
+            _leave_lane_result(result)
             return result
 
         startup_sec = round(time.monotonic() - started, 6)

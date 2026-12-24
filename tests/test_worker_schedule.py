@@ -98,6 +98,9 @@ class _Fixture:
             encoding="utf-8",
         )
 
+    def _ready_issues(self, target, **_kwargs):
+        return self.issues, True, None
+
     def _worker_gh(self, args, **_kwargs):
         self.gh_calls.append(tuple(args))
         return subprocess.CompletedProcess(["gh"], 0, '{"comments": []}', "")
@@ -141,7 +144,7 @@ class _Fixture:
                 "garden.worker._fetch_open_linked_issue_numbers", return_value=(set(), True, None)
             ),
             mock.patch(
-                "garden.worker._fetch_ready_issues", side_effect=lambda *a, **k: (self.issues, True, None)
+                "garden.worker._fetch_ready_issues", side_effect=self._ready_issues
             ),
             mock.patch(
                 "garden.worker._verify_ready_label_authorized",
@@ -601,11 +604,16 @@ class WorkerScheduleConfigTests(unittest.TestCase):
             fx.write_catalog(
                 '[worker.schedule]\nmode = "shadow"\nanalysis = "none"\noverlap_ignore = ["docs/"]\n'
             )
-            self.assertEqual(read_worker_config(fx.catalog).schedule.overlap_ignore, ("docs/",))
+            schedule = read_worker_config(fx.catalog).schedule
+            self.assertEqual(schedule.overlap_ignore, ("docs/",))
+            self.assertEqual((schedule.max_parallel, schedule.max_parallel_per_garden), (2, 1))
             for bad in (
                 'mode = "auto"',
-                'analysis = "agent"',
-                "max_parallel = 2",
+                'analysis = "auto"',
+                "analysis_max_issues = 0",
+                "max_parallel = 0",
+                "max_parallel = true",
+                "max_parallel_per_garden = 3",
                 'overlap_ignore = ["src/*.py"]',
             ):
                 with self.subTest(bad=bad), self.assertRaises(ValueError):

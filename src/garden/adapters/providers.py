@@ -636,6 +636,16 @@ def extract_provider_usage(
     return cli_usage, err
 
 
+def extract_provider_text_and_usage(
+    adapter: str, stdout: str
+) -> tuple[str, AgentUsage | None, str | None]:
+    """The model's own output without the CLI envelope, for replies that are not a Garden response."""
+    cli_usage, inner, err = _extract_provider_envelope(adapter, stdout)
+    if isinstance(inner, str):
+        return inner, cli_usage, err
+    return (json.dumps(inner) if isinstance(inner, dict) else stdout), cli_usage, err
+
+
 def merge_authoritative_usage(
     reported: AgentUsage, cli_usage: AgentUsage | None
 ) -> AgentUsage:

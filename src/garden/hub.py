@@ -76,8 +76,20 @@ _WORKER_ALLOWED_KEYS = frozenset(
         "schedule",
     }
 )
-_WORKER_SCHEDULE_ALLOWED_KEYS = frozenset({"mode", "analysis", "overlap_ignore"})
+_WORKER_SCHEDULE_ALLOWED_KEYS = frozenset(
+    {
+        "mode",
+        "analysis",
+        "analysis_max_issues",
+        "max_parallel",
+        "max_parallel_per_garden",
+        "overlap_ignore",
+    }
+)
 SCHEDULE_MODES: tuple[str, ...] = ("off", "shadow", "on")
+SCHEDULE_ANALYSES: tuple[str, ...] = ("none", "agent")
+MAX_PARALLEL_LANES = 10
+MAX_PARALLEL_PER_GARDEN = 2
 _WORKER_STATE_ALLOWED_KEYS = frozenset(
     {
         "backend",
@@ -112,6 +124,10 @@ class WorkerScheduleConfig:
     """`[worker.schedule]` (worker-schedule design §10). Off unless the operator opts in."""
 
     mode: str = "off"
+    analysis: str = "none"
+    analysis_max_issues: int = 10
+    max_parallel: int = 2
+    max_parallel_per_garden: int = 1
     overlap_ignore: tuple[str, ...] = ()
 
 
@@ -363,10 +379,24 @@ def _parse_worker_schedule_config(raw: Any, *, source: Path) -> WorkerScheduleCo
             f"{source}: [worker.schedule].mode must be one of {', '.join(SCHEDULE_MODES)}, got {mode!r}"
         )
     analysis = raw.get("analysis", "none")
-    if analysis != "none":
+    if analysis not in SCHEDULE_ANALYSES:
         raise ValueError(
-            f"{source}: [worker.schedule].analysis must be \"none\" in this version, got {analysis!r}"
+            f"{source}: [worker.schedule].analysis must be one of "
+            f"{', '.join(SCHEDULE_ANALYSES)}, got {analysis!r}"
         )
+    defaults = WorkerScheduleConfig()
+    limits: dict[str, int] = {}
+    for key, highest in (
+        ("analysis_max_issues", 50),
+        ("max_parallel", MAX_PARALLEL_LANES),
+        ("max_parallel_per_garden", MAX_PARALLEL_PER_GARDEN),
+    ):
+        value = raw.get(key, getattr(defaults, key))
+        if isinstance(value, bool) or not isinstance(value, int) or not 1 <= value <= highest:
+            raise ValueError(
+                f"{source}: [worker.schedule].{key} must be an integer from 1 to {highest}, got {value!r}"
+            )
+        limits[key] = value
     raw_ignore = raw.get("overlap_ignore", [])
     if not isinstance(raw_ignore, list):
         raise ValueError(f"{source}: [worker.schedule].overlap_ignore must be a list of paths")
@@ -377,7 +407,9 @@ def _parse_worker_schedule_config(raw: Any, *, source: Path) -> WorkerScheduleCo
             raise ValueError(f"{source}: {field} does not support wildcards, got {item!r}")
         cleaned = _validate_rel_subpath(item, field=field, source=str(source))
         overlap_ignore.append(cleaned + "/" if str(item).strip().endswith("/") else cleaned)
-    return WorkerScheduleConfig(mode=mode, overlap_ignore=tuple(overlap_ignore))
+    return WorkerScheduleConfig(
+        mode=mode, analysis=analysis, overlap_ignore=tuple(overlap_ignore), **limits
+    )
 
 
 def read_worker_config(catalog_path: Path) -> WorkerConfig:
@@ -1022,143 +1054,262 @@ def _render_hub_watch_workflow(nursery_ref: str) -> str:
     )
 
 
+_WORKER_WORKFLOW = """\
+name: Garden Cloud Worker
+
+on:
+  schedule:
+    - cron: '*/30 * * * *'
+  # Wake-up signal (cloud-worker design §6.2): `garden hub wake` or any sender
+  # with dispatch rights only wakes the worker. The event payload is never read;
+  # the worker re-selects work from the targets' current state.
+  repository_dispatch:
+    types: [garden-wake]
+  workflow_dispatch:
+    inputs:
+      repo:
+        description: 'Optional repository ID(s) to process, space-separated (empty = GARDEN_WORKER_REPOS or all targets)'
+        required: false
+        default: ''
+      flow:
+        description: 'Optional flow name override'
+        required: false
+        default: ''
+      dry_run:
+        description: 'Preview PR care and Issue selection without writing'
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+# One run at a time for the whole workflow. Only the lanes of one run work in parallel.
+concurrency:
+  group: garden-worker-@HUB_ID@
+  cancel-in-progress: false
+
+jobs:
+  # Decides which Issues start and splits them into lanes (worker-schedule design §7).
+  # Without [worker.schedule] mode = "on" there is one lane, "all": an ordinary worker run.
+  plan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    outputs:
+      lanes: ${{ steps.plan.outputs.lanes }}
+      has_lanes: ${{ steps.plan.outputs.has_lanes }}
+      plan_id: ${{ steps.plan.outputs.plan_id }}
+      max_parallel: ${{ steps.plan.outputs.max_parallel }}
+    steps:
+@CHECKOUT@
+@AGENT_CLIS@
+@PSTACK@
+@PREFLIGHT@
+      - name: Plan the lanes
+        id: plan
+        env:
+@RUN_ENV@
+          WORKER_REPOS: ${{ inputs.repo || vars.GARDEN_WORKER_REPOS }}
+          WORKER_FLOW: ${{ inputs.flow }}
+          WORKER_DRY_RUN: ${{ inputs.dry_run || 'false' }}
+        run: |
+          if [ -n "$GH_TOKEN" ]; then
+            gh auth setup-git || true
+          fi
+          ARGS=(--catalog garden.toml worker --once --plan --runner-id cloud-ci --clean-clone-cache .garden/clones --json)
+          read -r -a REPOS <<< "$WORKER_REPOS"
+          for r in "${REPOS[@]}"; do ARGS+=("--repo=$r"); done
+          if [ -n "$WORKER_FLOW" ]; then
+            ARGS+=("--flow=$WORKER_FLOW")
+          fi
+          if [ "$WORKER_DRY_RUN" = "true" ]; then
+            ARGS+=(--dry-run)
+          fi
+          python3 .garden/nursery-cli/garden.py "${ARGS[@]}"
+
+  # Each lane is its own machine with its own runner ID. `plan` can end in an error because of
+  # one target and still name lanes for the others.
+  lane:
+    needs: plan
+    if: ${{ !cancelled() && needs.plan.outputs.has_lanes == 'true' }}
+    name: lane (${{ matrix.lane.id }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      max-parallel: ${{ fromJSON(needs.plan.outputs.max_parallel) }}
+      matrix:
+        lane: ${{ fromJSON(needs.plan.outputs.lanes) }}
+    steps:
+@CHECKOUT@
+@AGENT_CLIS@
+@PSTACK@
+@LANE_PREFLIGHT@
+      - name: Run Garden cloud worker (--once)
+        env:
+@RUN_ENV@
+          LANE_ID: ${{ matrix.lane.id }}
+          PLAN_ID: ${{ needs.plan.outputs.plan_id }}
+          WORKER_REPOS: ${{ matrix.lane.repo || inputs.repo || vars.GARDEN_WORKER_REPOS }}
+          WORKER_FLOW: ${{ inputs.flow }}
+          # Disposable VM opt-in (§9.4): set repository variable GARDEN_TRUST_PR_CODE=true
+          # only on ephemeral CI runners when OS bwrap is restricted, or pass --sandbox-cmd.
+          GARDEN_TRUST_PR_CODE: ${{ vars.GARDEN_TRUST_PR_CODE || 'false' }}
+        run: |
+          if [ -n "$GH_TOKEN" ]; then
+            gh auth setup-git || true
+          fi
+          # External targets are cloned fresh on this disposable runner.
+          ARGS=(--catalog garden.toml worker --once --runner-id cloud-ci --clean-clone-cache .garden/clones --json)
+          ARGS+=("--lane=$LANE_ID" "--plan-id=$PLAN_ID" "--result-file=$RUNNER_TEMP/lane-result/lane.json")
+          read -r -a REPOS <<< "$WORKER_REPOS"
+          for r in "${REPOS[@]}"; do ARGS+=("--repo=$r"); done
+          if [ -n "$WORKER_FLOW" ]; then
+            ARGS+=("--flow=$WORKER_FLOW")
+          fi
+          if [ "$GARDEN_TRUST_PR_CODE" = "true" ]; then
+            ARGS+=(--trust-pr-code)
+          fi
+          python3 .garden/nursery-cli/garden.py "${ARGS[@]}"
+
+      - name: Upload lane result
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: garden-lane-result-${{ matrix.lane.id }}
+          path: ${{ runner.temp }}/lane-result/
+          if-no-files-found: ignore
+          retention-days: 7
+
+      - name: Upload worker run artifacts
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: garden-cloud-worker-runs-${{ matrix.lane.id }}
+          path: gardens/*/runs/
+          if-no-files-found: ignore
+          retention-days: 30
+
+  # Records what the lanes used, also when one was lost, and wakes the worker once more when
+  # another Issue can start. The only job that may write to this repository (to send that wake);
+  # it runs no agent and gets no token for the targets.
+  finish:
+    needs: [plan, lane]
+    if: ${{ always() && needs.plan.outputs.has_lanes == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+@CHECKOUT@
+      - name: Download lane results
+        uses: actions/download-artifact@v7
+        with:
+          pattern: garden-lane-result-*
+          path: ${{ runner.temp }}/lane-results
+
+      - name: Record the run
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GARDEN_STATE_TOKEN: ${{ secrets.GARDEN_STATE_TOKEN }}
+          PLAN_ID: ${{ needs.plan.outputs.plan_id }}
+        run: |
+          python3 .garden/nursery-cli/garden.py --catalog garden.toml worker \\
+            "--finish=$RUNNER_TEMP/lane-results" "--plan-id=$PLAN_ID" --runner-id cloud-ci --json
+"""
+
+_WORKER_WORKFLOW_PARTS = {
+    "CHECKOUT": """\
+      - name: Checkout control plane
+        uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Checkout Nursery CLI
+        uses: actions/checkout@v5
+        with:
+          repository: s-hiraoku/hiraoku-software-garden
+          ref: @NURSERY_REF@
+          path: .garden/nursery-cli
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+""",
+    "AGENT_CLIS": """\
+      # Agent CLIs: set repository variable GARDEN_AGENT_NPM_PACKAGES
+      # (e.g. '@anthropic-ai/claude-code') to install them on the runner.
+      - name: Set up Node.js for agent CLIs
+        if: ${{ vars.GARDEN_AGENT_NPM_PACKAGES != '' }}
+        uses: actions/setup-node@v5
+        with:
+          node-version: '22'
+          package-manager-cache: false
+
+      - name: Install agent CLIs
+        if: ${{ vars.GARDEN_AGENT_NPM_PACKAGES != '' }}
+        env:
+          AGENT_NPM_PACKAGES: ${{ vars.GARDEN_AGENT_NPM_PACKAGES }}
+        run: |
+          read -r -a PKGS <<< "$AGENT_NPM_PACKAGES"
+          npm install --global --no-fund --no-audit -- "${PKGS[@]}"
+""",
+    "PSTACK": """\
+      # Common harness skills: set repository variable GARDEN_PSTACK_ADAPTER
+      # (e.g. 'claude') to install the pinned pstack skills for that agent.
+      - name: Sync pinned pstack skills
+        if: ${{ vars.GARDEN_PSTACK_ADAPTER != '' }}
+        env:
+          PSTACK_ADAPTER: ${{ vars.GARDEN_PSTACK_ADAPTER }}
+        run: |
+          python3 .garden/nursery-cli/garden.py harness sync-pstack --adapter "$PSTACK_ADAPTER" --apply
+""",
+    "PREFLIGHT": """\
+      - name: Preflight cloud worker diagnostics
+        env:
+@COMMON_ENV@
+          # Targets for this run: the dispatch input, else repository variable
+          # GARDEN_WORKER_REPOS (space-separated IDs), else every registered target.
+          WORKER_REPOS: ${{ inputs.repo || vars.GARDEN_WORKER_REPOS }}
+        run: |
+          ARGS=(--catalog garden.toml doctor --cloud-worker --json)
+          read -r -a REPOS <<< "$WORKER_REPOS"
+          for r in "${REPOS[@]}"; do ARGS+=("--repo=$r"); done
+          python3 .garden/nursery-cli/garden.py "${ARGS[@]}"
+""",
+    "RUN_ENV": """\
+@COMMON_ENV@
+          # Read-only fetch of this Control Plane's approval branch during PR care
+          # (the machine identity is not a Control Plane collaborator).
+          GARDEN_CONTROL_PLANE_TOKEN: ${{ github.token }}
+""",
+    "COMMON_ENV": """\
+          GH_TOKEN: ${{ secrets.GARDEN_TARGET_TOKEN }}
+          GARDEN_STATE_TOKEN: ${{ secrets.GARDEN_STATE_TOKEN }}
+          GARDEN_RUNNER_ID: cloud-ci
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+""",
+}
+
+
 def _render_hub_worker_workflow(*, hub_id: str, nursery_ref: str) -> str:
-    return (
-        "name: Garden Cloud Worker\n\n"
-        "on:\n"
-        "  schedule:\n"
-        "    - cron: '*/30 * * * *'\n"
-        "  # Wake-up signal (cloud-worker design §6.2): `garden hub wake` or any sender\n"
-        "  # with dispatch rights only wakes the worker. The event payload is never read;\n"
-        "  # the worker re-selects work from the targets' current state.\n"
-        "  repository_dispatch:\n"
-        "    types: [garden-wake]\n"
-        "  workflow_dispatch:\n"
-        "    inputs:\n"
-        "      repo:\n"
-        "        description: 'Optional repository ID(s) to process, space-separated (empty = GARDEN_WORKER_REPOS or all targets)'\n"
-        "        required: false\n"
-        "        default: ''\n"
-        "      flow:\n"
-        "        description: 'Optional flow name override'\n"
-        "        required: false\n"
-        "        default: ''\n"
-        "      dry_run:\n"
-        "        description: 'Preview PR care and Issue selection without writing'\n"
-        "        required: false\n"
-        "        type: boolean\n"
-        "        default: false\n\n"
-        "permissions:\n"
-        "  contents: read\n\n"
-        "concurrency:\n"
-        f"  group: garden-worker-{hub_id}\n"
-        "  cancel-in-progress: false\n\n"
-        "jobs:\n"
-        "  worker:\n"
-        "    runs-on: ubuntu-latest\n"
-        "    timeout-minutes: 60\n"
-        "    steps:\n"
-        "      - name: Checkout control plane\n"
-        "        uses: actions/checkout@v5\n"
-        "        with:\n"
-        "          fetch-depth: 0\n"
-        "          persist-credentials: false\n\n"
-        "      - name: Checkout Nursery CLI\n"
-        "        uses: actions/checkout@v5\n"
-        "        with:\n"
-        "          repository: s-hiraoku/hiraoku-software-garden\n"
-        f"          ref: {nursery_ref}\n"
-        "          path: .garden/nursery-cli\n"
-        "          persist-credentials: false\n\n"
-        "      - name: Set up Python\n"
-        "        uses: actions/setup-python@v6\n"
-        "        with:\n"
-        "          python-version: '3.12'\n\n"
-        "      # Agent CLIs: set repository variable GARDEN_AGENT_NPM_PACKAGES\n"
-        "      # (e.g. '@anthropic-ai/claude-code') to install them on the runner.\n"
-        "      - name: Set up Node.js for agent CLIs\n"
-        "        if: ${{ vars.GARDEN_AGENT_NPM_PACKAGES != '' }}\n"
-        "        uses: actions/setup-node@v5\n"
-        "        with:\n"
-        "          node-version: '22'\n"
-        "          package-manager-cache: false\n\n"
-        "      - name: Install agent CLIs\n"
-        "        if: ${{ vars.GARDEN_AGENT_NPM_PACKAGES != '' }}\n"
-        "        env:\n"
-        "          AGENT_NPM_PACKAGES: ${{ vars.GARDEN_AGENT_NPM_PACKAGES }}\n"
-        "        run: |\n"
-        "          read -r -a PKGS <<< \"$AGENT_NPM_PACKAGES\"\n"
-        "          npm install --global --no-fund --no-audit -- \"${PKGS[@]}\"\n\n"
-        "      # Common harness skills: set repository variable GARDEN_PSTACK_ADAPTER\n"
-        "      # (e.g. 'claude') to install the pinned pstack skills for that agent.\n"
-        "      - name: Sync pinned pstack skills\n"
-        "        if: ${{ vars.GARDEN_PSTACK_ADAPTER != '' }}\n"
-        "        env:\n"
-        "          PSTACK_ADAPTER: ${{ vars.GARDEN_PSTACK_ADAPTER }}\n"
-        "        run: |\n"
-        "          python3 .garden/nursery-cli/garden.py harness sync-pstack --adapter \"$PSTACK_ADAPTER\" --apply\n\n"
-        "      - name: Preflight cloud worker diagnostics\n"
-        "        env:\n"
-        "          GH_TOKEN: ${{ secrets.GARDEN_TARGET_TOKEN }}\n"
-        "          GARDEN_STATE_TOKEN: ${{ secrets.GARDEN_STATE_TOKEN }}\n"
-        "          GARDEN_RUNNER_ID: cloud-ci\n"
-        "          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}\n"
-        "          CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}\n"
-        "          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}\n"
-        "          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}\n"
-        "          # Targets for this run: the dispatch input, else repository variable\n"
-        "          # GARDEN_WORKER_REPOS (space-separated IDs), else every registered target.\n"
-        "          WORKER_REPOS: ${{ inputs.repo || vars.GARDEN_WORKER_REPOS }}\n"
-        "        run: |\n"
-        "          ARGS=(--catalog garden.toml doctor --cloud-worker --json)\n"
-        "          read -r -a REPOS <<< \"$WORKER_REPOS\"\n"
-        "          for r in \"${REPOS[@]}\"; do ARGS+=(\"--repo=$r\"); done\n"
-        "          python3 .garden/nursery-cli/garden.py \"${ARGS[@]}\"\n\n"
-        "      - name: Run Garden cloud worker (--once)\n"
-        "        env:\n"
-        "          GH_TOKEN: ${{ secrets.GARDEN_TARGET_TOKEN }}\n"
-        "          GARDEN_STATE_TOKEN: ${{ secrets.GARDEN_STATE_TOKEN }}\n"
-        "          GARDEN_RUNNER_ID: cloud-ci\n"
-        "          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}\n"
-        "          CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}\n"
-        "          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}\n"
-        "          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}\n"
-        "          WORKER_REPOS: ${{ inputs.repo || vars.GARDEN_WORKER_REPOS }}\n"
-        "          # Read-only fetch of this Control Plane's approval branch during PR care\n"
-        "          # (the machine identity is not a Control Plane collaborator).\n"
-        "          GARDEN_CONTROL_PLANE_TOKEN: ${{ github.token }}\n"
-        "          WORKER_FLOW: ${{ inputs.flow }}\n"
-        "          WORKER_DRY_RUN: ${{ inputs.dry_run || 'false' }}\n"
-        "          # Disposable VM opt-in (§9.4): set repository variable GARDEN_TRUST_PR_CODE=true\n"
-        "          # only on ephemeral CI runners when OS bwrap is restricted, or pass --sandbox-cmd.\n"
-        "          GARDEN_TRUST_PR_CODE: ${{ vars.GARDEN_TRUST_PR_CODE || 'false' }}\n"
-        "        run: |\n"
-        "          if [ -n \"$GH_TOKEN\" ]; then\n"
-        "            gh auth setup-git || true\n"
-        "          fi\n"
-        "          # External targets are cloned fresh on this disposable runner.\n"
-        "          ARGS=(--catalog garden.toml worker --once --runner-id cloud-ci --clean-clone-cache .garden/clones --json)\n"
-        "          read -r -a REPOS <<< \"$WORKER_REPOS\"\n"
-        "          for r in \"${REPOS[@]}\"; do ARGS+=(\"--repo=$r\"); done\n"
-        "          if [ -n \"$WORKER_FLOW\" ]; then\n"
-        "            ARGS+=(\"--flow=$WORKER_FLOW\")\n"
-        "          fi\n"
-        "          if [ \"$WORKER_DRY_RUN\" = \"true\" ]; then\n"
-        "            ARGS+=(--dry-run)\n"
-        "          fi\n"
-        "          if [ \"$GARDEN_TRUST_PR_CODE\" = \"true\" ]; then\n"
-        "            ARGS+=(--trust-pr-code)\n"
-        "          fi\n"
-        "          python3 .garden/nursery-cli/garden.py \"${ARGS[@]}\"\n\n"
-        "      - name: Upload worker run artifacts\n"
-        "        if: always()\n"
-        "        uses: actions/upload-artifact@v6\n"
-        "        with:\n"
-        "          name: garden-cloud-worker-runs\n"
-        "          path: gardens/*/runs/\n"
-        "          if-no-files-found: ignore\n"
-        "          retention-days: 30\n"
+    text = _WORKER_WORKFLOW
+    parts = _WORKER_WORKFLOW_PARTS
+    # A lane checks only its own target; the lane "all" checks the targets of the run.
+    lane_preflight = parts["PREFLIGHT"].replace(
+        "${{ inputs.repo ||", "${{ matrix.lane.repo || inputs.repo ||"
     )
+    # COMMON_ENV is last: other parts contain it.
+    for name, part in [("LANE_PREFLIGHT", lane_preflight), *parts.items()]:
+        # Steps are separated by a blank line, entries of an `env` are not.
+        text = text.replace(f"@{name}@\n", part if name.endswith("_ENV") else part + "\n")
+    return text.replace("@HUB_ID@", hub_id).replace("@NURSERY_REF@", nursery_ref)
 
 
 def init_hub(
@@ -1266,7 +1417,7 @@ def init_hub(
 # there (v0.6.1 approval-branch fetch, v0.6.2 identity-less commits, v0.6.3
 # review-thread resolve, v0.6.4 git ceiling in the PR-care sandbox, v0.7.0 [pr_watch] require_review,
 # which older versions silently ignore, v0.8.0 [worker.schedule],
-# v0.8.1 PR care of garden:pr-ready PRs).
+# v0.8.1 PR care of garden:pr-ready PRs, v0.9.0 worker --plan / --lane / --finish).
 _SEMVER_TAG_RE = re.compile(r"^v(\d+)\.(\d+)\.(\d+)$")
 
 

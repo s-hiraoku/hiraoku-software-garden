@@ -1,0 +1,305 @@
+"""Run the lanes of one plan as separate CI jobs (worker-schedule design §7).
+
+`garden worker --plan` saves a plan and names its lanes, `garden worker --lane` works one lane,
+and `garden worker --finish` merges what the lanes left behind and decides whether to wake the
+worker again. The lanes share nothing but GitHub and the state store.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Mapping
+from datetime import datetime, timezone
+import hashlib
+import json
+from pathlib import Path
+import re
+from typing import Any
+
+from garden.fs_utils import atomic_write_private_bytes, is_finite_number, is_strict_int
+from garden.hub import RUNNER_ID_RE, WorkerConfig
+from garden.schedule import IssueRef, startable_after_run, summarize_lanes
+from garden.schedule_analysis import summarize_accuracy
+from garden.state_store import (
+    SCHEDULE_STATE_KEY,
+    StateStoreError,
+    check_daily_budget,
+    get_daily_ledger_entry,
+    normalize_schedule_section,
+    open_state_store,
+    reconcile_state_store_usage,
+    update_schedule_section,
+)
+from garden.wake import send_wake
+
+LANE_RESULT_SCHEMA = "garden-lane-result/1"
+# The one "lane" of a run without a plan to follow (`mode` is not "on"): an ordinary worker run.
+UNPLANNED_LANE = "all"
+MAX_IDLE_REPLANS = 2
+_LANE_ID_RE = re.compile(r"^(?P<repo>[A-Za-z0-9][A-Za-z0-9._-]*)-(?P<index>[1-9]\d?)$")
+_RUNNER_ID_MAX = 63
+
+
+def split_lane_id(lane_id: str) -> tuple[str, int]:
+    match = _LANE_ID_RE.match(lane_id)
+    if match is None:
+        raise ValueError(f"invalid lane ID {lane_id!r}")
+    return match["repo"], int(match["index"])
+
+
+def lane_runner_id(runner_id: str, lane_id: str) -> str:
+    """The lane's fixed runner ID. Claims tell lanes apart by it, so it must differ per lane."""
+    name = f"{runner_id}-{lane_id}"
+    if RUNNER_ID_RE.match(name):
+        return name
+    digest = hashlib.sha256(name.encode("utf-8")).hexdigest()[:12]
+    head = re.sub(r"[^a-z0-9_-]", "-", name.lower())[: _RUNNER_ID_MAX - 13]
+    return f"{head}-{digest}"
+
+
+def lane_matrix(plan: Mapping[str, Any]) -> list[dict[str, str]]:
+    return [{"id": lane["id"], "repo": lane["repo"]} for lane in plan.get("lanes") or []]
+
+
+def write_lane_result(
+    path: Path,
+    *,
+    lane_id: str,
+    plan_id: str | None,
+    result: Mapping[str, Any],
+    usage_entries: list[dict[str, Any]],
+) -> None:
+    """Leave the lane's outcome and every usage entry for `--finish`.
+
+    Entries already in the ledger are included: they are matched by `exec_id`, so replaying
+    them changes nothing, and none is lost when the lane could not write the store.
+    """
+    payload = {
+        "schema": LANE_RESULT_SCHEMA,
+        "lane": lane_id,
+        "plan_id": plan_id,
+        "result": {
+            key: result.get(key)
+            for key in (
+                "status",
+                "exit_code",
+                "processed",
+                "skipped_issues",
+                "repo_errors",
+                "pr_care",
+                "budget_exhausted",
+            )
+        },
+        "usage_entries": usage_entries,
+    }
+    path.parent.mkdir(parents=True, exist_ok=True)
+    atomic_write_private_bytes(
+        path, (json.dumps(payload, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+    )
+
+
+def _dicts(value: Any) -> list[dict[str, Any]]:
+    return [item for item in value if isinstance(item, dict)] if isinstance(value, list) else []
+
+
+def _usable_usage(entry: dict[str, Any]) -> bool:
+    """The file comes from a job that ran an agent, so its numbers are checked before use."""
+    return (
+        isinstance(entry.get("exec_id"), str)
+        and isinstance(entry.get("date"), str)
+        and re.match(r"^\d{4}-\d{2}-\d{2}$", entry["date"]) is not None
+        and is_strict_int(entry.get("runs_delta"))
+        and entry["runs_delta"] >= 0
+        and all(
+            entry.get(key) is None or (is_finite_number(entry[key]) and entry[key] >= 0)
+            for key in ("cost_usd", "fallback_max_cost_usd")
+        )
+    )
+
+
+def _read_lane_results(
+    directory: Path, plan_id: str | None
+) -> tuple[dict[str, dict[str, Any]], list[str]]:
+    results: dict[str, dict[str, Any]] = {}
+    errors: list[str] = []
+    for path in sorted(directory.rglob("*.json")) if directory.is_dir() else []:
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as error:
+            errors.append(f"{path.name}: {error}")
+            continue
+        if (
+            not isinstance(raw, dict)
+            or raw.get("schema") != LANE_RESULT_SCHEMA
+            or not isinstance(raw.get("lane"), str)
+            or not isinstance(raw.get("result"), dict)
+        ):
+            errors.append(f"{path.name}: not a lane result")
+        elif raw.get("plan_id") != plan_id:
+            errors.append(f"{path.name}: belongs to plan {raw.get('plan_id')}")
+        else:
+            results[raw["lane"]] = raw
+    return results, errors
+
+
+def finish_worker_run(
+    catalog_path: Path,
+    worker_cfg: WorkerConfig,
+    *,
+    hub_id: str | None,
+    plan_id: str,
+    results_dir: Path,
+    runner_id: str | None,
+) -> dict[str, Any]:
+    """Record the lanes' usage and results, and wake the worker when more can start (§7.4)."""
+    if worker_cfg.state is None:
+        raise ValueError("--finish requires [worker.state]")
+    store = open_state_store(
+        worker_cfg.state, hub_id=hub_id, base_dir=catalog_path.resolve().parent
+    )
+    planned = worker_cfg.schedule.mode == "on" and plan_id != UNPLANNED_LANE
+    expected = plan_id if planned else None
+    lanes, errors = _read_lane_results(results_dir, expected)
+    merged = summarize_lanes([lane["result"] for lane in lanes.values()])
+    usage = [
+        entry
+        for lane in lanes.values()
+        for entry in _dicts(lane.get("usage_entries"))
+        if _usable_usage(entry)
+    ]
+
+    snapshot = store.read()
+    section = normalize_schedule_section(snapshot.data.get(SCHEDULE_STATE_KEY))
+    plan = section["plan"] if planned else None
+    if plan is not None and plan.get("plan_id") != plan_id:
+        errors.append(f"the stored plan is {plan.get('plan_id')}, not {plan_id}")
+        plan = None
+    wanted = [lane["id"] for lane in plan["lanes"]] if plan is not None else []
+    if not planned:
+        wanted = [UNPLANNED_LANE]
+    lost = [lane_id for lane_id in wanted if lane_id not in lanes]
+    exit_code = 1 if errors or lost else 0
+
+    lane_summaries = []
+    for lane_id in wanted:
+        outcome = lanes[lane_id]["result"] if lane_id in lanes else {"status": "lost"}
+        code = outcome.get("exit_code")
+        lane_summaries.append(
+            {
+                "id": lane_id,
+                "status": outcome.get("status"),
+                "exit_code": code if is_strict_int(code) else 1,
+                "issues_processed": len(_dicts(outcome.get("processed"))),
+            }
+        )
+    worked = bool(merged["processed"] or merged["pr_care"]["processed"])
+    snapshot = reconcile_state_store_usage(
+        store,
+        usage,
+        last_run={
+            "runner_id": runner_id,
+            "finished_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "status": "processed" if worked else "idle",
+            "exit_code": max([exit_code, *(lane["exit_code"] for lane in lane_summaries)]),
+            "issues_processed": len(merged["processed"]),
+            "prs_cared": len(merged["pr_care"]["processed"]),
+            "lanes": lane_summaries,
+        },
+    )
+
+    result: dict[str, Any] = {
+        "status": "finished",
+        "plan_id": plan_id,
+        **merged,
+        "lost_lanes": [
+            {"lane": lane_id, "repo": lane_id.rpartition("-")[0] or "*"} for lane_id in lost
+        ],
+        "finish_errors": errors,
+        "daily_ledger": get_daily_ledger_entry(snapshot.data),
+        "wake": {"sent": False, "reason": "no_plan"},
+        "exit_code": exit_code,
+    }
+    if plan is not None:
+        result["schedule"] = plan
+        accuracy = summarize_accuracy(
+            normalize_schedule_section(snapshot.data.get(SCHEDULE_STATE_KEY))["accuracy"]
+        )
+        if accuracy is not None:
+            result["schedule_accuracy"] = accuracy
+        within, blocked = check_daily_budget(
+            snapshot.data,
+            daily_cost_usd=worker_cfg.daily_cost_usd,
+            daily_max_runs=worker_cfg.daily_max_runs,
+        )
+        result["wake"] = _continue_run(
+            catalog_path, store, plan, merged, blocked if not within else None
+        )
+        if "error" in result["wake"]:
+            result["exit_code"] = 1
+    return result
+
+
+def _continue_run(
+    catalog_path: Path,
+    store: Any,
+    plan: Mapping[str, Any],
+    merged: Mapping[str, Any],
+    budget_blocked: str | None,
+) -> dict[str, Any]:
+    """Send one more wake when an Issue can still start; never loops without starting one."""
+    assigned = {IssueRef(lane["repo"], n) for lane in plan["lanes"] for n in lane["issues"]}
+    launched = {
+        IssueRef(p["repo"], p["issue_number"]): p.get("pr_number") is not None
+        for p in merged["processed"]
+        if isinstance(p.get("repo"), str) and is_strict_int(p.get("issue_number"))
+    }
+    # A stop or a used-up budget is not a reason to try another plan now.
+    passed_over = {
+        ref
+        for s in merged["skipped_issues"]
+        for ref in [IssueRef(str(s.get("repo")), s.get("number") or 0)]
+        if ref in assigned
+        and ref not in launched
+        and not str(s.get("reason")).startswith(("stop_requested", "daily_", "state_store_"))
+    }
+    startable = startable_after_run(plan, launched=launched, passed_over=passed_over)
+
+    refused: list[str] = []
+
+    def _record(section: dict[str, Any]) -> None:
+        refused.clear()
+        if launched:
+            section["replan"] = {"count": 0, "deferred": []}
+        elif passed_over:
+            before = section["replan"]
+            if before["count"] >= MAX_IDLE_REPLANS:
+                refused.append("idle_replan_limit")
+                return
+            deferred = {IssueRef(d["repo"], d["issue"]) for d in before["deferred"]} | passed_over
+            section["replan"] = {
+                "count": before["count"] + 1,
+                "deferred": [{"repo": r.repo, "issue": r.number} for r in sorted(deferred)],
+            }
+
+    if not launched and not passed_over:
+        return {"sent": False, "reason": "nothing_started"}
+    if not launched and budget_blocked is not None:
+        return {"sent": False, "reason": budget_blocked}
+    try:
+        update_schedule_section(store, _record)
+    except StateStoreError as error:
+        return {"sent": False, "reason": "replan_not_saved", "error": str(error)}
+    if refused:
+        return {"sent": False, "reason": refused[0]}
+    if not startable:
+        return {"sent": False, "reason": "nothing_startable"}
+    if budget_blocked is not None:
+        return {"sent": False, "reason": budget_blocked}
+    try:
+        sent = send_wake(catalog_path.resolve().parent)
+    except (RuntimeError, ValueError) as error:
+        return {"sent": False, "reason": "wake_failed", "error": str(error)}
+    return {
+        "sent": bool(sent["sent"]),
+        "reason": "issues_startable",
+        "issues": [{"repo": ref.repo, "issue": ref.number} for ref in startable],
+    }

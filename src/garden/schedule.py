@@ -106,7 +106,7 @@ def _scope(
     return tuple(p for p in paths if not any(_contains(i, p) for i in ignore))
 
 
-def _overlaps(left: tuple[str, ...] | None, right: tuple[str, ...] | None) -> bool:
+def paths_overlap(left: tuple[str, ...] | None, right: tuple[str, ...] | None) -> bool:
     """None is an unknown scope, which overlaps everything in the same garden."""
     if left is None or right is None:
         return True
@@ -212,7 +212,7 @@ def build_schedule(
         for pr in prs:
             if pr.repo != ref.repo:
                 continue
-            if not _overlaps(scopes[ref], _scope(pr.files, settings.overlap_ignore)):
+            if not paths_overlap(scopes[ref], _scope(pr.files, settings.overlap_ignore)):
                 continue
             if pr.by_worker:
                 reasons.append(f"waiting_merge:#{pr.number}")
@@ -222,7 +222,7 @@ def build_schedule(
         reasons.extend(
             f"overlaps_selected:#{other.number}"
             for other in selected
-            if other.repo == ref.repo and _overlaps(scopes[ref], scopes[other])
+            if other.repo == ref.repo and paths_overlap(scopes[ref], scopes[other])
         )
 
         patterns = (allowed_paths or {}).get(ref.repo)
@@ -278,13 +278,19 @@ def render_schedule_markdown(result: Mapping[str, Any]) -> str:
     for lane in plan["lanes"]:
         for number in lane["issues"]:
             key = (lane["repo"], number)
-            if key in processed:
+            if result.get("status") == "planned":
+                outcome = f"レーン {lane['id']} で着手する"
+            elif key in processed:
                 outcome = f"着手した（{processed[key].get('verdict')}）"
             elif key in skipped:
                 outcome = f"見送った: {_code(skipped[key].get('reason'))}"
             else:
                 outcome = "着手しなかった"
             rows.append(f"| {lane['repo']} | #{number} | {outcome} |")
+    rows += [
+        f"| {error['repo']} | — | レーン {error['lane']} が結果を残さずに終わった |"
+        for error in result.get("lost_lanes") or []
+    ]
     rows += [
         f"| {w['repo']} | #{w['issue']} | 待ち: {_code(', '.join(w['reasons']))} |" for w in plan["waiting"]
     ]
@@ -294,6 +300,15 @@ def render_schedule_markdown(result: Mapping[str, Any]) -> str:
         lines += ["着手できる Issue はありません。", ""]
     if plan["mode"] == "shadow":
         lines += ["`shadow` のため、着手はこの計画に従っていません。", ""]
+    accuracy = result.get("schedule_accuracy")
+    if accuracy:
+        rate = f"（{accuracy['rate']:.0%}）" if accuracy["rate"] is not None else ""
+        lines += [
+            f"変更ファイルの見込み: 直近 {accuracy['prs']} 件の PR で、変わった "
+            f"{accuracy['changed']} 件のうち {accuracy['foreseen']} 件を当てた{rate}。"
+            f"すべて当てた PR は {accuracy['fully_foreseen_prs']} 件。",
+            "",
+        ]
     lines += [f"- 注意: {_code(warning)}" for warning in plan["warnings"]]
     return "\n".join(lines) + "\n"
 
@@ -313,3 +328,47 @@ def _build_lanes(
         for index in range(max(1, min(per_garden, len(numbers)))):
             lanes.append(Lane(f"{repo}-{index + 1}", repo, tuple(numbers[index::per_garden])))
     return tuple(lanes)
+
+
+def startable_after_run(
+    plan: Mapping[str, Any], *, launched: Mapping[IssueRef, bool], passed_over: Collection[IssueRef]
+) -> list[IssueRef]:
+    """Issues worth planning again now that this plan's lanes have finished (§7.4).
+
+    `launched` maps each started Issue to whether it left a PR open. An Issue that waited for
+    the per-run limit can start now, and so can one that only waited for a selected Issue
+    that left no PR.
+    """
+    ready = set(passed_over)
+    for item in plan["waiting"]:
+        for reason in item["reasons"]:
+            if reason == "run_limit":
+                continue
+            kind, _, number = reason.partition(":#")
+            other = IssueRef(item["repo"], int(number)) if number.isdigit() else None
+            if kind != "overlaps_selected" or other is None or launched.get(other, False):
+                break
+        else:
+            ready.add(IssueRef(item["repo"], item["issue"]))
+    return sorted(ready)
+
+
+def summarize_lanes(results: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    """Concatenate what the lanes of one run report, in the shape of a single worker result."""
+
+    def _joined(source: Sequence[Any], key: str) -> list[dict[str, Any]]:
+        return [
+            entry
+            for part in source
+            if isinstance(part, Mapping) and isinstance(part.get(key), list)
+            for entry in part[key]
+            if isinstance(entry, dict)
+        ]
+
+    care = [result.get("pr_care") for result in results]
+    return {
+        "processed": _joined(results, "processed"),
+        "skipped_issues": _joined(results, "skipped_issues"),
+        "repo_errors": _joined(results, "repo_errors"),
+        "pr_care": {"processed": _joined(care, "processed"), "skipped": _joined(care, "skipped")},
+    }

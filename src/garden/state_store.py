@@ -9,11 +9,13 @@ import json
 import math
 import os
 from pathlib import Path
+import random
 import re
 import shutil
 import subprocess
 import tempfile
-from typing import Any
+import time
+from typing import Any, Callable
 from urllib.parse import urlsplit
 
 try:
@@ -21,7 +23,7 @@ try:
 except ImportError:  # pragma: no cover - non-POSIX fallback
     fcntl = None  # type: ignore[assignment]
 
-from garden.fs_utils import atomic_write_private_bytes
+from garden.fs_utils import atomic_write_private_bytes, is_finite_number, is_strict_int
 from garden.hub import WorkerStateConfig
 from garden.issues import parse_github_owner_repo
 
@@ -33,6 +35,9 @@ PROPOSAL_STORE_STATE_KEY = "proposal_store"
 # Latest execution plan (worker-schedule design §6.1). Unlike the ledger it can be rebuilt.
 SCHEDULE_STATE_KEY = "schedule"
 SCHEDULE_STATE_SCHEMA = "garden-schedule/1"
+MAX_ACCURACY_RECORDS = 50
+# Lanes of one run write the store at the same time, so conflicts are expected (§8).
+CAS_ATTEMPTS = 8
 _GH_SLUG_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 
 
@@ -62,12 +67,31 @@ def empty_worker_state(*, hub_id: str | None = None) -> dict[str, Any]:
     }
 
 
+def _usable_analysis_entry(entry: Any) -> bool:
+    return (
+        isinstance(entry, dict)
+        and isinstance(entry.get("digest"), str)
+        and isinstance(entry.get("base_sha"), str)
+        and isinstance(entry.get("paths"), list)
+        and all(isinstance(p, str) for p in entry["paths"])
+        and isinstance(entry.get("depends_on"), list)
+        and all(is_strict_int(d) and d > 0 for d in entry["depends_on"])
+    )
+
+
 def normalize_schedule_section(raw: Any) -> dict[str, Any]:
     """Return a usable `schedule` section; anything malformed becomes an empty one.
 
     Losing it never loosens a limit, so a broken section must not block the ledger (§6.1).
     """
-    section: dict[str, Any] = {"schema": SCHEDULE_STATE_SCHEMA, "plan": None}
+    section: dict[str, Any] = {
+        "schema": SCHEDULE_STATE_SCHEMA,
+        "plan": None,
+        "analysis": {},
+        "analysis_retry": {},
+        "replan": {"count": 0, "deferred": []},
+        "accuracy": [],
+    }
     if isinstance(raw, dict) and raw.get("schema") == SCHEDULE_STATE_SCHEMA:
         plan = raw.get("plan")
         if (
@@ -77,6 +101,41 @@ def normalize_schedule_section(raw: Any) -> dict[str, Any]:
             and isinstance(plan.get("waiting"), list)
         ):
             section["plan"] = dict(plan)
+        analysis = raw.get("analysis")
+        if isinstance(analysis, dict):
+            section["analysis"] = {
+                k: dict(v) for k, v in analysis.items() if _usable_analysis_entry(v)
+            }
+        retry = raw.get("analysis_retry")
+        if isinstance(retry, dict):
+            section["analysis_retry"] = {
+                k: {"failures": v["failures"], "retry_at": v["retry_at"]}
+                for k, v in retry.items()
+                if isinstance(v, dict)
+                and is_strict_int(v.get("failures"))
+                and is_finite_number(v.get("retry_at"))
+            }
+        replan = raw.get("replan")
+        if isinstance(replan, dict) and is_strict_int(replan.get("count")):
+            deferred = replan.get("deferred")
+            section["replan"] = {
+                "count": max(replan["count"], 0),
+                "deferred": [
+                    {"repo": d["repo"], "issue": d["issue"]}
+                    for d in (deferred if isinstance(deferred, list) else [])
+                    if isinstance(d, dict)
+                    and isinstance(d.get("repo"), str)
+                    and is_strict_int(d.get("issue"))
+                ],
+            }
+        accuracy = raw.get("accuracy")
+        if isinstance(accuracy, list):
+            section["accuracy"] = [
+                dict(a)
+                for a in accuracy
+                if isinstance(a, dict)
+                and all(is_strict_int(a.get(k)) for k in ("pr", "changed", "predicted"))
+            ][-MAX_ACCURACY_RECORDS:]
     return section
 
 
@@ -323,7 +382,11 @@ def record_ledger_usage(
             return existing | {"charged_usd": 0.0, "duplicate_exec_id": True}
         recorded[exec_id] = day
         if len(recorded) > 500:
-            for old_key in list(recorded.keys())[:-500]:
+            # The store is saved with sorted keys, so age is only visible in the day. Entries of
+            # the newest day stay: a lane's usage may still be replayed (worker-schedule design §8).
+            newest = max(recorded.values())
+            oldest_first = sorted((k for k in recorded if recorded[k] < newest), key=lambda k: recorded[k])
+            for old_key in oldest_first[: len(recorded) - 500]:
                 recorded.pop(old_key, None)
 
     ledger = state_data.setdefault("ledger", {})
@@ -920,6 +983,12 @@ def _apply_usage_entries(state_data: dict[str, Any], entries: list[dict[str, Any
     return mutated
 
 
+def _wait_before_retry(attempt: int) -> None:
+    """Spread out writers that just conflicted; the first attempt does not wait."""
+    if attempt:
+        time.sleep(random.uniform(0.05, min(0.25 * 2**attempt, 5.0)))
+
+
 def reserve_state_store_run(
     store: DirectoryStateStore | GitBranchStateStore | CommandStateStore,
     *,
@@ -932,7 +1001,7 @@ def reserve_state_store_run(
     lease_ttl_sec: int = 3600,
     pending_entries: list[dict[str, Any]] | None = None,
     now_ts: float | None = None,
-    max_retries: int = 3,
+    max_retries: int = CAS_ATTEMPTS,
 ) -> tuple[bool, str | None, StateSnapshot]:
     """Atomically reconcile pending usage and reserve one run slot + in-flight cost via CAS.
 
@@ -953,7 +1022,8 @@ def reserve_state_store_run(
         else 0.0
     )
     eff_runs_delta = max(int(runs_delta), 0)
-    for _ in range(max(max_retries, 1)):
+    for attempt in range(max(max_retries, 1)):
+        _wait_before_retry(attempt)
         snap = store.read()
         in_flight = snap.data.setdefault("in_flight_reservations", {})
         for old_id in [
@@ -1017,12 +1087,13 @@ def reconcile_state_store_usage(
     *,
     pr_care_updates: dict[str, float] | None = None,
     last_run: dict[str, Any] | None = None,
-    max_retries: int = 3,
+    max_retries: int = CAS_ATTEMPTS,
 ) -> StateSnapshot:
     """Idempotently replay usage entries (keyed by `exec_id`), settle reservations, and save metadata via CAS."""
     last_conflict: StateStoreConflictError | None = None
     eff_now = datetime.now(timezone.utc).timestamp()
-    for _ in range(max(max_retries, 1)):
+    for attempt in range(max(max_retries, 1)):
+        _wait_before_retry(attempt)
         snap = store.read()
         mutated = _apply_usage_entries(snap.data, entries)
         in_flight = snap.data.setdefault("in_flight_reservations", {})
@@ -1052,18 +1123,22 @@ def reconcile_state_store_usage(
     raise last_conflict
 
 
-def save_schedule_plan(
+def update_schedule_section(
     store: DirectoryStateStore | GitBranchStateStore | CommandStateStore,
-    plan: dict[str, Any],
+    change: Callable[[dict[str, Any]], None],
     *,
-    max_retries: int = 3,
+    max_retries: int = CAS_ATTEMPTS,
 ) -> StateSnapshot:
-    """Replace the stored execution plan via CAS, leaving every other section untouched."""
+    """Apply `change` to the `schedule` section via CAS, leaving every other section untouched.
+
+    `change` runs again on the fresh section after a conflict.
+    """
     last_conflict: StateStoreConflictError | None = None
-    for _ in range(max(max_retries, 1)):
+    for attempt in range(max(max_retries, 1)):
+        _wait_before_retry(attempt)
         snap = store.read()
         section = normalize_schedule_section(snap.data.get(SCHEDULE_STATE_KEY))
-        section["plan"] = dict(plan)
+        change(section)
         snap.data[SCHEDULE_STATE_KEY] = section
         try:
             new_ver = store.write(snap.data, expected_version=snap.version)
@@ -1072,6 +1147,14 @@ def save_schedule_plan(
             last_conflict = err
     assert last_conflict is not None
     raise last_conflict
+
+
+def save_schedule_plan(
+    store: DirectoryStateStore | GitBranchStateStore | CommandStateStore,
+    plan: dict[str, Any],
+) -> StateSnapshot:
+    """Replace the stored execution plan."""
+    return update_schedule_section(store, lambda section: section.update(plan=dict(plan)))
 
 
 def check_git_branch_repo_private(owner: str, repo: str, *, cwd: Path) -> tuple[bool | None, str]:
