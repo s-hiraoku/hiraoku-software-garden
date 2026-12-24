@@ -930,7 +930,7 @@ class TestStep2AdversarialHardening(unittest.TestCase):
             hub_dir.mkdir()
             init_hub(hub_dir, hub_id="secure-hub", nursery_ref=f"v{__version__}", with_worker_workflow=True)
             wf = (hub_dir / ".github" / "workflows" / "worker.yml").read_text(encoding="utf-8")
-            self.assertEqual(wf.count("persist-credentials: false"), 2)
+            self.assertEqual(wf.count("persist-credentials: false"), wf.count("uses: actions/checkout@"))
             self.assertNotIn("|| github.token", wf)
 
             # Reject embedded credentials in git_branch repository URL

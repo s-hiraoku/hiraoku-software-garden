@@ -38,8 +38,10 @@ from garden.hub import (
     VALID_REPO_MODES,
     add_hub_target,
     init_hub,
+    read_hub_config,
     resolve_garden_layout,
     read_intake_config,
+    read_worker_config,
     write_worker_workflow,
 )
 from garden.hub_watch import watch_hub
@@ -79,6 +81,7 @@ from garden.report import (
     post_github_report,
 )
 from garden.schedule import render_schedule_markdown
+from garden.schedule_lanes import finish_worker_run
 from garden.spec import SpecError, verify_trust_anchor
 from garden.spec_diff import analyze_spec_diff, render_spec_diff_markdown
 from garden.templates import apply_upgrade, init_garden, plan_upgrade
@@ -88,12 +91,71 @@ from garden.worker import (
     DEFAULT_PAUSED_LABEL,
     DEFAULT_PRIORITY_LABEL,
     DEFAULT_READY_LABEL,
+    resolve_runner_id,
     run_worker,
 )
 
 
 def _default_nursery_home() -> Path:
     return Path(__file__).resolve().parents[2]
+
+
+def _append_run_summary(result: dict[str, Any]) -> None:
+    summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
+    if not summary_path or not result.get("schedule"):
+        return
+    try:
+        with open(summary_path, "a", encoding="utf-8") as summary:
+            summary.write(render_schedule_markdown(result))
+    except OSError as error:
+        print(f"warning: could not write the run summary: {error}", file=sys.stderr)
+
+
+def _write_lane_outputs(result: dict[str, Any]) -> None:
+    """Hand the lanes to the next CI jobs. No lanes means that those jobs do not start."""
+    output_path = os.environ.get("GITHUB_OUTPUT")
+    if not output_path:
+        return
+    lanes = result.get("lanes") or []
+    with open(output_path, "a", encoding="utf-8") as output:
+        output.write(
+            f"lanes={json.dumps(lanes)}\n"
+            f"has_lanes={'true' if lanes else 'false'}\n"
+            f"plan_id={result.get('plan_id') or ''}\n"
+            f"max_parallel={result.get('max_parallel') or 1}\n"
+            # `--finish` also records what the plan used but could not save.
+            f"needs_finish={'true' if lanes or result.get('usage_unsaved') else 'false'}\n"
+        )
+
+
+def _finish_worker(args: argparse.Namespace) -> int:
+    if args.catalog is None or args.targets or args.dry_run or args.plan_id is None:
+        raise ValueError(
+            "--finish requires --catalog and --plan-id, and takes neither --target nor --dry-run"
+        )
+    hub_cfg = read_hub_config(args.catalog)
+    worker_cfg = read_worker_config(args.catalog)
+    result = finish_worker_run(
+        args.catalog,
+        worker_cfg,
+        hub_id=hub_cfg.hub_id or worker_cfg.hub_id,
+        plan_id=args.plan_id,
+        results_dir=args.finish,
+        runner_id=resolve_runner_id(args.runner_id, worker_cfg),
+    )
+    _append_run_summary(result)
+    if args.as_json:
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+    else:
+        wake = result["wake"]
+        print(
+            f"status={result['status']} processed={len(result['processed'])} "
+            f"lost_lanes={len(result['lost_lanes'])} "
+            f"wake={'sent' if wake['sent'] else wake['reason']}"
+        )
+        for error in result["finish_errors"]:
+            print(f"finish_error: {error}", file=sys.stderr)
+    return int(result["exit_code"])
 
 
 def _schedule_lines(result: dict[str, Any]) -> list[str]:
@@ -114,6 +176,17 @@ def _schedule_lines(result: dict[str, Any]) -> list[str]:
             issues = ", ".join(f"[{i['repo']}] #{i['issue']}" for i in merge["issues"])
             lines.append(f"  - merge [{merge['repo']}] PR #{merge['pr']} to start {issues}")
         lines += [f"  - warning {warning}" for warning in plan["warnings"]]
+        lines += [
+            f"  - estimate [{run['repo']}] {run['error']}"
+            for run in plan.get("analysis_runs") or []
+            if run.get("error")
+        ]
+    accuracy = result.get("schedule_accuracy")
+    if accuracy:
+        lines.append(
+            f"  - accuracy prs={accuracy['prs']} "
+            f"foreseen={accuracy['foreseen']}/{accuracy['changed']} files"
+        )
     lines += [
         f"  - excluded [{item.get('repo')}] #{item.get('number')} {item.get('reason')}"
         for item in result.get("skipped_issues") or []
@@ -593,6 +666,34 @@ def build_parser() -> argparse.ArgumentParser:
         "--intake",
         action="store_true",
         help="run `garden proposal scan` and `garden proposal sync` before each worker cycle (MVP-10)",
+    )
+    phase = worker_cmd.add_mutually_exclusive_group()
+    phase.add_argument(
+        "--plan",
+        action="store_true",
+        dest="plan_only",
+        help="with --once: save the plan, start nothing, and write the lanes to $GITHUB_OUTPUT",
+    )
+    phase.add_argument(
+        "--lane",
+        default=None,
+        help="with --once: work only this lane of the plan --plan-id",
+    )
+    phase.add_argument(
+        "--finish",
+        type=Path,
+        default=None,
+        metavar="DIR",
+        help="record the lane results in DIR, and wake the worker when another Issue can start",
+    )
+    worker_cmd.add_argument(
+        "--plan-id", default=None, help="the plan that --lane and --finish belong to"
+    )
+    worker_cmd.add_argument(
+        "--result-file",
+        type=Path,
+        default=None,
+        help="with --plan or --lane: leave the outcome and the usage here for --finish",
     )
     worker_cmd.add_argument("--json", action="store_true", dest="as_json")
 
@@ -2079,6 +2180,7 @@ def main(argv: list[str] | None = None) -> int:
                     {
                         "status": schedule_res["status"],
                         "schedule": plan or None,
+                        "accuracy": schedule_res.get("schedule_accuracy"),
                         "excluded": schedule_res.get("skipped_issues") or [],
                         "skipped_targets": schedule_res.get("skipped_targets") or [],
                         "repo_errors": schedule_res.get("repo_errors") or [],
@@ -2101,6 +2203,8 @@ def main(argv: list[str] | None = None) -> int:
         )
         sandbox_cmd = tuple(tok for tok in (args.sandbox_cmd or []) if tok)
         try:
+            if args.finish is not None:
+                return _finish_worker(args)
             worker_res = run_worker(
                 targets=args.targets or None,
                 catalog_path=explicit_catalog if args.targets else args.catalog,
@@ -2129,20 +2233,20 @@ def main(argv: list[str] | None = None) -> int:
                 trust_pr_code=args.trust_pr_code,
                 runner_id=args.runner_id,
                 intake_enabled=args.intake,
+                plan_only=args.plan_only,
+                lane=args.lane,
+                plan_id=args.plan_id,
+                result_file=args.result_file,
             )
+            if args.plan_only:
+                _write_lane_outputs(worker_res)
         except (DefinitionError, GitError, ValueError, OSError) as error:
             print(f"error: {error}", file=sys.stderr)
             return 2
         except RuntimeError as error:
             print(f"error: {error}", file=sys.stderr)
             return 1
-        summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
-        if summary_path and worker_res.get("schedule"):
-            try:
-                with open(summary_path, "a", encoding="utf-8") as summary:
-                    summary.write(render_schedule_markdown(worker_res))
-            except OSError as error:
-                print(f"warning: could not write the run summary: {error}", file=sys.stderr)
+        _append_run_summary(worker_res)
         if args.as_json:
             print(json.dumps(worker_res, ensure_ascii=False, indent=2))
         else:

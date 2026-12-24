@@ -150,12 +150,12 @@ branch = "garden-state"
 
             with patch.dict(os.environ, {}, clear=False):
                 os.environ.pop("GARDEN_RUNNER_ID", None)
-                self.assertEqual(worker._resolve_runner_id(None, cfg), "from-config")
-                self.assertEqual(worker._resolve_runner_id("from-cli", cfg), "from-cli")
+                self.assertEqual(worker.resolve_runner_id(None, cfg), "from-config")
+                self.assertEqual(worker.resolve_runner_id("from-cli", cfg), "from-cli")
 
             with patch.dict(os.environ, {"GARDEN_RUNNER_ID": "from-env"}, clear=False):
-                self.assertEqual(worker._resolve_runner_id(None, cfg), "from-env")
-                self.assertEqual(worker._resolve_runner_id("from-cli", cfg), "from-cli")
+                self.assertEqual(worker.resolve_runner_id(None, cfg), "from-env")
+                self.assertEqual(worker.resolve_runner_id("from-cli", cfg), "from-cli")
 
 
 class TestClaimMarkerExtensions(unittest.TestCase):

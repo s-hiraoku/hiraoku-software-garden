@@ -57,7 +57,7 @@ require_review = true
 ```toml
 [hub]
 id = "personal-hub"
-nursery_ref = "v0.8.1"
+nursery_ref = "v0.9.0"
 
 [worker]
 runner_id = "cloud-ci"
@@ -110,10 +110,10 @@ garden proposal migrate-store
 
 ```sh
 garden hub worker-workflow --hub .                       # [hub].nursery_ref の版で固定する
-garden hub worker-workflow --hub . --nursery-ref v0.8.1  # 版を明示する
+garden hub worker-workflow --hub . --nursery-ref v0.9.0  # 版を明示する
 ```
 
-`worker.yml` が使うオプション（`--repo` など）は v0.6.0 で、非公開のコントロールプレーンから承認ブランチを取り直すための `GARDEN_CONTROL_PLANE_TOKEN` は v0.6.1 で、作者情報のない CI ランナーで PR の世話が commit するための代わりの作者は v0.6.2 で、対応したレビュー会話の resolve は v0.6.3 で、PR の世話のサンドボックスで一時フォルダやステップのフォルダから親の git リポジトリを見つけない設定は v0.6.4 で、レビューを待つ `[pr_watch] require_review` は v0.7.0 で、順番を決める `[worker.schedule]` は v0.8.0 で、`garden:pr-ready` の後に付いた指摘を拾う PR の世話は v0.8.1 で入ったため、`v0.8.1` より古い版のタグは拒否します。ブランチ名やコミットは確かめずに使います。
+`worker.yml` が使うオプション（`--repo` など）は v0.6.0 で、非公開のコントロールプレーンから承認ブランチを取り直すための `GARDEN_CONTROL_PLANE_TOKEN` は v0.6.1 で、作者情報のない CI ランナーで PR の世話が commit するための代わりの作者は v0.6.2 で、対応したレビュー会話の resolve は v0.6.3 で、PR の世話のサンドボックスで一時フォルダやステップのフォルダから親の git リポジトリを見つけない設定は v0.6.4 で、レビューを待つ `[pr_watch] require_review` は v0.7.0 で、順番を決める `[worker.schedule]` は v0.8.0 で、`garden:pr-ready` の後に付いた指摘を拾う PR の世話は v0.8.1 で、レーンに分ける `--plan`・`--lane`・`--finish` は v0.9.0 で入ったため、`v0.9.0` より古い版のタグは拒否します。ブランチ名やコミットは確かめずに使います。
 
 ### 2.6 秘密と変数を登録する
 
@@ -197,8 +197,44 @@ garden hub wake-workflow --target . --repository-from-variable --ci-workflow "CI
 
 - 計画が選んだ Issue だけに着手します。着手の直前に、計画が最新か、依存先、ワーカーの PR、残り時間を確かめ直します。どれかを満たさなければ見送り、次の実行で計画を作り直します。
 - 計画を作れないか、状態ストアに保存できなければ、着手しません。
-- Issue が変えるファイルは着手前には分からないため、**一つのガーデンで開くワーカーの PR は一つだけ**です。次の Issue は、その PR がマージされるか閉じるまで待ちます。別のガーデンの Issue は待ちません。
+- 既定では Issue が変えるファイルが着手前に分からないため、**一つのガーデンで開くワーカーの PR は一つだけ**です。次の Issue は、その PR がマージされるか閉じるまで待ちます。別のガーデンの Issue は待ちません。ファイルを見積もらせる設定は §3.3 にあります。
 - `max_runtime_sec` の残りが、ガーデン定義の `max_duration_sec` 以下なら、次の Issue を始めません。`max_issues_per_run` を 2 以上にするときは、`worker.yml` の準備の時間を見込んで、`max_runtime_sec` を `timeout-minutes` より短くします。
+
+### 3.3 Issue を並列に動かす
+
+`mode = "on"` にした後、v0.9.0 以降の `worker.yml` で使えます。`worker.yml` は三つのジョブに分かれています。
+
+| ジョブ | すること |
+| --- | --- |
+| `plan` | 着手する Issue を決め、ガーデンごとのレーンに分ける |
+| `lane` | 一つのレーンを、専用のランナーで処理する。複数が同時に動く |
+| `finish` | 結果と費用を記録し、続けて着手できる Issue があればもう一度起動する |
+
+次の順に進めます。
+
+1. **`worker.yml` を新しい形にします。** 変えていなければ `garden hub worker-workflow --hub . --force` で作り直します。準備の手順を足している場合は、新しいファイルを別の場所に作り、足した手順を写します。`lane` にはすべて、`plan` にはエージェント CLI を動かすのに要るものだけを入れます。`finish` には何も足しません。
+2. **別のガーデンどうしを並列にします。** 次の設定を承認ブランチへマージします。
+
+   ```toml
+   [worker]
+   max_issues_per_run = 4        # 全レーンの合計。1 のままだと並列にならない
+
+   [worker.schedule]
+   mode = "on"
+   analysis = "agent"            # 変えるファイルをエージェントに見積もらせる
+   max_parallel = 2              # 同時に動かすレーンの数
+   ```
+
+3. **見積もりの一致率を見ます。** ワーカーの PR ができるたびに、見込みと実際の変更ファイルを比べます。結果は実行の要約と `garden schedule` の `accuracy` に出ます。
+4. **同じガーデンの中も並列にします。** 一致率に納得できたら `max_parallel_per_garden = 2` を足します。見込みが重ならない Issue だけを、二つまで同時に進めます。
+
+知っておくこと:
+
+- **一日の上限は増えません。** `daily_max_runs` と `daily_cost_usd` は、全ガーデンの実装、PR の世話、見積もりの合計です。見積もりは、新しい Issue か本文の変わった Issue があるときに、ガーデンごとに 1 回分を使います。並列にすると上限に早く届くので、`daily_max_runs` を見直してください。
+- **CI の実行時間は増えます。** レーンごとに準備の手順が動きます。着手も PR の世話もない起動では、`plan` だけが動きます。
+- **見積もれなかった Issue は、今までどおり 1 件ずつ進みます。** 見積もりの失敗で実行が止まることはありません。
+- **元に戻すとき**は `mode` を `off` にします。`worker.yml` はそのままで、一本のレーンが今までと同じように動きます。
+- `garden doctor --cloud-worker` は、設定と `worker.yml` が食い違って並列にならないときに `worker_schedule` の警告を出します。
 
 ## 4. 常駐ホストで動かす（任意）
 
@@ -228,7 +264,7 @@ CI の実行時間や起動間隔が合わない場合は、同じ契約の上�
 
 - [ ] 機械用の身元が、対象リポジトリと状態ストアの協力者（Write）になっている
 - [ ] 承認ブランチで、機械用の身元の直接 push が拒否される
-- [ ] `garden.toml` の `[hub].nursery_ref` と `worker.yml` の版が、クラウドワーカーを含む版（`v0.8.1` 以降）になっている
+- [ ] `garden.toml` の `[hub].nursery_ref` と `worker.yml` の版が、クラウドワーカーを含む版（`v0.9.0` 以降）になっている
 - [ ] 秘密 `GARDEN_TARGET_TOKEN`・`GARDEN_STATE_TOKEN`・Claude Code の認証（`CLAUDE_CODE_OAUTH_TOKEN` か `ANTHROPIC_API_KEY` の一方）と、変数 `GARDEN_AGENT_NPM_PACKAGES`・`GARDEN_PSTACK_ADAPTER`・`GARDEN_WORKER_REPOS`・`GARDEN_TRUST_PR_CODE` を登録した
 
 ### 5.2 書き込みなしの確認

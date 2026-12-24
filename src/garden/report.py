@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Collection
 import json
 from pathlib import Path
 import re
@@ -242,10 +243,15 @@ def find_foreign_active_claim(
     *,
     own_hub_id: str | None,
     own_runner_id: str | None = None,
+    own_lane_runner_ids: Collection[str] = (),
     now: float | None = None,
     ttl_sec: int = DEFAULT_CLAIM_TTL_SEC,
 ) -> str | None:
-    """Return another Control Plane / runner owner if any foreign claim is active and non-expired."""
+    """Return another Control Plane / runner owner if any foreign claim is active and non-expired.
+
+    `own_lane_runner_ids` are this plane's lanes. Only the planner passes them: runs of one plane
+    never overlap, so their claims were left by a lane that was killed.
+    """
     check_now = time.time() if now is None else now
     active_by_owner: dict[tuple[str, str | None], dict[str, str]] = {}
     for body in comments:
@@ -265,7 +271,7 @@ def find_foreign_active_claim(
             claim_runner,
             own_hub_id=own_hub_id,
             own_runner_id=own_runner_id,
-        ):
+        ) and not (claim_hub == own_hub_id and claim_runner in own_lane_runner_ids):
             return _format_claim_owner(claim_hub, claim_runner)
     return None
 

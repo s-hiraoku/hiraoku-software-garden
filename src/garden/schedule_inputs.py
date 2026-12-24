@@ -25,6 +25,7 @@ from garden.schedule import (
     ScheduleSettings,
     build_schedule,
 )
+from garden.schedule_analysis import IssueText
 from garden.wake import WORKER_BRANCH_PREFIX
 
 NEEDS_HUMAN_LABEL = "garden:needs-human"
@@ -150,7 +151,7 @@ def fetch_open_worker_prs(target: _Target) -> tuple[OpenPullRequest, ...]:
             OpenPullRequest(
                 repo=target.repo_id,
                 number=number,
-                files=_fetch_pr_files(target, number),
+                files=fetch_pr_files(target, number),
                 by_worker=True,
                 issues=tuple(
                     IssueRef(target.repo_id, int(closed))
@@ -161,7 +162,7 @@ def fetch_open_worker_prs(target: _Target) -> tuple[OpenPullRequest, ...]:
     return tuple(prs)
 
 
-def _fetch_pr_files(target: _Target, pr_number: int) -> tuple[str, ...] | None:
+def fetch_pr_files(target: _Target, pr_number: int) -> tuple[str, ...] | None:
     """Changed files, both names of a rename; None (overlaps everything) when unreadable."""
     try:
         entries = _get_list(target, f"pulls/{pr_number}/files?per_page=100")
@@ -178,73 +179,210 @@ def _fetch_pr_files(target: _Target, pr_number: int) -> tuple[str, ...] | None:
     return tuple(sorted(names))
 
 
-def plan_worker_run(
+@dataclass(frozen=True)
+class PlanInputs:
+    """What the plan is built from, as read from GitHub for one run."""
+
+    items: tuple[ScheduleItem, ...]
+    dependencies: Mapping[IssueRef, frozenset[IssueRef]]
+    completed: Mapping[IssueRef, bool]
+    unreadable: frozenset[IssueRef]
+    open_prs: tuple[OpenPullRequest, ...]
+
+
+@dataclass(frozen=True)
+class IssueScope:
+    """What an agent expects of one Issue (§4.2). `paths` is None when the scope is unknown."""
+
+    paths: tuple[str, ...] | None = None
+    depends_on: tuple[int, ...] = ()  # Issues of the same repository
+    digest: str | None = None  # `IssueText.digest` of the text it was estimated from
+
+
+def item_ref(item: ScheduleItem) -> IssueRef:
+    return IssueRef(item.target.repo_id, item.candidate.number)
+
+
+def collect_plan_inputs(
     items: Sequence[ScheduleItem],
     *,
     garden_ids: Mapping[str, str],
     unresolved_work_dependencies: Mapping[str, set[int]],
-    remaining_runs: int | None,
-    settings: ScheduleSettings,
-    mode: str,
-    now: float,
-) -> dict[str, Any]:
-    """Collect dependencies and open worker PRs, and return the plan as stored in `schedule.plan`.
+) -> PlanInputs:
+    """Read the candidates' dependencies and the open worker PRs of their gardens.
 
     `unresolved_work_dependencies` holds, per garden, the `garden:work` dependencies the
     worker already found unmet. Raises `ScheduleInputError` when open PRs cannot be listed.
     """
-    candidates: list[ScheduleCandidate] = []
+    dependencies: dict[IssueRef, frozenset[IssueRef]] = {}
     completed: dict[IssueRef, bool] = {}
     unreadable: set[IssueRef] = set()
     for item in items:
         repo = item.target.repo_id
         unresolved = unresolved_work_dependencies.get(repo, set())
         found = {
-            IssueRef(repo, number): number not in unresolved for number in _work_dependencies(item)
+            IssueRef(repo, number): number not in unresolved for number in work_dependencies(item)
         }
         try:
             linked = fetch_issue_dependencies(
                 item.target, item.candidate.number, garden_ids=garden_ids
             )
         except ScheduleInputError:
-            unreadable.add(IssueRef(repo, item.candidate.number))
+            unreadable.add(item_ref(item))
             linked = {}
         for dep, done in [*found.items(), *linked.items()]:
             completed[dep] = completed.get(dep, True) and done
-        candidates.append(_schedule_candidate(item, found.keys() | linked.keys()))
+        dependencies[item_ref(item)] = frozenset(found.keys() | linked.keys())
 
     targets = {item.target.repo_id: item.target for item in items}
     open_prs = [pr for _, target in sorted(targets.items()) for pr in fetch_open_worker_prs(target)]
+    return PlanInputs(
+        tuple(items), dependencies, completed, frozenset(unreadable), tuple(open_prs)
+    )
+
+
+def existing_issues(target: _Target, numbers: Collection[int]) -> set[int]:
+    """The `numbers` that are Issues of `target`; one that cannot be read counts as existing."""
+    found: set[int] = set()
+    for number in numbers:
+        try:
+            if "pull_request" not in _get_issue(target, number):
+                found.add(number)
+        except ScheduleInputError as error:
+            if "HTTP 404" not in str(error) and "HTTP 410" not in str(error):
+                found.add(number)
+    return found
+
+
+def _reaches(start: IssueRef, goal: IssueRef, edges: Mapping[IssueRef, set[IssueRef]]) -> bool:
+    seen: set[IssueRef] = set()
+    stack = [start]
+    while stack:
+        node = stack.pop()
+        if node == goal:
+            return True
+        if node not in seen:
+            seen.add(node)
+            stack.extend(edges.get(node, ()))
+    return False
+
+
+def _add_estimated_dependencies(
+    inputs: PlanInputs, scopes: Mapping[IssueRef, IssueScope]
+) -> tuple[dict[IssueRef, tuple[int, ...]], dict[IssueRef, set[IssueRef]], dict[IssueRef, bool], list[str]]:
+    """Add the agent's dependencies to the ones people set, which always stay.
+
+    An estimate that would close a cycle is left out: it may delay an Issue, not block it for good.
+    Returns the estimates used, all edges, the completion states and the warnings.
+    """
+    edges = {ref: set(deps) for ref, deps in inputs.dependencies.items()}
+    completed = dict(inputs.completed)
+    used: dict[IssueRef, tuple[int, ...]] = {}
+    warnings: list[str] = []
+    for item in sorted(inputs.items, key=item_ref):
+        ref = item_ref(item)
+        kept: list[int] = []
+        for number in scopes.get(ref, IssueScope()).depends_on:
+            dep = IssueRef(ref.repo, number)
+            if dep not in edges[ref] and _reaches(dep, ref, edges):
+                warnings.append(f"estimated_dependency_ignored:{ref.repo}#{ref.number}:#{number}")
+                continue
+            kept.append(number)
+            edges[ref].add(dep)
+            if dep not in completed and dep not in inputs.dependencies:
+                try:
+                    completed[dep] = _is_completed(_get_issue(item.target, number))
+                except ScheduleInputError:
+                    completed[dep] = False
+        used[ref] = tuple(kept)
+    return used, edges, completed, warnings
+
+
+def plan_worker_run(
+    inputs: PlanInputs,
+    *,
+    remaining_runs: int | None,
+    settings: ScheduleSettings,
+    mode: str,
+    now: float,
+    scopes: Mapping[IssueRef, IssueScope] | None = None,
+    pr_care_repos: Collection[str] = (),
+    allowed_paths: Mapping[str, Sequence[str]] | None = None,
+    deferred: Collection[IssueRef] = (),
+) -> dict[str, Any]:
+    """Return the plan as stored in `schedule.plan`."""
+    scopes = scopes or {}
+    estimated, edges, completed, warnings = _add_estimated_dependencies(inputs, scopes)
+    candidates = [
+        _schedule_candidate(
+            item, edges[item_ref(item)], scopes.get(item_ref(item), IssueScope()).paths
+        )
+        for item in inputs.items
+    ]
     plan = build_schedule(
         candidates,
         completed_dependencies=completed,
-        open_prs=open_prs,
+        open_prs=inputs.open_prs,
         remaining_runs=remaining_runs,
         settings=settings,
-        unreadable_dependencies=unreadable,
+        pr_care_repos=pr_care_repos,
+        allowed_paths=allowed_paths,
+        deferred=deferred,
+        unreadable_dependencies=inputs.unreadable,
     )
+    planned = plan.to_dict()
+    planned["warnings"] = sorted({*planned["warnings"], *warnings})
     created = datetime.fromtimestamp(now, tz=timezone.utc)
     return {
         "plan_id": f"{created:%Y%m%dT%H%M%SZ}-{uuid.uuid4().hex[:8]}",
         "created_at": f"{created:%Y-%m-%dT%H:%M:%SZ}",
         "mode": mode,
-        **plan.to_dict(),
+        **planned,
+        # What each lane checks again right before a launch (§7.3).
+        "scopes": [
+            {
+                "repo": lane.repo,
+                "issue": number,
+                "paths": list(scope.paths) if scope.paths else None,
+                "depends_on": list(estimated[IssueRef(lane.repo, number)]),
+                "digest": scope.digest,
+            }
+            for lane in plan.lanes
+            for number in lane.issues
+            for scope in [scopes.get(IssueRef(lane.repo, number), IssueScope())]
+        ],
         "after_merge": _startable_after_merge(
-            candidates, completed, unreadable, open_prs, settings
+            candidates, completed, inputs.unreadable, inputs.open_prs, settings
         ),
     }
 
 
-def _work_dependencies(item: ScheduleItem) -> tuple[int, ...]:
+def planned_scope(plan: Mapping[str, Any], ref: IssueRef) -> IssueScope:
+    """The scope a stored plan assumed for `ref`; unknown when the plan does not say."""
+    for entry in plan.get("scopes") or ():
+        if entry.get("repo") == ref.repo and entry.get("issue") == ref.number:
+            paths = entry.get("paths")
+            return IssueScope(
+                tuple(paths) if paths else None,
+                tuple(entry.get("depends_on") or ()),
+                entry.get("digest"),
+            )
+    return IssueScope()
+
+
+def work_dependencies(item: ScheduleItem) -> tuple[int, ...]:
     return tuple((item.candidate.work_marker or {}).get("depends_on", ()))
 
 
-def _schedule_candidate(item: ScheduleItem, depends_on: Collection[IssueRef]) -> ScheduleCandidate:
+def _schedule_candidate(
+    item: ScheduleItem, depends_on: Collection[IssueRef], paths: tuple[str, ...] | None
+) -> ScheduleCandidate:
     return ScheduleCandidate(
-        ref=IssueRef(item.target.repo_id, item.candidate.number),
+        ref=item_ref(item),
         created_at=item.candidate.created_at,
         priority_rank=item.candidate.priority_rank,
         depends_on=tuple(sorted(depends_on)),
+        paths=paths,
     )
 
 
@@ -289,7 +427,11 @@ def _startable_after_merge(
 
 
 def recheck_before_launch(
-    item: ScheduleItem, *, garden_ids: Mapping[str, str], settings: ScheduleSettings
+    item: ScheduleItem,
+    *,
+    garden_ids: Mapping[str, str],
+    settings: ScheduleSettings,
+    scope: IssueScope = IssueScope(),
 ) -> tuple[str, ...]:
     """Read one planned Issue's dependencies and the garden's worker PRs again (§7.3).
 
@@ -298,14 +440,19 @@ def recheck_before_launch(
     """
     target = item.target
     completed = fetch_issue_dependencies(target, item.candidate.number, garden_ids=garden_ids)
+    issue = _get_issue(target, item.candidate.number)
+    body = str(issue.get("body") or "")
+    text = IssueText(item.candidate.number, str(issue.get("title") or ""), body)
+    if scope.digest is not None and scope.digest != text.digest:
+        # The estimate describes the old text, so it cannot rule out an overlap any more.
+        return ("issue_changed",)
     # The marker may have gained dependencies since the candidates were collected.
-    marker = parse_work_marker(str(_get_issue(target, item.candidate.number).get("body") or ""))
-    for number in (marker or {}).get("depends_on", ()):
-        issue = _get_issue(target, number)
+    marker = parse_work_marker(body)
+    for number in {*(marker or {}).get("depends_on", ()), *scope.depends_on}:
         dep = IssueRef(target.repo_id, number)
-        completed[dep] = completed.get(dep, True) and _is_completed(issue)
+        completed[dep] = completed.get(dep, True) and _is_completed(_get_issue(target, number))
     plan = build_schedule(
-        [_schedule_candidate(item, completed.keys())],
+        [_schedule_candidate(item, completed.keys(), scope.paths)],
         completed_dependencies=completed,
         open_prs=fetch_open_worker_prs(target),
         settings=settings,

@@ -19,6 +19,7 @@ from garden.env_sanitize import DEFAULT_ADAPTER_ALLOWED_ENV_KEYS
 from garden.git_utils import GitError, list_remotes, repo_root
 from garden.hub import (
     RUNNER_ID_RE,
+    WorkerConfig,
     read_hub_config,
     read_optional_intake_config,
     read_worker_config,
@@ -644,6 +645,30 @@ def _check_cloud_machine_identity(cwd: Path) -> tuple[str | None, str | None]:
     return fetch_authenticated_gh_login(cwd)
 
 
+def _check_parallel_schedule(catalog_dir: Path, worker_cfg: WorkerConfig) -> str | None:
+    """Why parallel lanes would not happen although the settings ask for them, else None."""
+    schedule = worker_cfg.schedule
+    if schedule.mode != "on" or schedule.max_parallel < 2:
+        return None
+    workflow = catalog_dir / ".github" / "workflows" / "worker.yml"
+    try:
+        lines = workflow.read_text(encoding="utf-8").splitlines()
+        has_lanes = any("--lane" in line.partition("#")[0] for line in lines)
+    except OSError:
+        return None  # not a CI worker
+    if not has_lanes:
+        return (
+            "worker.yml has no plan / lane / finish jobs, so Issues run one after another; "
+            "see docs/guides/worker-cloud.md §3.2"
+        )
+    if (worker_cfg.max_issues_per_run or 1) < 2:
+        return (
+            f"max_parallel = {schedule.max_parallel} has no effect on Issues while "
+            "max_issues_per_run is below 2"
+        )
+    return None
+
+
 def run_cloud_worker_doctor(
     catalog_path: Path,
     *,
@@ -752,6 +777,12 @@ def run_cloud_worker_doctor(
                     f"targets={len(repositories)}, claim_ttl={worker_cfg.effective_claim_ttl_sec}s"
                 ),
             )
+        )
+
+    schedule_problem = _check_parallel_schedule(catalog_dir, worker_cfg)
+    if schedule_problem is not None:
+        items.append(
+            DiagnosticItem(id="worker_schedule", status="warn", detail=schedule_problem)
         )
 
     # 3. State store privacy & read probe

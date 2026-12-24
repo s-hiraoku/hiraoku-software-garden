@@ -569,16 +569,29 @@ class TestCloudWorkerPrCareAndNoWatchSplit(unittest.TestCase):
             ),
             patch("garden.worker.watch_pr") as mock_watch,
         ):
-            dry_res = worker.poll_worker_once(
-                [self.target],
-                runner_id="cloud-ci",
-                dry_run=True,
-                own_pr_authors=frozenset({"garden-runner[bot]"}),
-                claim_trusted_bots=frozenset({"garden-runner[bot]"}),
-            )
-        mock_watch.assert_not_called()
+            def preview(**kwargs):
+                return worker.poll_worker_once(
+                    [self.target],
+                    runner_id="cloud-ci",
+                    dry_run=True,
+                    own_pr_authors=frozenset({"garden-runner[bot]"}),
+                    claim_trusted_bots=frozenset({"garden-runner[bot]"}),
+                    **kwargs,
+                )
+
+            dry_res = preview()
+            mock_watch.assert_not_called()
+            # A plan leaves out a PR that only waits, so that it does not start a lane.
+            planned = []
+            for status in ("waiting", "needs_fix"):
+                mock_watch.return_value = {"status": status, "reasons": ["checks_pending"]}
+                planned.append(preview(planning_only=True)["pr_care"])
+            self.assertTrue(all(c.kwargs["dry_run"] for c in mock_watch.call_args_list))
         self.assertEqual(dry_res["status"], "dry_run")
         self.assertEqual([p["pr_number"] for p in dry_res["pr_care"]["selected"]], [401])
+        self.assertEqual(planned[0]["selected"], [])
+        self.assertEqual(planned[0]["skipped"][0]["reason"], "pr_waiting:checks_pending")
+        self.assertEqual([p["pr_number"] for p in planned[1]["selected"]], [401])
 
     def test_work_issue_emits_explicit_hub_id_on_in_repo_work_pr_created_marker(self) -> None:
         posted_notes: list[str] = []

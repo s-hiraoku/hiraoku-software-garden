@@ -304,7 +304,7 @@ class WakeAndWorkflowTests(unittest.TestCase):
         self.assertIn("package-manager-cache: false", wf)
         self.assertIn("uses: actions/upload-artifact@v6", wf)
         self.assertIn("--clean-clone-cache .garden/clones", wf)
-        self.assertEqual(wf.count("CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}"), 2)
+        self.assertEqual(wf.count("CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}"), 4)
 
     def test_claude_subscription_token_reaches_agent_but_not_checks(self) -> None:
         from garden.env_sanitize import build_allowed_env
@@ -443,4 +443,4 @@ class TestControlPlaneApprovalFetchToken(unittest.TestCase):
         from garden.hub import _render_hub_worker_workflow
 
         text = _render_hub_worker_workflow(hub_id="h", nursery_ref="v0.6.1")
-        self.assertEqual(text.count("GARDEN_CONTROL_PLANE_TOKEN: ${{ github.token }}"), 1)
+        self.assertEqual(text.count("GARDEN_CONTROL_PLANE_TOKEN: ${{ github.token }}"), 2)

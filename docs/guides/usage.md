@@ -186,7 +186,7 @@ python3 garden.py --workspace "$PWD/../projects" --catalog my-garden.toml check 
 
 ```sh
 # 1. 空のコントロールプレーンリポジトリを初期化（[hub].id・gardens/・hub-watch.yml を生成）
-garden hub init --target . --hub-id personal-hub --nursery-ref v0.8.1
+garden hub init --target . --hub-id personal-hub --nursery-ref v0.9.0
 
 # 2. 対象リポジトリを External（無汚染）モードで登録
 garden hub add https://github.com/you/my-cli.git --type cli
@@ -308,18 +308,22 @@ start=1 waiting=2
 ```
 
 - 依存先は、GitHub の Issue の「Blocked by」と、`garden plan` が作った Issue の `depends_on` から読みます。依存先が完了として閉じるまで待ちます。依存先を読めないときも待ちます（`dependencies_unreadable`）。
-- 同じガーデンにワーカーの PR が開いている間は、ファイルの重なりが分からないため、次の Issue を待たせます（`waiting_merge`）。人やほかのボットの PR は待ちません。
+- 同じガーデンにワーカーの PR が開いている間は、次の Issue を待たせます（`waiting_merge`）。`analysis = "agent"` で変えるファイルを見積もれていて、PR と重ならない Issue は待ちません。`garden schedule` は保存済みの見積もりを使うだけで、エージェントを動かしません。人やほかのボットの PR は待ちません。
 - 計画を作れないか、読めないリポジトリがあれば、終了コード `1` を返します。
 
 ワーカーに計画を作らせるには、コントロールプレーンの `garden.toml` に次を足します。`[worker.state]` が必要です。
 
 ```toml
 [worker.schedule]
-mode = "shadow"        # off（既定）| shadow | on
-overlap_ignore = []    # 重なりの判定で無視するファイルかディレクトリ
+mode = "shadow"               # off（既定）| shadow | on
+analysis = "none"             # none（既定）| agent（変えるファイルをエージェントに見積もらせる）
+analysis_max_issues = 10      # 1 回の見積もりで見る Issue の上限
+max_parallel = 2              # 同時に動かすレーンの上限（クラウドワーカーだけ）
+max_parallel_per_garden = 1   # 一つのガーデンのレーンの上限（2 まで）
+overlap_ignore = []           # 重なりの判定で無視するファイルかディレクトリ
 ```
 
-`shadow` では、実行のたびに計画を作って状態ストアの `schedule` に保存し、結果の JSON にも出します。着手する Issue と順番は `off` のときと同じです。`on` では、計画が選んだ Issue だけに、計画の順で着手します。`shadow` から `on` へ進める手順は [クラウドワーカー運用ガイド §3.2](worker-cloud.md#32-順番をワーカーに任せる) にあります。待ち理由の一覧は [ワーカーの実行計画設計書 §5.3](../design/worker-schedule.md#53-今回着手する-issue-の選び方) にあります。
+`shadow` では、実行のたびに計画を作って状態ストアの `schedule` に保存し、結果の JSON にも出します。着手する Issue と順番は `off` のときと同じです。`on` では、計画が選んだ Issue だけに、計画の順で着手します。`shadow` から `on` へ進める手順は [クラウドワーカー運用ガイド §3.2](worker-cloud.md#32-順番をワーカーに任せる) に、並列に動かす手順は [§3.3](worker-cloud.md#33-issue-を並列に動かす) にあります。待ち理由の一覧は [ワーカーの実行計画設計書 §5.3](../design/worker-schedule.md#53-今回着手する-issue-の選び方) にあります。
 
 全サブコマンドの仕様と終了コードは [詳細設計書 §8 CLI リファレンス](../design/detailed-design.md#8-cli-リファレンスgarden-サブコマンド一覧) を参照してください。
 
