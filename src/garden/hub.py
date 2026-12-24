@@ -1048,7 +1048,10 @@ def _render_hub_watch_workflow(nursery_ref: str) -> str:
         "        uses: actions/upload-artifact@v4\n"
         "        with:\n"
         "          name: garden-hub-watch-runs\n"
-        "          path: gardens/*/runs/\n"
+        "          # Keep only the outcome; agent and check output (steps/) stays on the runner.\n"
+        "          path: |\n"
+        "            gardens/*/runs/*/run.json\n"
+        "            gardens/*/runs/*/summary.md\n"
         "          if-no-files-found: ignore\n"
         "          retention-days: 30\n"
     )
@@ -1198,7 +1201,10 @@ jobs:
         uses: actions/upload-artifact@v6
         with:
           name: garden-cloud-worker-runs-${{ matrix.lane.id }}
-          path: gardens/*/runs/
+          # Keep only the outcome; agent and check output (steps/) stays on the runner.
+          path: |
+            gardens/*/runs/*/run.json
+            gardens/*/runs/*/summary.md
           if-no-files-found: ignore
           retention-days: 30
 

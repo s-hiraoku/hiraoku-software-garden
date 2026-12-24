@@ -201,7 +201,7 @@ garden --catalog garden.toml hub watch --flow verify --post-commit-status --json
 
 クラウドのワーカーを使う場合は、`worker.yml` が求める版以上の `--nursery-ref` を指定する必要があります（詳しくは[クラウドワーカー運用ガイド](worker-cloud.md)）。
 
-`garden hub init` が生成する `.github/workflows/hub-watch.yml` は、実行記録（`gardens/*/runs/`）を Actions Artifact として 30 日間保存します。定期実行（`schedule`）での Commit Status 書き戻しは既定で無効ですが、コントロールプレーン側リポジトリ変数 `GARDEN_POST_COMMIT_STATUS=true` と書き込み用トークン `secrets.GARDEN_TARGET_TOKEN` を設定すると定期実行でも書き戻されます。
+`garden hub init` が生成する `.github/workflows/hub-watch.yml` は、実行の結果（`run.json` と `summary.md`）を Actions Artifact として 30 日間保存します。エージェントとチェックの出力は保存しません。Git にも入りません。定期実行（`schedule`）での Commit Status 書き戻しは既定で無効ですが、コントロールプレーン側リポジトリ変数 `GARDEN_POST_COMMIT_STATUS=true` と書き込み用トークン `secrets.GARDEN_TARGET_TOKEN` を設定すると定期実行でも書き戻されます。
 
 個別コマンドも `--garden-dir gardens/<repo-id>` を付けることで、対象リポジトリを汚さずに実行できます（`doctor` / `run` / `spec-diff` / `plan` / `feedback` / `metrics` / `work` / `pr-watch`）。
 
