@@ -1265,7 +1265,8 @@ def init_hub(
 # stale operative pins in that guide. Why each bump was required is recorded
 # there (v0.6.1 approval-branch fetch, v0.6.2 identity-less commits, v0.6.3
 # review-thread resolve, v0.6.4 git ceiling in the PR-care sandbox, v0.7.0 [pr_watch] require_review,
-# which older versions silently ignore, v0.8.0 [worker.schedule]).
+# which older versions silently ignore, v0.8.0 [worker.schedule],
+# v0.8.1 PR care of garden:pr-ready PRs).
 _SEMVER_TAG_RE = re.compile(r"^v(\d+)\.(\d+)\.(\d+)$")
 
 
