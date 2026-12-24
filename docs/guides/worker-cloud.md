@@ -61,8 +61,8 @@ nursery_ref = "v0.9.2"
 
 [worker]
 runner_id = "cloud-ci"
-default_agent = "gemini"        # 既定エージェント（"gemini" や "claude" に変更可）
-fallback_agents = ["claude"]    # レート制限・利用上限・認証エラー・CLI 不在時のフォールバック順
+default_agent = "claude"        # 既定エージェント
+# fallback_agents = ["codex"]   # 任意。レート制限・利用上限・認証エラー・CLI 不在時のフォールバック順
 max_runtime_sec = 3600          # worker.yml の timeout-minutes と合わせる
 max_issues_per_run = 1
 max_prs_per_run = 5
@@ -115,7 +115,7 @@ garden hub worker-workflow --hub .                       # [hub].nursery_ref の
 garden hub worker-workflow --hub . --nursery-ref v0.9.2  # 版を明示する
 ```
 
-`worker.yml` が使うオプション（`--repo` など）は v0.6.0 で、非公開のコントロールプレーンから承認ブランチを取り直すための `GARDEN_CONTROL_PLANE_TOKEN` は v0.6.1 で、作者情報のない CI ランナーで PR の世話が commit するための代わりの作者は v0.6.2 で、対応したレビュー会話の resolve は v0.6.3 で、PR の世話のサンドボックスで一時フォルダやステップのフォルダから親の git リポジトリを見つけない設定は v0.6.4 で、レビューを待つ `[pr_watch] require_review` は v0.7.0 で、順番を決める `[worker.schedule]` は v0.8.0 で、`garden:pr-ready` の後に付いた指摘を拾う PR の世話は v0.8.1 で、レーンに分ける `--plan`・`--lane`・`--finish` は v0.9.0 で、Gemini サブスク枠（OAuth 復元）・複数アダプターの `GARDEN_PSTACK_ADAPTER`・レート制限時の自動フォールバックと既定エージェント設定は v0.9.2 で入ったため、`v0.9.2` より古い版のタグは拒否します。ブランチ名やコミットは確かめずに使います。
+`worker.yml` が使うオプション（`--repo` など）は v0.6.0 で、非公開のコントロールプレーンから承認ブランチを取り直すための `GARDEN_CONTROL_PLANE_TOKEN` は v0.6.1 で、作者情報のない CI ランナーで PR の世話が commit するための代わりの作者は v0.6.2 で、対応したレビュー会話の resolve は v0.6.3 で、PR の世話のサンドボックスで一時フォルダやステップのフォルダから親の git リポジトリを見つけない設定は v0.6.4 で、レビューを待つ `[pr_watch] require_review` は v0.7.0 で、順番を決める `[worker.schedule]` は v0.8.0 で、`garden:pr-ready` の後に付いた指摘を拾う PR の世話は v0.8.1 で、レーンに分ける `--plan`・`--lane`・`--finish` は v0.9.0 で、複数アダプターの `GARDEN_PSTACK_ADAPTER`・レート制限時の自動フォールバックと既定エージェント設定は v0.9.2 で入ったため、`v0.9.2` より古い版のタグは拒否します。ブランチ名やコミットは確かめずに使います。
 
 ### 2.6 秘密と変数を登録する
 
@@ -126,13 +126,13 @@ garden hub worker-workflow --hub . --nursery-ref v0.9.2  # 版を明示する
 | 秘密 | `GARDEN_TARGET_TOKEN` | 機械用の身元のトークン（§2.1） |
 | 秘密 | `GARDEN_STATE_TOKEN` | 状態ストアへ push できるトークン。`github.token` には切り替わりません |
 | 秘密 | `CLAUDE_CODE_OAUTH_TOKEN` または `ANTHROPIC_API_KEY` | Claude Code の認証。どちらか一方を登録する（§2.7） |
-| 秘密 | `GEMINI_OAUTH_CREDS_JSON`（任意で `GEMINI_GOOGLE_ACCOUNTS_JSON`） | Gemini CLI をサブスク枠（OAuth）で動かす認証情報。手元でログインした `~/.gemini/oauth_creds.json` の JSON 全文を登録する（§2.8）。API キー従量課金を使う場合は代わりに `GEMINI_API_KEY` を登録し、両方は登録しない |
-| 秘密 | `GEMINI_API_KEY`（または `GOOGLE_API_KEY`） | Gemini CLI を API キー従量課金で動かす場合だけ登録する（サブスク枠で使う場合は未登録にする） |
-| 変数 | `GOOGLE_CLOUD_PROJECT` | Google Workspace / Code Assist 契約など OAuth で GCP プロジェクト指定が必要な場合だけ設定する |
-| 変数 | `GARDEN_AGENT_NPM_PACKAGES` | ランナーに入れるエージェント CLI（例: `@google/gemini-cli @anthropic-ai/claude-code`）。空白区切り |
-| 変数 | `GARDEN_PSTACK_ADAPTER` | 共通の開発ハーネスのスキルを入れる先のエージェント（例: `gemini claude`）。空白区切りで複数指定でき、空なら同期しない |
-| 変数 | `GARDEN_WORKER_AGENT` | 既定エージェントの上書き（例: `gemini` や `claude`）。空なら `[worker].default_agent` や対象定義の既定を使う |
-| 変数 | `GARDEN_WORKER_FALLBACK_AGENTS` | フォールバック先のエージェント順（例: `claude` や `claude gemini`、空白区切り）。空なら `[worker].fallback_agents` や対象定義の `[workflow].fallback_agents` を使う |
+| 秘密 | `GEMINI_API_KEY`（または `GOOGLE_API_KEY`） | Gemini CLI を API キーの従量課金で動かす場合だけ登録する（§2.8） |
+| 秘密 | `OPENAI_API_KEY` | Codex を動かす場合だけ登録する |
+| 変数 | `GOOGLE_CLOUD_PROJECT` | エージェントが Google Cloud のプロジェクト指定を必要とする場合だけ設定する |
+| 変数 | `GARDEN_AGENT_NPM_PACKAGES` | ランナーに入れるエージェント CLI（例: `@anthropic-ai/claude-code`）。空白区切り |
+| 変数 | `GARDEN_PSTACK_ADAPTER` | 共通の開発ハーネスのスキルを入れる先のエージェント（例: `claude`）。空白区切りで複数指定でき、空なら同期しない |
+| 変数 | `GARDEN_WORKER_AGENT` | 既定エージェントの上書き（例: `claude`）。空なら `[worker].default_agent` や対象定義の既定を使う |
+| 変数 | `GARDEN_WORKER_FALLBACK_AGENTS` | フォールバック先のエージェント順（例: `codex`、空白区切り）。空なら `[worker].fallback_agents` や対象定義の `[workflow].fallback_agents` を使う |
 | 変数 | `GARDEN_WORKER_REPOS` | 定期起動で扱う対象リポジトリ ID（空白区切り）。空なら登録済みの全対象。ランナーに用意できないエージェントを使う対象を外すときに使う |
 | 変数 | `GARDEN_TRUST_PR_CODE` | `true` にすると、OS のサンドボックスが使えないときに使い捨て VM を境界として PR のコードを動かす。GitHub ホストのランナー（実行ごとに作り直す VM）でだけ使う |
 
@@ -151,45 +151,35 @@ garden hub worker-workflow --hub . --nursery-ref v0.9.2  # 版を明示する
 - **回数を抑える**: エージェントは費用を返さないことがあり、`daily_cost_usd` が効かない場合があります。`daily_max_runs` で一日の回数を抑えます。
 - **使い方の範囲**: 契約の利用枠は、本人の通常の個人利用を前提にしています。自分の対象リポジトリで、改変していない Claude Code を自分の契約で動かす範囲にとどめ、ほかの人の依頼を自分の契約で処理する使い方はしません。利用が多い場合や業務で使う場合は API キーを使います。最新の条件は提供元の利用規約と案内で確かめてください。
 
-### 2.8 Gemini CLI の認証を選ぶ（サブスク枠 / API キー）
+### 2.8 Gemini CLI を使う場合の認証
 
-| 方式 | 作り方 | 費用 |
-| --- | --- | --- |
-| サブスク枠 / OAuth（`GEMINI_OAUTH_CREDS_JSON`） | 手元で `gemini` を起動して Google アカウントでログインし、生成された `~/.gemini/oauth_creds.json` の内容をそのまま秘密 `GEMINI_OAUTH_CREDS_JSON` に登録する（必要なら `~/.gemini/google_accounts.json` を `GEMINI_GOOGLE_ACCOUNTS_JSON`、Workspace 契約等で要る場合は変数 `GOOGLE_CLOUD_PROJECT` も設定） | 契約のサブスク利用枠から使う（API キー従量課金は発生しない）。枠を使い切る・トークンが失効すると失敗し、設定済みのフォールバック先（`claude`）へ自動で切り替わる |
-| API キー（`GEMINI_API_KEY`） | Google AI Studio で発行する | 従量課金 |
+個人向け Google AI Pro / Ultra の契約枠では、クラウドワーカーから Gemini CLI を動かせません。`Login with Google` は 2026 年 6 月 18 日に終了しています（[Google の提供終了告知](https://developers.google.com/gemini-code-assist/docs/deprecations/code-assist-individuals)）。`worker.yml` は手元のログイン情報を復元しません。
 
-`GEMINI_OAUTH_CREDS_JSON` と `GEMINI_API_KEY`（または `GOOGLE_API_KEY`）を同時に登録すると、Gemini CLI は API キーを優先します。サブスク枠だけで使う場合は API キー側の秘密は登録しないでください（対象定義の `[agents.gemini]` に `env_allow = []` または `env_allow = ["GOOGLE_CLOUD_PROJECT"]` を明示すると、プロセス側にも API キーが渡らなくなります）。
+動かす場合は、従量課金の `GEMINI_API_KEY` を秘密に登録します。Gemini CLI の `-o json` は費用（`total_cost_usd`）を返さないため、`[agents.gemini]` に `allow_unknown_cost = true` を設定し、一日の上限は `[worker].daily_max_runs` で抑えます。ほかの認証経路は [ハーネス導入ガイド](harness-setup.md#gemini-cli-の認証経路非対話実行コスト上限の扱い) を参照してください。
 
-サブスク枠（OAuth）を使うときの注意は次のとおりです。
+### 2.9 既定エージェントと自動フォールバック
 
-- **`worker.yml` での復元と保護**: `worker.yml` は `GEMINI_OAUTH_CREDS_JSON` を専用ステップで `0600` の `~/.gemini/oauth_creds.json` に復元し、`~/.gemini/settings.json` の `security.auth.selectedType` を `oauth-personal` に設定します。`GEMINI_OAUTH_CREDS_JSON` 自体は `doctor` / `worker` / チェックの環境変数には渡らず、`pr-watch` のサンドボックスでもチェックや他アダプターから `oauth_creds.json` の読み取りを遮断します。
-- **対象定義の `allow_unknown_cost = true`**: Gemini CLI の `-o json` は費用（`total_cost_usd`）を返さないため、`[agents.gemini]` に `allow_unknown_cost = true` を設定し、一日の上限は `[worker].daily_max_runs` で抑えます。
-- **トークン失効と利用条件**: OAuth のリフレッシュトークンが失効・取り消しされた場合はフォールバック先へ切り替わります。復旧時は手元でログインし直して秘密を更新してください。また、個人向け Google AI Pro / Ultra・Google Workspace 契約での CLI 利用範囲や最新の提供条件は Google の案内・利用規約で確かめてください。
-
-### 2.9 Claude と Gemini の併用・既定設定・自動フォールバック
-
-対象のガーデン定義（`.garden/garden.toml` または `gardens/<repo>/garden.toml`）に Claude と Gemini の両方を定義しておくと、ワーカーは既定のエージェントで実行し、レート制限（429）・利用枠上限・過負荷（503/529）・認証エラー（OAuth トークン失効を含む）・CLI 不在で動作できなかった場合に、ワークツリーに変更が残っていないことを確認したうえでフォールバック先へ自動で切り替えます（Issue 実行と PR の世話の双方で有効）。仕様判断（`needs_spec_decision`）・`blocked`・事後ガード違反・日次上限到達ではフォールバックしません。
+対象のガーデン定義（`.garden/garden.toml` または `gardens/<repo>/garden.toml`）に複数のエージェントを定義しておくと、ワーカーは既定のエージェントで実行し、レート制限（429）・利用枠上限・過負荷（503/529）・認証エラー（トークン失効を含む）・CLI 不在で動作できなかった場合に、ワークツリーに変更が残っていないことを確認したうえでフォールバック先へ自動で切り替えます（Issue 実行と PR の世話の双方で有効）。仕様判断（`needs_spec_decision`）・`blocked`・事後ガード違反・日次上限到達ではフォールバックしません。
 
 ```toml
-[agents.gemini]
-adapter = "gemini"
-command = ["gemini", "-p", "Follow the task instructions from stdin.", "-o", "json", "--approval-mode", "auto_edit"]
-env_allow = []
-timeout_sec = 900
-allow_unknown_cost = true
-
 [agents.claude]
 adapter = "claude"
 command = ["claude", "-p", "{prompt}", "--output-format", "json"]
 timeout_sec = 900
 max_cost_usd = 1.5
 
+[agents.codex]
+adapter = "codex"
+command = ["codex", "exec", "--sandbox", "workspace-write", "--ephemeral", "--color", "never", "-"]
+timeout_sec = 900
+max_cost_usd = 1.5
+
 [workflow]
-default_agent = "gemini"
-fallback_agents = ["claude"]
+default_agent = "claude"
+fallback_agents = ["codex"]     # 任意。使える認証があるエージェントだけを書く
 ```
 
-既定エージェントの優先順位は、① 手動起動の `agent` 入力 / `--agent` / `GARDEN_WORKER_AGENT`、② コントロールプレーンの `[worker].default_agent`（既定は `gemini`、`claude` へ切り替え可）、③ 対象定義のステップ / `[workflow].default_agent` です。`garden doctor --cloud-worker` は候補チェーンのうち 1 つ以上が利用可能であれば `warn` にとどめて実行を継続し、すべて利用不可のときだけ `error` で止めます。
+既定エージェントの優先順位は、① 手動起動の `agent` 入力 / `--agent` / `GARDEN_WORKER_AGENT`、② コントロールプレーンの `[worker].default_agent`（`garden hub init` のひな形は `claude`）、③ 対象定義のステップ / `[workflow].default_agent` です。`garden doctor --cloud-worker` は候補チェーンのうち 1 つ以上が利用可能であれば `warn` にとどめて実行を継続し、すべて利用不可のときだけ `error` で止めます。
 
 ## 3. 起動と停止
 

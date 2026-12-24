@@ -441,55 +441,18 @@ class ConfigAndCandidateResolutionTests(unittest.TestCase):
                 with_worker_workflow=True,
             )
             cfg = read_worker_config(hub_dir / "garden.toml")
-            self.assertEqual(cfg.default_agent, "gemini")
-            self.assertEqual(cfg.fallback_agents, ("claude",))
+            self.assertEqual(cfg.default_agent, "claude")
+            self.assertEqual(cfg.fallback_agents, ())
 
-            # Workflow supports multi-adapter pstack sync, Gemini OAuth restore, GOOGLE_CLOUD_PROJECT, and agent overrides
+            # Workflow supports multi-adapter pstack sync, GOOGLE_CLOUD_PROJECT, and agent overrides
             wf = _render_hub_worker_workflow(hub_id="agent-hub", nursery_ref=f"v{__version__}")
             self.assertIn("for ad in \"${ADAPTERS[@]}\"; do", wf)
-            self.assertIn("Restore Gemini OAuth credentials", wf)
-            self.assertIn("GEMINI_OAUTH_CREDS_JSON: ${{ secrets.GEMINI_OAUTH_CREDS_JSON }}", wf)
+            # Personal Google login ended for Gemini CLI, so the runner never restores it.
+            self.assertNotIn("OAUTH_CREDS", wf)
             self.assertIn("GOOGLE_CLOUD_PROJECT: ${{ vars.GOOGLE_CLOUD_PROJECT }}", wf)
             self.assertIn("GOOGLE_API_KEY: ${{ secrets.GOOGLE_API_KEY }}", wf)
             self.assertIn("WORKER_AGENT: ${{ inputs.agent || vars.GARDEN_WORKER_AGENT }}", wf)
             self.assertIn("WORKER_FALLBACK_AGENTS: ${{ vars.GARDEN_WORKER_FALLBACK_AGENTS }}", wf)
-            self.assertIn("@google/gemini-cli", wf)
-
-            # Verify the embedded Gemini OAuth restore script writes 0600 oauth_creds.json and preserves settings.json
-            marker = "          python3 - <<'PY'\n"
-            start = wf.index(marker) + len(marker)
-            end = wf.index("\n          PY\n", start)
-            restore_script = "\n".join(
-                line[10:] if line.startswith("          ") else line
-                for line in wf[start:end].splitlines()
-            )
-            fake_home = Path(tmp) / "fake-home"
-            (fake_home / ".gemini").mkdir(parents=True)
-            (fake_home / ".gemini" / "settings.json").write_text(
-                json.dumps({"mcpServers": {"playwright": {"command": "npx"}}}),
-                encoding="utf-8",
-            )
-            proc = subprocess.run(
-                [sys.executable, "-c", restore_script],
-                env={
-                    "HOME": str(fake_home),
-                    "GEMINI_OAUTH_CREDS_JSON": json.dumps({"refresh_token": "rt-test", "access_token": "at-test"}),
-                    "GEMINI_GOOGLE_ACCOUNTS_JSON": json.dumps({"active": "user@example.com"}),
-                },
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-            self.assertEqual(proc.returncode, 0, proc.stderr)
-            creds_file = fake_home / ".gemini" / "oauth_creds.json"
-            self.assertTrue(creds_file.is_file())
-            self.assertEqual(creds_file.stat().st_mode & 0o777, 0o600)
-            self.assertEqual(json.loads(creds_file.read_text(encoding="utf-8"))["refresh_token"], "rt-test")
-            acct_file = fake_home / ".gemini" / "google_accounts.json"
-            self.assertEqual(acct_file.stat().st_mode & 0o777, 0o600)
-            restored_settings = json.loads((fake_home / ".gemini" / "settings.json").read_text(encoding="utf-8"))
-            self.assertEqual(restored_settings["security"]["auth"]["selectedType"], "oauth-personal")
-            self.assertIn("playwright", restored_settings["mcpServers"])
 
             # Empty default_agent rejected
             bad = hub_dir / "bad.toml"
@@ -983,34 +946,8 @@ class WorkerDoctorAndWiringTests(unittest.TestCase):
             self.assertEqual(captured.get("worker_default_agent"), "claude")
             self.assertEqual(captured.get("fallback_agents"), ("gemini",))
 
-    def test_gemini_oauth_secrets_excluded_from_env_and_sandboxed_from_checks(self) -> None:
-        from garden.env_sanitize import build_allowed_env
+    def test_gemini_login_file_sandboxed_from_checks_and_other_agents(self) -> None:
         from garden.pr_watch import _resolve_pr_sandbox_prefix
-
-        src = {
-            "PATH": "/usr/bin",
-            "HOME": "/tmp/h",
-            "GEMINI_OAUTH_CREDS_JSON": '{"refresh_token":"secret"}',
-            "GEMINI_GOOGLE_ACCOUNTS_JSON": '{"active":"a@b.c"}',
-            "GOOGLE_CLOUD_PROJECT": "my-proj",
-        }
-        agent_env = build_allowed_env(
-            kind="agent",
-            adapter="gemini",
-            env_allow=("GEMINI_OAUTH_CREDS_JSON", "GOOGLE_CLOUD_PROJECT"),
-            env_allow_declared=True,
-            source_env=src,
-        )
-        self.assertNotIn("GEMINI_OAUTH_CREDS_JSON", agent_env)
-        self.assertNotIn("GEMINI_GOOGLE_ACCOUNTS_JSON", agent_env)
-        self.assertEqual(agent_env.get("GOOGLE_CLOUD_PROJECT"), "my-proj")
-
-        check_env = build_allowed_env(
-            kind="check",
-            env_allow=("GEMINI_OAUTH_CREDS_JSON",),
-            source_env=src,
-        )
-        self.assertNotIn("GEMINI_OAUTH_CREDS_JSON", check_env)
 
         if sys.platform == "darwin" and shutil.which("sandbox-exec"):
             with tempfile.TemporaryDirectory() as tmp:

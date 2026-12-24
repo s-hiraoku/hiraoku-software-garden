@@ -1105,7 +1105,7 @@ on:
         required: false
         default: ''
       agent:
-        description: 'Optional primary agent override (e.g. gemini or claude; empty = GARDEN_WORKER_AGENT or [worker].default_agent)'
+        description: 'Optional primary agent override (e.g. claude or codex; empty = GARDEN_WORKER_AGENT or [worker].default_agent)'
         required: false
         default: ''
       dry_run:
@@ -1138,7 +1138,6 @@ jobs:
 @CHECKOUT@
 @AGENT_CLIS@
 @PSTACK@
-@GEMINI_OAUTH@
 @PREFLIGHT@
       - name: Plan the lanes
         id: plan
@@ -1197,7 +1196,6 @@ jobs:
 @CHECKOUT@
 @AGENT_CLIS@
 @PSTACK@
-@GEMINI_OAUTH@
 @LANE_PREFLIGHT@
       - name: Run Garden cloud worker (--once)
         env:
@@ -1305,7 +1303,7 @@ _WORKER_WORKFLOW_PARTS = {
 """,
     "AGENT_CLIS": """\
       # Agent CLIs: set repository variable GARDEN_AGENT_NPM_PACKAGES
-      # (e.g. '@google/gemini-cli @anthropic-ai/claude-code') to install them on the runner.
+      # (e.g. '@anthropic-ai/claude-code', space-separated) to install them on the runner.
       - name: Set up Node.js for agent CLIs
         if: ${{ vars.GARDEN_AGENT_NPM_PACKAGES != '' }}
         uses: actions/setup-node@v5
@@ -1323,7 +1321,7 @@ _WORKER_WORKFLOW_PARTS = {
 """,
     "PSTACK": """\
       # Common harness skills: set repository variable GARDEN_PSTACK_ADAPTER
-      # (e.g. 'gemini claude', space-separated) to install the pinned pstack skills for each agent.
+      # (e.g. 'claude' or 'claude codex', space-separated) to install the pinned pstack skills for each agent.
       - name: Sync pinned pstack skills
         if: ${{ vars.GARDEN_PSTACK_ADAPTER != '' }}
         env:
@@ -1333,72 +1331,6 @@ _WORKER_WORKFLOW_PARTS = {
           for ad in "${ADAPTERS[@]}"; do
             python3 .garden/nursery-cli/garden.py harness sync-pstack --adapter "$ad" --apply
           done
-""",
-    "GEMINI_OAUTH": """\
-      # Gemini CLI subscription quota (OAuth): set secret GEMINI_OAUTH_CREDS_JSON
-      # (contents of local ~/.gemini/oauth_creds.json) and omit GEMINI_API_KEY /
-      # GOOGLE_API_KEY so Gemini CLI uses your subscription quota instead of API billing.
-      - name: Restore Gemini OAuth credentials
-        env:
-          GEMINI_OAUTH_CREDS_JSON: ${{ secrets.GEMINI_OAUTH_CREDS_JSON }}
-          GEMINI_GOOGLE_ACCOUNTS_JSON: ${{ secrets.GEMINI_GOOGLE_ACCOUNTS_JSON }}
-        run: |
-          python3 - <<'PY'
-          import json, os
-          from pathlib import Path
-
-          creds_raw = os.environ.get('GEMINI_OAUTH_CREDS_JSON', '').strip()
-          if not creds_raw:
-              raise SystemExit(0)
-          try:
-              creds = json.loads(creds_raw)
-          except json.JSONDecodeError:
-              raise SystemExit('GEMINI_OAUTH_CREDS_JSON is not valid JSON')
-          if not isinstance(creds, dict):
-              raise SystemExit('GEMINI_OAUTH_CREDS_JSON must be a JSON object')
-
-          gdir = Path.home() / '.gemini'
-          gdir.mkdir(mode=0o700, parents=True, exist_ok=True)
-          os.chmod(gdir, 0o700)
-
-          def write_private(path: Path, payload: str) -> None:
-              fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-              with os.fdopen(fd, 'w', encoding='utf-8') as fh:
-                  fh.write(payload)
-              os.chmod(path, 0o600)
-
-          write_private(gdir / 'oauth_creds.json', json.dumps(creds, indent=2) + '\\n')
-
-          acct_raw = os.environ.get('GEMINI_GOOGLE_ACCOUNTS_JSON', '').strip()
-          if acct_raw:
-              try:
-                  acct = json.loads(acct_raw)
-              except json.JSONDecodeError:
-                  raise SystemExit('GEMINI_GOOGLE_ACCOUNTS_JSON is not valid JSON')
-              if not isinstance(acct, dict):
-                  raise SystemExit('GEMINI_GOOGLE_ACCOUNTS_JSON must be a JSON object')
-              write_private(gdir / 'google_accounts.json', json.dumps(acct, indent=2) + '\\n')
-
-          settings_path = gdir / 'settings.json'
-          settings = {}
-          if settings_path.is_file():
-              try:
-                  loaded = json.loads(settings_path.read_text(encoding='utf-8'))
-                  if isinstance(loaded, dict):
-                      settings = loaded
-              except Exception:
-                  settings = {}
-          security = settings.setdefault('security', {})
-          if not isinstance(security, dict):
-              security = {}
-              settings['security'] = security
-          auth = security.setdefault('auth', {})
-          if not isinstance(auth, dict):
-              auth = {}
-              security['auth'] = auth
-          auth['selectedType'] = 'oauth-personal'
-          write_private(settings_path, json.dumps(settings, indent=2) + '\\n')
-          PY
 """,
     "PREFLIGHT": """\
       - name: Preflight cloud worker diagnostics
@@ -1484,8 +1416,7 @@ def init_hub(
     worker_toml_block = (
         "\n[worker]\n"
         'runner_id = "cloud-ci"\n'
-        'default_agent = "gemini"\n'
-        'fallback_agents = ["claude"]\n'
+        'default_agent = "claude"\n'
         "max_runtime_sec = 3600\n"
         "claim_ttl_sec = 4500\n"
         "max_issues_per_run = 1\n"
