@@ -182,9 +182,11 @@ def render_wake_sender_workflow(
         group = f"garden-wake-{event_types}"
         event_env = [f"          EVENT_TYPES: {event_types}"]
         send = [
+            "          failed=0",
             "          for event_type in $EVENT_TYPES; do",
-            '            gh api -X POST "repos/$CONTROL_PLANE/dispatches" -f "event_type=$event_type"',
+            '            gh api -X POST "repos/$CONTROL_PLANE/dispatches" -f "event_type=$event_type" || failed=1',
             "          done",
+            '          exit "$failed"',
         ]
     lines = [
         f"name: {WAKE_SENDER_WORKFLOW_NAME}",
