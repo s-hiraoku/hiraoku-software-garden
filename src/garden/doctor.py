@@ -16,7 +16,7 @@ from garden.adapters import resolve_agent_candidates
 from garden.catalog import read_catalog
 from garden.resources import nursery_root as _resolve_nursery_root
 from garden.definition import AgentConfig, GARDEN_DEF_REL_PATH, DefinitionError, load_definition
-from garden.env_sanitize import DEFAULT_ADAPTER_ALLOWED_ENV_KEYS
+from garden.env_sanitize import DEFAULT_ADAPTER_ALLOWED_ENV_KEYS, build_allowed_env
 from garden.git_utils import GitError, list_remotes, repo_root
 from garden.hub import (
     RUNNER_ID_RE,
@@ -687,14 +687,24 @@ def _has_gemini_oauth_credentials() -> bool:
     )
 
 
-def _has_antigravity_login(executable: str) -> bool:
-    """Return True when `<executable> login --status` exits with 0."""
+def _has_antigravity_login(executable: str, agent_cfg: AgentConfig) -> bool:
+    """Return True when `<executable> login --status` exits with 0.
+
+    Runs with the same allowlisted environment as the agent, so worker tokens never
+    reach the configured CLI.
+    """
     try:
         proc = subprocess.run(
             [executable, "login", "--status"],
             stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            env=build_allowed_env(
+                kind="agent",
+                adapter=agent_cfg.adapter,
+                env_allow=agent_cfg.env_allow,
+                env_allow_declared=agent_cfg.env_allow_declared,
+            ),
             timeout=10,
             check=False,
         )
@@ -714,7 +724,7 @@ def _check_single_agent_availability(
         issues.append(f"{repo_id}.{agent_cfg.name} CLI not found: {agent_cfg.command[0]}")
     required_any = _REQUIRED_ADAPTER_AUTH_ENV_ANY.get(agent_cfg.adapter, ())
     allow_gemini_oauth_file = False
-    allow_antigravity_login = False
+    allow_antigravity_login = agent_cfg.adapter == "antigravity"
     if agent_cfg.env_allow_declared:
         declared_keys = tuple(agent_cfg.env_allow)
         overlap_auth = tuple(k for k in required_any if k in declared_keys)
@@ -728,14 +738,10 @@ def _check_single_agent_availability(
             )
             if agent_cfg.adapter == "gemini" and not required_candidates:
                 allow_gemini_oauth_file = True
-            elif agent_cfg.adapter == "antigravity" and not required_candidates:
-                allow_antigravity_login = True
     else:
         required_candidates = required_any
         if agent_cfg.adapter == "gemini":
             allow_gemini_oauth_file = True
-        elif agent_cfg.adapter == "antigravity":
-            allow_antigravity_login = True
 
     has_env_auth = bool(required_candidates) and any(
         (os.environ.get(k) or "").strip() for k in required_candidates
@@ -745,7 +751,7 @@ def _check_single_agent_availability(
         allow_antigravity_login
         and not has_env_auth
         and cli_path is not None
-        and _has_antigravity_login(cli_path)
+        and _has_antigravity_login(cli_path, agent_cfg)
     )
     if (
         required_candidates or allow_gemini_oauth_file or allow_antigravity_login

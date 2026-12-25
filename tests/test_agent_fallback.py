@@ -1123,7 +1123,8 @@ class AntigravityDoctorAuthTests(unittest.TestCase):
                 ["/fake/bin/fake-agy", "login", "--status"],
             )
             self.assertEqual(run_mock.call_args.kwargs["timeout"], 10)
-            self.assertIs(run_mock.call_args.kwargs["stdin"], subprocess.DEVNULL)
+            for stream in ("stdin", "stdout", "stderr"):
+                self.assertIs(run_mock.call_args.kwargs[stream], subprocess.DEVNULL)
 
             # TimeoutExpired -> treated as not logged in without raising
             with (
@@ -1188,6 +1189,58 @@ class AntigravityDoctorAuthTests(unittest.TestCase):
                 issues = _check_single_agent_availability("app", empty_allow_cfg)
             self.assertEqual(len(issues), 1)
             self.assertIn("agy login", issues[0])
+
+    def test_antigravity_login_is_checked_when_declared_auth_key_is_unset(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            for exit_code in (0, 1):
+                fake_agy = tmp_path / f"fake-agy-{exit_code}"
+                self._write_fake_agy(fake_agy, exit_code=exit_code)
+                cfg = AgentConfig(
+                    name="agy",
+                    adapter="antigravity",
+                    command=(str(fake_agy), "-p", "{prompt}"),
+                    env_allow=("GEMINI_API_KEY",),
+                    env_allow_declared=True,
+                )
+                with (
+                    self.subTest(exit_code=exit_code),
+                    mock.patch.dict(os.environ, self._clean_env(tmp_path), clear=True),
+                ):
+                    issues = _check_single_agent_availability("app", cfg)
+                    if exit_code == 0:
+                        self.assertEqual(issues, [])
+                    else:
+                        self.assertEqual(len(issues), 1)
+                        self.assertIn("GEMINI_API_KEY", issues[0])
+                        self.assertIn("agy login", issues[0])
+
+    def test_antigravity_login_check_hides_worker_tokens_and_ignores_output(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            seen_env = tmp_path / "seen-env.txt"
+            fake_agy = tmp_path / "fake-agy"
+            fake_agy.write_text(
+                f'#!/bin/sh\nenv > "{seen_env}"\nprintf "\\377"\nprintf "\\377" >&2\nexit 0\n',
+                encoding="utf-8",
+            )
+            fake_agy.chmod(0o755)
+            cfg = AgentConfig(
+                name="agy", adapter="antigravity", command=(str(fake_agy), "-p", "{prompt}")
+            )
+            tokens = {
+                "GH_TOKEN": "secret-gh",
+                "GARDEN_STATE_TOKEN": "secret-state",
+                "GARDEN_CONTROL_PLANE_TOKEN": "secret-cp",
+            }
+            with mock.patch.dict(
+                os.environ, {**self._clean_env(tmp_path), **tokens}, clear=True
+            ):
+                issues = _check_single_agent_availability("app", cfg)
+            self.assertEqual(issues, [])
+            env_text = seen_env.read_text(encoding="utf-8", errors="replace")
+            self.assertIn("HOME=", env_text)
+            self.assertNotIn("secret-", env_text)
 
     def test_antigravity_missing_cli_skips_login_status_and_reports_cli_not_found(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
