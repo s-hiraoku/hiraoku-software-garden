@@ -165,6 +165,11 @@ def normalize_loops_section(raw: Any) -> dict[str, dict[str, Any]]:
             record["lanes"] = [lane for lane in lanes if isinstance(lane, str)]
         if isinstance(entry.get("last_run"), dict):
             record["last_run"] = dict(entry["last_run"])
+        told = entry.get("stale_told")  # hook name -> the stop it was told about
+        if isinstance(told, dict):
+            record["stale_told"] = {
+                k: v for k, v in told.items() if isinstance(k, str) and isinstance(v, str)
+            }
         section[name] = record
     return section
 

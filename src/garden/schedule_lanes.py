@@ -14,8 +14,10 @@ import json
 from pathlib import Path
 import re
 from typing import Any
+import uuid
 
 from garden.fs_utils import atomic_write_private_bytes, is_finite_number, is_strict_int
+from garden.hooks import notify
 from garden.hub import RUNNER_ID_RE, WorkerConfig
 from garden.loops import RUN_PR_CARE, implement_loop, is_stale, read_loops
 from garden.schedule import IssueRef, startable_after_run, summarize_lanes
@@ -161,6 +163,7 @@ def finish_worker_run(
     """Record the lanes' usage and results, and wake the worker when more can start (§7.4).
 
     With `[loops]`, also wake every other loop that has not started for its `stale_after`.
+    With `[hooks]`, tell the personal agents what the lanes changed.
     """
     loops = read_loops(catalog_path, worker_cfg)
     if loop is not None and loop not in loops:
@@ -296,6 +299,16 @@ def finish_worker_run(
             except (RuntimeError, ValueError) as error:
                 errors.append(f"could not wake the loop {name}: {error}")
                 result["exit_code"] = 1
+    # Last, when everything is recorded: a hook that fails or hangs can no longer lose anything.
+    result["hooks"] = notify(
+        catalog_path,
+        result,
+        hub_id=hub_id,
+        # The same plan gives the same event IDs, so a finish that runs twice is recognized.
+        run_key=plan_id if planned else uuid.uuid4().hex,
+        store=store,
+        loop_records=records,
+    )
     return result
 
 

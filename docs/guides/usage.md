@@ -217,7 +217,7 @@ python3 garden.py --workspace "$PWD/../projects" --catalog my-garden.toml check 
 
 ```sh
 # 1. 空のコントロールプレーンリポジトリを初期化（[hub].id・gardens/・hub-watch.yml を生成）
-garden hub init --target . --hub-id personal-hub --nursery-ref v0.10.0
+garden hub init --target . --hub-id personal-hub --nursery-ref v0.11.0
 
 # 2. 対象リポジトリを External（無汚染）モードで登録
 garden hub add https://github.com/you/my-cli.git --type cli
@@ -316,6 +316,7 @@ garden --catalog garden.toml hub watch --flow verify --post-commit-status --json
 | `garden hub init\|add\|watch ...` | 外部コントロールプレーンリポジトリの初期化（`init`）、対象リポジトリの External（無汚染）モード登録（`add`）、および登録済み対象の一括クリーン隔離同期・検証・Commit Status 書き戻し（`watch`）を行う |
 | `garden hub worker-workflow\|wake\|wake-workflow ...` | 既存のコントロールプレーンへクラウドワーカーの `worker.yml` を足す（`worker-workflow`）、クラウドワーカーへ起床通知を送る（`wake`）、対象リポジトリへ `garden:ready` の付与と PR の変化で起床通知を送るワークフローを足す（`wake-workflow`）。手順は [クラウドワーカー運用ガイド](worker-cloud.md) |
 | `garden loop list\|check\|register\|unregister [<名前>] [--scheduler github_actions\|launchd] [--apply] [--json]` | 運用ループ（`[loops]`）の一覧、定義・登録・実行の照合、スケジューラーへの登録と取り外し（既定は変更内容の表示だけ）を行う。手順は [クラウドワーカー運用ガイド §3.4](worker-cloud.md#34-pr-の世話を分け定期起動を登録する) |
+| `garden hook test <名前> [--hub <dir>] [--json]` | 出来事を外のエージェントに知らせる Hook（`[hooks]`）の宛先に、試しの `ping` を送る。受け付けられなければ 1 で終わる。手順は [クラウドワーカー運用ガイド §3.5](worker-cloud.md#35-出来事をパーソナルエージェントに知らせる任意) |
 | `garden template-gate (--type TYPE \| --all) [--version N] [--output PATH]` | テンプレート公開ゲートを実行し `release-evidence.json` を生成する（`--type` または `--all` のどちらか必須） |
 | `garden report <run-dir> [--post-github-issue N \| --post-commit-status \| --notify-tracking-issues] [--repo OWNER/REPO]` | 要約生成、Issue/PR 報告、Commit Status 書き戻し（`garden/<hub_id>/<flow>`）、仕様ごとの `tracking_issue` 結実通知・取り下げを行う |
 | `garden reflect <run-dir> [--base main] [--execute]` | 工程⑥の反映ゲートを評価する（既定はドライラン） |
@@ -386,7 +387,7 @@ CI ワークフローの発火条件は次のとおりです。
 - [Nursery CI](../../.github/workflows/ci.yml) は、すべての PR と `main` への push で実行されます。
 - [CodeRabbit Trigger](../../.github/workflows/coderabbit-trigger.yml) は、PR を開いたとき（下書きは解除したとき）に CodeRabbit の「Trigger review」チェックボックスを自動で入れます。無料枠の上限に当たった場合は、枠が戻る時刻まで待って `@coderabbitai review` をコメントします。CodeRabbit は GitHub Actions のボット名義の操作に反応しないため、シークレット `CODERABBIT_TRIGGER_TOKEN`（このリポジトリだけを対象に Pull requests の Read and write を許可した、ユーザーの fine-grained PAT）が必要です。未設定なら警告を出して何もしません。フォークからの PR は対象外です。
 - [Garden Self-Dogfood](../../.github/workflows/garden-dogfood.yml) は、`main` への push、手動実行（`workflow_dispatch`）、および `.garden/**`、`docs/specs/**`、対象ワークフロー、形式検証スキルを変更する PR で実行されます。
-- [Release tag version](../../.github/workflows/version-tag.yml) は、`v*` タグの push 後に、タグ名から先頭の `v` を除いた文字列と `src/garden/__init__.py` の `__version__` を比べます。タグを打つ前に、その値へ合わせたコミットを `main` へマージします。いまの `__version__` は `0.10.0` なので、合わせる前に別バージョンのタグを push すると失敗します。失敗したタグは動かさず、同じ名前では打ち直さず、`--nursery-ref` にも使いません。`__version__` を次の版に合わせたコミットをマージしてから、その版の新しいタグを push します。
+- [Release tag version](../../.github/workflows/version-tag.yml) は、`v*` タグの push 後に、タグ名から先頭の `v` を除いた文字列と `src/garden/__init__.py` の `__version__` を比べます。タグを打つ前に、その値へ合わせたコミットを `main` へマージします。いまの `__version__` は `0.11.0` なので、合わせる前に別バージョンのタグを push すると失敗します。失敗したタグは動かさず、同じ名前では打ち直さず、`--nursery-ref` にも使いません。`__version__` を次の版に合わせたコミットをマージしてから、その版の新しいタグを push します。
 
 ---
 

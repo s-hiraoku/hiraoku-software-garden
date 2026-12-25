@@ -385,6 +385,7 @@ def work_issue(
             "pr_url": None,
             "pr_number": None,
             "issue_note_warning": None,
+            "issue_report": None,
             "usage": usage_payload,
             "max_cost_usd": max_cost_usd,
             "agent_steps_executed": agent_steps_executed,
@@ -395,7 +396,7 @@ def work_issue(
         if run_res.verdict != "SATISFIED" or run_res.run_dir is None:
             if should_touch_github_issue and run_res.run_dir is not None:
                 assert effective_issue_num is not None
-                post_github_report(
+                summary["issue_report"] = post_github_report(
                     run_res.run_dir, effective_issue_num, cwd=root, gh_repo=gh_repo
                 )
                 marked_running = False
@@ -462,7 +463,7 @@ def work_issue(
             if ref_res["allowed_action"] in ("blocked", "none") or not ref_res.get("executed"):
                 if should_touch_github_issue:
                     assert effective_issue_num is not None
-                    post_github_report(
+                    summary["issue_report"] = post_github_report(
                         run_res.run_dir, effective_issue_num, cwd=root, gh_repo=gh_repo
                     )
                     marked_running = False
