@@ -6,8 +6,8 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from garden.artifacts import render_summary_markdown, resolve_report_kind
-from garden.spec import parse_spec_markdown
+from garden.core.artifacts import render_summary_markdown, resolve_report_kind
+from garden.core.spec import parse_spec_markdown
 from garden.control.report import (
     clear_github_running,
     label_transition_for,

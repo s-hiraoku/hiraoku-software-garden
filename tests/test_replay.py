@@ -1,4 +1,4 @@
-"""Unit, CLI, and 1-cycle E2E tests for `garden.replay` (`garden-replay/1`, MVP-13 Phase 4)."""
+"""Unit, CLI, and 1-cycle E2E tests for `garden.core.replay` (`garden-replay/1`, MVP-13 Phase 4)."""
 
 from __future__ import annotations
 
@@ -10,8 +10,8 @@ import sys
 import tempfile
 import unittest
 
-from garden.lessons import collect_lessons, find_promotion_candidates
-from garden.replay import (
+from garden.core.lessons import collect_lessons, find_promotion_candidates
+from garden.core.replay import (
     REPLAY_SCHEMA,
     ReplayCase,
     evaluate_replay_gate,

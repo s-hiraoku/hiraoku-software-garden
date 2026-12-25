@@ -9,7 +9,7 @@ import json
 from pathlib import Path
 from typing import Any
 
-from garden.feedback import summarize_interventions
+from garden.core.feedback import summarize_interventions
 from garden.control.hub import read_intake_config
 from garden.control.work_metrics import collect_work_metrics
 from garden.control.proposal_store_sync import synced_proposal_store

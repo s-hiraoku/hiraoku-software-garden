@@ -10,7 +10,7 @@ import subprocess
 import sys
 import tomllib
 
-from garden.git_utils import GitError, git_output
+from garden.core.git_utils import GitError, git_output
 
 _REPO_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]*$")
 

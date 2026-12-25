@@ -44,11 +44,11 @@ try:
 except ImportError:  # pragma: no cover - non-POSIX fallback
     fcntl = None  # type: ignore[assignment]
 
-from garden.adapters.base import AgentUsage
+from garden.core.adapters.base import AgentUsage
 from garden.control.catalog import read_catalog
-from garden.definition import DefinitionError, GardenDefinition, ensure_flow_available
-from garden.fs_utils import atomic_write_private_bytes, is_finite_number, is_strict_int
-from garden.git_utils import GitError, repo_root
+from garden.core.definition import DefinitionError, GardenDefinition, ensure_flow_available
+from garden.core.fs_utils import atomic_write_private_bytes, is_finite_number, is_strict_int
+from garden.core.git_utils import GitError, repo_root
 from garden.control.handoff import parse_proposal_origin_marker
 from garden.control.hooks import added_label, notify
 from garden.control.hub import (
@@ -126,7 +126,7 @@ from garden.control.schedule_lanes import (
     split_lane_id,
     write_lane_result,
 )
-from garden.spec import verify_trust_anchor
+from garden.core.spec import verify_trust_anchor
 from garden.control.state_store import (
     LOOPS_STATE_KEY,
     SCHEDULE_STATE_KEY,

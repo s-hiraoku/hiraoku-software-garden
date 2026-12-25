@@ -8,9 +8,9 @@ import tomllib
 from typing import Any
 
 from garden.control.catalog import read_catalog
-from garden.definition import GARDEN_DEF_REL_PATH, DefinitionError, load_definition
+from garden.core.definition import GARDEN_DEF_REL_PATH, DefinitionError, load_definition
 from garden.control.doctor import run_doctor
-from garden.git_utils import GitError, head_commit, is_dirty, repo_root
+from garden.core.git_utils import GitError, head_commit, is_dirty, repo_root
 from garden.control.hub import read_hub_config, read_worker_config, resolve_garden_layout
 from garden.control.metrics import collect_garden_metrics
 from garden.control.state_store import (
@@ -19,7 +19,7 @@ from garden.control.state_store import (
     open_state_store,
     resolve_git_branch_local_path,
 )
-from garden.templates import available_template_versions, default_nursery_root
+from garden.core.templates import available_template_versions, default_nursery_root
 
 
 def inspect_garden_status(

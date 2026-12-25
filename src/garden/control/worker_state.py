@@ -6,7 +6,7 @@ import json
 from pathlib import Path
 from typing import Any
 
-from garden.fs_utils import atomic_write_private_bytes
+from garden.core.fs_utils import atomic_write_private_bytes
 
 
 MAX_FAILURE_RETRY_SEC = 6 * 3600

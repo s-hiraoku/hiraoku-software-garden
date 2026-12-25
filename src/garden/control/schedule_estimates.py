@@ -10,9 +10,9 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from typing import Any
 
-from garden.adapters.base import AgentUsage
-from garden.definition import AgentConfig, DefinitionError, GardenDefinition
-from garden.git_utils import GitError
+from garden.core.adapters.base import AgentUsage
+from garden.core.definition import AgentConfig, DefinitionError, GardenDefinition
+from garden.core.git_utils import GitError
 from garden.control.schedule import IssueRef
 from garden.control.schedule_analysis import (
     IssueText,

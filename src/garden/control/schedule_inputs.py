@@ -15,7 +15,7 @@ import re
 from typing import Any, Protocol
 import uuid
 
-from garden.fs_utils import is_strict_int
+from garden.core.fs_utils import is_strict_int
 from garden.control.planner import parse_work_marker
 from garden.control.pr_watch import _run_gh
 from garden.control.schedule import (

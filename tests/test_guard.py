@@ -2,8 +2,8 @@ from pathlib import Path
 import tempfile
 import unittest
 
-from garden.definition import DelegationConfig
-from garden.guard import match_glob, snapshot_untracked_files, verify_post_agent_guard
+from garden.core.definition import DelegationConfig
+from garden.core.guard import match_glob, snapshot_untracked_files, verify_post_agent_guard
 from tests.helpers import commit_all, git, init_target_repo
 
 

@@ -21,7 +21,7 @@ import unittest
 from unittest import mock
 
 from garden.cli import _print_hook_failures, main as cli_main
-from garden.env_sanitize import build_allowed_env
+from garden.core.env_sanitize import build_allowed_env
 from garden.control.hooks import (
     HookSendError,
     added_label,

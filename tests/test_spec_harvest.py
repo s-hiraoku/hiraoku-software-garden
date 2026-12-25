@@ -10,18 +10,18 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from garden.artifacts import (
+from garden.core.artifacts import (
     render_spec_harvest_markdown,
     resolve_report_kind,
     resolve_spec_harvest_decisions,
 )
-from garden.definition import DefinitionError
-from garden.engine import run_flow
+from garden.core.definition import DefinitionError
+from garden.core.engine import run_flow
 from garden.control.report import (
     find_spec_harvest_marker,
     notify_tracking_issues,
 )
-from garden.spec import SpecError, parse_spec_markdown
+from garden.core.spec import SpecError, parse_spec_markdown
 from tests.helpers import PSTACK_SHA, commit_all, git, init_target_repo, run_cli
 
 

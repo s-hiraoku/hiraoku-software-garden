@@ -6,13 +6,13 @@ from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 import re
 
-from garden.definition import (
+from garden.core.definition import (
     GARDEN_DEF_REL_PATH,
     DefinitionError,
     GardenDefinition,
     load_definition_bytes,
 )
-from garden.git_utils import (
+from garden.core.git_utils import (
     GitError,
     blob_sha_at,
     read_file_at,

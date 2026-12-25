@@ -22,12 +22,12 @@ import tempfile
 import time
 from typing import Any, Iterator, Sequence
 
-from garden.fs_utils import (
+from garden.core.fs_utils import (
     atomic_write_private_bytes,
     ensure_no_symlink_subpath,
     is_strict_int,
 )
-from garden.proposal import (
+from garden.core.proposal import (
     PROPOSAL_ID_RE,
     ParsedProposal,
     build_transcribed_body,
@@ -520,7 +520,7 @@ class ProposalStore:
             text = md_path.read_text(encoding="utf-8")
         except (OSError, UnicodeDecodeError):
             return ()
-        from garden.proposal import _parse_body_sections, _split_frontmatter_and_body
+        from garden.core.proposal import _parse_body_sections, _split_frontmatter_and_body
 
         _, body = _split_frontmatter_and_body(text)
         if body is None:

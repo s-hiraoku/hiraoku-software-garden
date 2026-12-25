@@ -10,7 +10,7 @@ import subprocess
 import tempfile
 from typing import Any
 
-from garden.definition import (
+from garden.core.definition import (
     GARDEN_DEF_REL_PATH,
     HARNESS_NAME_RE,
     SHA40_RE,
@@ -18,9 +18,9 @@ from garden.definition import (
     load_definition,
     load_definition_bytes,
 )
-from garden.engine import resolve_flow_for_trigger
-from garden.git_utils import GitError, read_file_at, repo_root, resolve_branch_commit
-from garden.harness import (
+from garden.core.engine import resolve_flow_for_trigger
+from garden.core.git_utils import GitError, read_file_at, repo_root, resolve_branch_commit
+from garden.core.harness import (
     ADAPTER_MCP_HINTS,
     ADAPTER_REPO_SKILL_DIR,
     definition_real_adapters,
@@ -31,8 +31,8 @@ from garden.harness import (
     load_pstack_manifest,
     manifest_skill_subpaths,
 )
-from garden.resources import nursery_root as resolve_nursery_root
-from garden.templates import load_template_meta
+from garden.core.resources import nursery_root as resolve_nursery_root
+from garden.core.templates import load_template_meta
 
 
 PSTACK_SYNC_ADAPTERS: dict[str, tuple[str, str]] = {

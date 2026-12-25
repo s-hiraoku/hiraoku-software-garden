@@ -11,10 +11,10 @@ from typing import Any
 
 from garden import __version__
 from garden.control.catalog import check_repository, read_catalog, register_repository
-from garden.definition import MODE_RANK, DefinitionError
+from garden.core.definition import MODE_RANK, DefinitionError
 from garden.control.doctor import run_cloud_worker_doctor, run_doctor
-from garden.engine import run_flow
-from garden.feedback import (
+from garden.core.engine import run_flow
+from garden.core.feedback import (
     VALID_CATEGORIES,
     VALID_STATUSES,
     add_intervention,
@@ -23,10 +23,10 @@ from garden.feedback import (
     update_intervention,
 )
 from garden.control.fleet import collect_fleet_status
-from garden.fs_utils import is_strict_int
-from garden.git_utils import GitError, repo_root
+from garden.core.fs_utils import is_strict_int
+from garden.core.git_utils import GitError, repo_root
 from garden.control.health import render_health, run_health_check
-from garden.harness_setup import (
+from garden.core.harness_setup import (
     GUIDE_ADAPTERS,
     PSTACK_SYNC_ADAPTERS,
     build_harness_guide,
@@ -66,7 +66,7 @@ from garden.control.intake import (
     sync_intake,
 )
 from garden.control.issues import fetch_github_issue, load_issue_context_file
-from garden.lessons import (
+from garden.core.lessons import (
     DEFAULT_MIN_OCCURRENCES,
     VALID_LESSON_STATUSES,
     VALID_TARGET_LAYERS,
@@ -89,8 +89,8 @@ from garden.control.planner import (
     validate_work_plan,
 )
 from garden.control.pr_watch import DEFAULT_TRUSTED_REVIEW_BOTS, watch_pr
-from garden.publish import reflect_run
-from garden.replay import (
+from garden.core.publish import reflect_run
+from garden.core.replay import (
     DEFAULT_INCONCLUSIVE_EXIT_CODES,
     DEFAULT_TIMEOUT_SEC,
     ReplayCase,
@@ -109,9 +109,9 @@ from garden.control.report import (
 )
 from garden.control.schedule import render_schedule_markdown
 from garden.control.schedule_lanes import finish_worker_run
-from garden.spec import SpecError, verify_trust_anchor
-from garden.spec_diff import analyze_spec_diff, render_spec_diff_markdown
-from garden.templates import apply_upgrade, init_garden, plan_upgrade
+from garden.core.spec import SpecError, verify_trust_anchor
+from garden.core.spec_diff import analyze_spec_diff, render_spec_diff_markdown
+from garden.core.templates import apply_upgrade, init_garden, plan_upgrade
 from garden.control.work import work_issue
 from garden.control.worker import (
     DEFAULT_LOCK_FILE,

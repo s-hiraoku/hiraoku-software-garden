@@ -31,45 +31,48 @@ class FormalFingerprintTests(unittest.TestCase):
 
     def test_crlf_checkout_matches_lf_fingerprint(self) -> None:
         with self._tree() as root:
-            target = root / "src/garden/engine.py"
+            target = root / "src/garden/core/engine.py"
             lf = target.read_bytes().replace(b"\r\n", b"\n")
             self.assertIn(b"\n", lf)
             target.write_bytes(lf.replace(b"\n", b"\r\n"))
             self.assertEqual(self.mod.source_fingerprint_drift(root), [])
             target.write_bytes(target.read_bytes() + b"# drift\r\n")
             drifts = self.mod.source_fingerprint_drift(root)
-        self.assertEqual([item[0] for item in drifts], ["src/garden/engine.py"])
+        self.assertEqual([item[0] for item in drifts], ["src/garden/core/engine.py"])
 
     def test_changed_bytes_are_reported(self) -> None:
         with self._tree() as root:
-            target = root / "src/garden/engine.py"
+            target = root / "src/garden/core/engine.py"
             target.write_bytes(target.read_bytes() + b"\n# drift\n")
             drifts = self.mod.source_fingerprint_drift(root)
-        self.assertEqual([item[0] for item in drifts], ["src/garden/engine.py"])
+        self.assertEqual([item[0] for item in drifts], ["src/garden/core/engine.py"])
         stored, actual = drifts[0][1], drifts[0][2]
         self.assertNotEqual(stored, actual)
         self.assertIsNotNone(actual)
 
     def test_missing_watched_file_is_reported(self) -> None:
         with self._tree() as root:
-            (root / "src/garden/guard.py").unlink()
+            (root / "src/garden/core/guard.py").unlink()
             drifts = self.mod.source_fingerprint_drift(root)
-        self.assertEqual(drifts, [("src/garden/guard.py", self.mod.SOURCE_FINGERPRINTS["src/garden/guard.py"], None)])
+        self.assertEqual(
+            drifts,
+            [("src/garden/core/guard.py", self.mod.SOURCE_FINGERPRINTS["src/garden/core/guard.py"], None)],
+        )
 
     def test_drift_error_tells_author_to_revisit_and_update(self) -> None:
         buffer = io.StringIO()
         with redirect_stderr(buffer):
-            self.mod._report_fingerprint_drift([("src/garden/definition.py", "stored", "actual")])
+            self.mod._report_fingerprint_drift([("src/garden/core/definition.py", "stored", "actual")])
         message = buffer.getvalue()
         self.assertIn("Revisit the invariants", message)
         self.assertIn("--update-fingerprint", message)
-        self.assertIn("src/garden/definition.py", message)
+        self.assertIn("src/garden/core/definition.py", message)
         self.assertIn("stored", message)
         self.assertIn("actual", message)
 
     def test_preflight_fails_closed_on_drift(self) -> None:
         original = dict(self.mod.SOURCE_FINGERPRINTS)
-        self.mod.SOURCE_FINGERPRINTS["src/garden/publish.py"] = "f" * 64
+        self.mod.SOURCE_FINGERPRINTS["src/garden/core/publish.py"] = "f" * 64
         buffer = io.StringIO()
         try:
             with redirect_stderr(buffer):
@@ -87,11 +90,11 @@ class FormalFingerprintTests(unittest.TestCase):
         rewritten = self.mod._replace_fingerprint_block(source, block)
         self.assertEqual(rewritten, source)
         changed = dict(hashes)
-        changed["src/garden/engine.py"] = "ab" * 32
+        changed["src/garden/core/engine.py"] = "ab" * 32
         updated = self.mod._replace_fingerprint_block(source, self.mod._format_fingerprint_block(changed))
-        self.assertIn('"src/garden/engine.py": "' + "ab" * 32 + '"', updated)
+        self.assertIn('"src/garden/core/engine.py": "' + "ab" * 32 + '"', updated)
         self.assertIn("trailer", updated)
-        self.assertNotIn(hashes["src/garden/engine.py"], updated)
+        self.assertNotIn(hashes["src/garden/core/engine.py"], updated)
 
     def _tree(self):
         return _TempTree(self.mod, REPO_ROOT)

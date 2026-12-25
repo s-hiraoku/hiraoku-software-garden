@@ -8,7 +8,7 @@ import re
 from typing import Any
 import unicodedata
 
-from garden.adapters.base import (
+from garden.core.adapters.base import (
     VALID_OUTCOMES,
     AgentRequest,
     AgentResponse,
@@ -17,7 +17,7 @@ from garden.adapters.base import (
     parse_nonneg_float_field,
     parse_nonneg_int_field,
 )
-from garden.issue_criteria import extract_issue_criteria
+from garden.core.issue_criteria import extract_issue_criteria
 
 
 JSON_FENCE_RE = re.compile(r"```(?:json)?\s*\n(.*?)\n```", re.DOTALL | re.IGNORECASE)
@@ -781,7 +781,7 @@ def parse_provider_stdout(
             )
         return resp
 
-    from garden.adapters.fallback import extract_provider_error_text
+    from garden.core.adapters.fallback import extract_provider_error_text
 
     err_excerpt = extract_provider_error_text(adapter, stdout, "")
     detail_suffix = f": {err_excerpt}" if err_excerpt else ""

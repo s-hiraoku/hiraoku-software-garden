@@ -11,7 +11,7 @@ import unittest
 from unittest.mock import patch
 
 import garden.control.worker as worker
-from garden.definition import DefinitionError
+from garden.core.definition import DefinitionError
 from garden.control.hub import (
     DEFAULT_CLAIM_TTL_MARGIN_SEC,
     DEFAULT_WORKER_CLAIM_TTL_SEC,

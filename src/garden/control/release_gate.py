@@ -11,10 +11,10 @@ import subprocess
 import tempfile
 from typing import Any
 
-from garden.definition import GARDEN_DEF_REL_PATH, load_definition
+from garden.core.definition import GARDEN_DEF_REL_PATH, load_definition
 from garden.control.doctor import run_doctor
-from garden.engine import run_flow
-from garden.templates import (
+from garden.core.engine import run_flow
+from garden.core.templates import (
     available_template_versions,
     default_nursery_root,
     init_garden,

@@ -3,7 +3,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from garden.feedback import add_intervention
+from garden.core.feedback import add_intervention
 from tests.helpers import run_cli
 
 

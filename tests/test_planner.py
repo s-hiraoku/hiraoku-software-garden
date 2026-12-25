@@ -14,7 +14,7 @@ from unittest.mock import patch
 
 import garden.cli as cli
 import garden.control.worker as worker
-from garden.engine import run_flow
+from garden.core.engine import run_flow
 from garden.control.planner import (
     PlanApplyError,
     PlanValidationError,
@@ -25,7 +25,7 @@ from garden.control.planner import (
     render_work_marker,
     validate_work_plan,
 )
-from garden.spec import ApprovedSpecRecord, SpecDocument
+from garden.core.spec import ApprovedSpecRecord, SpecDocument
 
 
 def _git(cwd: Path, *args: str) -> str:

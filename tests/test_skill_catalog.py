@@ -11,11 +11,11 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from garden.adapters import AgentRequest
-from garden.adapters.providers import build_agent_prompt
-from garden.definition import load_definition_bytes
-from garden.engine import run_flow
-from garden.harness import (
+from garden.core.adapters import AgentRequest
+from garden.core.adapters.providers import build_agent_prompt
+from garden.core.definition import load_definition_bytes
+from garden.core.engine import run_flow
+from garden.core.harness import (
     MAX_SKILL_DESCRIPTION_CHARS,
     build_step_skill_context,
     collect_skill_catalog,

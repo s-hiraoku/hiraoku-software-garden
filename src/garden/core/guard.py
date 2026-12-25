@@ -7,8 +7,8 @@ import hashlib
 from pathlib import Path
 import re
 
-from garden.definition import DelegationConfig
-from garden.git_utils import git_run
+from garden.core.definition import DelegationConfig
+from garden.core.git_utils import git_run
 
 
 @dataclass(frozen=True)

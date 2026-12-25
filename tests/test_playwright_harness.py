@@ -10,7 +10,7 @@ import subprocess
 import tempfile
 import unittest
 
-from garden.templates import default_nursery_root, init_garden
+from garden.core.templates import default_nursery_root, init_garden
 
 HARNESS = default_nursery_root() / "templates" / "web-frontend" / "v2" / "ui-smoke.mjs"
 

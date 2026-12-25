@@ -7,9 +7,9 @@ from pathlib import Path
 from typing import Any
 
 from garden.control.catalog import read_catalog
-from garden.definition import DefinitionError
-from garden.engine import EngineRunResult, run_flow
-from garden.git_utils import GitError
+from garden.core.definition import DefinitionError
+from garden.core.engine import EngineRunResult, run_flow
+from garden.core.git_utils import GitError
 from garden.control.hub import (
     default_plane_hub_watch_clone_cache,
     default_plane_hub_watch_lock_file,

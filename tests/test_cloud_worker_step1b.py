@@ -12,9 +12,9 @@ import unittest
 from unittest.mock import patch
 
 import garden.control.worker as worker
-from garden.definition import DefinitionError, load_definition_bytes
-from garden.engine import run_flow
-from garden.env_sanitize import build_allowed_env
+from garden.core.definition import DefinitionError, load_definition_bytes
+from garden.core.engine import run_flow
+from garden.core.env_sanitize import build_allowed_env
 from garden.control.work import work_issue
 from tests.helpers import commit_all, init_target_repo
 
@@ -1054,8 +1054,8 @@ class TestCloudWorkerPrCareAndNoWatchSplit(unittest.TestCase):
             )
         )
         # Forbidden env vars are stripped even when passed directly in env_override to run_check
-        from garden.checks import run_check
-        from garden.definition import CheckConfig
+        from garden.core.checks import run_check
+        from garden.core.definition import CheckConfig
 
         chk = CheckConfig(
             name="c",

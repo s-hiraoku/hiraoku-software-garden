@@ -7,7 +7,7 @@ from pathlib import Path
 import tempfile
 import unittest
 
-from garden.feedback import add_intervention, parse_feedback_comment, update_intervention
+from garden.core.feedback import add_intervention, parse_feedback_comment, update_intervention
 from garden.control.metrics import collect_garden_metrics
 from tests.helpers import run_cli
 

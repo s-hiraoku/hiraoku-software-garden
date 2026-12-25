@@ -19,7 +19,8 @@ garden = "garden.cli:main"
 # templates/・harnesses/・skills/ をパッケージに同梱し、uvx / pipx run でクローンせずに使えるようにする
 packages = [
   "garden",
-  "garden.adapters",
+  "garden.core",
+  "garden.core.adapters",
   "garden.control",
   "garden.control.handoff",
   "garden._nursery.templates",

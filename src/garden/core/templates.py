@@ -10,10 +10,10 @@ import tomllib
 from typing import Any
 
 from garden import __version__
-from garden.resources import nursery_root as _resolve_nursery_root
-from garden.definition import GARDEN_DEF_REL_PATH, load_definition
-from garden.git_utils import is_valid_git_ref_name
-from garden.spec import SpecError, parse_spec_markdown
+from garden.core.resources import nursery_root as _resolve_nursery_root
+from garden.core.definition import GARDEN_DEF_REL_PATH, load_definition
+from garden.core.git_utils import is_valid_git_ref_name
+from garden.core.spec import SpecError, parse_spec_markdown
 
 
 VERSION_DIR_RE = re.compile(r"^v(\d+)$")
@@ -429,7 +429,7 @@ def apply_upgrade(
         updated += _render_proposed_check_toml(item)
 
     # Validate before persisting to guarantee we never write an invalid definition
-    from garden.definition import load_definition_bytes
+    from garden.core.definition import load_definition_bytes
 
     load_definition_bytes(updated.encode("utf-8"), str(def_path))
     def_path.write_text(updated, encoding="utf-8")

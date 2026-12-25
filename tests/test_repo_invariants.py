@@ -13,12 +13,12 @@ import unittest
 from unittest import mock
 
 from garden.control.doctor import _check_branch_protection
-from garden.fs_utils import (
+from garden.core.fs_utils import (
     atomic_write_private_bytes,
     is_finite_number,
     is_strict_int,
 )
-from garden.git_utils import is_valid_git_ref_name
+from garden.core.git_utils import is_valid_git_ref_name
 from garden.control.issues import fetch_authenticated_gh_login, parse_github_owner_repo
 
 
@@ -79,8 +79,8 @@ class RepoInvariantsTests(unittest.TestCase):
             )
             errs = self.chk.check_numeric_bool_guards(Path(tmp))
             self.assertEqual(len(errs), 5, errs)
-            self.assertIn("garden.fs_utils.is_finite_number", errs[0])
-            self.assertIn("garden.fs_utils.is_strict_int", errs[1])
+            self.assertIn("garden.core.fs_utils.is_finite_number", errs[0])
+            self.assertIn("garden.core.fs_utils.is_strict_int", errs[1])
             self.assertIn(":8:", errs[2])
             self.assertIn(":10:", errs[3])
             self.assertIn(":15:", errs[4])
@@ -591,7 +591,8 @@ class CanonicalHelperUnitTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             # Core importing adapter (forbidden: direct, module import, and `from garden.control import ...`)
-            (root / "guard.py").write_text(
+            (root / "core").mkdir()
+            (root / "core" / "guard.py").write_text(
                 "from garden.control.worker import run_worker\n"
                 "import garden.control.hub\n"
                 "from garden.control import pr_watch\n",
@@ -600,8 +601,8 @@ class CanonicalHelperUnitTests(unittest.TestCase):
             # Adapter importing core (allowed)
             (root / "control").mkdir()
             (root / "control" / "worker.py").write_text(
-                "from garden.layout import resolve_garden_layout\n"
-                "from garden.engine import run_flow\n",
+                "from garden.core.layout import resolve_garden_layout\n"
+                "from garden.core.engine import run_flow\n",
                 encoding="utf-8",
             )
             # Unclassified new module (forbidden)
@@ -609,10 +610,10 @@ class CanonicalHelperUnitTests(unittest.TestCase):
 
             errs = _load_invariants_module().check_module_direction(root)
             self.assertEqual(len(errs), 5, errs)
-            self.assertTrue(any("garden.guard" in e and "garden.control.worker" in e for e in errs), errs)
-            self.assertTrue(any("garden.guard" in e and "garden.control.hub" in e for e in errs), errs)
-            self.assertTrue(any("garden.guard" in e and "'garden.control'" in e for e in errs), errs)
-            self.assertTrue(any("garden.guard" in e and "garden.control.pr_watch" in e for e in errs), errs)
+            self.assertTrue(any("garden.core.guard" in e and "garden.control.worker" in e for e in errs), errs)
+            self.assertTrue(any("garden.core.guard" in e and "garden.control.hub" in e for e in errs), errs)
+            self.assertTrue(any("garden.core.guard" in e and "'garden.control'" in e for e in errs), errs)
+            self.assertTrue(any("garden.core.guard" in e and "garden.control.pr_watch" in e for e in errs), errs)
             self.assertTrue(any("unclassified module 'garden.unregistered_mod'" in e for e in errs), errs)
 
 

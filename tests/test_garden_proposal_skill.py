@@ -9,8 +9,8 @@ import re
 import tempfile
 import unittest
 
-from garden.definition import load_definition
-from garden.harness import build_step_skill_context
+from garden.core.definition import load_definition
+from garden.core.harness import build_step_skill_context
 from garden.control.intake import check_proposal_file, scan_intake
 from tests.test_proposal_intake import _init_control_plane
 

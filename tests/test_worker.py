@@ -16,7 +16,7 @@ from garden.control.worker import (
     run_worker,
     select_candidate_issues,
 )
-from garden.definition import DefinitionError
+from garden.core.definition import DefinitionError
 from tests.helpers import commit_all, init_target_repo, run_cli
 
 

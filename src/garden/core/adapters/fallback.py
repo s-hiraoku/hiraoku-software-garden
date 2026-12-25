@@ -8,9 +8,9 @@ from pathlib import Path
 import re
 from typing import Any
 
-from garden.adapters.base import AgentResponse
-from garden.definition import AGENT_ADAPTERS, AgentConfig, GardenDefinition
-from garden.fs_utils import read_regular_file_bytes
+from garden.core.adapters.base import AgentResponse
+from garden.core.definition import AGENT_ADAPTERS, AgentConfig, GardenDefinition
+from garden.core.fs_utils import read_regular_file_bytes
 
 
 MAX_PROVIDER_ERROR_EXCERPT_CHARS = 400

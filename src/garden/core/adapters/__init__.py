@@ -1,15 +1,15 @@
 """Agent adapter implementations."""
 
-from garden.adapters.base import AgentRequest, AgentResponse, AgentUsage, load_agent_response
-from garden.adapters.command import run_command_adapter
-from garden.adapters.fallback import (
+from garden.core.adapters.base import AgentRequest, AgentResponse, AgentUsage, load_agent_response
+from garden.core.adapters.command import run_command_adapter
+from garden.core.adapters.fallback import (
     classify_agent_fallback_reason,
     extract_provider_error_text,
     resolve_agent_candidates,
     resolve_agent_ref,
 )
-from garden.adapters.mock import run_mock_adapter
-from garden.adapters.providers import (
+from garden.core.adapters.mock import run_mock_adapter
+from garden.core.adapters.providers import (
     build_agent_prompt,
     parse_provider_stdout,
     prepare_provider_command,

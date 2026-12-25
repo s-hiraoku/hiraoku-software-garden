@@ -21,8 +21,8 @@ import sys
 import time
 from typing import Any
 
-from garden.fs_utils import atomic_write_private_bytes
-from garden.git_utils import GitError, read_file_at, resolve_branch_commit
+from garden.core.fs_utils import atomic_write_private_bytes
+from garden.core.git_utils import GitError, read_file_at, resolve_branch_commit
 from garden.control.hub import WorkerConfig, read_hub_config, read_worker_config
 from garden.control.loops import (
     SCHEDULER_GITHUB,

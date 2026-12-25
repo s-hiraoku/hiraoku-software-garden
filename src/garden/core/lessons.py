@@ -9,7 +9,7 @@ from pathlib import Path
 import re
 from typing import Any
 
-from garden.fs_utils import (
+from garden.core.fs_utils import (
     atomic_write_private_bytes,
     ensure_no_symlink_subpath,
     is_strict_int,

@@ -1,6 +1,6 @@
 import unittest
 
-from garden.definition import DefinitionError, load_definition_bytes
+from garden.core.definition import DefinitionError, load_definition_bytes
 from tests.helpers import PSTACK_SHA
 
 

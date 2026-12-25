@@ -10,7 +10,7 @@ import subprocess
 import time
 from typing import Any
 
-from garden.artifacts import (
+from garden.core.artifacts import (
     KV_RE,
     MARKER_RE,
     _extract_explicit_hub_id,
@@ -554,7 +554,7 @@ def _resolve_github_target(
     Preserves explicit hostnames (including `github.com`) from host-qualified selectors
     and inferred remote URLs so an enterprise `GH_HOST` can never hijack queries.
     """
-    from garden.git_utils import list_remotes
+    from garden.core.git_utils import list_remotes
     from garden.control.issues import parse_github_owner_repo, parse_repo_identity
 
     if gh_repo:

@@ -16,7 +16,7 @@ import re
 from typing import Any
 import uuid
 
-from garden.fs_utils import atomic_write_private_bytes, is_finite_number, is_strict_int
+from garden.core.fs_utils import atomic_write_private_bytes, is_finite_number, is_strict_int
 from garden.control.hooks import notify
 from garden.control.hub import RUNNER_ID_RE, WorkerConfig
 from garden.control.loops import RUN_PR_CARE, implement_loop, is_stale, read_loops

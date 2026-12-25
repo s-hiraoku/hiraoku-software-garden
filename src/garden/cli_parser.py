@@ -6,12 +6,12 @@ import argparse
 from pathlib import Path
 
 from garden import __version__
-from garden.definition import MODE_RANK
-from garden.feedback import VALID_CATEGORIES, VALID_STATUSES
-from garden.harness_setup import GUIDE_ADAPTERS, PSTACK_SYNC_ADAPTERS
+from garden.core.definition import MODE_RANK
+from garden.core.feedback import VALID_CATEGORIES, VALID_STATUSES
+from garden.core.harness_setup import GUIDE_ADAPTERS, PSTACK_SYNC_ADAPTERS
 from garden.control.hub import VALID_REPO_MODES
 from garden.control.loops import LOOP_SCHEDULERS
-from garden.lessons import (
+from garden.core.lessons import (
     DEFAULT_MIN_OCCURRENCES,
     VALID_LESSON_STATUSES,
     VALID_TARGET_LAYERS,

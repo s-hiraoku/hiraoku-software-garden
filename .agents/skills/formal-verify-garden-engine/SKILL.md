@@ -1,20 +1,20 @@
 ---
 name: formal-verify-garden-engine
-description: "Formally verify the safety invariants of hiraoku-software-garden's deterministic state-machine engine (`src/garden/engine.py`), harvest/report trust gate (`src/garden/artifacts.py`), and delegation strictness validator (`src/garden/definition.py`) via bounded exhaustive real-code exploration. Use whenever changing flow transitions, retry caps, check cache invalidation, verdict precedence, harvest gating, or delegation merging."
+description: "Formally verify the safety invariants of hiraoku-software-garden's deterministic state-machine engine (`src/garden/core/engine.py`), harvest/report trust gate (`src/garden/core/artifacts.py`), and delegation strictness validator (`src/garden/core/definition.py`) via bounded exhaustive real-code exploration. Use whenever changing flow transitions, retry caps, check cache invalidation, verdict precedence, harvest gating, or delegation merging."
 ---
 
 # Formally verify Garden engine & delegation invariants
 
-This skill runs a bounded exhaustive verifier directly against the real Python production code in `src/garden/engine.py`, `src/garden/artifacts.py`, `src/garden/definition.py`, `src/garden/guard.py`, and `src/garden/publish.py` (52,202 reachable scenarios and combinations including thin-TOML synthesized `verify` / `implement` flows, zero external dependencies).
+This skill runs a bounded exhaustive verifier directly against the real Python production code in `src/garden/core/engine.py`, `src/garden/core/artifacts.py`, `src/garden/core/definition.py`, `src/garden/core/guard.py`, and `src/garden/core/publish.py` (52,202 reachable scenarios and combinations including thin-TOML synthesized `verify` / `implement` flows, zero external dependencies).
 
 ## Covered code
 
 - **Covered files and functions:**
-  - `src/garden/engine.py`: `run_flow`, `_evaluate_criteria`, `_apply_effective_delegation`, `resolve_flow_for_trigger`, `VERDICT_EXIT_CODES`
-  - `src/garden/artifacts.py`: `resolve_report_kind`
-  - `src/garden/definition.py`: `load_definition_bytes`, `_merge_strict_delegation`, `_synthesize_default_flows`, `_synthesize_default_triggers`, `MODE_RANK`
-  - `src/garden/guard.py`: `match_glob`, `_strip_dot_slash`
-  - `src/garden/publish.py`: `evaluate_reflect_gate`
+  - `src/garden/core/engine.py`: `run_flow`, `_evaluate_criteria`, `_apply_effective_delegation`, `resolve_flow_for_trigger`, `VERDICT_EXIT_CODES`
+  - `src/garden/core/artifacts.py`: `resolve_report_kind`
+  - `src/garden/core/definition.py`: `load_definition_bytes`, `_merge_strict_delegation`, `_synthesize_default_flows`, `_synthesize_default_triggers`, `MODE_RANK`
+  - `src/garden/core/guard.py`: `match_glob`, `_strip_dot_slash`
+  - `src/garden/core/publish.py`: `evaluate_reflect_gate`
   - `src/garden/control/intake.py`: `verify_adoption`
   - `src/garden/control/worker.py`: `_verify_ready_label_authorized`
   - `src/garden/control/handoff/__init__.py`: `parse_proposal_origin_marker`

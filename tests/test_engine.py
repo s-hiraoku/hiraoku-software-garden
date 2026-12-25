@@ -181,8 +181,8 @@ require_checks = ["unit", "e2e", "formal_inv"]
 
 class EngineIntegrationTests(unittest.TestCase):
     def test_require_observe_only_refuses_a_writable_flow_at_launch(self):
-        from garden.definition import DefinitionError
-        from garden.engine import run_flow
+        from garden.core.definition import DefinitionError
+        from garden.core.engine import run_flow
 
         with tempfile.TemporaryDirectory() as tmp:
             repo = _build_fixture_repo(Path(tmp) / "repo")

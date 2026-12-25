@@ -7,7 +7,7 @@ import unittest
 from unittest.mock import patch
 
 from garden.control.issues import load_issue_context_file
-from garden.publish import evaluate_reflect_gate, reflect_run
+from garden.core.publish import evaluate_reflect_gate, reflect_run
 from tests.helpers import PSTACK_SHA, commit_all, git, init_target_repo, run_cli, sample_spec
 from tests.test_engine import _build_fixture_repo
 
@@ -307,7 +307,7 @@ check = "verify_ready"
             )
             commit_all(repo, "init issue-driven repo")
 
-            from garden.artifacts import render_summary_markdown
+            from garden.core.artifacts import render_summary_markdown
             from garden.control.issues import fetch_github_issue
 
             real_garden_report = render_summary_markdown(
@@ -460,7 +460,7 @@ check = "verify_ready"
             self.assertNotEqual(payload_v2["run_id"], payload["run_id"])
 
             # Distinct --issue numbers WITHOUT --issue-file / --fetch-issue also compute distinct keys
-            from garden.engine import run_flow
+            from garden.core.engine import run_flow
 
             no_ctx_77 = run_flow(repo, "implement_issue", issue_or_pr=77, force=True)
             no_ctx_78 = run_flow(repo, "implement_issue", issue_or_pr=78, force=True)
@@ -537,7 +537,7 @@ check = "verify_ready"
                     )
                 return real_run(argv, *args, **kwargs)
 
-            with patch("garden.publish.subprocess.run", side_effect=_fake_run):
+            with patch("garden.core.publish.subprocess.run", side_effect=_fake_run):
                 ref_res = reflect_run(Path(payload["run_dir"]), execute=True)
 
             self.assertTrue(ref_res["executed"])
@@ -562,7 +562,7 @@ check = "verify_ready"
             run_json_path.write_text(json.dumps(run_json_data), encoding="utf-8")
             captured_pr_cmd.clear()
             captured_pr_body.clear()
-            with patch("garden.publish.subprocess.run", side_effect=_fake_run):
+            with patch("garden.core.publish.subprocess.run", side_effect=_fake_run):
                 ref_cross = reflect_run(Path(payload["run_dir"]), execute=True)
             self.assertTrue(ref_cross["executed"])
             self.assertFalse(ref_cross["issue_linked"])
@@ -578,7 +578,7 @@ check = "verify_ready"
             # A verified repository selector pins `gh pr create` to that repository
             captured_pr_cmd.clear()
             captured_pr_body.clear()
-            with patch("garden.publish.subprocess.run", side_effect=_fake_run):
+            with patch("garden.core.publish.subprocess.run", side_effect=_fake_run):
                 reflect_run(
                     Path(payload["run_dir"]),
                     execute=True,

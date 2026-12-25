@@ -8,7 +8,7 @@ import re
 import subprocess
 from typing import Any
 
-from garden.plan_core import (
+from garden.core.plan_core import (
     WORK_KEY_RE,
     WORK_KV_RE,
     WORK_LABEL,

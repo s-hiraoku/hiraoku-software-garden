@@ -144,7 +144,7 @@ def check_numeric_bool_guards(src_root: Path = SRC_ROOT) -> list[str]:
     """Fail if any `isinstance(x, int)` or `isinstance(x, (int, float))` omits a `bool` guard.
 
     In Python `isinstance(True, int)` is True; untrusted JSON/TOML numeric checks must
-    use `garden.fs_utils.is_strict_int` / `is_finite_number` or exclude `bool` explicitly.
+    use `garden.core.fs_utils.is_strict_int` / `is_finite_number` or exclude `bool` explicitly.
     """
     errors: list[str] = []
     for path in _iter_source_files(src_root):
@@ -166,9 +166,9 @@ def check_numeric_bool_guards(src_root: Path = SRC_ROOT) -> list[str]:
             if not _has_bool_guard(node, parents, target_src):
                 rel = path.relative_to(REPO_ROOT) if path.is_relative_to(REPO_ROOT) else path
                 helper = (
-                    "garden.fs_utils.is_strict_int"
+                    "garden.core.fs_utils.is_strict_int"
                     if type_src == "int"
-                    else "garden.fs_utils.is_finite_number"
+                    else "garden.core.fs_utils.is_finite_number"
                 )
                 errors.append(
                     f"{rel}:{node.lineno}: unguarded isinstance({target_src}, {type_src}) accepts bool; "
@@ -477,12 +477,12 @@ def check_single_source_helpers(src_root: Path = SRC_ROOT) -> list[str]:
             if _PID_TMP_RE.search(line):
                 errors.append(
                     f"{rel_disp}:{lineno}: predictable PID temp file write; "
-                    "use garden.fs_utils.atomic_write_private_bytes instead"
+                    "use garden.core.fs_utils.atomic_write_private_bytes instead"
                 )
-            if rel_to_src not in ("control/issues.py", "repo_identity.py") and _GITHUB_URL_REGEX_RE.search(line):
+            if rel_to_src not in ("control/issues.py", "core/repo_identity.py") and _GITHUB_URL_REGEX_RE.search(line):
                 errors.append(
                     f"{rel_disp}:{lineno}: hand-rolled github.com remote regex; "
-                    "use garden.repo_identity.parse_repo_identity or garden.control.issues.parse_github_owner_repo instead"
+                    "use garden.core.repo_identity.parse_repo_identity or garden.control.issues.parse_github_owner_repo instead"
                 )
     return errors
 
@@ -1342,37 +1342,38 @@ _LAYER_NAMES: dict[int, str] = {
 MODULE_LAYERS: dict[str, int] = {
     # 0. Foundation: pure utilities with no execution-platform dependency.
     "garden": 0,
-    "garden.fs_utils": 0,
-    "garden.git_utils": 0,
-    "garden.repo_identity": 0,
-    "garden.process_utils": 0,
-    "garden.env_sanitize": 0,
-    "garden.resources": 0,
-    "garden.proposal": 0,
-    "garden.feedback": 0,
+    "garden.core": 0,
+    "garden.core.fs_utils": 0,
+    "garden.core.git_utils": 0,
+    "garden.core.repo_identity": 0,
+    "garden.core.process_utils": 0,
+    "garden.core.env_sanitize": 0,
+    "garden.core.resources": 0,
+    "garden.core.proposal": 0,
+    "garden.core.feedback": 0,
     # 1. Core Asset: specs, Trust Anchor, guard, checks, engine, templates, self-improvement core.
-    "garden.definition": 1,
-    "garden.layout": 1,
-    "garden.spec": 1,
-    "garden.spec_diff": 1,
-    "garden.guard": 1,
-    "garden.checks": 1,
-    "garden.harness": 1,
-    "garden.issue_criteria": 1,
-    "garden.artifacts": 1,
-    "garden.templates": 1,
-    "garden.adapters": 1,
-    "garden.adapters.base": 1,
-    "garden.adapters.command": 1,
-    "garden.adapters.fallback": 1,
-    "garden.adapters.mock": 1,
-    "garden.adapters.providers": 1,
-    "garden.plan_core": 1,
-    "garden.engine": 1,
-    "garden.publish": 1,
-    "garden.lessons": 1,
-    "garden.replay": 1,
-    "garden.harness_setup": 1,
+    "garden.core.definition": 1,
+    "garden.core.layout": 1,
+    "garden.core.spec": 1,
+    "garden.core.spec_diff": 1,
+    "garden.core.guard": 1,
+    "garden.core.checks": 1,
+    "garden.core.harness": 1,
+    "garden.core.issue_criteria": 1,
+    "garden.core.artifacts": 1,
+    "garden.core.templates": 1,
+    "garden.core.adapters": 1,
+    "garden.core.adapters.base": 1,
+    "garden.core.adapters.command": 1,
+    "garden.core.adapters.fallback": 1,
+    "garden.core.adapters.mock": 1,
+    "garden.core.adapters.providers": 1,
+    "garden.core.plan_core": 1,
+    "garden.core.engine": 1,
+    "garden.core.publish": 1,
+    "garden.core.lessons": 1,
+    "garden.core.replay": 1,
+    "garden.core.harness_setup": 1,
     # 2. Execution Adapters / Control Plane: GitHub API, control plane, workers, PR watch, loops, scheduling, intake.
     "garden.control": 2,
     "garden.control.catalog": 2,
