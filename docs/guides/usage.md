@@ -1,5 +1,7 @@
 # ナーサリーとガーデンの使い方
 
+初めて導入するときは、[最短手順](quickstart.md)から始めてください。
+
 この文書では、対象リポジトリにガーデンを導入して運用する手順、ナーサリーのカタログで複数リポジトリを管理する方法、およびナーサリー自身を開発して検証する手順をまとめます。
 
 設計の全体像は [ソフトウェアガーデン概要設計書](../design/overview.md)、技術仕様と全 CLI オプションは [ソフトウェアガーデン詳細設計書](../design/detailed-design.md)、現在の実装範囲と制約は [現在の MVP 設計](../evolution/current-mvp.md) を参照してください。
@@ -46,7 +48,7 @@ alias garden='uvx --from git+https://github.com/s-hiraoku/hiraoku-software-garde
 
 ```sh
 garden init --target path/to/your-repo
-# 実在するコミット SHA やタグでナーサリーの版を固定する場合:
+# 別の版に固定する場合（既定は、実行した CLI と同じリリース版）:
 garden init --target path/to/your-repo --nursery-ref <commit-sha-or-tag>
 ```
 
@@ -102,6 +104,8 @@ garden doctor --target path/to/your-repo
 ```
 
 Git の状態、ガーデン定義の妥当性、承認済み仕様の有無、チェックコマンドを起動できるか、pstack の導入状況、`.garden/.gitignore`、承認ブランチの保護を確認します。`error` が一つでもあると終了コード `1`、Git 異常や定義読込不可では終了コード `2` を返します。リモートのブランチ保護確認を省くときは `--skip-network`（`--probe-mcp` の MCP 実接続確認は無効化しません）、機械で読むときは `--json` を付けます。
+
+`--all` を付けると、上の確認に加えて、人を待って止まっている Issue と PR、ナーサリーの版の遅れもまとめて調べ、直すものを急ぐ順に並べます。コントロールプレーンで実行すると、登録したすべてのガーデンと、クラウドのワーカー（秘密と変数の登録、最近の実行）も調べます。詳しくは[クラウドワーカー運用ガイド §5.5](worker-cloud.md#55-全体を点検する)を参照してください。
 
 ### 手順 4: 手元でフローを実行する
 

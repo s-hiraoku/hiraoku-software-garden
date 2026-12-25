@@ -2083,16 +2083,17 @@ def _care_for_open_prs(
     comments_cache: dict[tuple[str, int], list[str] | None] = {}
     eligible: list[dict[str, Any]] = []
 
+    def _own_authors(target: WorkerTarget) -> frozenset[str]:
+        if own_pr_authors_by_host is None:
+            return own_pr_authors
+        ident = _split_repo_identity(target)
+        host = ident[0] if ident is not None else "github.com"
+        return own_pr_authors_by_host.get(host, frozenset())
+
     for target in resolved_targets:
         if not target.hub_id:
             continue
-        ident = _split_repo_identity(target)
-        host = ident[0] if ident is not None else "github.com"
-        target_own_authors = (
-            own_pr_authors_by_host.get(host, frozenset())
-            if own_pr_authors_by_host is not None
-            else own_pr_authors
-        )
+        target_own_authors = _own_authors(target)
         if not target_own_authors:
             skipped.append(
                 {
@@ -2293,7 +2294,8 @@ def _care_for_open_prs(
         if target.hub_id is not None:
             watch_extra["hub_id"] = target.hub_id
         if claim_trusted_bots:
-            watch_extra["claim_trusted_bots"] = claim_trusted_bots
+            # The runner that opened the PR may have recorded rounds and addressed findings on it.
+            watch_extra["claim_trusted_bots"] = claim_trusted_bots | _own_authors(target)
         if worker_default_agent is not None:
             watch_extra["worker_default_agent"] = worker_default_agent
         if fallback_agents:
@@ -3777,6 +3779,11 @@ def run_worker(
                 else:
                     self_logins_by_host[host] = frozenset()
         claim_trusted_bots = frozenset(worker_cfg.trusted_bots) | frozenset(self_logins)
+        # An unknown own login stays empty, so PR care still stops on that host.
+        care_pr_authors_by_host = {
+            host: logins | frozenset(worker_cfg.care_pr_authors) if logins else logins
+            for host, logins in self_logins_by_host.items()
+        }
         # A preview runs as the operator, whose own labels are the ones that count.
         disallowed_ready_labelers = (
             frozenset(self_logins) if cloud_mode and not schedule_preview else frozenset()
@@ -4251,7 +4258,7 @@ def run_worker(
                 care_open_prs=cloud_mode and not schedule_preview and lane_index == 1,
                 max_prs_per_run=effective_max_prs_per_run,
                 own_pr_authors=frozenset(self_logins),
-                own_pr_authors_by_host=self_logins_by_host if cloud_mode else None,
+                own_pr_authors_by_host=care_pr_authors_by_host if cloud_mode else None,
                 pr_care_state=pr_care_state,
                 state_data=state_snapshot.data if state_snapshot is not None else None,
                 daily_cost_usd=worker_cfg.daily_cost_usd,

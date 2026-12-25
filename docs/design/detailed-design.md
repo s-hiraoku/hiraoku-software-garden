@@ -71,8 +71,10 @@ hiraoku-software-garden/
 │   ├── pstack.toml                 # 共通の開発ハーネス（pstack）の配布マニフェスト
 │   └── mattpocock-skills.toml      # 共通の開発ハーネス（mattpocock-skills）の配布マニフェスト（任意追加可）
 ├── skills/
-│   └── garden-flow/
-│       └── SKILL.md                # ナーサリー同梱の標準 Flow スキル（自律実装・PR 修正の進め方）
+│   ├── garden-flow/
+│   │   └── SKILL.md                # ナーサリー同梱の標準 Flow スキル（自律実装・PR 修正の進め方）
+│   ├── garden-setup/               # 人が Claude Code で使う導入スキル
+│   └── garden-doctor/              # 人が Claude Code で使う点検スキル（`garden doctor --all` の説明と修正）
 ├── templates/                      # 育て方のテンプレート（版ごとに不変ディレクトリ）
 │   ├── cli/
 │   │   ├── v1/                     # 明示フロー版（後方互換維持）
@@ -975,6 +977,7 @@ search_paths = [
 | カタログ | `garden register <target> [--id ID] [--remote URL] [--description DESC] [--check CMD...] [--force]` | 対象リポジトリをナーサリーのカタログ（`garden.toml`）へ登録 | `0` 成功 / `2` 入力・競合エラー |
 | 導入・保守 | `garden init [--target PATH] [--type TYPE] [--version N] [--nursery-ref REF] [--with-standard-harness] [--force]` | 対象リポジトリを診断しガーデン定義・仕様ひな型を生成 | `0` 成功 / `2` 入力・競合エラー |
 | 導入・保守 | `garden doctor [--target PATH] [--garden-dir PATH] [--approval-branch BRANCH] [--skip-network] [--strict-harness] [--probe-mcp] [--trust-project-mcp] [--json]` | 環境・定義・承認仕様・pstack・必須スキル/MCP（任意で実接続確認）・チェック依存を診断（`--garden-dir` 指定時は External モードとしてコントロールプレーン側の定義・承認ブランチを検証、`--skip-network` は GitHub ブランチ保護 API のみ省略） | `0` error なし / `1` error あり / `2` Git 異常・定義読込不可 |
+| 導入・保守 | `garden doctor --all [--target PATH] [--skip-network] [--json]` | 全体の点検。コントロールプレーンでは登録済みの全ガーデンとクラウドのワーカー、それ以外では一つのガーデンについて、上の診断に、秘密と変数の登録（名前だけ）、ワーカーの実行、`garden:needs-human` の Issue / PR、版の遅れを加え、急ぐ順に直し方と出力する。読み取りだけを行う | `0` error なし / `1` error あり / `2` 設定読込不可・引数不正 |
 | 導入・保守 | `garden harness guide\|sync-pstack [OPTIONS]` | 不足スキル・MCP の環境別導入ガイド出力、および固定 SHA 版 pstack の承認版照合・検証付き同期（既定ドライラン） | `0` 充足・成功 / `1` 不足・同期失敗 / `2` 入力・定義不正 |
 | 導入・保守 | `garden upgrade [--target PATH] [--to VER] [--apply]` | テンプレート新旧差分を解析し独自設定を保って更新 | `0` 成功 / `2` 競合・不正 |
 | 導入・保守 | `garden spec-diff [--target PATH] [--garden-dir PATH] [--base REF] [--head REF] [--format json\|md]` | 承認済み仕様との条件単位差分（追加・削除・変更）と影響チェック・フローを解析（`--garden-dir` 指定時はコントロールプレーン内の仕様原本を解析、仕様改定 PR の `garden run` でも `run.json` / `summary.md` へ自動記録） | `0` 整合 / `1` ガーデン更新要（未カバー追加・孤立チェック） / `2` 入力不正 |

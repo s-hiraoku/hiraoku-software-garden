@@ -57,7 +57,7 @@ require_review = true
 ```toml
 [hub]
 id = "personal-hub"
-nursery_ref = "v0.9.2"
+nursery_ref = "v0.9.3"
 
 [worker]
 runner_id = "cloud-ci"
@@ -69,6 +69,7 @@ max_prs_per_run = 5
 daily_cost_usd = 10.0           # 一日の費用上限（費用不明の実行は max_cost_usd で数える）
 daily_max_runs = 20             # 一日にエージェントを動かす回数の上限
 trusted_reviewers = []          # クラウドでは引数ではなくここから読む
+# care_pr_authors = ["alice"]   # 任意。手元のワーカーなど、別のアカウントで作ったガーデンの PR も世話する（v0.9.3 以降）
 
 [worker.state]
 backend = "git_branch"
@@ -112,10 +113,10 @@ garden proposal migrate-store
 
 ```sh
 garden hub worker-workflow --hub .                       # [hub].nursery_ref の版で固定する
-garden hub worker-workflow --hub . --nursery-ref v0.9.2  # 版を明示する
+garden hub worker-workflow --hub . --nursery-ref v0.9.3  # 版を明示する
 ```
 
-`worker.yml` が使うオプション（`--repo` など）は v0.6.0 で、非公開のコントロールプレーンから承認ブランチを取り直すための `GARDEN_CONTROL_PLANE_TOKEN` は v0.6.1 で、作者情報のない CI ランナーで PR の世話が commit するための代わりの作者は v0.6.2 で、対応したレビュー会話の resolve は v0.6.3 で、PR の世話のサンドボックスで一時フォルダやステップのフォルダから親の git リポジトリを見つけない設定は v0.6.4 で、レビューを待つ `[pr_watch] require_review` は v0.7.0 で、順番を決める `[worker.schedule]` は v0.8.0 で、`garden:pr-ready` の後に付いた指摘を拾う PR の世話は v0.8.1 で、レーンに分ける `--plan`・`--lane`・`--finish` は v0.9.0 で、複数アダプターの `GARDEN_PSTACK_ADAPTER`・レート制限時の自動フォールバックと既定エージェント設定は v0.9.2 で入ったため、`v0.9.2` より古い版のタグは拒否します。ブランチ名やコミットは確かめずに使います。
+`worker.yml` が使うオプション（`--repo` など）は v0.6.0 で、非公開のコントロールプレーンから承認ブランチを取り直すための `GARDEN_CONTROL_PLANE_TOKEN` は v0.6.1 で、作者情報のない CI ランナーで PR の世話が commit するための代わりの作者は v0.6.2 で、対応したレビュー会話の resolve は v0.6.3 で、PR の世話のサンドボックスで一時フォルダやステップのフォルダから親の git リポジトリを見つけない設定は v0.6.4 で、レビューを待つ `[pr_watch] require_review` は v0.7.0 で、順番を決める `[worker.schedule]` は v0.8.0 で、`garden:pr-ready` の後に付いた指摘を拾う PR の世話は v0.8.1 で、レーンに分ける `--plan`・`--lane`・`--finish` は v0.9.0 で、複数アダプターの `GARDEN_PSTACK_ADAPTER`・レート制限時の自動フォールバックと既定エージェント設定は v0.9.2 で、別のアカウントの PR を世話する `[worker].care_pr_authors` は v0.9.3 で入ったため、`v0.9.3` より古い版のタグは拒否します。ブランチ名やコミットは確かめずに使います。
 
 ### 2.6 秘密と変数を登録する
 
@@ -164,7 +165,11 @@ garden hub worker-workflow --hub . --nursery-ref v0.9.2  # 版を明示する
 ```toml
 [agents.claude]
 adapter = "claude"
-command = ["claude", "-p", "{prompt}", "--output-format", "json"]
+command = [
+  "claude", "-p", "--output-format", "json",
+  "--permission-mode", "acceptEdits",
+  "--allowedTools", "Read,Edit,Write,Glob,Grep,Bash(python3 -m unittest:*),Bash(git diff:*),Bash(git status:*)",  # テストのコマンドは対象に合わせる
+]
 timeout_sec = 900
 max_cost_usd = 1.5
 
@@ -178,6 +183,8 @@ max_cost_usd = 1.5
 default_agent = "claude"
 fallback_agents = ["codex"]     # 任意。使える認証があるエージェントだけを書く
 ```
+
+`claude -p` では許可を求められないため、`--permission-mode` と `--allowedTools` がないと編集もテストの実行も拒否されます。どちらもない場合、`garden doctor` は `agent_permissions` で警告します。
 
 既定エージェントの優先順位は、① 手動起動の `agent` 入力 / `--agent` / `GARDEN_WORKER_AGENT`、② コントロールプレーンの `[worker].default_agent`（`garden hub init` のひな形は `claude`）、③ 対象定義のステップ / `[workflow].default_agent` です。`garden doctor --cloud-worker` は候補チェーンのうち 1 つ以上が利用可能であれば `warn` にとどめて実行を継続し、すべて利用不可のときだけ `error` で止めます。
 
@@ -301,7 +308,7 @@ CI の実行時間や起動間隔が合わない場合は、同じ契約の上�
 
 - [ ] 機械用の身元が、対象リポジトリと状態ストアの協力者（Write）になっている
 - [ ] 承認ブランチで、機械用の身元の直接 push が拒否される
-- [ ] `garden.toml` の `[hub].nursery_ref` と `worker.yml` の版が、クラウドワーカーを含む版（`v0.9.2` 以降）になっている
+- [ ] `garden.toml` の `[hub].nursery_ref` と `worker.yml` の版が、クラウドワーカーを含む版（`v0.9.3` 以降）になっている
 - [ ] 秘密 `GARDEN_TARGET_TOKEN`・`GARDEN_STATE_TOKEN`・Claude Code の認証（`CLAUDE_CODE_OAUTH_TOKEN` か `ANTHROPIC_API_KEY` の一方）と、変数 `GARDEN_AGENT_NPM_PACKAGES`・`GARDEN_PSTACK_ADAPTER`・`GARDEN_WORKER_REPOS`・`GARDEN_TRUST_PR_CODE` を登録した
 
 ### 5.2 書き込みなしの確認
@@ -326,6 +333,25 @@ CI の実行時間や起動間隔が合わない場合は、同じ契約の上�
 - [ ] `daily_max_runs` を 1 にすると、その日の 2 回目の着手をしない
 - [ ] `garden hub wake` で Garden Cloud Worker が一回起動し、定期起動と同じ規則で候補を選ぶ
 - [ ] §3.1 の送信ワークフローを置いた対象で、`garden:ready` を付けてから 10 分以内に着手する（ほかの実行がなく、一日の上限に達していないとき）
+
+### 5.5 全体を点検する
+
+コントロールプレーンのルートで実行します。`gh` には、コントロールプレーンの管理権限があるアカウントでログインしておきます。
+
+```sh
+garden doctor --target . --all
+```
+
+各ガーデンの診断に加えて、次を調べ、直すものを急ぐ順に並べます。読むだけで、何も書き換えません。
+
+| 項目 | 調べること |
+| --- | --- |
+| `secrets` / `variables` | 必要な秘密と変数の名前が登録されているか。値が正しいかは分からない |
+| `worker_runs` | ワーカーが止められていないか、直近の実行が続けて失敗していないか（3 回で `error`）、48 時間以上動いていないか |
+| `needs_human` | `garden:needs-human` が付いたまま開いている Issue と PR |
+| `versions` | CLI、`worker.yml`、`hub-watch.yml`、`[hub].nursery_ref` の版が最新のリリースより古くないか |
+
+エージェントのログインやサンドボックスなど、ランナーの中でしか分からないことは調べません。それらは、実行のたびに Preflight の `garden doctor --cloud-worker` が確かめます。`--skip-network` を付けると、GitHub に問い合わせる項目を省きます。
 
 ### 5.5 外部エージェント連携を使う場合
 
