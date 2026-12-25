@@ -344,7 +344,19 @@ def _issue_criteria_section(criteria: list[dict[str, Any]] | None) -> str:
     for item in ordered[:20]:
         status = "確認した" if item["confirmed"] else "未確認"
         evidence = label(item["evidence"]) if item["evidence"].strip() else "根拠の報告なし"
-        lines.append(f"  - **{status}**: {label(item['criterion'])} — {evidence}")
+        v_kind = str(item.get("verification_kind") or "").strip()
+        v_ref = str(item.get("verification_ref") or "").strip()
+        if v_kind and v_ref:
+            suffix = f"（{label(v_kind)}: {label(v_ref)}）"
+        elif v_kind:
+            suffix = f"（{label(v_kind)}）"
+        elif v_ref:
+            suffix = f"（検証参照: {label(v_ref)}）"
+        elif item["confirmed"]:
+            suffix = "（自己申告・検証参照なし）"
+        else:
+            suffix = ""
+        lines.append(f"  - **{status}**: {label(item['criterion'])} — {evidence}{suffix}")
     if len(ordered) > 20:
         lines.append(f"  - ほか {len(ordered) - 20} 件は run.json を参照してください。")
     return "\n".join(lines)

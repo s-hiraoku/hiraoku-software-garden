@@ -99,11 +99,14 @@ def match_criteria_reports(
     results: list[dict[str, Any]] = []
     for text in criteria:
         report = by_text.get(text)
-        results.append(
-            {
-                "criterion": text,
-                "confirmed": report is not None and report.confirmed,
-                "evidence": report.evidence if report is not None else "",
-            }
-        )
+        entry: dict[str, Any] = {
+            "criterion": text,
+            "confirmed": report is not None and report.confirmed,
+            "evidence": report.evidence if report is not None else "",
+        }
+        if report is not None and report.verification_kind:
+            entry["verification_kind"] = report.verification_kind
+        if report is not None and report.verification_ref:
+            entry["verification_ref"] = report.verification_ref
+        results.append(entry)
     return results

@@ -37,6 +37,8 @@ Never read unrelated Toolbox skills just for completeness.
 
 - Make the **smallest clean change** that satisfies the task and Approved Specifications, strictly within `allowed_paths`.
 - Never weaken assertions, skip failing tests, hardcode expected outputs, or alter `.garden/**` / spec files to fabricate a passing result.
+- **Sediment Issue criteria into deterministic verification**: For every mechanically verifiable item under the Issue's acceptance/completion criteria, encode it as a deterministic test or check whenever practical, and report `verification_kind` (`test` | `check` | `command` | `manual`) and `verification_ref` (test identifier, check name, or command) in `issue_criteria`.
+- **Keep living specs in sync**: If the change updates a public contract or invariant and the relevant spec/doc path is inside `allowed_paths`, include the living spec update in the same PR. If the spec path is in `forbidden_paths`, do not touch it; instead note the proposed spec update clearly in `summary`.
 - Run the relevant unit tests and target repository verification commands inside the worktree and inspect real output to confirm the behavior works.
 - **Never perform external Git/GitHub actions**: do not run `git push`, `gh pr create`, `gh pr merge`, or mutate branches/remotes outside the worktree. The deterministic outer `garden` runner handles post-run guards, commits, pushes, PR creation, and CI monitoring.
 
@@ -46,6 +48,7 @@ Before emitting your final response:
 
 - Inspect `git status` and `git diff` inside the worktree.
 - Verify every modified or added path is within `allowed_paths` and not in `forbidden_paths`.
+- Confirm each mechanically verifiable Issue criterion is backed by a real test/check reference (`verification_kind` / `verification_ref`) rather than a prose-only claim.
 - Check for leftover debug code, unintended edits, missed edge cases, or spec drift. For non-trivial changes, optionally consult `code-review` from the Toolbox.
 
 ## 5. Exception Rules (Structured Outcome Routing)

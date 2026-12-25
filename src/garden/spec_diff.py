@@ -13,7 +13,7 @@ from garden.git_utils import (
     repo_root,
     resolve_branch_commit,
 )
-from garden.hub import resolve_garden_layout, resolve_spec_rel_path
+from garden.layout import resolve_garden_layout, resolve_spec_rel_path
 from garden.spec import SpecDocument, parse_spec_markdown
 
 

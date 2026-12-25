@@ -587,6 +587,32 @@ class CanonicalHelperUnitTests(unittest.TestCase):
                 self.assertNotIn(forbidden, iso)
             self.assertEqual(iso["GIT_CONFIG_NOSYSTEM"], "1")
 
+    def test_module_direction_rejects_upward_and_unclassified_imports(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # Core importing adapter (forbidden: direct, module import, and `from garden import worker`)
+            (root / "guard.py").write_text(
+                "from garden.worker import run_worker\n"
+                "import garden.hub\n"
+                "from garden import pr_watch\n",
+                encoding="utf-8",
+            )
+            # Adapter importing core (allowed)
+            (root / "worker.py").write_text(
+                "from garden.layout import resolve_garden_layout\n"
+                "from garden.engine import run_flow\n",
+                encoding="utf-8",
+            )
+            # Unclassified new module (forbidden)
+            (root / "unregistered_mod.py").write_text("X = 1\n", encoding="utf-8")
+
+            errs = _load_invariants_module().check_module_direction(root)
+            self.assertEqual(len(errs), 4, errs)
+            self.assertTrue(any("garden.guard" in e and "garden.worker" in e for e in errs), errs)
+            self.assertTrue(any("garden.guard" in e and "garden.hub" in e for e in errs), errs)
+            self.assertTrue(any("garden.guard" in e and "garden.pr_watch" in e for e in errs), errs)
+            self.assertTrue(any("unclassified module 'garden.unregistered_mod'" in e for e in errs), errs)
+
 
 if __name__ == "__main__":
     unittest.main()
