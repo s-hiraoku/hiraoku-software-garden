@@ -3,7 +3,7 @@
 この文書は、Grok Bot や Orca Bots などのパーソナルエージェントに外の世界の見回りを任せ、その仕事をコントロールプレーンに定義・登録・確認できるようにするための設計案です。用語は [用語集（ユビキタス言語）](../../GLOSSARY.md) に従います。
 
 > **文書の状態（提案・未実装）**
-> §9 の論点は運用担当者の判断待ちです。提案の形式と採否は [外部エージェント連携設計書](external-agent.md)（実装済み）、`[loops]` と `garden loop` は運用ループ設計書（[PR #146](https://github.com/s-hiraoku/hiraoku-software-garden/pull/146)）が定めます。この文書は、二つをつなぐ部分だけを扱います。
+> §9 の論点は運用担当者の判断待ちです。提案の形式と採否は [外部エージェント連携設計書](external-agent.md)（実装済み）、`[loops]` と `garden loop` は[運用ループ設計書](operation-loops.md)（段階 1・2 を実装済み）が定めます。この文書は、二つをつなぐ部分だけを扱います。
 
 ---
 
@@ -95,6 +95,8 @@ prompt = "loops/outside-signals.md"       # 何を見て、何を提案するか
 - `sender` が受付設定にない。
 - 二つの運用ループが同じ `sender` を使う。どちらが止まったのか分からなくなるためである。
 - `external_agent` の運用ループに `schedulers` がある。時刻もイベントも、パーソナルエージェント自身の機能で起動するためである。
+
+[運用ループ設計書](operation-loops.md) の段階 4 にある `agent_cloud` は、コードの週次の点検のように、対象リポジトリを読むだけの仕事に使います。`external_agent` は、外の世界を見て提案を渡す仕事に使います。`run = "prompt"` は両方で共通です。
 
 製品を替えるときは `agent` を変えて登録し直します。指示文、送り手、提案の履歴はそのまま残ります。
 
@@ -194,7 +196,7 @@ public_sources_only = true
 | **2. 定義と確認** | `runs_on = "external_agent"`、`garden loop register` の指示文、見回りの記録 | 見回りを止めると `check` が失敗する。`agent` を替えて登録し直しても、提案の履歴が続く |
 | **3. 受付用リポジトリ** | 送り手ごとの `repository` | クラウドで動くエージェントが、コントロールプレーンへの権限なしで一往復できる |
 
-段階 1 に Orca Bots を選ぶのは、手元のファイルを扱え、契約済みの Claude Code を使えるためです。段階 2 は PR #146 のマージ後に始めます。段階 3 では、最初に使う製品が非公開リポジトリへ書き込めることを先に確かめます。
+段階 1 に Orca Bots を選ぶのは、手元のファイルを扱え、契約済みの Claude Code を使えるためです。段階 3 では、最初に使う製品が非公開リポジトリへ書き込めることを先に確かめます。
 
 ---
 
@@ -208,4 +210,4 @@ public_sources_only = true
 
 ---
 
-[ドキュメント案内](../README.md) · [外部エージェント連携設計書](external-agent.md) · [ワーカーのクラウド実行設計書](cloud-worker.md) · [用語集](../../GLOSSARY.md)
+[ドキュメント案内](../README.md) · [外部エージェント連携設計書](external-agent.md) · [運用ループ設計書](operation-loops.md) · [ワーカーのクラウド実行設計書](cloud-worker.md) · [用語集](../../GLOSSARY.md)
