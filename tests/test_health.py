@@ -240,7 +240,7 @@ class SetupSkillTests(unittest.TestCase):
     def test_skills_are_for_people_and_use_real_commands(self) -> None:
         definition = load_definition(ROOT / ".garden" / "garden.toml")
         _, catalog = build_step_skill_context(ROOT, definition, nursery_root=ROOT, adapter="claude")
-        for name in ("garden-setup", "garden-doctor"):
+        for name in ("garden-setup", "garden-hub-setup", "garden-doctor"):
             text = (ROOT / "skills" / name / "SKILL.md").read_text(encoding="utf-8")
             self.assertRegex(text, rf"\A---\nname: {name}\ndescription: .+\n---\n")
             self.assertNotIn(name, [entry.name for entry in catalog])

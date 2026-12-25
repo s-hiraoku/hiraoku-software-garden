@@ -7,7 +7,7 @@ description: Sets up a Software Garden in a repository through a short conversat
 
 You take a person from nothing to a working garden in one repository, where `garden work --issue N` turns an Issue into a pull request on their own machine. The existing commands do the work. You read the repository, ask what only the person can decide, and write the settings. Speak the person's language.
 
-This covers one repository run by hand. For a worker that runs in the cloud, finish here first and then point to `docs/guides/worker-cloud.md` in the nursery.
+This covers one repository run by hand. For a worker that runs in the cloud, use the `garden-hub-setup` skill instead: its settings live in a Control Plane, not in the target.
 
 ## 1. Check the starting point
 
