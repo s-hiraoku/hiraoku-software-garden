@@ -120,7 +120,7 @@ smtp_env = "GARDEN_HOOK_MUSE_SMTP"       # smtps://<利用者名>:<パスワー�
 | **Grok Bot** | 呼べる | ルーティンの Webhook。`auth = "bearer"`。JSON の本文が指示文と一緒に渡る（[起動条件](https://docs.grok.com/grok-bot/routine-triggers)） |
 | **Orca Bots** | 呼べる | 自動化の Webhook。URL で認証するので `auth = "none"`。署名の鍵も足せるが、署名の形式は未確認。コンピューターが眠っている間は最大 1 日保留される（[接続](https://orca.dev/docs/bots/connectors)、[安全](https://orca.dev/docs/bots/security)） |
 | **Hermes Agent** | 呼べる | Webhook の受け口。`auth = "hmac"`。インターネットから届く場所で動かす必要がある（[Webhook](https://github.com/NousResearch/hermes-agent/blob/main/website/docs/user-guide/messaging/webhooks.md)） |
-| **dots** | ガーデンからは送らない | dots の側で GitHub の PR の動きを見る（§5.2） |
+| **dots** | 中継を通せば呼べる | 通常の Webhook を中継に送り、中継が MCP Events で dots を起動する（§5.2） |
 | **Claude Duet** | 受け口は見つからない | 公式ヘルプにあるのは時刻による起動だけ（[ヘルプ](https://support.claude.com/en/articles/17631495-get-started-with-claude-duet)）。Webhook はないという利用者の報告もある（[記事](https://benenewton.com/blog/muse-claude-duet-comms-without-webhook)） |
 | **Meta Muse** | メールなら送れる | `via = "mail"` で Muse Mail に送る。Webhook の受け口はないと、Muse 自身も運用担当者に答えている。メールが届いたときに自分から動き始めるかは、公式ヘルプに記載がなく未確認（[ヘルプ](https://www.meta.com/help/superintelligence/1149305437517250/)） |
 
@@ -158,19 +158,27 @@ Claude Duet も、GitHub を読める接続があれば定期実行で同じラ�
 
 ### 5.2 dots
 
-ガーデンから直接送る方法は、どちらも見送ります。
+dots は Webhook を直接受けられませんが、MCP Events を出すサーバーのイベントで起動できます。そこで、ガーデンの外に中継を置きます。
 
-- **メール（Dotmail）**: 仕事を頼めるのは、ChatGPT のアカウントに登録した本人のアドレスだけで、別名や別のアカウントからのメールは受け付けない（[解説記事](https://maccus.fr/en/chatgpt-dot-email/)。元の公式ヘルプは確認時に開けなかった）。通知専用のアカウントを使えず、本人のメールの鍵を GitHub に置くことになる。
-- **MCP Events**: 購読を管理し続けるサーバーが要る。
+```text
+ガーデンの Hook（Webhook、garden-hook/1）
+  → 中継（ガーデンの外）: 認証と形式を確かめ、同じ出来事の重複を除く
+  → MCP Events に対応したメッセージ基盤の、dots の受信箱
+  → dots が起動し、受信箱を読み、GitHub の今の状態を確かめて動く
+```
 
-代わりに、dots の側に設定します。
+- ガーデンから見ると、送り先は普通の Webhook です。設定は §3 のままで足り、dots 専用の処理も、メッセージ基盤の鍵も、ガーデンには置きません。
+- 利用者がすでに MCP Events に対応したメッセージ基盤を使っていれば、新しく作るのは中継だけです。`pr_ready`、`needs_human`、`loop_stale` の 3 つとも届きます。
+- 購読には期限があり、切れると dots は起動しません。中継が受け取って HTTP 2xx を返しただけでは、dots が動いた証拠になりません。`ping` を送り、dots が起動して受信箱を読むところまで確かめます。
+
+基盤がない場合は、dots の側の設定で一部を補えます。`loop_stale` は GitHub の PR に現れないので、この方法では届きません。
 
 | 出来事 | 気付き方 |
 | --- | --- |
-| PR の `needs_human` | ChatGPT の GitHub のイベントで起動する。ワーカーは `garden:needs-human` を付けた後に理由をコメントするので、コメントで起動し、このラベルで絞り込む |
-| `pr_ready` | ワーカーはラベルを付けるだけでコメントしない。ラベルは絞り込みの条件にはなるが起動のきっかけとしては書かれていないので、定期的な確認で見る |
+| PR の `needs_human` | ChatGPT の [GitHub のイベント](https://learn.chatgpt.com/docs/automations.md)を使う。ワーカーは `garden:needs-human` を付けた後に理由をコメントするので、コメントで起動し、このラベルで絞り込む。dots でこのイベントを選べるかは未確認 |
+| `pr_ready` | ワーカーはラベルを付けるだけでコメントしないので、定期的な確認で見る |
 
-GitHub のイベントは ChatGPT の定期タスクの機能です（[公式の文書](https://learn.chatgpt.com/docs/automations.md)）。MCP Events が dots でも使えることは公式に書かれていますが、dots で GitHub のイベントを選べるかは未確認です。使えない場合は、どちらも定期的な確認で見ます。
+メール（Dotmail）は使いません。仕事を頼めるのは ChatGPT のアカウントに登録した本人のアドレスだけとされ（[解説記事](https://maccus.fr/en/chatgpt-dot-email/)。元の公式ヘルプは確認時に開けなかった）、本人のメールの鍵を GitHub に置くことになるためです。
 
 ---
 
