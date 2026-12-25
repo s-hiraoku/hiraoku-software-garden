@@ -52,6 +52,8 @@ garden init --target path/to/your-repo
 garden init --target path/to/your-repo --nursery-ref <commit-sha-or-tag>
 ```
 
+クラウドのワーカーに任せるリポジトリなら、`--with-wake-workflow --hub <コントロールプレーンの clone>` を付けると、Issue と PR の変化をワーカーに知らせるワークフローも置きます（[クラウドワーカー運用ガイド §3.1](worker-cloud.md#31-issue-と-pr-の変化で起こす送信ワークフロー)）。
+
 `--nursery-ref` には、ナーサリーリポジトリに実在するブランチ名、タグ、またはコミット SHA を指定してください。未発行のタグを指定すると、生成された GitHub Actions ワークフローが参照解決に失敗します。
 
 生成されるファイルは次のとおりです。既存のファイルは `--force` を付けない限り上書きしません。
@@ -228,7 +230,7 @@ garden --catalog garden.toml hub watch --flow verify --json
 garden --catalog garden.toml hub watch --flow verify --post-commit-status --json
 ```
 
-クラウドのワーカーを使う場合は、`worker.yml` が求める版以上の `--nursery-ref` を指定する必要があります（詳しくは[クラウドワーカー運用ガイド](worker-cloud.md)）。
+クラウドのワーカーを使う場合は、`garden hub init` に `--with-worker-workflow --state-repository <非公開の owner/repo>` を付けると、PR の世話と実装を分けた運用ループまで設定されます。`worker.yml` が求める版以上の `--nursery-ref` を指定する必要があります（詳しくは[クラウドワーカー運用ガイド](worker-cloud.md)）。
 
 `garden hub init` が生成する `.github/workflows/hub-watch.yml` は、実行の結果（`run.json` と `summary.md`）を Actions Artifact として 30 日間保存します。エージェントとチェックの生の出力（`steps/`）は保存しません。Git にも入りません。ただし、止まった理由や人への問いの短い文は、この二つのファイルに伏せ字にせず残ります。公開リポジトリの Actions Artifact は GitHub にログインした誰でも取得できるため、見せたくない内容が混ざりうる場合は、コントロールプレーンを非公開にしてください。定期実行（`schedule`）での Commit Status 書き戻しは既定で無効ですが、コントロールプレーン側リポジトリ変数 `GARDEN_POST_COMMIT_STATUS=true` と書き込み用トークン `secrets.GARDEN_TARGET_TOKEN` を設定すると定期実行でも書き戻されます。
 

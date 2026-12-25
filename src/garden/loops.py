@@ -188,6 +188,10 @@ def loops_for_target(catalog_path: Path, target_root: Path) -> tuple[str, str] |
         if identity is not None and parse_repo_identity(entry.get("remote")) == identity:
             care = pr_care_loop(loops, repo_id)
             return implement.name, (care or implement).name
+    # Not registered yet, as right after `garden init`: a loop without `repos` covers it anyway.
+    care_loops = [loop for loop in loops.values() if loop.run == RUN_PR_CARE]
+    if all(loop.repos is None for loop in care_loops):
+        return implement.name, (care_loops[0] if care_loops else implement).name
     raise ValueError(
         f"{target_root}: its origin remote matches no garden in {catalog_path}, "
         "so the loop that cares for its PRs is unknown"

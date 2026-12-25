@@ -46,7 +46,12 @@ from garden.hub import (
     write_worker_workflow,
 )
 from garden.hub_watch import watch_hub
-from garden.wake import resolve_wake_repository, send_wake, write_wake_sender_workflow
+from garden.wake import (
+    WAKE_SENDER_WORKFLOW_PATH,
+    resolve_wake_repository,
+    send_wake,
+    write_wake_sender_workflow,
+)
 from garden.intake import (
     IntakeConfigError,
     IntakeHandoffError,
@@ -281,6 +286,22 @@ def build_parser() -> argparse.ArgumentParser:
         "--with-standard-harness",
         action="store_true",
         help="populate template standard required_skills and required_mcp into .garden/garden.toml",
+    )
+    init_cmd.add_argument(
+        "--with-wake-workflow",
+        action="store_true",
+        help="also write .github/workflows/garden-wake.yml, which wakes the Control Plane's cloud worker (needs --hub)",
+    )
+    init_cmd.add_argument(
+        "--hub",
+        type=Path,
+        default=None,
+        help="Control Plane root directory whose worker and [loops] --with-wake-workflow wakes",
+    )
+    init_cmd.add_argument(
+        "--repository-from-variable",
+        action="store_true",
+        help="with --with-wake-workflow: read the Control Plane from the repository variable GARDEN_CONTROL_PLANE instead of writing its name into the file",
     )
     init_cmd.add_argument("--force", action="store_true")
 
@@ -1014,6 +1035,12 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="also generate CI cloud worker workflow (.github/workflows/worker.yml) and [worker] defaults",
     )
+    hub_init.add_argument(
+        "--state-repository",
+        default=None,
+        metavar="OWNER/REPO",
+        help="private state store repository; with --with-worker-workflow, also writes [worker.state] and [loops], so PR care runs apart from implementation",
+    )
     hub_init.add_argument("--force", action="store_true")
 
     hub_add = hub_sub.add_parser(
@@ -1268,6 +1295,27 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _plan_init_wake(args: argparse.Namespace, hub: tuple[Path, Path] | None) -> dict[str, Any] | None:
+    """What `garden init --with-wake-workflow` will write, checked before init writes anything."""
+    if not args.with_wake_workflow:
+        if args.hub is not None or args.repository_from_variable:
+            raise ValueError("--hub and --repository-from-variable need --with-wake-workflow")
+        return None
+    if hub is None:
+        raise ValueError("--with-wake-workflow needs --hub <Control Plane directory>")
+    hub_root, hub_catalog = hub
+    if not hub_catalog.is_file():
+        raise ValueError(f"Control Plane catalog not found: {hub_catalog}")
+    if (args.target / WAKE_SENDER_WORKFLOW_PATH).exists() and not args.force:
+        raise ValueError(f"{WAKE_SENDER_WORKFLOW_PATH} already exists; pass --force to overwrite")
+    return {
+        "control_plane": None
+        if args.repository_from_variable
+        else "/".join(resolve_wake_repository(hub_root, None)),
+        "loops": loops_for_target(hub_catalog, args.target),
+    }
+
+
 def _resolve_hub_target(
     hub_arg: Path | None,
     explicit_catalog: Path | None,
@@ -1367,6 +1415,13 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.action == "init":
         try:
+            # No fallback to the current directory: that is usually the target itself.
+            hub = (
+                _resolve_hub_target(args.hub, explicit_catalog, None)
+                if args.with_wake_workflow and (args.hub or explicit_catalog)
+                else None
+            )
+            wake_plan = _plan_init_wake(args, hub)
             result = init_garden(
                 args.target,
                 template_type=args.template_type,
@@ -1375,7 +1430,12 @@ def main(argv: list[str] | None = None) -> int:
                 with_standard_harness=args.with_standard_harness,
                 force=args.force,
             )
-        except (OSError, ValueError) as error:
+            if wake_plan is not None:
+                # After init: the workflow lists the CI workflows that are there, garden.yml included.
+                wake = write_wake_sender_workflow(args.target, force=args.force, **wake_plan)
+                result["created_files"] += wake["created_files"]
+                result["wake"] = {k: v for k, v in wake.items() if k != "created_files"}
+        except (OSError, ValueError, GitError) as error:
             print(f"error: {error}", file=sys.stderr)
             return 2
         print(json.dumps(result, ensure_ascii=False, indent=2))
@@ -2125,6 +2185,7 @@ def main(argv: list[str] | None = None) -> int:
                     nursery_ref=args.nursery_ref,
                     force=args.force,
                     with_worker_workflow=args.with_worker_workflow,
+                    state_repository=args.state_repository,
                 )
             elif args.hub_action == "add":
                 check_cmd = args.check_command
@@ -2183,13 +2244,13 @@ def main(argv: list[str] | None = None) -> int:
                     hub_root, repository=args.repository, dry_run=args.dry_run, loop=args.loop
                 )
             elif args.hub_action == "wake-workflow":
-                if args.repository_from_variable:
-                    if args.repository:
-                        raise ValueError("--repository and --repository-from-variable are exclusive")
-                    control_plane = None
-                else:
-                    owner, repo = resolve_wake_repository(hub_root, args.repository)
-                    control_plane = f"{owner}/{repo}"
+                if args.repository_from_variable and args.repository:
+                    raise ValueError("--repository and --repository-from-variable are exclusive")
+                control_plane = (
+                    None
+                    if args.repository_from_variable
+                    else "/".join(resolve_wake_repository(hub_root, args.repository))
+                )
                 res = write_wake_sender_workflow(
                     args.target,
                     control_plane=control_plane,
