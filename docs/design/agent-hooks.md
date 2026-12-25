@@ -103,9 +103,39 @@ secret_env = "GARDEN_HOOK_GROK_SECRET"
 | **Hermes Agent** | 呼べる | Webhook の受け口。`auth = "hmac"`。インターネットから届く場所で動かす必要がある（[Webhook](https://github.com/NousResearch/hermes-agent/blob/main/website/docs/user-guide/messaging/webhooks.md)） |
 | **dots** | そのままでは呼べない | 外からの起動は MCP Events で、購読を管理する MCP サーバーが要る（[MCP Events](https://developers.openai.com/plugins/build/mcp-events)） |
 | **Claude Duet** | 受け口は見つからない | 公式ヘルプにあるのは時刻による起動だけ（[ヘルプ](https://support.claude.com/en/articles/17631495-get-started-with-claude-duet)）。Webhook はないという利用者の報告もある（[記事](https://benenewton.com/blog/muse-claude-duet-comms-without-webhook)） |
-| **Meta Muse** | 受け口は見つからない | 公式ヘルプにあるのは時刻と場所による起動だけ（[ヘルプ](https://www.meta.com/help/superintelligence/1484325780075655/)）。同じ記事に、Webhook はないという報告がある |
+| **Meta Muse** | 受け口は見つからない | 公式ヘルプにあるのは時刻と場所による起動だけ（[ヘルプ](https://www.meta.com/help/superintelligence/1484325780075655/)）。Webhook の受け口はないと、Muse 自身も運用担当者に答えている。エージェント側のスクリプトが定期的に確認し、変化があったときだけ起きる（§5.1） |
 
-いずれも公式の文書と公開記事による調査で、実機では試していません。直接呼べない三つは、当面は対象外とします。これらの製品で GitHub を読めるなら、`garden:pr-ready` と `garden:needs-human` のラベルを製品側の定期実行で見る使い方はできます。
+いずれも公式の文書と公開記事、Muse の回答による調査で、Hook は実機では試していません。
+
+### 5.1 確認しに来る製品
+
+Muse のように自分から確認しに来る製品には、Hook を送りません。`pr_ready` と `needs_human` は GitHub のラベルとして見えるので、ガーデンに読み出し口を足さなくても、エージェント側の小さなスクリプトで気付けます。変化がなければ何も出力しないので、見回りだけでエージェントを動かさずに済みます。
+
+```bash
+#!/bin/bash
+# 新しく加わった行だけを出力する。変化がなければ何も出力しない。
+set -euo pipefail
+owner=example-org
+state="$HOME/.garden-notice"
+
+now=$(for kind in issue pull-request; do
+  gh api -X GET search/issues -f per_page=100 \
+    -f q="user:$owner is:open is:$kind label:\"garden:needs-human\",\"garden:pr-ready\"" \
+    --jq '.items[] | .html_url as $url | .labels[].name
+          | select(. == "garden:needs-human" or . == "garden:pr-ready") | "\(.) \($url)"' || exit 1
+done | LC_ALL=C sort)
+touch "$state"
+printf '%s\n' "$now" | LC_ALL=C comm -13 "$state" -
+printf '%s\n' "$now" > "$state"
+```
+
+- GitHub への読み取り権限だけで動く。対象のリポジトリを読める `gh` のログインが要る。
+- 最初の一回は、その時点で当てはまるものをすべて出力する。
+- 一度に見るのは、Issue と PR のそれぞれ 100 件までとする。
+- 確認の合間に付いて外れたラベルには気付かない。今の状態を知るためのもので、出来事の記録ではない。
+- `loop_stale` はラベルに現れないので、この方法では分からない。
+
+Claude Duet と dots も、GitHub を読める接続があれば定期実行で同じラベルを見られます。ただし、スクリプトだけで変化を確かめられるかは未確認で、できなければ確認のたびに契約の枠を使います。
 
 ---
 
