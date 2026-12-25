@@ -479,10 +479,10 @@ def check_single_source_helpers(src_root: Path = SRC_ROOT) -> list[str]:
                     f"{rel_disp}:{lineno}: predictable PID temp file write; "
                     "use garden.fs_utils.atomic_write_private_bytes instead"
                 )
-            if rel_to_src != "issues.py" and _GITHUB_URL_REGEX_RE.search(line):
+            if rel_to_src not in ("issues.py", "repo_identity.py") and _GITHUB_URL_REGEX_RE.search(line):
                 errors.append(
                     f"{rel_disp}:{lineno}: hand-rolled github.com remote regex; "
-                    "use garden.issues.parse_repo_identity or parse_github_owner_repo instead"
+                    "use garden.repo_identity.parse_repo_identity or garden.issues.parse_github_owner_repo instead"
                 )
     return errors
 
