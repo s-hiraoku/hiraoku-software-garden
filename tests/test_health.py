@@ -17,8 +17,8 @@ from garden import __version__
 from garden.cli import main
 from garden.definition import load_definition
 from garden.harness import build_step_skill_context
-from garden.health import GitHubReadError, render_health, run_health_check
-from garden.hub import add_hub_target, init_hub
+from garden.control.health import GitHubReadError, render_health, run_health_check
+from garden.control.hub import add_hub_target, init_hub
 from garden.templates import init_garden
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -88,8 +88,8 @@ class HealthTests(unittest.TestCase):
         self.github = FakeGitHub()
         # Branch protection and the state store's privacy are read outside `_gh_get`.
         for target, stub in (
-            ("garden.health._gh_get", self.github),
-            ("garden.doctor.shutil.which", lambda name: None if name == "gh" else f"/bin/{name}"),
+            ("garden.control.health._gh_get", self.github),
+            ("garden.control.doctor.shutil.which", lambda name: None if name == "gh" else f"/bin/{name}"),
         ):
             patcher = mock.patch(target, stub)
             patcher.start()
@@ -217,7 +217,7 @@ class HealthTests(unittest.TestCase):
     def test_cli_reads_no_github_with_skip_network_and_rejects_single_garden_options(self) -> None:
         catalog = self._hub()
         out = io.StringIO()
-        with mock.patch("garden.health._gh_get", side_effect=AssertionError("network")):
+        with mock.patch("garden.control.health._gh_get", side_effect=AssertionError("network")):
             with contextlib.redirect_stdout(out):
                 code = main(
                     ["--catalog", str(catalog), "--workspace", str(self.tmp)]

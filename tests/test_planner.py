@@ -13,9 +13,9 @@ from contextlib import redirect_stderr, redirect_stdout
 from unittest.mock import patch
 
 import garden.cli as cli
-import garden.worker as worker
+import garden.control.worker as worker
 from garden.engine import run_flow
-from garden.planner import (
+from garden.control.planner import (
     PlanApplyError,
     PlanValidationError,
     compute_replan_scope,
@@ -403,7 +403,7 @@ class TestMaterializeWorkPlan(unittest.TestCase):
         plan = validate_work_plan(_valid_raw_plan(rec), rec)
 
         # dry_run=True -> zero GitHub calls
-        with patch("garden.planner.subprocess.run") as run_mock:
+        with patch("garden.control.planner.subprocess.run") as run_mock:
             res = materialize_work_plan(
                 plan,
                 tracking_issue=42,
@@ -424,7 +424,7 @@ class TestMaterializeWorkPlan(unittest.TestCase):
                 cmd, 0, stdout="https://github.com/o/r/issues/42#issuecomment-9\n", stderr=""
             )
 
-        with patch("garden.planner.subprocess.run", side_effect=fake_comment):
+        with patch("garden.control.planner.subprocess.run", side_effect=fake_comment):
             res_exec = materialize_work_plan(
                 plan,
                 tracking_issue=42,
@@ -457,8 +457,8 @@ class TestMaterializeWorkPlan(unittest.TestCase):
             return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
 
         with (
-            patch("garden.planner._ensure_managed_label") as ensure_lbl,
-            patch("garden.planner.subprocess.run", side_effect=fake_run),
+            patch("garden.control.planner._ensure_managed_label") as ensure_lbl,
+            patch("garden.control.planner.subprocess.run", side_effect=fake_run),
         ):
             res = materialize_work_plan(
                 plan,
@@ -521,8 +521,8 @@ class TestMaterializeWorkPlan(unittest.TestCase):
             return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="unexpected call")
 
         with (
-            patch("garden.planner._ensure_managed_label"),
-            patch("garden.planner.subprocess.run", side_effect=fake_rerun),
+            patch("garden.control.planner._ensure_managed_label"),
+            patch("garden.control.planner.subprocess.run", side_effect=fake_rerun),
         ):
             res2 = materialize_work_plan(
                 plan,
@@ -552,8 +552,8 @@ class TestMaterializeWorkPlan(unittest.TestCase):
             return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
 
         with (
-            patch("garden.planner._ensure_managed_label"),
-            patch("garden.planner.subprocess.run", side_effect=fake_partial_fail),
+            patch("garden.control.planner._ensure_managed_label"),
+            patch("garden.control.planner.subprocess.run", side_effect=fake_partial_fail),
             self.assertRaises(PlanApplyError) as err_ctx,
         ):
             materialize_work_plan(
@@ -775,7 +775,7 @@ class TestWorkerWorkIssueGates(unittest.TestCase):
             issue_num = args[2]
             return responses[issue_num]
 
-        with patch("garden.worker._run_gh", side_effect=fake_gh):
+        with patch("garden.control.worker._run_gh", side_effect=fake_gh):
             paused_ti, unresolved_deps, errors = worker._inspect_work_issue_gates(
                 target, issues, paused_label="garden:paused"
             )
@@ -995,7 +995,7 @@ class TestPlanCLI(unittest.TestCase):
 
             out = io.StringIO()
             with (
-                patch("garden.planner.subprocess.run", side_effect=fake_gh),
+                patch("garden.control.planner.subprocess.run", side_effect=fake_gh),
                 redirect_stdout(out),
             ):
                 rc = cli.main(

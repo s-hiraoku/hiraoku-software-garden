@@ -21,7 +21,7 @@ from garden.harness import (
     collect_skill_catalog,
     extract_skill_metadata,
 )
-from garden.pr_watch import PrCheckItem, PrReviewFinding, PrSnapshot, watch_pr
+from garden.control.pr_watch import PrCheckItem, PrReviewFinding, PrSnapshot, watch_pr
 from tests.helpers import PSTACK_SHA, commit_all, init_target_repo, sample_spec
 
 
@@ -642,9 +642,9 @@ class PromptAndEngineSkillInjectionTests(unittest.TestCase):
             clean_env["HOME"] = str(fake_home)
             with (
                 patch.dict(os.environ, clean_env, clear=True),
-                patch("garden.pr_watch.fetch_pr_snapshot", side_effect=_fake_fetch),
-                patch("garden.pr_watch._set_pr_managed_label", side_effect=_fake_label),
-                patch("garden.pr_watch.time.sleep"),
+                patch("garden.control.pr_watch.fetch_pr_snapshot", side_effect=_fake_fetch),
+                patch("garden.control.pr_watch._set_pr_managed_label", side_effect=_fake_label),
+                patch("garden.control.pr_watch.time.sleep"),
             ):
                 res = watch_pr(repo, 77, poll_interval_sec=1, max_rounds=2, trust_pr_code=True)
 

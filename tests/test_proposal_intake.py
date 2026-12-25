@@ -13,8 +13,8 @@ import unittest
 from unittest import mock
 
 from garden.cli import main as cli_main
-from garden.hub import read_intake_config
-from garden.intake import (
+from garden.control.hub import read_intake_config
+from garden.control.intake import (
     IntakeConfigError,
     IntakeHandoffError,
     IntakeOperationError,
@@ -33,7 +33,7 @@ from garden.proposal import (
     check_proposal_bytes,
     compute_summary_sha,
 )
-from garden.proposal_store import ProposalStore, receipt_key
+from garden.control.proposal_store import ProposalStore, receipt_key
 
 
 def _git(cwd: Path, *args: str) -> str:
@@ -652,7 +652,7 @@ class IntakeScanAndLifecycleTests(unittest.TestCase):
                 def_item = next(p for p in listed["proposals"] if p["proposal_id"] == pids["defect1.md"])
                 self.assertTrue(def_item["pending_handoff"])
 
-                from garden.handoff import Origin
+                from garden.control.handoff import Origin
 
                 class _FakeAdapter:
                     def __init__(self) -> None:
@@ -841,8 +841,8 @@ class IntakeScanAndLifecycleTests(unittest.TestCase):
         self.assertEqual(res_cross_repo.reason, "unknown_duplicate_of")
 
     def test_coderabbit_hardening_suite_all_13_findings(self) -> None:
-        from garden import proposal_store as ps_mod
-        from garden.proposal_store import _append_jsonl_line_atomic, _read_jsonl
+        from garden.control import proposal_store as ps_mod
+        from garden.control.proposal_store import _append_jsonl_line_atomic, _read_jsonl
 
         # Thread [11]: raw receipt keys always encode namespace without shortcut collision
         self.assertNotEqual(
@@ -1062,7 +1062,7 @@ class IntakeScanAndLifecycleTests(unittest.TestCase):
             )
             _commit_all(cp, "seed hub")
             cfg = read_intake_config(cat)
-            from garden.intake import load_approved_specs_by_repo
+            from garden.control.intake import load_approved_specs_by_repo
 
             specs_map = load_approved_specs_by_repo(cfg, workspace=ws)
             self.assertEqual(specs_map["app"], {})

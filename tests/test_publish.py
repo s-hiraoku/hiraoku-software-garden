@@ -6,7 +6,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from garden.issues import load_issue_context_file
+from garden.control.issues import load_issue_context_file
 from garden.publish import evaluate_reflect_gate, reflect_run
 from tests.helpers import PSTACK_SHA, commit_all, git, init_target_repo, run_cli, sample_spec
 from tests.test_engine import _build_fixture_repo
@@ -308,7 +308,7 @@ check = "verify_ready"
             commit_all(repo, "init issue-driven repo")
 
             from garden.artifacts import render_summary_markdown
-            from garden.issues import fetch_github_issue
+            from garden.control.issues import fetch_github_issue
 
             real_garden_report = render_summary_markdown(
                 {
@@ -374,9 +374,9 @@ check = "verify_ready"
 
             # fetch_github_issue translates subprocess.TimeoutExpired into RuntimeError
             with (
-                patch("garden.issues.shutil.which", return_value="/usr/bin/gh"),
+                patch("garden.control.issues.shutil.which", return_value="/usr/bin/gh"),
                 patch(
-                    "garden.issues.subprocess.run",
+                    "garden.control.issues.subprocess.run",
                     side_effect=subprocess.TimeoutExpired(cmd=["gh"], timeout=20),
                 ),
             ):

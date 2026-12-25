@@ -10,10 +10,10 @@ from pathlib import Path
 from typing import Any
 
 from garden.feedback import summarize_interventions
-from garden.hub import read_intake_config
-from garden.work_metrics import collect_work_metrics
-from garden.proposal_store_sync import synced_proposal_store
-from garden.proposal_store import REJECTED_INPUT_RETENTION_DAYS, ProposalStore, parse_iso_utc
+from garden.control.hub import read_intake_config
+from garden.control.work_metrics import collect_work_metrics
+from garden.control.proposal_store_sync import synced_proposal_store
+from garden.control.proposal_store import REJECTED_INPUT_RETENTION_DAYS, ProposalStore, parse_iso_utc
 
 
 def _load_runs(

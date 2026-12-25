@@ -5,7 +5,7 @@ from __future__ import annotations
 import random
 import unittest
 
-from garden.schedule import (
+from garden.control.schedule import (
     IssueRef,
     OpenPullRequest,
     ScheduleCandidate,

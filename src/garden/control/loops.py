@@ -13,12 +13,12 @@ import re
 import tomllib
 from typing import Any
 
-from garden.catalog import read_catalog
+from garden.control.catalog import read_catalog
 from garden.fs_utils import is_strict_int
 from garden.git_utils import GitError, list_remotes, repo_root
-from garden.hub import WorkerConfig, _require_string_list, read_worker_config
-from garden.issues import parse_repo_identity
-from garden.wake import wake_event_type
+from garden.control.hub import WorkerConfig, _require_string_list, read_worker_config
+from garden.control.issues import parse_repo_identity
+from garden.control.wake import wake_event_type
 
 LOOP_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,31}\Z")
 RUN_PR_CARE = "pr_care"

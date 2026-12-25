@@ -27,9 +27,9 @@ from garden.definition import DefinitionError, ensure_flow_available
 from garden.engine import VERDICT_EXIT_CODES, run_flow
 from garden.fs_utils import is_strict_int
 from garden.git_utils import repo_root
-from garden.hub import HUB_ID_RE, resolve_garden_layout
-from garden.issues import fetch_github_issue, load_issue_context_file
-from garden.pr_watch import (
+from garden.control.hub import HUB_ID_RE, resolve_garden_layout
+from garden.control.issues import fetch_github_issue, load_issue_context_file
+from garden.control.pr_watch import (
     DEFAULT_TRUSTED_REVIEW_BOTS,
     _resolve_origin_repo,
     parse_pr_number_from_url,
@@ -37,7 +37,7 @@ from garden.pr_watch import (
     watch_pr,
 )
 from garden.publish import reflect_run
-from garden.report import (
+from garden.control.report import (
     clear_github_running,
     fetch_github_issue_comments,
     mark_github_running,

@@ -18,11 +18,11 @@ from garden.artifacts import (
 from garden.cli import main as cli_main
 from garden.engine import run_flow
 from garden.feedback import add_intervention, summarize_interventions, update_intervention
-from garden.fleet import collect_fleet_status
-from garden.hub import add_hub_target, init_hub
-from garden.metrics import collect_garden_metrics
-from garden.pr_watch import PrCheckItem, PrSnapshot, _run_pr_fix_round, watch_pr
-from garden.report import (
+from garden.control.fleet import collect_fleet_status
+from garden.control.hub import add_hub_target, init_hub
+from garden.control.metrics import collect_garden_metrics
+from garden.control.pr_watch import PrCheckItem, PrSnapshot, _run_pr_fix_round, watch_pr
+from garden.control.report import (
     commit_status_context,
     commit_status_state_for_verdict,
     post_github_commit_status,
@@ -164,26 +164,26 @@ class TestExternalFeedbackMetricsAndStatus(unittest.TestCase):
             self.assertEqual(status_preview["state"], "success")
 
             # Also verify work_issue emits `hub=hub-ops` in `work_pr_created` marker from real run_flow output
-            from garden.work import work_issue
+            from garden.control.work import work_issue
 
             with mock.patch(
-                "garden.work.fetch_github_issue",
+                "garden.control.work.fetch_github_issue",
                 return_value={"number": 12, "title": "Test", "body": "", "repository": None},
             ), mock.patch(
-                "garden.work.mark_github_running",
+                "garden.control.work.mark_github_running",
                 return_value={"label_warning": None},
             ), mock.patch(
-                "garden.work.clear_github_running",
+                "garden.control.work.clear_github_running",
                 return_value={"label_warning": None},
             ), mock.patch(
-                "garden.work.reflect_run",
+                "garden.control.work.reflect_run",
                 return_value={
                     "allowed_action": "propose_pr",
                     "executed": True,
                     "pr_url": "https://github.com/example/target-app/pull/88",
                 },
             ), mock.patch(
-                "garden.work._post_issue_note",
+                "garden.control.work._post_issue_note",
                 return_value=None,
             ) as mock_note:
                 wres = work_issue(
@@ -650,7 +650,7 @@ class TestExternalPrWatchAndCommitStatus(unittest.TestCase):
                 findings=(),
             )
             # Mutate hub's approval branch commit during the agent step to simulate mid-round advance
-            _orig_verify = __import__("garden.pr_watch", fromlist=["verify_trust_anchor"]).verify_trust_anchor
+            _orig_verify = __import__("garden.control.pr_watch", fromlist=["verify_trust_anchor"]).verify_trust_anchor
             call_count = {"n": 0}
 
             def _advance_hub_on_second_call(*args, **kwargs):
@@ -661,7 +661,7 @@ class TestExternalPrWatchAndCommitStatus(unittest.TestCase):
                     _git(hub, "commit", "-m", "advance control plane main mid-round")
                 return _orig_verify(*args, **kwargs)
 
-            with mock.patch("garden.pr_watch.verify_trust_anchor", side_effect=_advance_hub_on_second_call):
+            with mock.patch("garden.control.pr_watch.verify_trust_anchor", side_effect=_advance_hub_on_second_call):
                 res_adv = _run_pr_fix_round(
                     target,
                     snapshot_mid,
@@ -680,16 +680,16 @@ class TestExternalPrWatchAndCommitStatus(unittest.TestCase):
 
             # Also verify watch_pr includes hub=<hub_id> in marker comments on max_rounds cap
             with (
-                mock.patch("garden.pr_watch.fetch_pr_snapshot", return_value=snapshot),
+                mock.patch("garden.control.pr_watch.fetch_pr_snapshot", return_value=snapshot),
                 mock.patch(
-                    "garden.pr_watch._hydrate_pr_watch_round_state",
+                    "garden.control.pr_watch._hydrate_pr_watch_round_state",
                     return_value=(0, set(), None, True, None),
                 ),
-                mock.patch("garden.pr_watch._fetch_authenticated_pr_watch_login", return_value=None),
+                mock.patch("garden.control.pr_watch._fetch_authenticated_pr_watch_login", return_value=None),
                 mock.patch(
-                    "garden.pr_watch._set_pr_managed_label", return_value={"label_warning": None}
+                    "garden.control.pr_watch._set_pr_managed_label", return_value={"label_warning": None}
                 ),
-                mock.patch("garden.pr_watch._post_pr_comment") as mock_cmt,
+                mock.patch("garden.control.pr_watch._post_pr_comment") as mock_cmt,
             ):
                 watch_res = watch_pr(
                     target,
@@ -764,7 +764,7 @@ class TestExternalPrWatchAndCommitStatus(unittest.TestCase):
                 stdout=json.dumps({"url": "https://ghe.example.com/api/v3/repos/example/app/statuses/1"}),
                 stderr="",
             )
-            with mock.patch("garden.report.subprocess.run", return_value=fake_proc) as mock_run:
+            with mock.patch("garden.control.report.subprocess.run", return_value=fake_proc) as mock_run:
                 posted = post_github_commit_status(
                     run_dir,
                     gh_repo="ghe.example.com/example/app",
@@ -820,7 +820,7 @@ class TestExternalPrWatchAndCommitStatus(unittest.TestCase):
             fake_gh_proc = subprocess.CompletedProcess(
                 args=[], returncode=0, stdout=json.dumps({"url": "https://api.github.com/s/1"}), stderr=""
             )
-            with mock.patch("garden.report.subprocess.run", return_value=fake_gh_proc) as mock_gh_run:
+            with mock.patch("garden.control.report.subprocess.run", return_value=fake_gh_proc) as mock_gh_run:
                 res_rem = post_github_commit_status(remote_dir, dry_run=False)
             self.assertTrue(res_rem["posted"])
             self.assertEqual(res_rem["repository"], "github.com/example/my.app")

@@ -13,7 +13,7 @@ from unittest.mock import patch
 
 from garden.engine import run_flow
 from garden.harness import FlowSkillError, build_step_skill_context, resolve_flow_skill
-from garden.pr_watch import PrCheckItem, PrReviewFinding, PrSnapshot, watch_pr
+from garden.control.pr_watch import PrCheckItem, PrReviewFinding, PrSnapshot, watch_pr
 from garden.resources import nursery_root
 from garden.spec import verify_trust_anchor
 from tests.helpers import PSTACK_SHA, commit_all, git, init_target_repo, sample_spec
@@ -757,9 +757,9 @@ class FlowSkillResolutionAndTrustAnchorTests(unittest.TestCase):
                 return {"added_labels": [target_label] if target_label else [], "removed_labels": [], "label_warning": None}
 
             with (
-                patch("garden.pr_watch.fetch_pr_snapshot", side_effect=_fake_fetch),
-                patch("garden.pr_watch._set_pr_managed_label", side_effect=_fake_label),
-                patch("garden.pr_watch.time.sleep"),
+                patch("garden.control.pr_watch.fetch_pr_snapshot", side_effect=_fake_fetch),
+                patch("garden.control.pr_watch._set_pr_managed_label", side_effect=_fake_label),
+                patch("garden.control.pr_watch.time.sleep"),
             ):
                 res = watch_pr(repo, 88, poll_interval_sec=1, max_rounds=2, trust_pr_code=True)
 

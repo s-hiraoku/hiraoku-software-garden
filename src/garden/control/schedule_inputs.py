@@ -1,7 +1,7 @@
 """Collect the inputs of the worker execution plan from GitHub (worker-schedule design §4.1).
 
 Read-only: every call is a GET. The plan itself is built by the pure functions in
-`garden.schedule`. A lookup that fails makes the Issue wait; it never means "no dependency"
+`garden.control.schedule`. A lookup that fails makes the Issue wait; it never means "no dependency"
 or "no overlap".
 """
 
@@ -16,17 +16,17 @@ from typing import Any, Protocol
 import uuid
 
 from garden.fs_utils import is_strict_int
-from garden.planner import parse_work_marker
-from garden.pr_watch import _run_gh
-from garden.schedule import (
+from garden.control.planner import parse_work_marker
+from garden.control.pr_watch import _run_gh
+from garden.control.schedule import (
     IssueRef,
     OpenPullRequest,
     ScheduleCandidate,
     ScheduleSettings,
     build_schedule,
 )
-from garden.schedule_analysis import IssueText
-from garden.wake import WORKER_BRANCH_PREFIX
+from garden.control.schedule_analysis import IssueText
+from garden.control.wake import WORKER_BRANCH_PREFIX
 
 NEEDS_HUMAN_LABEL = "garden:needs-human"
 # The worker's own PR bodies start with this line (`publish.reflect_run`).

@@ -14,15 +14,15 @@ import unittest
 from unittest import mock
 
 from garden.cli import main as cli_main
-from garden.handoff import (
+from garden.control.handoff import (
     Origin,
     WorkState,
     format_proposal_origin_marker,
     parse_proposal_origin_marker,
 )
-from garden.handoff.github_issue import GitHubIssueHandoffAdapter, parse_work_ref
-from garden.hub import read_intake_config
-from garden.intake import (
+from garden.control.handoff.github_issue import GitHubIssueHandoffAdapter, parse_work_ref
+from garden.control.hub import read_intake_config
+from garden.control.intake import (
     IntakeConfigError,
     adopt_proposal,
     list_proposals,
@@ -32,8 +32,8 @@ from garden.intake import (
     sync_intake,
     verify_adoption,
 )
-from garden.proposal_store import ProposalStore
-from garden.worker import (
+from garden.control.proposal_store import ProposalStore
+from garden.control.worker import (
     WorkerTarget,
     _verify_ready_label_authorized,
     poll_worker_once,
@@ -780,7 +780,7 @@ class IntakeSyncTests(unittest.TestCase):
                     sha = show_proposal(catalog, pid)["summary_sha"]
                     adopt_proposal(catalog, pid, "fix", summary_sha=sha, handoff_adapter=_Adapter())
 
-            from garden.proposal_store import ProposalStore
+            from garden.control.proposal_store import ProposalStore
 
             real_append = ProposalStore.append_event
 
@@ -899,11 +899,11 @@ class WorkerProposalAuthorizationTests(unittest.TestCase):
             def _check(issue_payload: dict) -> tuple[bool, str, bool, dict]:
                 verified: dict = {}
                 with (
-                    mock.patch("garden.worker._fetch_ready_label_event", return_value=(human, 100.0, None)),
+                    mock.patch("garden.control.worker._fetch_ready_label_event", return_value=(human, 100.0, None)),
                     mock.patch(
-                        "garden.worker._fetch_live_issue_for_proposal", return_value=(issue_payload, None)
+                        "garden.control.worker._fetch_live_issue_for_proposal", return_value=(issue_payload, None)
                     ),
-                    mock.patch("garden.worker._fetch_user_repo_permission", return_value="write"),
+                    mock.patch("garden.control.worker._fetch_user_repo_permission", return_value="write"),
                 ):
                     ok, reason, is_err = _verify_ready_label_authorized(
                         target,
@@ -960,8 +960,8 @@ class WorkerProposalAuthorizationTests(unittest.TestCase):
             def _check(actor: dict, issue_payload: dict, *, issue_num: int = 123, tgt: WorkerTarget = target):
                 verified: dict = {}
                 with (
-                    mock.patch("garden.worker._fetch_ready_label_event", return_value=(actor, 100.0, None)),
-                    mock.patch("garden.worker._fetch_live_issue_for_proposal", return_value=(issue_payload, None)),
+                    mock.patch("garden.control.worker._fetch_ready_label_event", return_value=(actor, 100.0, None)),
+                    mock.patch("garden.control.worker._fetch_live_issue_for_proposal", return_value=(issue_payload, None)),
                 ):
                     ok, reason, is_err = _verify_ready_label_authorized(
                         tgt,
@@ -1135,9 +1135,9 @@ class WorkerProposalAuthorizationTests(unittest.TestCase):
                 return subprocess.CompletedProcess([], 0, stdout='{"comments": []}', stderr="")
 
             with (
-                mock.patch("garden.worker._fetch_open_linked_issue_numbers", return_value=(set(), True, None)),
+                mock.patch("garden.control.worker._fetch_open_linked_issue_numbers", return_value=(set(), True, None)),
                 mock.patch(
-                    "garden.worker._fetch_ready_issues",
+                    "garden.control.worker._fetch_ready_issues",
                     return_value=(
                         [
                             {
@@ -1153,20 +1153,20 @@ class WorkerProposalAuthorizationTests(unittest.TestCase):
                         None,
                     ),
                 ),
-                mock.patch("garden.worker._fetch_issue_claim_comments", return_value=[]),
+                mock.patch("garden.control.worker._fetch_issue_claim_comments", return_value=[]),
                 mock.patch(
-                    "garden.worker._fetch_ready_label_event",
+                    "garden.control.worker._fetch_ready_label_event",
                     return_value=({"login": "example-garden-app[bot]", "type": "Bot"}, 100.0, None),
                 ),
-                mock.patch("garden.worker._fetch_live_issue_for_proposal", return_value=(live_issue, None)),
-                mock.patch("garden.worker._verify_issue_still_eligible", return_value=(True, "ok", False)),
-                mock.patch("garden.worker.post_github_claim_marker", return_value=("", 1000)),
-                mock.patch("garden.worker._run_gh", side_effect=fake_run_gh),
+                mock.patch("garden.control.worker._fetch_live_issue_for_proposal", return_value=(live_issue, None)),
+                mock.patch("garden.control.worker._verify_issue_still_eligible", return_value=(True, "ok", False)),
+                mock.patch("garden.control.worker.post_github_claim_marker", return_value=("", 1000)),
+                mock.patch("garden.control.worker._run_gh", side_effect=fake_run_gh),
                 mock.patch(
-                    "garden.worker._remove_ready_label",
+                    "garden.control.worker._remove_ready_label",
                     side_effect=lambda tgt, num, **kw: removed_labels.append(num) and None,
                 ),
-                mock.patch("garden.worker.work_issue", side_effect=fake_work_issue),
+                mock.patch("garden.control.worker.work_issue", side_effect=fake_work_issue),
             ):
                 res = poll_worker_once(
                     [target],
@@ -1264,9 +1264,9 @@ class WorkerProposalAuthorizationTests(unittest.TestCase):
             }
 
         with (
-            mock.patch("garden.worker._fetch_open_linked_issue_numbers", return_value=(set(), True, None)),
+            mock.patch("garden.control.worker._fetch_open_linked_issue_numbers", return_value=(set(), True, None)),
             mock.patch(
-                "garden.worker._fetch_ready_issues",
+                "garden.control.worker._fetch_ready_issues",
                 return_value=(
                     [
                         {
@@ -1282,18 +1282,18 @@ class WorkerProposalAuthorizationTests(unittest.TestCase):
                     None,
                 ),
             ),
-            mock.patch("garden.worker._fetch_issue_claim_comments", return_value=[]),
+            mock.patch("garden.control.worker._fetch_issue_claim_comments", return_value=[]),
             mock.patch(
-                "garden.worker._verify_ready_label_authorized", return_value=(True, "ok", False)
+                "garden.control.worker._verify_ready_label_authorized", return_value=(True, "ok", False)
             ),
-            mock.patch("garden.worker._admit_issue_for_launch", side_effect=fake_admit),
-            mock.patch("garden.worker.post_github_claim_marker", return_value=("", 1000)),
-            mock.patch("garden.worker._run_gh", side_effect=fake_run_gh),
+            mock.patch("garden.control.worker._admit_issue_for_launch", side_effect=fake_admit),
+            mock.patch("garden.control.worker.post_github_claim_marker", return_value=("", 1000)),
+            mock.patch("garden.control.worker._run_gh", side_effect=fake_run_gh),
             mock.patch(
-                "garden.worker._remove_ready_label",
+                "garden.control.worker._remove_ready_label",
                 side_effect=lambda tgt, num, **kw: removed.append(num) and None,
             ),
-            mock.patch("garden.worker.work_issue", side_effect=fake_work_issue),
+            mock.patch("garden.control.worker.work_issue", side_effect=fake_work_issue),
         ):
             res = poll_worker_once(
                 [target],
@@ -1416,10 +1416,10 @@ class CliAndStoreDurabilityTests(unittest.TestCase):
             )
             lock_file = Path(tmp) / "worker.lock"
             with (
-                mock.patch("garden.worker.resolve_worker_targets", return_value=([target_stub], [])),
-                mock.patch("garden.worker.scan_intake", side_effect=fake_scan),
-                mock.patch("garden.worker.sync_intake", side_effect=fake_sync),
-                mock.patch("garden.worker.poll_worker_once", side_effect=fake_poll),
+                mock.patch("garden.control.worker.resolve_worker_targets", return_value=([target_stub], [])),
+                mock.patch("garden.control.worker.scan_intake", side_effect=fake_scan),
+                mock.patch("garden.control.worker.sync_intake", side_effect=fake_sync),
+                mock.patch("garden.control.worker.poll_worker_once", side_effect=fake_poll),
             ):
                 res = run_worker(
                     catalog_path=catalog,

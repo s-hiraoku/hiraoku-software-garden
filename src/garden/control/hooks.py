@@ -28,13 +28,13 @@ from urllib import parse as urllib_parse
 from urllib import request as urllib_request
 import uuid
 
-from garden.catalog import read_catalog
+from garden.control.catalog import read_catalog
 from garden.env_sanitize import HOOK_ENV_PREFIX
 from garden.fs_utils import is_strict_int
-from garden.hub import _require_string_list
-from garden.issues import parse_repo_identity
-from garden.state_store import StateStoreError, update_loop_record
-from garden.wake import resolve_wake_repository
+from garden.control.hub import _require_string_list
+from garden.control.issues import parse_repo_identity
+from garden.control.state_store import StateStoreError, update_loop_record
+from garden.control.wake import resolve_wake_repository
 
 HOOK_SCHEMA = "garden-hook/1"
 EVENT_PR_READY = "pr_ready"

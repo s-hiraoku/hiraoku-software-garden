@@ -9,11 +9,11 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-import garden.worker as worker
+import garden.control.worker as worker
 from garden.artifacts import render_summary_markdown
-from garden.fleet import collect_fleet_status
-from garden.hub import add_hub_target, default_plane_lock_file, init_hub, sync_clean_clone
-from garden.report import (
+from garden.control.fleet import collect_fleet_status
+from garden.control.hub import add_hub_target, default_plane_lock_file, init_hub, sync_clean_clone
+from garden.control.report import (
     filter_trusted_claim_comments,
     find_earlier_foreign_active_claim,
     find_foreign_active_claim,
@@ -22,7 +22,7 @@ from garden.report import (
     parse_garden_markers,
     render_claim_marker,
 )
-from garden.work import work_issue
+from garden.control.work import work_issue
 
 
 def _git(cwd: Path, *args: str) -> str:
@@ -227,7 +227,7 @@ class TestCleanCloneCacheAndPerPlaneLocks(unittest.TestCase):
             ],
         }
         with patch(
-            "garden.worker._run_gh",
+            "garden.control.worker._run_gh",
             return_value=subprocess.CompletedProcess([], 0, stdout=json.dumps(forged_payload), stderr=""),
         ):
             ok_forged, reason_forged, _ = worker._verify_issue_still_eligible(
@@ -257,7 +257,7 @@ class TestCleanCloneCacheAndPerPlaneLocks(unittest.TestCase):
             ),
         ):
             with patch(
-                "garden.worker._run_gh",
+                "garden.control.worker._run_gh",
                 return_value=subprocess.CompletedProcess(
                     [], 0, stdout=json.dumps(trusted_payload), stderr=""
                 ),
@@ -281,7 +281,7 @@ class TestCleanCloneCacheAndPerPlaneLocks(unittest.TestCase):
             init_hub(hub, hub_id="ops-hub")
             with worker._acquire_worker_lock(lock_path) as held:
                 self.assertTrue(held)
-                with patch("garden.worker.resolve_worker_targets") as resolve_mock:
+                with patch("garden.control.worker.resolve_worker_targets") as resolve_mock:
                     res = worker.run_worker(
                         catalog_path=hub / "garden.toml",
                         clean_clone_cache=tmp_path / "cache",
@@ -338,18 +338,18 @@ class TestCleanCloneCacheAndPerPlaneLocks(unittest.TestCase):
             raise RuntimeError("simulated failure to verify finally claim release")
 
         with (
-            patch("garden.worker._check_worker_target_flow_ready", return_value=None),
-            patch("garden.worker._fetch_open_linked_issue_numbers", return_value=(set(), True, None)),
-            patch("garden.worker._fetch_ready_issues", return_value=(raw_issues, True, None)),
-            patch("garden.worker._admit_issue_for_launch", side_effect=fake_admit),
-            patch("garden.worker.post_github_claim_marker", side_effect=fake_claim),
+            patch("garden.control.worker._check_worker_target_flow_ready", return_value=None),
+            patch("garden.control.worker._fetch_open_linked_issue_numbers", return_value=(set(), True, None)),
+            patch("garden.control.worker._fetch_ready_issues", return_value=(raw_issues, True, None)),
+            patch("garden.control.worker._admit_issue_for_launch", side_effect=fake_admit),
+            patch("garden.control.worker.post_github_claim_marker", side_effect=fake_claim),
             patch(
-                "garden.worker._run_gh",
+                "garden.control.worker._run_gh",
                 return_value=subprocess.CompletedProcess(
                     [], 0, stdout=json.dumps({"comments": []}), stderr=""
                 ),
             ),
-            patch("garden.worker.work_issue", side_effect=fake_work),
+            patch("garden.control.worker.work_issue", side_effect=fake_work),
         ):
             res = worker.poll_worker_once(
                 [target],

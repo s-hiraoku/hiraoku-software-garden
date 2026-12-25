@@ -6,7 +6,7 @@ import subprocess
 import unittest
 from unittest.mock import patch
 
-from garden import worker
+from garden.control import worker
 
 LOGIN = "garden-runner"
 
@@ -65,12 +65,12 @@ class ReadyRecheckTests(unittest.TestCase):
     def _care(self, prs: list[dict], *, dry_run: bool = False, cap: int = 5) -> dict:
         self.labels = {pr["number"]: set(pr["labels"]) for pr in prs}
         with (
-            patch("garden.worker._fetch_open_prs_for_care", return_value=(prs, True, None)),
-            patch("garden.worker._issue_has_trusted_work_pr_marker", return_value=True),
-            patch("garden.worker._fetch_open_linked_issue_numbers", return_value=(set(), True, None)),
-            patch("garden.worker._fetch_ready_issues", return_value=([], True, None)),
-            patch("garden.worker._run_gh", side_effect=self._gh),
-            patch("garden.worker.watch_pr", side_effect=self._watch),
+            patch("garden.control.worker._fetch_open_prs_for_care", return_value=(prs, True, None)),
+            patch("garden.control.worker._issue_has_trusted_work_pr_marker", return_value=True),
+            patch("garden.control.worker._fetch_open_linked_issue_numbers", return_value=(set(), True, None)),
+            patch("garden.control.worker._fetch_ready_issues", return_value=([], True, None)),
+            patch("garden.control.worker._run_gh", side_effect=self._gh),
+            patch("garden.control.worker.watch_pr", side_effect=self._watch),
         ):
             return worker.poll_worker_once(
                 [self.target],

@@ -13,12 +13,12 @@ import time
 import unittest
 from unittest import mock
 
-from garden import loop_schedulers
+from garden.control import loop_schedulers
 from garden.cli import main as cli_main
-from garden.hub import _render_hub_worker_workflow, read_worker_config, write_worker_workflow
-from garden.loops import LoopConfig, loop_crons, loops_for_target, read_loops, scheduled_loops
-from garden.schedule_lanes import finish_worker_run
-from garden.state_store import (
+from garden.control.hub import _render_hub_worker_workflow, read_worker_config, write_worker_workflow
+from garden.control.loops import LoopConfig, loop_crons, loops_for_target, read_loops, scheduled_loops
+from garden.control.schedule_lanes import finish_worker_run
+from garden.control.state_store import (
     get_daily_ledger_entry,
     get_loop_runs,
     normalize_loops_section,
@@ -26,8 +26,8 @@ from garden.state_store import (
     reserve_state_store_run,
     update_loop_record,
 )
-from garden.wake import render_wake_sender_workflow
-from garden.worker import run_worker
+from garden.control.wake import render_wake_sender_workflow
+from garden.control.worker import run_worker
 from tests.helpers import git
 from tests.test_worker_lanes import _LanesFixture
 from tests.test_worker_schedule import _issue
@@ -88,11 +88,11 @@ class _LoopsFixture(_LanesFixture):
     def github(self):
         with (
             super().github(),
-            mock.patch("garden.worker._fetch_open_prs_for_care", side_effect=self._prs_for_care),
-            mock.patch("garden.worker._issue_has_trusted_work_pr_marker", return_value=True),
-            mock.patch("garden.worker._verify_pr_still_care_eligible", return_value=(True, None, False)),
-            mock.patch("garden.worker._fetch_authenticated_gh_login", return_value="garden-bot"),
-            mock.patch("garden.worker.watch_pr", side_effect=self._watch),
+            mock.patch("garden.control.worker._fetch_open_prs_for_care", side_effect=self._prs_for_care),
+            mock.patch("garden.control.worker._issue_has_trusted_work_pr_marker", return_value=True),
+            mock.patch("garden.control.worker._verify_pr_still_care_eligible", return_value=(True, None, False)),
+            mock.patch("garden.control.worker._fetch_authenticated_gh_login", return_value="garden-bot"),
+            mock.patch("garden.control.worker.watch_pr", side_effect=self._watch),
         ):
             yield
 
@@ -109,7 +109,7 @@ class _LoopsFixture(_LanesFixture):
         )
 
     def finish_loop(self, loop: str, plan_id: str) -> dict:
-        with mock.patch("garden.schedule_lanes.send_wake", return_value={"sent": True}) as self.wake:
+        with mock.patch("garden.control.schedule_lanes.send_wake", return_value={"sent": True}) as self.wake:
             return finish_worker_run(
                 self.catalog,
                 read_worker_config(self.catalog),

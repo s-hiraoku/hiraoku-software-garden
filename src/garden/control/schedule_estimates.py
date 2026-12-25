@@ -13,8 +13,8 @@ from typing import Any
 from garden.adapters.base import AgentUsage
 from garden.definition import AgentConfig, DefinitionError, GardenDefinition
 from garden.git_utils import GitError
-from garden.schedule import IssueRef
-from garden.schedule_analysis import (
+from garden.control.schedule import IssueRef
+from garden.control.schedule_analysis import (
     IssueText,
     analysis_key,
     is_current,
@@ -23,7 +23,7 @@ from garden.schedule_analysis import (
     resolve_base_sha,
     run_analysis,
 )
-from garden.schedule_inputs import (
+from garden.control.schedule_inputs import (
     IssueScope,
     PlanInputs,
     ScheduleItem,

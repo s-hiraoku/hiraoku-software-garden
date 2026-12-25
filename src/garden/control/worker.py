@@ -45,13 +45,13 @@ except ImportError:  # pragma: no cover - non-POSIX fallback
     fcntl = None  # type: ignore[assignment]
 
 from garden.adapters.base import AgentUsage
-from garden.catalog import read_catalog
+from garden.control.catalog import read_catalog
 from garden.definition import DefinitionError, GardenDefinition, ensure_flow_available
 from garden.fs_utils import atomic_write_private_bytes, is_finite_number, is_strict_int
 from garden.git_utils import GitError, repo_root
-from garden.handoff import parse_proposal_origin_marker
-from garden.hooks import added_label, notify
-from garden.hub import (
+from garden.control.handoff import parse_proposal_origin_marker
+from garden.control.hooks import added_label, notify
+from garden.control.hub import (
     HUB_ID_RE,
     RUNNER_ID_RE,
     WorkerConfig,
@@ -63,27 +63,27 @@ from garden.hub import (
     resolve_garden_layout,
     sync_clean_clone,
 )
-from garden.intake import (
+from garden.control.intake import (
     IntakeConfigError,
     scan_intake,
     sync_intake,
     validate_intake_git_safety,
     verify_adoption,
 )
-from garden.issues import (
+from garden.control.issues import (
     _is_bot_author,
     fetch_authenticated_gh_login,
     parse_repo_identity,
 )
-from garden.loops import (
+from garden.control.loops import (
     RUN_PR_CARE,
     implement_loop,
     is_stale,
     pr_care_loop,
     read_loops,
 )
-from garden.planner import parse_work_marker
-from garden.pr_watch import (
+from garden.control.planner import parse_work_marker
+from garden.control.pr_watch import (
     DEFAULT_TRUSTED_REVIEW_BOTS,
     _WRITE_PERMISSIONS,
     _fetch_user_repo_permission,
@@ -92,7 +92,7 @@ from garden.pr_watch import (
     validate_watch_options,
     watch_pr,
 )
-from garden.report import (
+from garden.control.report import (
     DEFAULT_CLAIM_TTL_SEC,
     _fetch_issue_comments_graphql,
     _resolve_github_target,
@@ -104,10 +104,10 @@ from garden.report import (
     parse_garden_markers,
     post_github_claim_marker,
 )
-from garden.schedule import IssueRef, ScheduleSettings
-from garden.schedule_analysis import analysis_key, measure_accuracy, summarize_accuracy
-from garden.schedule_estimates import Estimates, estimate_scopes
-from garden.schedule_inputs import (
+from garden.control.schedule import IssueRef, ScheduleSettings
+from garden.control.schedule_analysis import analysis_key, measure_accuracy, summarize_accuracy
+from garden.control.schedule_estimates import Estimates, estimate_scopes
+from garden.control.schedule_inputs import (
     ScheduleInputError,
     ScheduleItem,
     collect_plan_inputs,
@@ -118,7 +118,7 @@ from garden.schedule_inputs import (
     planned_scope,
     recheck_before_launch,
 )
-from garden.schedule_lanes import (
+from garden.control.schedule_lanes import (
     PLAN_RESULT,
     UNPLANNED_LANE,
     lane_matrix,
@@ -127,7 +127,7 @@ from garden.schedule_lanes import (
     write_lane_result,
 )
 from garden.spec import verify_trust_anchor
-from garden.state_store import (
+from garden.control.state_store import (
     LOOPS_STATE_KEY,
     SCHEDULE_STATE_KEY,
     StateSnapshot,
@@ -145,8 +145,8 @@ from garden.state_store import (
     update_loop_record,
     update_schedule_section,
 )
-from garden.work import work_issue
-from garden.worker_state import (
+from garden.control.work import work_issue
+from garden.control.worker_state import (
     MAX_FAILURE_RETRY_SEC,
     _failure_state_path,
     _load_failure_state,

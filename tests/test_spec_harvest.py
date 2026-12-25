@@ -17,7 +17,7 @@ from garden.artifacts import (
 )
 from garden.definition import DefinitionError
 from garden.engine import run_flow
-from garden.report import (
+from garden.control.report import (
     find_spec_harvest_marker,
     notify_tracking_issues,
 )
@@ -200,7 +200,7 @@ class PerSpecHarvestAndNotificationTests(unittest.TestCase):
                     return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
                 raise AssertionError(f"unexpected subprocess call: {cmd}")
 
-            with patch("garden.report.subprocess.run", side_effect=_fake_subproc):
+            with patch("garden.control.report.subprocess.run", side_effect=_fake_subproc):
                 first = notify_tracking_issues(res.run_dir)
                 second = notify_tracking_issues(res.run_dir)
 
@@ -294,7 +294,7 @@ class PerSpecHarvestAndNotificationTests(unittest.TestCase):
                     return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
                 raise AssertionError(f"unexpected cmd: {cmd}")
 
-            with patch("garden.report.subprocess.run", side_effect=_fake_subproc):
+            with patch("garden.control.report.subprocess.run", side_effect=_fake_subproc):
                 out = notify_tracking_issues(res.run_dir)
 
             by_spec = {n["spec_id"]: n for n in out["notifications"]}
@@ -308,7 +308,7 @@ class PerSpecHarvestAndNotificationTests(unittest.TestCase):
             # When #41 is NOT previously harvested, beta skips cleanly without spamming escalation
             posted[41].clear()
             labels[41].clear()
-            with patch("garden.report.subprocess.run", side_effect=_fake_subproc):
+            with patch("garden.control.report.subprocess.run", side_effect=_fake_subproc):
                 out2 = notify_tracking_issues(res.run_dir)
             by_spec2 = {n["spec_id"]: n for n in out2["notifications"]}
             self.assertEqual(by_spec2["beta"]["action"], "skipped")
@@ -327,7 +327,7 @@ class PerSpecHarvestAndNotificationTests(unittest.TestCase):
             self.assertEqual(decisions["beta"]["action"], "none")
 
             # Must not touch GitHub even without dry_run
-            with patch("garden.report.subprocess.run") as mock_run:
+            with patch("garden.control.report.subprocess.run") as mock_run:
                 out = notify_tracking_issues(res.run_dir)
                 mock_run.assert_not_called()
             by_spec = {n["spec_id"]: n for n in out["notifications"]}
@@ -385,7 +385,7 @@ class PerSpecHarvestAndNotificationTests(unittest.TestCase):
                     return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
                 raise AssertionError(f"unexpected cmd: {cmd}")
 
-            with patch("garden.report.subprocess.run", side_effect=_fake_ok):
+            with patch("garden.control.report.subprocess.run", side_effect=_fake_ok):
                 notify_tracking_issues(res.run_dir)
                 self.assertEqual(len(posted[40]), 1)
                 self.assertIn("garden:harvest-ready", labels[40])
@@ -405,7 +405,7 @@ class PerSpecHarvestAndNotificationTests(unittest.TestCase):
                     return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="api error")
                 raise AssertionError(f"should not run {cmd} after comment lookup error")
 
-            with patch("garden.report.subprocess.run", side_effect=_fake_fail_comments):
+            with patch("garden.control.report.subprocess.run", side_effect=_fake_fail_comments):
                 with self.assertRaisesRegex(RuntimeError, "gh issue view comments failed"):
                     notify_tracking_issues(res.run_dir)
 

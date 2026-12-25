@@ -12,7 +12,7 @@ from typing import Any
 from urllib import parse as urllib_parse
 
 from garden.repo_identity import parse_repo_identity
-from garden.report import parse_garden_markers
+from garden.control.report import parse_garden_markers
 
 
 TRUSTED_AUTHOR_ASSOCIATIONS: frozenset[str] = frozenset(

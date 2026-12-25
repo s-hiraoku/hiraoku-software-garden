@@ -14,7 +14,7 @@ import sys
 from typing import Any
 
 from garden.adapters import resolve_agent_candidates
-from garden.catalog import read_catalog
+from garden.control.catalog import read_catalog
 from garden.resources import nursery_root as _resolve_nursery_root
 from garden.definition import (
     AgentConfig,
@@ -26,7 +26,7 @@ from garden.definition import (
 )
 from garden.env_sanitize import DEFAULT_ADAPTER_ALLOWED_ENV_KEYS, build_allowed_env
 from garden.git_utils import GitError, list_remotes, repo_root
-from garden.hub import (
+from garden.control.hub import (
     RUNNER_ID_RE,
     WorkerConfig,
     read_hub_config,
@@ -41,14 +41,14 @@ from garden.harness import (
     load_harness_manifest,
     resolve_flow_skill,
 )
-from garden.issues import (
+from garden.control.issues import (
     fetch_authenticated_gh_login,
     parse_github_owner_repo,
     parse_repo_identity,
 )
-from garden.pr_watch import _bwrap_usable
+from garden.control.pr_watch import _bwrap_usable
 from garden.spec import verify_trust_anchor
-from garden.state_store import (
+from garden.control.state_store import (
     check_git_branch_repo_private as _check_git_branch_repo_private,
     StateStoreError,
     open_state_store,

@@ -22,7 +22,7 @@ from unittest import mock
 
 from garden.cli import _print_hook_failures, main as cli_main
 from garden.env_sanitize import build_allowed_env
-from garden.hooks import (
+from garden.control.hooks import (
     HookSendError,
     added_label,
     label_events,
@@ -32,8 +32,8 @@ from garden.hooks import (
     render_hook_markdown,
     send_hook,
 )
-from garden.hub import WorkerStateConfig, _render_hub_worker_workflow, write_worker_workflow
-from garden.state_store import (
+from garden.control.hub import WorkerStateConfig, _render_hub_worker_workflow, write_worker_workflow
+from garden.control.state_store import (
     LOOPS_STATE_KEY,
     normalize_loops_section,
     open_state_store,
@@ -251,7 +251,7 @@ class NotifyTests(_Case):
         self.assertEqual((told(), told()), (1, 0))
 
         update_loop_record(store, "pr-care", lambda record: record.update(started_ts=3.0))
-        with mock.patch("garden.hooks.update_loop_record", side_effect=PermissionError("lock")):
+        with mock.patch("garden.control.hooks.update_loop_record", side_effect=PermissionError("lock")):
             reports, _ = self.notify(
                 {"stale_loops": ["pr-care"]}, store=store, loop_records=records()
             )
@@ -356,7 +356,7 @@ class SendTests(_Case):
     def test_an_unexpected_error_is_a_failed_send_and_shows_only_its_type(self) -> None:
         env = {"GARDEN_HOOK_GROK_URL": "https://x.example/", "GARDEN_HOOK_GROK_SECRET": "k"}
         with (
-            mock.patch("garden.hooks._post_webhook", side_effect=OverflowError("s3cret")) as post,
+            mock.patch("garden.control.hooks._post_webhook", side_effect=OverflowError("s3cret")) as post,
             self.assertRaises(HookSendError) as caught,
         ):
             self._ping("grok", env)
@@ -482,7 +482,7 @@ class _WorkerFixture(_LoopsFixture):
         env = {"GARDEN_HOOK_GROK_URL": "https://x.example/", "GARDEN_HOOK_GROK_SECRET": "k"}
         with (
             mock.patch.dict(os.environ, env),
-            mock.patch("garden.hooks._post_webhook", side_effect=_send),
+            mock.patch("garden.control.hooks._post_webhook", side_effect=_send),
         ):
             yield
 

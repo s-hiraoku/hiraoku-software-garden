@@ -7,13 +7,13 @@ from pathlib import Path
 import tomllib
 from typing import Any
 
-from garden.catalog import read_catalog
+from garden.control.catalog import read_catalog
 from garden.definition import GARDEN_DEF_REL_PATH, DefinitionError, load_definition
-from garden.doctor import run_doctor
+from garden.control.doctor import run_doctor
 from garden.git_utils import GitError, head_commit, is_dirty, repo_root
-from garden.hub import read_hub_config, read_worker_config, resolve_garden_layout
-from garden.metrics import collect_garden_metrics
-from garden.state_store import (
+from garden.control.hub import read_hub_config, read_worker_config, resolve_garden_layout
+from garden.control.metrics import collect_garden_metrics
+from garden.control.state_store import (
     StateStoreError,
     get_daily_ledger_entry,
     open_state_store,

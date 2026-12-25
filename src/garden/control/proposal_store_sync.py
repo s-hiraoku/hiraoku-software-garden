@@ -26,9 +26,9 @@ from typing import Any, Iterator
 import uuid
 
 from garden.fs_utils import atomic_write_private_bytes, ensure_no_symlink_subpath, is_finite_number
-from garden.hub import PROPOSAL_STORE_PATH_OVERRIDE, IntakeConfig
-from garden.proposal_store import ProposalStore
-from garden.state_store import (
+from garden.control.hub import PROPOSAL_STORE_PATH_OVERRIDE, IntakeConfig
+from garden.control.proposal_store import ProposalStore
+from garden.control.state_store import (
     PROPOSAL_STORE_STATE_KEY,
     StateSnapshot,
     StateStoreConflictError,

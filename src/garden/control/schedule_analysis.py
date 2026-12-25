@@ -25,7 +25,7 @@ from garden.definition import AgentConfig
 from garden.env_sanitize import build_allowed_env
 from garden.fs_utils import is_strict_int
 from garden.git_utils import GitError, git_output, git_run
-from garden.schedule import paths_overlap
+from garden.control.schedule import paths_overlap
 
 ANALYSIS_SCHEMA = "garden-schedule-analysis/1"
 # Part of the cache key: raise it when the instructions change.

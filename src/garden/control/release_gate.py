@@ -12,7 +12,7 @@ import tempfile
 from typing import Any
 
 from garden.definition import GARDEN_DEF_REL_PATH, load_definition
-from garden.doctor import run_doctor
+from garden.control.doctor import run_doctor
 from garden.engine import run_flow
 from garden.templates import (
     available_template_versions,

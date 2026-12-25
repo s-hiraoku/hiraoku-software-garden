@@ -20,12 +20,12 @@ from garden.adapters import (
     resolve_agent_candidates,
 )
 from garden.definition import AgentConfig, DefinitionError, load_definition_bytes
-from garden.doctor import _check_single_agent_availability, run_cloud_worker_doctor
+from garden.control.doctor import _check_single_agent_availability, run_cloud_worker_doctor
 from garden.engine import run_flow
-from garden.hub import _render_hub_worker_workflow, init_hub, read_worker_config
-from garden.pr_watch import PrCheckItem, PrSnapshot, _run_pr_fix_round
-from garden.work import work_issue
-from garden.worker import run_worker
+from garden.control.hub import _render_hub_worker_workflow, init_hub, read_worker_config
+from garden.control.pr_watch import PrCheckItem, PrSnapshot, _run_pr_fix_round
+from garden.control.work import work_issue
+from garden.control.worker import run_worker
 
 
 PSTACK_SHA = "7a583913eb1b8d1a0ee76753d1a2cf072e7b54f9"
@@ -794,8 +794,8 @@ class WorkerDoctorAndWiringTests(unittest.TestCase):
             base_env["HOME"] = str(clean_home)
 
             with (
-                mock.patch("garden.doctor._check_gh_version", return_value=(True, "gh 2.60.0")),
-                mock.patch("garden.doctor._check_cloud_machine_identity", return_value=("bot", None)),
+                mock.patch("garden.control.doctor._check_gh_version", return_value=(True, "gh 2.60.0")),
+                mock.patch("garden.control.doctor._check_cloud_machine_identity", return_value=("bot", None)),
             ):
                 # 1) Both Claude and Gemini auth present -> ok
                 with mock.patch.dict(
@@ -939,7 +939,7 @@ class WorkerDoctorAndWiringTests(unittest.TestCase):
                     "exit_code": 0,
                 }
 
-            with mock.patch("garden.worker.poll_worker_once", side_effect=_fake_poll):
+            with mock.patch("garden.control.worker.poll_worker_once", side_effect=_fake_poll):
                 run_worker(
                     targets=[repo],
                     catalog_path=catalog,
@@ -951,7 +951,7 @@ class WorkerDoctorAndWiringTests(unittest.TestCase):
             self.assertEqual(captured.get("fallback_agents"), ("gemini",))
 
     def test_gemini_login_file_sandboxed_from_checks_and_other_agents(self) -> None:
-        from garden.pr_watch import _resolve_pr_sandbox_prefix
+        from garden.control.pr_watch import _resolve_pr_sandbox_prefix
 
         if sys.platform == "darwin" and shutil.which("sandbox-exec"):
             with tempfile.TemporaryDirectory() as tmp:
@@ -1067,8 +1067,8 @@ class AntigravityDoctorAuthTests(unittest.TestCase):
 
             with (
                 mock.patch.dict(os.environ, base_env, clear=True),
-                mock.patch("garden.doctor._check_gh_version", return_value=(True, "gh 2.60.0")),
-                mock.patch("garden.doctor._check_cloud_machine_identity", return_value=("bot", None)),
+                mock.patch("garden.control.doctor._check_gh_version", return_value=(True, "gh 2.60.0")),
+                mock.patch("garden.control.doctor._check_cloud_machine_identity", return_value=("bot", None)),
             ):
                 code, items = run_cloud_worker_doctor(catalog, skip_network=False)
 
@@ -1089,8 +1089,8 @@ class AntigravityDoctorAuthTests(unittest.TestCase):
 
             with (
                 mock.patch.dict(os.environ, base_env, clear=True),
-                mock.patch("garden.doctor._check_gh_version", return_value=(True, "gh 2.60.0")),
-                mock.patch("garden.doctor._check_cloud_machine_identity", return_value=("bot", None)),
+                mock.patch("garden.control.doctor._check_gh_version", return_value=(True, "gh 2.60.0")),
+                mock.patch("garden.control.doctor._check_cloud_machine_identity", return_value=("bot", None)),
             ):
                 code, items = run_cloud_worker_doctor(catalog, skip_network=False)
 
@@ -1111,9 +1111,9 @@ class AntigravityDoctorAuthTests(unittest.TestCase):
 
             with (
                 mock.patch.dict(os.environ, base_env, clear=True),
-                mock.patch("garden.doctor.shutil.which", return_value="/fake/bin/fake-agy"),
+                mock.patch("garden.control.doctor.shutil.which", return_value="/fake/bin/fake-agy"),
                 mock.patch(
-                    "garden.doctor.subprocess.run",
+                    "garden.control.doctor.subprocess.run",
                     return_value=subprocess.CompletedProcess(
                         ["/fake/bin/fake-agy", "login", "--status"], 0, "", ""
                     ),
@@ -1142,9 +1142,9 @@ class AntigravityDoctorAuthTests(unittest.TestCase):
             }
             with (
                 mock.patch.dict(os.environ, secret_env, clear=True),
-                mock.patch("garden.doctor.shutil.which", return_value="/fake/bin/fake-agy"),
+                mock.patch("garden.control.doctor.shutil.which", return_value="/fake/bin/fake-agy"),
                 mock.patch(
-                    "garden.doctor.subprocess.run",
+                    "garden.control.doctor.subprocess.run",
                     return_value=subprocess.CompletedProcess([], 0),
                 ) as run_mock,
             ):
@@ -1166,9 +1166,9 @@ class AntigravityDoctorAuthTests(unittest.TestCase):
                 with (
                     self.subTest(returncode=returncode),
                     mock.patch.dict(os.environ, base_env, clear=True),
-                    mock.patch("garden.doctor.shutil.which", return_value="/fake/bin/fake-agy"),
+                    mock.patch("garden.control.doctor.shutil.which", return_value="/fake/bin/fake-agy"),
                     mock.patch(
-                        "garden.doctor.subprocess.run",
+                        "garden.control.doctor.subprocess.run",
                         return_value=subprocess.CompletedProcess([], returncode),
                     ),
                 ):
@@ -1182,9 +1182,9 @@ class AntigravityDoctorAuthTests(unittest.TestCase):
             # TimeoutExpired -> treated as not logged in without raising
             with (
                 mock.patch.dict(os.environ, base_env, clear=True),
-                mock.patch("garden.doctor.shutil.which", return_value="/fake/bin/fake-agy"),
+                mock.patch("garden.control.doctor.shutil.which", return_value="/fake/bin/fake-agy"),
                 mock.patch(
-                    "garden.doctor.subprocess.run",
+                    "garden.control.doctor.subprocess.run",
                     side_effect=subprocess.TimeoutExpired(
                         ["/fake/bin/fake-agy", "login", "--status"], 10
                     ),
@@ -1198,9 +1198,9 @@ class AntigravityDoctorAuthTests(unittest.TestCase):
             # OSError -> treated as not logged in without raising
             with (
                 mock.patch.dict(os.environ, base_env, clear=True),
-                mock.patch("garden.doctor.shutil.which", return_value="/fake/bin/fake-agy"),
+                mock.patch("garden.control.doctor.shutil.which", return_value="/fake/bin/fake-agy"),
                 mock.patch(
-                    "garden.doctor.subprocess.run",
+                    "garden.control.doctor.subprocess.run",
                     side_effect=OSError("exec failed"),
                 ),
             ):
@@ -1214,8 +1214,8 @@ class AntigravityDoctorAuthTests(unittest.TestCase):
                 mock.patch.dict(
                     os.environ, {**base_env, "GEMINI_API_KEY": "gkey"}, clear=True
                 ),
-                mock.patch("garden.doctor.shutil.which", return_value="/fake/bin/fake-agy"),
-                mock.patch("garden.doctor.subprocess.run") as run_mock,
+                mock.patch("garden.control.doctor.shutil.which", return_value="/fake/bin/fake-agy"),
+                mock.patch("garden.control.doctor.subprocess.run") as run_mock,
             ):
                 issues = _check_single_agent_availability("app", cfg)
             self.assertEqual(issues, [])
@@ -1231,9 +1231,9 @@ class AntigravityDoctorAuthTests(unittest.TestCase):
             )
             with (
                 mock.patch.dict(os.environ, base_env, clear=True),
-                mock.patch("garden.doctor.shutil.which", return_value="/fake/bin/fake-agy"),
+                mock.patch("garden.control.doctor.shutil.which", return_value="/fake/bin/fake-agy"),
                 mock.patch(
-                    "garden.doctor.subprocess.run",
+                    "garden.control.doctor.subprocess.run",
                     return_value=subprocess.CompletedProcess(
                         ["/fake/bin/fake-agy", "login", "--status"], 1, "", ""
                     ),
@@ -1253,7 +1253,7 @@ class AntigravityDoctorAuthTests(unittest.TestCase):
             )
             with (
                 mock.patch.dict(os.environ, base_env, clear=True),
-                mock.patch("garden.doctor.subprocess.run") as run_mock,
+                mock.patch("garden.control.doctor.subprocess.run") as run_mock,
             ):
                 issues = _check_single_agent_availability("app", cfg)
             run_mock.assert_not_called()
@@ -1284,7 +1284,7 @@ class AntigravityDoctorAuthTests(unittest.TestCase):
                 with (
                     self.subTest(adapter=cfg.adapter),
                     mock.patch.dict(os.environ, base_env, clear=True),
-                    mock.patch("garden.doctor.subprocess.run") as run_mock,
+                    mock.patch("garden.control.doctor.subprocess.run") as run_mock,
                 ):
                     issues = _check_single_agent_availability("app", cfg)
                 run_mock.assert_not_called()

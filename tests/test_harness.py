@@ -17,7 +17,7 @@ import unittest
 from unittest.mock import patch
 
 from garden.definition import DefinitionError, load_definition, load_definition_bytes
-from garden.doctor import run_doctor
+from garden.control.doctor import run_doctor
 from garden.engine import run_flow
 from garden.git_utils import head_commit
 from garden.harness import (
