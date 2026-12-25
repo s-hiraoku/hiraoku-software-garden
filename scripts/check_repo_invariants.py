@@ -1194,7 +1194,7 @@ _CURRENT_DOC_PIN_SPECS: tuple[tuple[str, re.Pattern[str], str, str], ...] = (
     (
         "docs/guides/usage.md",
         re.compile(
-            r"garden hub init --target \. --hub-id personal-hub --nursery-ref (v\d+\.\d+\.\d+)"
+            r"garden hub init --target \. --hub-id personal-hub --nursery-ref (\S+)"
         ),
         "--nursery-ref {tag}",
         "usage hub init example",
@@ -1207,7 +1207,7 @@ _CURRENT_DOC_PIN_SPECS: tuple[tuple[str, re.Pattern[str], str, str], ...] = (
     ),
     (
         "docs/design/external-control-plane.md",
-        re.compile(r"garden hub init --target \. --nursery-ref (v\d+\.\d+\.\d+)"),
+        re.compile(r"garden hub init --target \. --nursery-ref (\S+)"),
         "--nursery-ref {tag}",
         "external control plane hub init example",
     ),
@@ -1229,7 +1229,7 @@ _CURRENT_DOC_PIN_SPECS: tuple[tuple[str, re.Pattern[str], str, str], ...] = (
 def _check_current_doc_pins(repo_root: Path, version: str) -> list[str]:
     tag = f"v{version}"
     errors: list[str] = []
-    texts: dict[str, str] = {}
+    texts: dict[str, str | None] = {}
     for rel, pattern, template, label in _CURRENT_DOC_PIN_SPECS:
         if rel not in texts:
             path = repo_root / rel
@@ -1237,11 +1237,11 @@ def _check_current_doc_pins(repo_root: Path, version: str) -> list[str]:
                 errors.append(
                     f"{rel}: required for the current-version doc pin check but not found"
                 )
-                texts[rel] = ""
-                continue
-            texts[rel] = path.read_text(encoding="utf-8")
+                texts[rel] = None
+            else:
+                texts[rel] = path.read_text(encoding="utf-8")
         text = texts[rel]
-        if not text:
+        if text is None:
             continue
         expected = template.format(tag=tag, version=version)
         matches = list(pattern.finditer(text))

@@ -362,6 +362,73 @@ class RepoInvariantsTests(unittest.TestCase):
         self.assertIn("docs/evolution/current-mvp.md:2:", blob)
         self.assertIn("最新リリースは `v0.9.2`", blob)
 
+    def test_current_doc_version_pins_reject_suffixed_nursery_ref(self) -> None:
+        version = '"""doc"""\n__version__ = "0.9.2"\n'
+        usage = (
+            "garden hub init --target . --hub-id personal-hub --nursery-ref v0.9.2-rc1\n"
+            "いまの `__version__` は `0.9.2` なので、合わせる前に別バージョンのタグを push すると失敗します。\n"
+        )
+        control_plane = "garden hub init --target . --nursery-ref v0.9.2\n"
+        current_mvp = (
+            "全段階の実装が完了した（最新版は `v0.9.2`）。\n"
+            "最新リリースは `v0.9.2`。\n"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for rel, text in (
+                ("src/garden/__init__.py", version),
+                ("docs/guides/usage.md", usage),
+                ("docs/design/external-control-plane.md", control_plane),
+                ("docs/evolution/current-mvp.md", current_mvp),
+            ):
+                path = root / rel
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(text, encoding="utf-8")
+            errors = self.chk.check_current_doc_version_pins(root)
+        blob = "\n".join(errors)
+        self.assertEqual(len(errors), 1, blob)
+        self.assertIn("v0.9.2-rc1", blob)
+        self.assertIn("--nursery-ref v0.9.2", blob)
+
+        usage_ok = usage.replace("v0.9.2-rc1", "v0.9.2")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for rel, text in (
+                ("src/garden/__init__.py", version),
+                ("docs/guides/usage.md", usage_ok),
+                ("docs/design/external-control-plane.md", control_plane),
+                ("docs/evolution/current-mvp.md", current_mvp),
+            ):
+                path = root / rel
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(text, encoding="utf-8")
+            self.assertEqual(self.chk.check_current_doc_version_pins(root), [])
+
+    def test_current_doc_version_pins_report_missing_pins_in_empty_docs(self) -> None:
+        version = '"""doc"""\n__version__ = "0.9.2"\n'
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for rel, text in (
+                ("src/garden/__init__.py", version),
+                ("docs/guides/usage.md", ""),
+                ("docs/design/external-control-plane.md", ""),
+                ("docs/evolution/current-mvp.md", ""),
+            ):
+                path = root / rel
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(text, encoding="utf-8")
+            errors = self.chk.check_current_doc_version_pins(root)
+        blob = "\n".join(errors)
+        self.assertEqual(len(errors), 5, blob)
+        self.assertIn("docs/guides/usage.md: missing usage hub init example", blob)
+        self.assertIn("docs/guides/usage.md: missing usage current __version__ sentence", blob)
+        self.assertIn(
+            "docs/design/external-control-plane.md: missing external control plane hub init example",
+            blob,
+        )
+        self.assertIn("docs/evolution/current-mvp.md: missing current MVP latest version", blob)
+        self.assertIn("docs/evolution/current-mvp.md: missing current MVP latest release", blob)
+
     def test_current_doc_version_pins_fail_on_v092_bump_tree(self) -> None:
         rev = "8e3672d7692988a24f64c97f8e3b95ea5d2e1a30"
         probe = subprocess.run(
