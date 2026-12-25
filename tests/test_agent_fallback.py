@@ -19,8 +19,8 @@ from garden.adapters import (
     classify_agent_fallback_reason,
     resolve_agent_candidates,
 )
-from garden.definition import DefinitionError, load_definition_bytes
-from garden.doctor import run_cloud_worker_doctor
+from garden.definition import AgentConfig, DefinitionError, load_definition_bytes
+from garden.doctor import _check_single_agent_availability, run_cloud_worker_doctor
 from garden.engine import run_flow
 from garden.hub import _render_hub_worker_workflow, init_hub, read_worker_config
 from garden.pr_watch import PrCheckItem, PrSnapshot, _run_pr_fix_round
@@ -964,6 +964,277 @@ class WorkerDoctorAndWiringTests(unittest.TestCase):
                 gemini_sbx = _resolve_pr_sandbox_prefix(wt, sd, allow_network=True, adapter="gemini")
                 assert gemini_sbx is not None
                 self.assertNotIn(".gemini/oauth_creds.json", gemini_sbx[-1])
+
+
+class AntigravityDoctorAuthTests(unittest.TestCase):
+    def _clean_env(self, tmp_path: Path) -> dict[str, str]:
+        clean_home = tmp_path / "clean-home"
+        clean_home.mkdir(exist_ok=True)
+        env = {
+            k: v
+            for k, v in os.environ.items()
+            if k
+            not in (
+                "ANTHROPIC_API_KEY",
+                "CLAUDE_CODE_OAUTH_TOKEN",
+                "OPENAI_API_KEY",
+                "GEMINI_API_KEY",
+                "GOOGLE_API_KEY",
+            )
+        }
+        env["HOME"] = str(clean_home)
+        return env
+
+    @staticmethod
+    def _write_fake_agy(
+        path: Path, *, exit_code: int, record_file: Path | None = None
+    ) -> None:
+        lines = ["#!/bin/sh"]
+        if record_file is not None:
+            lines.append(f'printf "%s\\n" "$*" > "{record_file}"')
+        lines.extend(
+            [
+                'if [ "$1" = "login" ] && [ "$2" = "--status" ] && [ "$#" -eq 2 ]; then',
+                f"  exit {exit_code}",
+                "fi",
+                "exit 2",
+            ]
+        )
+        path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        path.chmod(0o755)
+
+    def _init_antigravity_hub(
+        self, tmp_path: Path, *, agy_cmd: list[str]
+    ) -> Path:
+        hub = tmp_path / "hub"
+        hub.mkdir()
+        state_dir = tmp_path / "state"
+        state_dir.mkdir()
+        garden_dir = hub / "gardens" / "app"
+        garden_dir.mkdir(parents=True)
+        (garden_dir / "specs").mkdir()
+        (garden_dir / "specs" / "app.md").write_text(
+            "---\nspec_id: app\nversion: 1\nstatus: approved\ntitle: App\nowner: '@t'\n---\n- **AC-001**: ok\n",
+            encoding="utf-8",
+        )
+        (garden_dir / "garden.toml").write_text(
+            "schema_version = 1\n"
+            '[template]\nname = "cli"\nversion = 2\n'
+            f'[common_harness]\nname = "pstack"\nref = "{PSTACK_SHA}"\n'
+            '[target_harness]\nname = "h"\nversion = 1\n'
+            '[spec]\npaths = ["specs/app.md"]\napproval_branch = "main"\n'
+            '[delegation]\nmode = "propose_pr"\nallowed_paths = ["src/**"]\n'
+            "forbidden_paths = []\nmax_retries = 1\nmax_duration_sec = 60\nmax_cost_usd = 2.0\n"
+            '[checks.c1]\nkind = "check"\ncommand = ["true"]\ncovers = ["AC-001"]\n'
+            '[agents.agy]\nadapter = "antigravity"\n'
+            f"command = {json.dumps(agy_cmd)}\nallow_unknown_cost = true\n"
+            '[workflow]\ndefault_agent = "agy"\n',
+            encoding="utf-8",
+        )
+        catalog = hub / "garden.toml"
+        catalog.write_text(
+            '[hub]\nid = "agy-hub"\n\n'
+            '[worker]\nrunner_id = "mac-agy"\n'
+            'default_agent = "agy"\n\n'
+            f'[worker.state]\nbackend = "directory"\npath = {json.dumps(str(state_dir))}\n\n'
+            '[repositories.app]\nmode = "external"\n'
+            'remote = "https://github.com/org/app.git"\n'
+            'description = "Example app"\n'
+            'garden_dir = "gardens/app"\n',
+            encoding="utf-8",
+        )
+        _git(hub, "init", "-b", "main")
+        _git(hub, "config", "user.name", "Test")
+        _git(hub, "config", "user.email", "t@example.com")
+        _git(hub, "add", ".")
+        _git(hub, "commit", "-m", "init hub")
+        return catalog
+
+    def test_cloud_doctor_accepts_antigravity_login_status_zero_without_env(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            fake_agy = tmp_path / "fake-agy"
+            record = tmp_path / "invoked-args.txt"
+            self._write_fake_agy(fake_agy, exit_code=0, record_file=record)
+            catalog = self._init_antigravity_hub(
+                tmp_path, agy_cmd=[str(fake_agy), "--sandbox", "-p", "{prompt}"]
+            )
+            base_env = self._clean_env(tmp_path)
+
+            with (
+                mock.patch.dict(os.environ, base_env, clear=True),
+                mock.patch("garden.doctor._check_gh_version", return_value=(True, "gh 2.60.0")),
+                mock.patch("garden.doctor._check_cloud_machine_identity", return_value=("bot", None)),
+            ):
+                code, items = run_cloud_worker_doctor(catalog, skip_network=False)
+
+            by_id = {i.id: i for i in items}
+            self.assertEqual(code, 0, [i.to_dict() for i in items])
+            self.assertEqual(by_id["agent_env_allow"].status, "ok")
+            self.assertEqual(record.read_text(encoding="utf-8").strip(), "login --status")
+
+    def test_cloud_doctor_reports_agy_login_hint_when_login_status_nonzero(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            fake_agy = tmp_path / "fake-agy-out"
+            self._write_fake_agy(fake_agy, exit_code=1)
+            catalog = self._init_antigravity_hub(
+                tmp_path, agy_cmd=[str(fake_agy), "--sandbox", "-p", "{prompt}"]
+            )
+            base_env = self._clean_env(tmp_path)
+
+            with (
+                mock.patch.dict(os.environ, base_env, clear=True),
+                mock.patch("garden.doctor._check_gh_version", return_value=(True, "gh 2.60.0")),
+                mock.patch("garden.doctor._check_cloud_machine_identity", return_value=("bot", None)),
+            ):
+                code, items = run_cloud_worker_doctor(catalog, skip_network=False)
+
+            by_id = {i.id: i for i in items}
+            self.assertEqual(code, 1)
+            self.assertEqual(by_id["agent_env_allow"].status, "error")
+            self.assertIn("missing required auth", by_id["agent_env_allow"].detail)
+            self.assertIn("agy login", by_id["agent_env_allow"].detail)
+
+    def test_antigravity_login_check_uses_timeout_devnull_and_handles_failures(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base_env = self._clean_env(Path(tmp))
+            cfg = AgentConfig(
+                name="agy",
+                adapter="antigravity",
+                command=("fake-agy", "--sandbox", "-p", "{prompt}"),
+            )
+
+            with (
+                mock.patch.dict(os.environ, base_env, clear=True),
+                mock.patch("garden.doctor.shutil.which", return_value="/fake/bin/fake-agy"),
+                mock.patch(
+                    "garden.doctor.subprocess.run",
+                    return_value=subprocess.CompletedProcess(
+                        ["/fake/bin/fake-agy", "login", "--status"], 0, "", ""
+                    ),
+                ) as run_mock,
+            ):
+                issues = _check_single_agent_availability("app", cfg)
+            self.assertEqual(issues, [])
+            run_mock.assert_called_once()
+            self.assertEqual(
+                run_mock.call_args.args[0],
+                ["/fake/bin/fake-agy", "login", "--status"],
+            )
+            self.assertEqual(run_mock.call_args.kwargs["timeout"], 10)
+            self.assertIs(run_mock.call_args.kwargs["stdin"], subprocess.DEVNULL)
+
+            # TimeoutExpired -> treated as not logged in without raising
+            with (
+                mock.patch.dict(os.environ, base_env, clear=True),
+                mock.patch("garden.doctor.shutil.which", return_value="/fake/bin/fake-agy"),
+                mock.patch(
+                    "garden.doctor.subprocess.run",
+                    side_effect=subprocess.TimeoutExpired(
+                        ["/fake/bin/fake-agy", "login", "--status"], 10
+                    ),
+                ),
+            ):
+                issues = _check_single_agent_availability("app", cfg)
+            self.assertEqual(len(issues), 1)
+            self.assertIn("missing required auth", issues[0])
+            self.assertIn("agy login", issues[0])
+
+            # OSError -> treated as not logged in without raising
+            with (
+                mock.patch.dict(os.environ, base_env, clear=True),
+                mock.patch("garden.doctor.shutil.which", return_value="/fake/bin/fake-agy"),
+                mock.patch(
+                    "garden.doctor.subprocess.run",
+                    side_effect=OSError("exec failed"),
+                ),
+            ):
+                issues = _check_single_agent_availability("app", cfg)
+            self.assertEqual(len(issues), 1)
+            self.assertIn("missing required auth", issues[0])
+            self.assertIn("agy login", issues[0])
+
+            # When GEMINI_API_KEY is present, login --status is not called
+            with (
+                mock.patch.dict(
+                    os.environ, {**base_env, "GEMINI_API_KEY": "gkey"}, clear=True
+                ),
+                mock.patch("garden.doctor.shutil.which", return_value="/fake/bin/fake-agy"),
+                mock.patch("garden.doctor.subprocess.run") as run_mock,
+            ):
+                issues = _check_single_agent_availability("app", cfg)
+            self.assertEqual(issues, [])
+            run_mock.assert_not_called()
+
+            # Explicit empty env_allow still checks login --status and hints `agy login`
+            empty_allow_cfg = AgentConfig(
+                name="agy",
+                adapter="antigravity",
+                command=("fake-agy", "-p", "{prompt}"),
+                env_allow=(),
+                env_allow_declared=True,
+            )
+            with (
+                mock.patch.dict(os.environ, base_env, clear=True),
+                mock.patch("garden.doctor.shutil.which", return_value="/fake/bin/fake-agy"),
+                mock.patch(
+                    "garden.doctor.subprocess.run",
+                    return_value=subprocess.CompletedProcess(
+                        ["/fake/bin/fake-agy", "login", "--status"], 1, "", ""
+                    ),
+                ),
+            ):
+                issues = _check_single_agent_availability("app", empty_allow_cfg)
+            self.assertEqual(len(issues), 1)
+            self.assertIn("agy login", issues[0])
+
+    def test_antigravity_missing_cli_skips_login_status_and_reports_cli_not_found(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base_env = self._clean_env(Path(tmp))
+            cfg = AgentConfig(
+                name="agy",
+                adapter="antigravity",
+                command=("garden-nonexistent-agy-xyz", "-p", "{prompt}"),
+            )
+            with (
+                mock.patch.dict(os.environ, base_env, clear=True),
+                mock.patch("garden.doctor.subprocess.run") as run_mock,
+            ):
+                issues = _check_single_agent_availability("app", cfg)
+            run_mock.assert_not_called()
+            self.assertIn(
+                "app.agy CLI not found: garden-nonexistent-agy-xyz",
+                issues,
+            )
+
+    def test_claude_codex_gemini_auth_checks_do_not_invoke_login_status(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base_env = self._clean_env(Path(tmp))
+            python_bin = Path(sys.executable).name
+            cases = [
+                (
+                    AgentConfig(name="claude", adapter="claude", command=(python_bin,)),
+                    "missing required auth env (any of: ANTHROPIC_API_KEY, CLAUDE_CODE_OAUTH_TOKEN)",
+                ),
+                (
+                    AgentConfig(name="codex", adapter="codex", command=(python_bin,)),
+                    "missing required auth env (any of: OPENAI_API_KEY)",
+                ),
+                (
+                    AgentConfig(name="gemini", adapter="gemini", command=(python_bin,)),
+                    "missing required auth (any of: GEMINI_API_KEY, GOOGLE_API_KEY, ~/.gemini/oauth_creds.json)",
+                ),
+            ]
+            for cfg, expected_detail in cases:
+                with (
+                    self.subTest(adapter=cfg.adapter),
+                    mock.patch.dict(os.environ, base_env, clear=True),
+                    mock.patch("garden.doctor.subprocess.run") as run_mock,
+                ):
+                    issues = _check_single_agent_availability("app", cfg)
+                run_mock.assert_not_called()
+                self.assertEqual(issues, [f"app.{cfg.name} {expected_detail}"])
 
 
 if __name__ == "__main__":

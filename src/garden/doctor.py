@@ -687,16 +687,34 @@ def _has_gemini_oauth_credentials() -> bool:
     )
 
 
+def _has_antigravity_login(executable: str) -> bool:
+    """Return True when `<executable> login --status` exits with 0."""
+    try:
+        proc = subprocess.run(
+            [executable, "login", "--status"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return proc.returncode == 0
+
+
 def _check_single_agent_availability(
     repo_id: str, agent_cfg: AgentConfig
 ) -> list[str]:
     issues: list[str] = []
     if agent_cfg.adapter == "mock":
         return issues
-    if agent_cfg.command and shutil.which(agent_cfg.command[0]) is None:
+    cli_path = shutil.which(agent_cfg.command[0]) if agent_cfg.command else None
+    if agent_cfg.command and cli_path is None:
         issues.append(f"{repo_id}.{agent_cfg.name} CLI not found: {agent_cfg.command[0]}")
     required_any = _REQUIRED_ADAPTER_AUTH_ENV_ANY.get(agent_cfg.adapter, ())
     allow_gemini_oauth_file = False
+    allow_antigravity_login = False
     if agent_cfg.env_allow_declared:
         declared_keys = tuple(agent_cfg.env_allow)
         overlap_auth = tuple(k for k in required_any if k in declared_keys)
@@ -710,24 +728,45 @@ def _check_single_agent_availability(
             )
             if agent_cfg.adapter == "gemini" and not required_candidates:
                 allow_gemini_oauth_file = True
+            elif agent_cfg.adapter == "antigravity" and not required_candidates:
+                allow_antigravity_login = True
     else:
         required_candidates = required_any
         if agent_cfg.adapter == "gemini":
             allow_gemini_oauth_file = True
+        elif agent_cfg.adapter == "antigravity":
+            allow_antigravity_login = True
 
     has_env_auth = bool(required_candidates) and any(
         (os.environ.get(k) or "").strip() for k in required_candidates
     )
     has_oauth_file = allow_gemini_oauth_file and _has_gemini_oauth_credentials()
-    if (required_candidates or allow_gemini_oauth_file) and not (
-        has_env_auth or has_oauth_file
-    ):
+    has_agy_login = (
+        allow_antigravity_login
+        and not has_env_auth
+        and cli_path is not None
+        and _has_antigravity_login(cli_path)
+    )
+    if (
+        required_candidates or allow_gemini_oauth_file or allow_antigravity_login
+    ) and not (has_env_auth or has_oauth_file or has_agy_login):
         if allow_gemini_oauth_file:
             opts = [*required_candidates, "~/.gemini/oauth_creds.json"]
             issues.append(
                 f"{repo_id}.{agent_cfg.name} missing required auth "
                 f"(any of: {', '.join(opts)})"
             )
+        elif allow_antigravity_login:
+            if required_candidates:
+                issues.append(
+                    f"{repo_id}.{agent_cfg.name} missing required auth "
+                    f"(any of: {', '.join(required_candidates)}, or run `agy login`)"
+                )
+            else:
+                issues.append(
+                    f"{repo_id}.{agent_cfg.name} missing required auth "
+                    "(run `agy login`)"
+                )
         else:
             issues.append(
                 f"{repo_id}.{agent_cfg.name} missing required auth env "
