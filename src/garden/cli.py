@@ -65,7 +65,7 @@ from garden.intake import (
     show_proposal,
     sync_intake,
 )
-from garden.issues import load_issue_context_file
+from garden.issues import fetch_github_issue, load_issue_context_file
 from garden.lessons import (
     DEFAULT_MIN_OCCURRENCES,
     VALID_LESSON_STATUSES,
@@ -100,6 +100,7 @@ from garden.replay import (
 from garden.release_gate import run_template_release_gate
 from garden.report import (
     clear_github_running,
+    fetch_github_issue_comments,
     format_report,
     mark_github_running,
     notify_tracking_issues,
@@ -1756,6 +1757,8 @@ def main(argv: list[str] | None = None) -> int:
                 agent_name=args.agent,
                 fallback_agents=tuple(args.fallback_agents or ()),
                 fallback_agents_strict=bool(args.fallback_agents),
+                issue_fetcher=lambda num, cwd: fetch_github_issue(num, cwd=cwd),
+                issue_comments_fetcher=lambda num, cwd: fetch_github_issue_comments(num, cwd=cwd),
             )
         except (DefinitionError, GitError, ValueError, OSError) as error:
             print(f"error: {error}", file=sys.stderr)
