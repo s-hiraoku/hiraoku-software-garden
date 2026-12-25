@@ -479,10 +479,10 @@ def check_single_source_helpers(src_root: Path = SRC_ROOT) -> list[str]:
                     f"{rel_disp}:{lineno}: predictable PID temp file write; "
                     "use garden.fs_utils.atomic_write_private_bytes instead"
                 )
-            if rel_to_src != "issues.py" and _GITHUB_URL_REGEX_RE.search(line):
+            if rel_to_src not in ("issues.py", "repo_identity.py") and _GITHUB_URL_REGEX_RE.search(line):
                 errors.append(
                     f"{rel_disp}:{lineno}: hand-rolled github.com remote regex; "
-                    "use garden.issues.parse_repo_identity or parse_github_owner_repo instead"
+                    "use garden.repo_identity.parse_repo_identity or garden.issues.parse_github_owner_repo instead"
                 )
     return errors
 
@@ -781,13 +781,23 @@ class _CatalogResolutionVisitor(ast.NodeVisitor):
         self.generic_visit(node)
 
 
-def check_catalog_hub_resolution_source(source: str, filename: str = "src/garden/cli.py") -> list[str]:
+def check_catalog_hub_resolution_source(
+    source: str,
+    filename: str = "src/garden/cli.py",
+    *,
+    parser_source: str | None = None,
+    parser_filename: str | None = None,
+) -> list[str]:
     """Fail when a --catalog/--hub subcommand resolves those options itself or callers diverge.
 
     Every such subcommand must call `_resolve_hub_target` with the raw option values only.
     The policy (catalog filename, conflicting paths, cwd fallback) stays inside that function.
     """
     tree = ast.parse(source, filename=filename)
+    parser_file = parser_filename or filename
+    parser_tree = (
+        ast.parse(parser_source, filename=parser_file) if parser_source is not None else tree
+    )
     errors: list[str] = []
 
     parser_cmd: dict[str, str] = {}
@@ -797,7 +807,7 @@ def check_catalog_hub_resolution_source(source: str, filename: str = "src/garden
     option_line: dict[str, int] = {}
     helpers: dict[str, str] = {}
 
-    for node in ast.walk(tree):
+    for node in ast.walk(parser_tree):
         if isinstance(node, ast.FunctionDef):
             params = {arg.arg for arg in node.args.args}
             for inner in ast.walk(node):
@@ -825,7 +835,7 @@ def check_catalog_hub_resolution_source(source: str, filename: str = "src/garden
                 parser_cmd[target.id] = names[0]
                 parser_subparsers[target.id] = recv
 
-    for node in ast.walk(tree):
+    for node in ast.walk(parser_tree):
         if not isinstance(node, ast.Call):
             continue
         if _call_attr(node) == "add_argument":
@@ -836,7 +846,7 @@ def check_catalog_hub_resolution_source(source: str, filename: str = "src/garden
                 for kw in node.keywords:
                     if kw.arg == "default" and _is_path_cwd(kw.value):
                         errors.append(
-                            f"{filename}:{node.lineno}: subcommand {parser_cmd[recv]} "
+                            f"{parser_file}:{node.lineno}: subcommand {parser_cmd[recv]} "
                             f"defaults {'/'.join(sorted(opts))} to Path.cwd(); "
                             f"resolve --catalog/--hub only in {_RESOLVER_NAME}"
                         )
@@ -881,7 +891,7 @@ def check_catalog_hub_resolution_source(source: str, filename: str = "src/garden
         label = " ".join(cmd for _, cmd in path) or parser_cmd.get(parser_name, parser_name)
         if not any(_stack_covers(stack, path) for _, stack in visitor.calls):
             errors.append(
-                f"{filename}:{option_line[parser_name]}: subcommand {label} declares "
+                f"{parser_file}:{option_line[parser_name]}: subcommand {label} declares "
                 f"--catalog/--hub but does not call {_RESOLVER_NAME}; "
                 f"resolve --catalog/--hub only in {_RESOLVER_NAME}"
             )
@@ -920,9 +930,13 @@ def check_catalog_hub_resolution_source(source: str, filename: str = "src/garden
 
 def check_catalog_hub_resolution(repo_root: Path = REPO_ROOT) -> list[str]:
     path = repo_root / "src" / "garden" / "cli.py"
+    parser_path = repo_root / "src" / "garden" / "cli_parser.py"
+    parser_source = parser_path.read_text(encoding="utf-8") if parser_path.is_file() else None
     return check_catalog_hub_resolution_source(
         path.read_text(encoding="utf-8"),
         filename="src/garden/cli.py",
+        parser_source=parser_source,
+        parser_filename="src/garden/cli_parser.py" if parser_source is not None else None,
     )
 
 
@@ -1324,6 +1338,7 @@ MODULE_LAYERS: dict[str, int] = {
     "garden": 0,
     "garden.fs_utils": 0,
     "garden.git_utils": 0,
+    "garden.repo_identity": 0,
     "garden.process_utils": 0,
     "garden.env_sanitize": 0,
     "garden.resources": 0,
@@ -1346,17 +1361,18 @@ MODULE_LAYERS: dict[str, int] = {
     "garden.adapters.fallback": 1,
     "garden.adapters.mock": 1,
     "garden.adapters.providers": 1,
+    "garden.plan_core": 1,
     "garden.engine": 1,
-    "garden.planner": 1,
     "garden.publish": 1,
     "garden.lessons": 1,
     "garden.replay": 1,
-    "garden.release_gate": 1,
     "garden.harness_setup": 1,
     # 2. Execution Adapters: GitHub API, control plane, workers, PR watch, loops, scheduling, intake.
     "garden.catalog": 2,
     "garden.issues": 2,
     "garden.report": 2,
+    "garden.planner": 2,
+    "garden.release_gate": 2,
     "garden.hub": 2,
     "garden.hub_watch": 2,
     "garden.wake": 2,
@@ -1365,6 +1381,7 @@ MODULE_LAYERS: dict[str, int] = {
     "garden.work": 2,
     "garden.pr_watch": 2,
     "garden.worker": 2,
+    "garden.worker_state": 2,
     "garden.loops": 2,
     "garden.loop_schedulers": 2,
     "garden.schedule": 2,
@@ -1384,19 +1401,12 @@ MODULE_LAYERS: dict[str, int] = {
     "garden.work_metrics": 2,
     # 3. Entrypoint: CLI wiring.
     "garden.cli": 3,
+    "garden.cli_parser": 3,
     "garden.__main__": 3,
 }
 
-# Frozen pre-existing core -> adapter edges tracked for gradual decoupling (ADR-0001).
-# Never add new entries here; remove each entry as soon as the edge is decoupled.
-ALLOWED_LEGACY_CORE_EDGES: dict[tuple[str, str], str] = {
-    ("garden.engine", "garden.issues"): "legacy GitHub issue fetch in engine",
-    ("garden.engine", "garden.report"): "legacy GitHub marker lookup in engine",
-    ("garden.planner", "garden.report"): "legacy GitHub marker formatting in planner",
-    ("garden.publish", "garden.issues"): "legacy GitHub PR creation helper in publish",
-    ("garden.publish", "garden.report"): "legacy GitHub report helper in publish",
-    ("garden.release_gate", "garden.doctor"): "legacy doctor invocation in release_gate",
-}
+# Zero core -> adapter legacy edges remain (ADR-0001).
+ALLOWED_LEGACY_CORE_EDGES: dict[tuple[str, str], str] = {}
 
 
 def _module_name_for_path(path: Path, src_root: Path) -> str:

@@ -21,7 +21,12 @@ from garden.adapters import (
     run_mock_adapter,
 )
 from garden.adapters.base import CriterionReport
-from garden.artifacts import detect_workflow_run_url, write_run_artifacts, write_step_json
+from garden.artifacts import (
+    detect_workflow_run_url,
+    find_satisfied_marker,
+    write_run_artifacts,
+    write_step_json,
+)
 from garden.checks import CheckExecutionResult, run_check
 from garden.definition import (
     AgentConfig,
@@ -57,9 +62,7 @@ from garden.harness import (
 )
 from garden.layout import resolve_garden_layout
 from garden.issue_criteria import extract_issue_criteria, match_criteria_reports
-from garden.issues import fetch_github_issue
-from garden.planner import PlanValidationError, validate_work_plan
-from garden.report import fetch_github_issue_comments, find_satisfied_marker
+from garden.plan_core import PlanValidationError, validate_work_plan
 from garden.spec import SpecError, TrustAnchorResult, verify_trust_anchor
 from garden.spec_diff import analyze_spec_diff
 
@@ -522,6 +525,8 @@ def run_flow(
     fallback_agents: tuple[str, ...] = (),
     agent_override_strict: bool = True,
     fallback_agents_strict: bool = False,
+    issue_fetcher: Callable[[int, Path], dict[str, Any]] | None = None,
+    issue_comments_fetcher: Callable[[int, Path], list[str]] | None = None,
 ) -> EngineRunResult:
     started_dt = datetime.now(timezone.utc)
     started_mono = time.monotonic()
@@ -543,7 +548,9 @@ def run_flow(
     if resolved_issue is None and fetch_issue:
         if issue_or_pr is None:
             raise ValueError("--fetch-issue requires --issue <number>")
-        resolved_issue = fetch_github_issue(issue_or_pr, cwd=root)
+        if issue_fetcher is None:
+            raise ValueError("issue_fetcher must be supplied when fetch_issue=True")
+        resolved_issue = issue_fetcher(issue_or_pr, root)
     if resolved_issue is not None:
         raw_num = resolved_issue.get("number")
         if raw_num is not None and (
@@ -669,9 +676,11 @@ def run_flow(
             )
         comments_to_check = list(existing_comments or [])
         if check_github_markers and issue_or_pr is not None:
-            comments_to_check.extend(
-                fetch_github_issue_comments(issue_or_pr, cwd=root)
-            )
+            if issue_comments_fetcher is None:
+                raise ValueError(
+                    "issue_comments_fetcher must be supplied when check_github_markers=True"
+                )
+            comments_to_check.extend(issue_comments_fetcher(issue_or_pr, root))
         if comments_to_check:
             marker = find_satisfied_marker(
                 comments_to_check, idempotency_key, hub_id=layout.hub_id

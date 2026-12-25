@@ -9,10 +9,9 @@ import subprocess
 import tempfile
 from typing import Any
 
-from garden.artifacts import render_summary_markdown
+from garden.artifacts import load_run_data, render_summary_markdown
 from garden.git_utils import list_remotes
-from garden.issues import parse_repo_identity
-from garden.report import load_run_data
+from garden.repo_identity import parse_repo_identity
 from garden.spec_diff import sanitize_markdown_inline
 
 
