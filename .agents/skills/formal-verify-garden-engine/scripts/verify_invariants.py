@@ -51,7 +51,7 @@ SOURCE_FINGERPRINTS: dict[str, str] = {
     "src/garden/artifacts.py": "cc7883204792ce601b726a6fcd5f8840a69b1e5f1eda1e3d7885c24e961b73d1",
     "src/garden/definition.py": "2a704fd775594f98ce3bbd8c2e517807036e71fe91863d553f8cbbad197970d8",
     "src/garden/guard.py": "fd7838ac4033a0554baec0dc91e312a1b5d90f3e3d347c52302d728fccc1c131",
-    "src/garden/publish.py": "a0c5ac5bae5822b8f42b340384db220fb77dcc0cf61cfbab891f394687cea2dd",
+    "src/garden/publish.py": "a359029fe9fb7e7a7740999a2fdeccbc3d6bac1e87ed59712ddfc94cb6452e6d",
     "src/garden/intake.py": "07493c31b5c38af3f0d727190ad5716e20cbee7dfe941d8a748251082ef861af",
     "src/garden/worker.py": "c9c6c051d156c0c18da81bcf579de996ccc4354771e9470060b6a54ee8599d59",
     "src/garden/handoff/__init__.py": "6775ac6c4bad944dfffed9009e84e8d4332a567bf2e0744db80b17458b3c56c8",

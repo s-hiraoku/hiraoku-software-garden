@@ -251,6 +251,99 @@ class PullRequestBodyTests(unittest.TestCase):
         self.assertIsNone(run["issue"]["criteria"])
         self.assertIn("Issue に受け入れ条件の記載なし", body)
 
+    def test_verification_kind_and_ref_are_parsed_rendered_and_non_authoritative(self):
+        # 1. Parsing normalizes valid verification_kind and drops invalid kinds safely.
+        payload = {
+            "schema_version": 1,
+            "outcome": "completed",
+            "summary": "ok",
+            "issue_criteria": [
+                {
+                    "criterion": "a",
+                    "status": "confirmed",
+                    "verification_kind": "TEST",
+                    "verification_ref": "tests/test_a.py::test_ok",
+                    "evidence": "pytest",
+                },
+                {
+                    "criterion": "b",
+                    "status": "confirmed",
+                    "verification_kind": "invalid_kind",
+                    "verification_ref": "  ",
+                    "evidence": "checked",
+                },
+            ],
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "resp.json"
+            p.write_text(json.dumps(payload), encoding="utf-8")
+            parsed = load_agent_response(p)
+        self.assertEqual(
+            parsed.issue_criteria,
+            (
+                CriterionReport("a", True, "pytest", "test", "tests/test_a.py::test_ok"),
+                CriterionReport("b", True, "checked", "", ""),
+            ),
+        )
+        matched = match_criteria_reports(["a", "b"], parsed.issue_criteria)
+        self.assertEqual(matched[0]["verification_kind"], "test")
+        self.assertEqual(matched[0]["verification_ref"], "tests/test_a.py::test_ok")
+        self.assertNotIn("verification_kind", matched[1])
+        self.assertNotIn("verification_ref", matched[1])
+
+        # 2. PR body renders verification kind/ref and labels prose-only claims clearly.
+        run, body = self._pr_body(
+            "## 完了条件\n- a\n- b\n",
+            [
+                {
+                    "criterion": "a",
+                    "status": "confirmed",
+                    "verification_kind": "test",
+                    "verification_ref": "tests/test_a.py::test_ok @team",
+                    "evidence": "unittest",
+                },
+                {
+                    "criterion": "b",
+                    "status": "confirmed",
+                    "evidence": "目視確認",
+                },
+            ],
+        )
+        self.assertEqual(run["verdict"], "SATISFIED")
+        self.assertIn("（`test`: `tests/test_a.py::test_ok ＠team`）", body)
+        self.assertIn("**確認した**: `b` — `目視確認`（自己申告・検証参照なし）", body)
+        self.assertNotIn("@team", body)
+
+        # 3. INV-CRITERIA-NON-AUTHORITATIVE: self-reported confirmed criteria cannot
+        # turn a failing check into SATISFIED.
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = _build_fixture_repo(Path(tmp) / "repo", app_value="BROKEN")
+            agent = next(
+                path
+                for path in repo.rglob("*.py")
+                if "GARDEN_AGENT_RESPONSE" in path.read_text()
+            )
+            agent.write_text(
+                "import json, os\n"
+                "from pathlib import Path\n"
+                "Path(os.environ['GARDEN_AGENT_RESPONSE']).write_text(json.dumps({\n"
+                "  'schema_version': 1, 'outcome': 'completed', 'summary': 'claimed ok',\n"
+                "  'issue_criteria': [{'criterion': 'a', 'status': 'confirmed',\n"
+                "    'verification_kind': 'test', 'verification_ref': 'tests/fake.py::t',\n"
+                "    'evidence': 'fake'}],\n"
+                "}))\n",
+                encoding="utf-8",
+            )
+            commit_all(repo)
+            issue = Path(tmp) / "issue.json"
+            issue.write_text(json.dumps({"number": 7, "title": "t", "body": "## 完了条件\n- a\n"}))
+            proc = run_cli(
+                "run", "verify_and_fix", "--target", str(repo), "--issue-file", str(issue), "--json"
+            )
+            self.assertNotEqual(proc.returncode, 0)
+            result = json.loads(proc.stdout)
+            self.assertEqual(result["verdict"], "UNSATISFIED")
+
 
 if __name__ == "__main__":
     unittest.main()
