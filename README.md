@@ -34,7 +34,7 @@ hiraoku-software-garden/
 ├── garden.toml           # 対象リポジトリのカタログ
 ├── templates/            # 種類別テンプレート（cli / web-frontend / http-api / library）
 ├── harnesses/            # 共通の開発ハーネス定義（pstack.toml / mattpocock-skills.toml）
-├── skills/               # 標準 Flow（garden-flow）、外部エージェント向け（garden-proposal）、導入と点検（garden-setup / garden-doctor）のスキル
+├── skills/               # 標準 Flow（garden-flow）、外部エージェント向け（garden-proposal）、導入と点検（garden-setup / garden-hub-setup / garden-doctor）のスキル
 ├── .github/workflows/    # 再利用可能ワークフロー・自リポジトリ CI・自己ドッグフーディング
 ├── tests/                # 単体・結合・ワークフロー検証テスト
 ├── GLOSSARY.md           # 用語集（ユビキタス言語）
