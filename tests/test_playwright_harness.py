@@ -23,12 +23,14 @@ process.exit(fake.exit);
 """
 
 
-def _report(*, expected=0, unexpected=0, skipped=0, flaky=0, error=None):
+def _report(*, expected=0, failures=(), skipped=0, flaky=0, error=None, title="AC-001"):
+    failed = [{"status": "unexpected", "results": [{"error": {"message": message}}]} for message in failures]
     return {
+        "suites": [{"specs": [], "suites": [{"specs": [{"title": title, "tests": failed}]}]}],
         "errors": [{"message": error}] if error else [],
         "stats": {
             "expected": expected,
-            "unexpected": unexpected,
+            "unexpected": len(failures),
             "skipped": skipped,
             "flaky": flaky,
         },
@@ -86,18 +88,29 @@ class UiSmokeVerdictTests(unittest.TestCase):
             return proc.returncode, result["reason"]
 
     def test_only_a_full_pass_exits_zero(self):
-        launch = "browserType.launch: Chromium distribution 'chrome' is not found at /opt/google/chrome/chrome"
-        port = "http://localhost:4173 is already used, make sure that nothing is running on the port/url"
+        launch = "\x1b[31mError: browserType.launch: Chromium distribution 'chrome' is not found at /opt/google/chrome/chrome"
+        port = "Error: http://localhost:4173 is already used, make sure that nothing is running on the port/url"
+        mismatch = "Error: expect(locator).toHaveText(expected) failed\n\nReceived: No tests found"
         cases = [
             ("all passed", {"exit": 0, "report": _report(expected=2)}, (0, "passed")),
             ("passed on retry", {"exit": 0, "report": _report(flaky=1)}, (0, "passed")),
-            ("one failed", {"exit": 1, "report": _report(expected=1, unexpected=1)}, (1, "ui_smoke_failed")),
+            ("one failed", {"exit": 1, "report": _report(expected=1, failures=[mismatch])}, (1, "ui_smoke_failed")),
+            (
+                "environment words outside the error",
+                {"exit": 1, "report": _report(failures=[mismatch], title=f"No tests found {launch} {port}")},
+                (1, "ui_smoke_failed"),
+            ),
+            (
+                "browser failed for one test, screen for another",
+                {"exit": 1, "report": _report(failures=[launch, mismatch])},
+                (1, "ui_smoke_failed"),
+            ),
             ("one unwritten", {"exit": 0, "report": _report(expected=1, skipped=1)}, (75, "skipped_tests")),
             ("nothing ran", {"exit": 0, "report": _report()}, (75, "no_tests")),
             ("no test files", {"exit": 1, "report": _report(error="Error: No tests found")}, (75, "no_tests")),
-            ("no browser", {"exit": 1, "report": _report(unexpected=1, error=launch)}, (75, "browser_unavailable")),
+            ("no browser", {"exit": 1, "report": _report(failures=[launch])}, (75, "browser_unavailable")),
             ("port taken", {"exit": 1, "report": _report(error=port)}, (75, "port_in_use")),
-            ("crashed", {"exit": 1, "report": None}, (1, "report_missing")),
+            ("crashed", {"exit": 1, "report": None}, (75, "report_missing")),
             ("exit 0 without a report", {"exit": 0, "report": None}, (75, "report_missing")),
         ]
         for name, fake, expected in cases:

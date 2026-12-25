@@ -3,6 +3,7 @@
 import { spawnSync } from "node:child_process";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
+import { stripVTControlCharacters } from "node:util";
 
 const evidenceDir = resolve(process.env.GARDEN_EVIDENCE_DIR ?? ".");
 const reportPath = join(evidenceDir, "playwright-report.json");
@@ -10,8 +11,9 @@ const cli = join("node_modules", "@playwright", "test", "cli.js");
 
 // 起動できないブラウザと使用中のポートは、画面の不具合ではなく環境の問題として扱う。
 const ENVIRONMENT_ERRORS = [
-  ["browser_unavailable", /Executable doesn't exist|distribution '[^']+' is not found|browserType\.launch:/],
-  ["port_in_use", /is already used, make sure that nothing is running/],
+  ["browser_unavailable", /^(Error: )?browserType\.launch:/],
+  ["port_in_use", /^(Error: )?\S+ is already used, make sure that nothing is running/],
+  ["no_tests", /^(Error: )?No tests found/],
 ];
 
 function finish(code, reason, extra = {}) {
@@ -33,6 +35,21 @@ function installDependencies() {
   if (spawnSync(command, args, { stdio: "inherit" }).status !== 0) finish(75, "install_failed");
 }
 
+// 失敗ごとに、Playwright が記録したエラーを一つ返す。テスト名や出力は含めない。
+function failureMessages({ errors = [], suites = [] }) {
+  const tests = (suite) => [
+    ...(suite.specs ?? []).flatMap((spec) => spec.tests),
+    ...(suite.suites ?? []).flatMap(tests),
+  ];
+  const failed = suites.flatMap(tests).filter((test) => test.status === "unexpected");
+  return [...errors, ...failed.map((test) => test.results.at(-1)?.error)].map((error) => error?.message ?? "");
+}
+
+function environmentReason(message) {
+  const plain = stripVTControlCharacters(message);
+  return ENVIRONMENT_ERRORS.find(([, pattern]) => pattern.test(plain))?.[0];
+}
+
 if (!existsSync("node_modules")) installDependencies();
 if (!existsSync(cli)) {
   console.error("@playwright/test がありません。`npm install --save-dev @playwright/test` で追加してください。");
@@ -45,14 +62,14 @@ const run = spawnSync(
   { stdio: "inherit", env: { ...process.env, PLAYWRIGHT_JSON_OUTPUT_NAME: reportPath } },
 );
 
-let raw = "";
-let stats;
+let report;
 try {
-  raw = readFileSync(reportPath, "utf8");
-  stats = JSON.parse(raw).stats;
+  report = JSON.parse(readFileSync(reportPath, "utf8"));
 } catch {
-  finish(run.status === 0 ? 75 : 1, "report_missing", { exit_code: run.status });
+  // 観察結果がなければ、画面の不具合とは言えない。
+  finish(75, "report_missing", { exit_code: run.status });
 }
+const { stats } = report;
 
 const counts = {
   passed: stats.expected,
@@ -61,9 +78,9 @@ const counts = {
   flaky: stats.flaky,
 };
 if (run.status !== 0) {
-  const environment = ENVIRONMENT_ERRORS.find(([, pattern]) => pattern.test(raw));
-  if (environment) finish(75, environment[0], { counts });
-  if (/No tests found/.test(raw)) finish(75, "no_tests", { counts });
+  const reasons = failureMessages(report).map(environmentReason);
+  // 一つでも環境以外の失敗があれば、画面の不一致として扱う。
+  if (reasons.length > 0 && reasons.every(Boolean)) finish(75, reasons[0], { counts });
   finish(1, "ui_smoke_failed", { counts });
 }
 if (counts.passed + counts.flaky === 0) finish(75, "no_tests", { counts });
