@@ -8,6 +8,7 @@ from pathlib import Path
 import plistlib
 import subprocess
 import tempfile
+import textwrap
 import time
 import unittest
 from unittest import mock
@@ -392,6 +393,37 @@ class WorkflowTests(_Case):
             control_plane="o/cp", ci_workflows=[], loops=("implement", "implement")
         )
         self.assertNotIn("garden-wake-implement garden-wake-implement", same)
+
+    def test_a_failed_wake_does_not_hold_back_the_other_loop(self) -> None:
+        text = render_wake_sender_workflow(
+            control_plane="o/cp", ci_workflows=[], loops=("implement", "pr-care")
+        )
+        script = textwrap.dedent(text.split("        run: |\n", 1)[1])
+        bin_dir = self.fx.root / "bin"
+        bin_dir.mkdir()
+        log = self.fx.root / "sent.log"
+        gh = bin_dir / "gh"
+        gh.write_text(
+            f'#!/bin/sh\necho "$*" >> "{log}"\ncase "$*" in *-implement) exit 1;; esac\n',
+            encoding="utf-8",
+        )
+        gh.chmod(0o755)
+        done = subprocess.run(
+            ["bash", "-e", "-c", script],
+            env={
+                "PATH": f"{bin_dir}:{os.environ['PATH']}",
+                "GH_TOKEN": "t",
+                "CONTROL_PLANE": "o/cp",
+                "EVENT_TYPES": "garden-wake-implement garden-wake-pr-care",
+            },
+            capture_output=True,
+            timeout=30,
+        )
+        self.assertEqual(done.returncode, 1)
+        self.assertEqual(
+            [line.rpartition("=")[2] for line in log.read_text(encoding="utf-8").splitlines()],
+            ["garden-wake-implement", "garden-wake-pr-care"],
+        )
 
     def test_target_is_recognized_by_its_remote(self) -> None:
         self.fx.set_loops(CARE + 'repos = ["app"]\n' + IMPLEMENT)

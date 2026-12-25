@@ -36,7 +36,7 @@ jobs:
       && github.event.pull_request.head.repo.full_name == github.repository)
     # Job level: a skipped run (other PRs or labels) must not cancel a wake in progress.
     concurrency:
-      group: garden-wake
+      group: garden-wake-${{ github.event_name == 'issues' && 'garden-wake-implement' || github.event.action == 'closed' && 'garden-wake-implement garden-wake-pr-care' || 'garden-wake-pr-care' }}
       cancel-in-progress: true
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -45,6 +45,7 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GARDEN_WAKE_TOKEN }}
           CONTROL_PLANE: ${{ vars.GARDEN_CONTROL_PLANE }}
+          EVENT_TYPES: ${{ github.event_name == 'issues' && 'garden-wake-implement' || github.event.action == 'closed' && 'garden-wake-implement garden-wake-pr-care' || 'garden-wake-pr-care' }}
         run: |
           if [ -z "$GH_TOKEN" ] || [ -z "$CONTROL_PLANE" ]; then
             echo "::warning::GARDEN_WAKE_TOKEN or the Control Plane is not set; the worker will pick this up on its schedule"
@@ -54,4 +55,8 @@ jobs:
             echo "::error::Control Plane must be owner/repo"
             exit 1
           fi
-          gh api -X POST "repos/$CONTROL_PLANE/dispatches" -f event_type=garden-wake
+          failed=0
+          for event_type in $EVENT_TYPES; do
+            gh api -X POST "repos/$CONTROL_PLANE/dispatches" -f "event_type=$event_type" || failed=1
+          done
+          exit "$failed"
