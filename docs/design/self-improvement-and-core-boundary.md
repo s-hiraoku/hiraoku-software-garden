@@ -73,7 +73,7 @@ flowchart TD
 
 | 層（下から上） | 役割 | 所属モジュール |
 | --- | --- | --- |
-| **0. Foundation** | 外部環境に依存しない純粋ユーティリティ | `garden`, `garden.fs_utils`, `garden.git_utils`, `garden.env_sanitize`, `garden.resources`, `garden.proposal`, `garden.feedback` |
+| **0. Foundation** | 外部環境に依存しない純粋ユーティリティ | `garden`, `garden.fs_utils`, `garden.git_utils`, `garden.process_utils`, `garden.env_sanitize`, `garden.resources`, `garden.proposal`, `garden.feedback` |
 | **1. Core Asset（腐らない核）** | 定義・仕様・Trust Anchor・ガード・チェック・エンジン・成果物・テンプレート・自己改善コア | `garden.definition`, `garden.layout`（新設予定）, `garden.spec`, `garden.spec_diff`, `garden.guard`, `garden.checks`, `garden.harness`, `garden.issue_criteria`, `garden.artifacts`, `garden.templates`, `garden.adapters.*`, `garden.engine`, `garden.planner`, `garden.publish`, `garden.lessons`（新設予定）, `garden.replay`（新設予定）, `garden.release_gate`, `garden.harness_setup` |
 | **2. Execution Adapters（実行アダプタ）** | GitHub API・コントロールプレーン・ワーカー・PR 監視・並列計画・運用ループ・外部受付箱・状態ストア | `garden.catalog`, `garden.issues`, `garden.report`, `garden.hub`, `garden.hub_watch`, `garden.wake`, `garden.hooks`, `garden.state_store`, `garden.work`, `garden.pr_watch`, `garden.worker`, `garden.loops`, `garden.loop_schedulers`, `garden.schedule`, `garden.schedule_analysis`, `garden.schedule_estimates`, `garden.schedule_inputs`, `garden.schedule_lanes`, `garden.intake`, `garden.handoff.*`, `garden.proposal_store`, `garden.proposal_store_sync`, `garden.doctor`, `garden.health`, `garden.fleet`, `garden.metrics`, `garden.work_metrics` |
 | **3. Entrypoint** | CLI 統合エントリポイント | `garden.cli`, `garden.__main__` |

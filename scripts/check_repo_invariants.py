@@ -1324,6 +1324,7 @@ MODULE_LAYERS: dict[str, int] = {
     "garden": 0,
     "garden.fs_utils": 0,
     "garden.git_utils": 0,
+    "garden.process_utils": 0,
     "garden.env_sanitize": 0,
     "garden.resources": 0,
     "garden.proposal": 0,

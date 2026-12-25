@@ -8,7 +8,6 @@ import os
 from pathlib import Path
 import re
 import shutil
-import signal
 import subprocess
 import time
 import tomllib
@@ -21,6 +20,7 @@ from urllib import request as urllib_request
 from garden import __version__ as _GARDEN_VERSION
 from garden.definition import HARNESS_NAME_RE, FlowConfig, GardenDefinition
 from garden.git_utils import GitError, blob_sha_at, read_file_at, repo_root
+from garden.process_utils import terminate_process_tree
 from garden.resources import nursery_root as resolve_nursery_root
 from garden.spec import (
     DEFAULT_FLOW_SKILL_NAME,
@@ -1039,47 +1039,6 @@ def _extract_jsonrpc_init_outcome(text: str) -> tuple[bool, str | None]:
     return False, None
 
 
-def _terminate_process_tree(proc: subprocess.Popen[str]) -> None:
-    if os.name == "posix":
-        # Always reclaim the entire session/process group even if the parent
-        # launcher already exited while descendants still hold stdio pipes.
-        pgid = proc.pid
-        try:
-            os.killpg(pgid, signal.SIGTERM)
-        except OSError:
-            pass
-        wait_deadline = time.monotonic() + 0.5
-        while time.monotonic() < wait_deadline:
-            try:
-                os.killpg(pgid, 0)
-            except ProcessLookupError:
-                break
-            except OSError:
-                break
-            time.sleep(0.02)
-        try:
-            os.killpg(pgid, signal.SIGKILL)
-        except OSError:
-            pass
-    elif proc.poll() is None:
-        try:
-            proc.terminate()
-        except OSError:
-            pass
-        try:
-            proc.wait(timeout=0.5)
-        except subprocess.TimeoutExpired:
-            try:
-                proc.kill()
-            except OSError:
-                pass
-    if proc.poll() is None:
-        try:
-            proc.wait(timeout=0.5)
-        except subprocess.TimeoutExpired:
-            pass
-
-
 def _is_bare_command(cmd: str) -> bool:
     if cmd.startswith("~"):
         return False
@@ -1154,7 +1113,7 @@ def _probe_stdio_mcp(
             captured_text = captured_out.decode("utf-8", errors="replace")
         else:
             captured_text = captured_out or ""
-        _terminate_process_tree(proc)
+        terminate_process_tree(proc)
         drained_out = ""
         try:
             drained_out, _ = proc.communicate(timeout=0.5)

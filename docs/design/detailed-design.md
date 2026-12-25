@@ -94,6 +94,7 @@ hiraoku-software-garden/
 │       ├── cli.py                  # argparse ベースのサブコマンド統合
 │       ├── resources.py            # パッケージ同梱テンプレート・共通の開発ハーネスマニフェスト解決
 │       ├── git_utils.py            # Git 操作・ref 解決・ワークツリー管理ユーティリティ
+│       ├── process_utils.py        # 時間切れのとき、起動した子孫プロセスまで止めるコマンド実行
 │       ├── catalog.py              # カタログ (garden.toml) の読み込み・list / check / register
 │       ├── definition.py           # ガーデン定義 (.garden/garden.toml) のパースと厳格検証
 │       ├── spec.py                 # 仕様書 (YAMLフロントマター・AC/INV) と承認SHA照合
