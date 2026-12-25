@@ -60,15 +60,40 @@ garden init --target path/to/your-repo --nursery-ref <commit-sha-or-tag>
 | `.garden/.gitignore` | 実行記録（`runs/`）と作業用ワークツリー（`worktrees/`）をコミット対象から外す |
 | `docs/specs/<リポジトリ名>.md` | 仕様の雛形（`status: draft`） |
 | `.github/workflows/garden.yml` | PR ごとにガーデンを動かす GitHub Actions ワークフロー |
+| `.garden/harness/ui-smoke.mjs`（`web-frontend` のみ） | Playwright の画面テストを動かし、結果を判定に変えるハーネス |
+| `playwright.config.mjs`、`e2e/smoke.e2e.mjs`（`web-frontend` のみ） | Playwright の設定と最初の画面テスト。対象に `playwright.config.*` があれば置かない |
 
 ### 手順 2: 仕様とチェックを整える
 
 1. `docs/specs/<リポジトリ名>.md` に目的、受け入れ条件（`AC-xxx`）、不変条件（`INV-xxx`）を書きます。
-2. `.garden/garden.toml` の初期チェック（例: `[checks.smoke]`）にある仮のコマンドを、対象リポジトリの実際のテストやチェックに置き換えます。`command` は引数の配列で書き、`covers` にはそのチェックが確かめる条件 ID を並べます。
+2. `.garden/garden.toml` の初期チェック（例: `[checks.smoke]`）にある仮のコマンドを、対象リポジトリの実際のテストやチェックに置き換えます。仮のコマンドは何も確かめていないため、置き換えるまで判定は `INCONCLUSIVE` です。`command` は引数の配列で書き、`covers` にはそのチェックが確かめる条件 ID を並べます。
 3. 仕様のすべての条件を、いずれかのチェックの `covers` で覆います。チェックのない条件は「確認できなかった」と扱われ、判定が `INCONCLUSIVE` になります（雛形の初期状態では `INV-001` に対応するチェックが未設定のため、必要に応じて追加するか `covers` を合わせます）。
 4. 仕様のフロントマターを `status: approved` にして、承認ブランチ（既定は `main`）にマージします。
 
 ガーデンは、CLI またはワークフローで指定された信頼できる承認ブランチ（既定 `main`、変更時は `--approval-branch`）にマージされた仕様とガーデン定義だけを評価の基準（Trust Anchor）にします。作業中のブランチで仕様や定義を書き換えても判定の基準は変わらず、書き換えたことが実行記録に残ります。今後対応予定の項目を含むスキーマの定義は [詳細設計書 §2](../design/detailed-design.md#2-ガーデン定義スキーマgardengardentoml) を参照してください。
+
+#### 画面のある対象を Playwright で確かめる
+
+`web-frontend` の雛形は、実際のブラウザで画面を操作するチェック `ui_smoke` を持ちます。
+
+1. 対象に Playwright を追加します。
+
+   ```sh
+   npm install --save-dev @playwright/test
+   ```
+
+2. `playwright.config.mjs` の起動コマンドを対象に合わせます。Vite と Next.js はそのまま動きます。
+3. `e2e/smoke.e2e.mjs` の AC-001 のテストに主要な操作を書き、`test.fixme` を `test` に変えます。
+
+| 結果 | 判定 |
+| --- | --- |
+| すべてのテストが合格 | 合格（`0`） |
+| テストの失敗、アプリを起動できない | 不合格（`1`） |
+| 書いていないテスト（`test.fixme`、`test.skip`）が残る、テストがない、依存を復元できない、ブラウザがない、ポートが使用中 | 確かめられない（`75`） |
+
+`node_modules` がなければ、`package-lock.json` か `pnpm-lock.yaml` から依存を復元します。ブラウザは実行環境の Chrome を使います。GitHub Actions の `ubuntu-latest` には最初から入っています。失敗したときの画面の写しは、実行記録の `evidence/test-results/` に残ります。
+
+すでに `garden init` を済ませた対象や External モードの対象には、このファイルは自動では入りません。[雛形のファイル](../../templates/web-frontend/v2/)を写し、`[checks.ui_smoke]` を足します。
 
 ### 手順 3: 診断する
 

@@ -59,16 +59,19 @@ def _list_template_types(nursery_root: Path) -> list[str]:
     )
 
 
-def _replace_first_check_command_with_failure(garden_toml: Path) -> None:
+def _replace_first_check_command(garden_toml: Path, script: str) -> None:
+    """Swap the template's starter check for a stub: starter checks never pass by themselves."""
     text = garden_toml.read_text(encoding="utf-8")
     updated, count = re.subn(
         r"(?m)^command\s*=\s*\[[^\n]*\]$",
-        'command = ["python3", "-c", "import sys; sys.exit(1)"]',
+        lambda _match: f'command = ["python3", "-c", {json.dumps(script)}]',
         text,
         count=1,
     )
     if count != 1:
         raise RuntimeError(f"could not replace first check command in {garden_toml}")
+    # The stub writes no evidence, so the starter check's evidence requirement goes with its command.
+    updated = re.sub(r"(?m)^required_evidence\s*=\s*\[[^\n]*\]\n", "", updated, count=1)
     garden_toml.write_text(updated, encoding="utf-8")
 
 
@@ -129,6 +132,7 @@ def verify_template_release(
             raise RuntimeError("init_garden did not generate an initial spec")
         garden_toml = fresh_repo / GARDEN_DEF_REL_PATH
         _cover_all_initial_criteria(garden_toml, spec_files[0])
+        _replace_first_check_command(garden_toml, "print('ok')")
         _git(fresh_repo, "add", "-A")
         _git(fresh_repo, "commit", "-m", "approve initial spec")
 
@@ -171,7 +175,7 @@ def verify_template_release(
                     f"{auto_run.run_data.get('flow')}/{auto_run.verdict} ({auto_run.exit_code})"
                 )
 
-        _replace_first_check_command_with_failure(garden_toml)
+        _replace_first_check_command(garden_toml, "import sys; sys.exit(1)")
         _git(fresh_repo, "add", "-A")
         _git(fresh_repo, "commit", "-m", "inject failing smoke check")
         fail_run = run_flow(
@@ -225,6 +229,7 @@ def verify_template_release(
         upg_spec = sorted((upg_repo / "docs" / "specs").glob("*.md"))[0]
         upg_toml = upg_repo / GARDEN_DEF_REL_PATH
         _cover_all_initial_criteria(upg_toml, upg_spec)
+        _replace_first_check_command(upg_toml, "print('ok')")
         # Add an operator custom check to verify preservation
         upg_toml.write_text(
             upg_toml.read_text(encoding="utf-8").rstrip()

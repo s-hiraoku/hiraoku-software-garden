@@ -1,5 +1,6 @@
 import json
 from pathlib import Path
+import re
 import shutil
 import tempfile
 import unittest
@@ -12,6 +13,18 @@ from garden.templates import (
     plan_upgrade,
 )
 from tests.helpers import PSTACK_SHA, commit_all, init_target_repo, run_cli
+
+
+def _set_check_script(garden_toml: Path, script: str) -> None:
+    text = garden_toml.read_text(encoding="utf-8")
+    text = re.sub(
+        r"(?m)^command = .*$",
+        lambda _match: f'command = ["python3", "-c", {json.dumps(script)}]',
+        text,
+        count=1,
+    )
+    text = re.sub(r"(?m)^required_evidence = .*\n", "", text)
+    garden_toml.write_text(text, encoding="utf-8")
 
 
 class TemplateLifecycleTests(unittest.TestCase):
@@ -56,6 +69,14 @@ class TemplateLifecycleTests(unittest.TestCase):
             doc_proc = run_cli("doctor", "--target", str(repo), "--skip-network", "--json")
             self.assertEqual(doc_proc.returncode, 0, doc_proc.stdout + doc_proc.stderr)
 
+            # The starter check proves nothing, so it must not count as a pass
+            starter = run_cli("run", "verify", "--target", str(repo), "--json")
+            self.assertEqual(starter.returncode, 3, starter.stderr)
+            self.assertEqual(json.loads(starter.stdout)["verdict"], "INCONCLUSIVE")
+
+            _set_check_script(gpath, "print('ok')")
+            commit_all(repo, "add a real check")
+
             # Passing run -> SATISFIED (both direct verify and auto PR trigger)
             run_ok = run_cli("run", "verify", "--target", str(repo), "--json")
             self.assertEqual(run_ok.returncode, 0, run_ok.stderr)
@@ -79,13 +100,7 @@ class TemplateLifecycleTests(unittest.TestCase):
             self.assertEqual(auto_payload["run"]["flow"], "verify")
 
             # Failing run -> UNSATISFIED
-            gpath.write_text(
-                gpath.read_text(encoding="utf-8").replace(
-                    "print('replace with CLI smoke check')",
-                    "import sys; sys.exit(1)",
-                ),
-                encoding="utf-8",
-            )
+            _set_check_script(gpath, "import sys; sys.exit(1)")
             commit_all(repo, "make smoke fail")
             run_fail = run_cli("run", "verify", "--target", str(repo), "--force", "--json")
             self.assertEqual(run_fail.returncode, 1)
@@ -222,28 +237,24 @@ check = "operator_custom"
                 "cli",
                 "sample-cli",
                 {"pyproject.toml": '[project]\nname="x"\n[project.scripts]\nx="x:main"\n'},
-                "replace with CLI smoke check",
             ),
             (
                 "web-frontend",
                 "sample-web",
                 {"package.json": '{"name":"w","dependencies":{"react":"^19.0.0","vite":"^6.0.0"}}'},
-                "replace with Playwright/UI smoke check",
             ),
             (
                 "http-api",
                 "sample-api",
                 {"pyproject.toml": '[project]\nname="a"\ndependencies=["fastapi"]\n', "openapi.yaml": "openapi: 3.1.0\n"},
-                "replace with HTTP API contract check",
             ),
             (
                 "library",
                 "sample-lib",
                 {"pyproject.toml": '[build-system]\nrequires=["setuptools"]\n[project]\nname="lib"\n'},
-                "replace with public API contract check",
             ),
         ]
-        for expected_type, repo_name, seed_files, placeholder in cases:
+        for expected_type, repo_name, seed_files in cases:
             with self.subTest(template=expected_type):
                 with tempfile.TemporaryDirectory() as tmp:
                     repo = init_target_repo(Path(tmp) / repo_name)
@@ -282,16 +293,17 @@ check = "operator_custom"
                     )
                     self.assertEqual(doc_proc.returncode, 0, doc_proc.stdout + doc_proc.stderr)
 
+                    starter = run_cli("run", "verify", "--target", str(repo), "--json")
+                    self.assertEqual(starter.returncode, 3, starter.stderr)
+                    self.assertEqual(json.loads(starter.stdout)["verdict"], "INCONCLUSIVE")
+
+                    _set_check_script(gpath, "print('ok')")
+                    commit_all(repo, "add a real check")
                     ok_proc = run_cli("run", "verify", "--target", str(repo), "--json")
                     self.assertEqual(ok_proc.returncode, 0, ok_proc.stderr)
                     self.assertEqual(json.loads(ok_proc.stdout)["verdict"], "SATISFIED")
 
-                    gpath.write_text(
-                        gpath.read_text(encoding="utf-8").replace(
-                            f"print('{placeholder}')", "import sys; sys.exit(1)"
-                        ),
-                        encoding="utf-8",
-                    )
+                    _set_check_script(gpath, "import sys; sys.exit(1)")
                     commit_all(repo, "break check")
                     fail_proc = run_cli(
                         "run", "verify", "--target", str(repo), "--force", "--json"
