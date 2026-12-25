@@ -17,6 +17,7 @@ from garden.fs_utils import (
     ensure_no_symlink_subpath,
     read_regular_file_bytes,
 )
+from garden.process_utils import run_captured
 
 
 FORMAL_RESULTS = ("proved", "counterexample_found", "inconclusive")
@@ -125,14 +126,11 @@ def run_check(
 
     started = time.monotonic()
     try:
-        proc = subprocess.run(
+        proc = run_captured(
             [*command_prefix, *check.command],
             cwd=worktree,
             env=env,
-            capture_output=True,
-            text=True,
             timeout=check.timeout_sec,
-            check=False,
         )
     except subprocess.TimeoutExpired as error:
         duration = round(time.monotonic() - started, 3)
