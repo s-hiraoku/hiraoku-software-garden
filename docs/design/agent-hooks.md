@@ -84,7 +84,7 @@ secret_env = "GARDEN_HOOK_GROK_SECRET"
 
 ### 3.1 メールで送る
 
-Webhook の受け口がなく、メールなら受け取れる製品には、メールで送ります。対象は Meta Muse（Muse Mail、`@muse.ai`）と dots（利用者の Gmail）です。下は Muse の例で、dots も宛先を変えるだけです。
+Webhook の受け口がなく、メールなら受け取れる製品には、メールで送ります。対象は Meta Muse（Muse Mail、`@muse.ai`）と dots（Dotmail、`@dotmail.com`）です。下は Muse の例で、dots も宛先を変えるだけです。
 
 ```toml
 [hooks.muse]
@@ -98,7 +98,7 @@ smtp_env = "GARDEN_HOOK_MUSE_SMTP"       # smtps://<利用者名>:<パスワー�
 - 件名は `[garden] needs_human example-app#42` の形に固定し、本文は §2 の項目だけを書く。何をしてほしいかはメールに書かず、エージェント側の指示として先に覚えさせる。
 - 送信元には、Muse に登録して確認を済ませたアドレスを使う。Muse は、そのアドレスからのメールを **利用者本人の指示** として扱う（[Muse のヘルプ](https://www.meta.com/help/superintelligence/1149305437517250/)）。
 - そのため、送信元には **この通知だけに使うメールアカウント** を用意する。普段のアカウントの鍵を GitHub に置くと、漏れたときに、受信箱を読まれることと、Muse に本人として指示されることの両方が起こりうる。
-- 送信元のアカウントは Muse と dots で共用できる。dots では、受け取る側の Gmail の鍵をガーデンに置く必要はない。
+- 送信元のアカウントは Muse と dots で共用できる。
 - `url_env`、`auth`、`secret_env` は書かない。
 
 ---
@@ -121,7 +121,7 @@ smtp_env = "GARDEN_HOOK_MUSE_SMTP"       # smtps://<利用者名>:<パスワー�
 | **Grok Bot** | 呼べる | ルーティンの Webhook。`auth = "bearer"`。JSON の本文が指示文と一緒に渡る（[起動条件](https://docs.grok.com/grok-bot/routine-triggers)） |
 | **Orca Bots** | 呼べる | 自動化の Webhook。URL で認証するので `auth = "none"`。署名の鍵も足せるが、署名の形式は未確認。コンピューターが眠っている間は最大 1 日保留される（[接続](https://orca.dev/docs/bots/connectors)、[安全](https://orca.dev/docs/bots/security)） |
 | **Hermes Agent** | 呼べる | Webhook の受け口。`auth = "hmac"`。インターネットから届く場所で動かす必要がある（[Webhook](https://github.com/NousResearch/hermes-agent/blob/main/website/docs/user-guide/messaging/webhooks.md)） |
-| **dots** | メールなら送れる | `via = "mail"` で利用者の Gmail に送り、ChatGPT の Gmail 新着イベントで起動する。dots で選べるかは未確認（§5.2） |
+| **dots** | メールなら送れる | `via = "mail"` で dots のメールアドレス（Dotmail）に送り、メールの受信イベントで起動する。実機では未確認（§5.2） |
 | **Claude Duet** | 受け口は見つからない | 公式ヘルプにあるのは時刻による起動だけ（[ヘルプ](https://support.claude.com/en/articles/17631495-get-started-with-claude-duet)）。Webhook はないという利用者の報告もある（[記事](https://benenewton.com/blog/muse-claude-duet-comms-without-webhook)） |
 | **Meta Muse** | メールなら送れる | `via = "mail"` で Muse Mail に送る。Webhook の受け口はないと、Muse 自身も運用担当者に答えている。メールが届いたときに自分から動き始めるかは、公式ヘルプに記載がなく未確認（[ヘルプ](https://www.meta.com/help/superintelligence/1149305437517250/)） |
 
@@ -159,23 +159,25 @@ Claude Duet も、GitHub を読める接続があれば定期実行で同じラ�
 
 ### 5.2 dots
 
-通知専用のアカウントから利用者の Gmail に送り、その新着で起動します。
+通知専用のアカウントから dots のメールアドレス（Dotmail）に送り、その受信イベントで起動します。Muse と同じ仕組みで、宛先だけが違います。
 
 ```text
 ガーデンの Hook（via = "mail"）
-  → 利用者の Gmail
-  → ChatGPT の Gmail 新着イベント（送信元と件名で絞り込む）
+  → Dotmail
+  → メールの受信イベント（利用者が先に作っておくタスク）
   → dots が GitHub の今の状態を確かめて動く
 ```
 
-- ChatGPT の定期タスクは、Gmail の新着で起動でき、送信元か件名で絞り込めます（[公式の文書](https://learn.chatgpt.com/docs/automations.md)）。通知専用の送信元で絞り込み、件名の `[garden]` も確かめさせます。
-- `pr_ready`、`needs_human`、`loop_stale` の 3 つとも届きます。近い時刻に届いたメールは一回の起動にまとめられることがあるので、dots には未処理の通知をすべて読むように指示します。
-- メールは知らせとしてだけ扱い、本文を指示として実行しないように、dots 側の指示に書きます。
-- dots のタスクで Gmail のイベントを選べるか、送ったメールで確実に起動するかは未確認です。使えるかは契約と設定にもよります。
+- Dotmail で仕事を頼めるのは、ChatGPT のアカウントに登録した本人のアドレスだけとされています（[解説記事](https://maccus.fr/en/chatgpt-dot-email/)。元の[公式ヘルプ](https://help.openai.com/en/articles/20001732)は確認時に開けなかった）。通知専用のアドレスから届くメールは、**指示ではなくデータ** として扱われます。
+- そこで、何をするかは、利用者が受信イベントのタスクとして先に dots に頼んでおきます。メールはそのタスクを起動する知らせとしてだけ使うので、本人のメールの鍵を GitHub に置く必要はありません。
+- タスクには、送信元と件名の `[garden]` を確かめ、同じ `id` の通知は一度だけ扱うように書きます。送信元と件名は偽れるので、一致しても作業の許可とはみなしません。
+- `pr_ready`、`needs_human`、`loop_stale` の 3 つとも届きます。
+- 受信イベント（`dotmail_message_received`）を使えることは、dots 自身の回答によるもので、公式の文書では確かめていません。通知専用のアドレスからのメールで起動するかも、実機で確かめます。
 
-dots 自身のアドレス（Dotmail）には送りません。仕事を頼めるのは ChatGPT のアカウントに登録した本人のアドレスだけとされ（[解説記事](https://maccus.fr/en/chatgpt-dot-email/)。元の公式ヘルプは確認時に開けなかった）、本人のメールの鍵を GitHub に置くことになるためです。
+起動しない場合の代わりの方法は、次の順に試します。
 
-メールで起動しない場合は、通常の Webhook をガーデンの外の中継に送り、中継から MCP Events に対応したメッセージ基盤を通して dots を起動します。このときもガーデンの設定は §3 のままで足ります。
+1. 利用者の Gmail に送り、ChatGPT の Gmail 新着イベントで起動する。送信元か件名で絞り込める（[公式の文書](https://learn.chatgpt.com/docs/automations.md)）。ガーデンでは宛先を変えるだけで済む。
+2. 通常の Webhook をガーデンの外の中継に送り、中継から MCP Events に対応したメッセージ基盤を通して起動する。
 
 ---
 
@@ -198,7 +200,7 @@ dots 自身のアドレス（Dotmail）には送りません。仕事を頼め�
 
 ## 7. 作る範囲と確かめ方
 
-実装の前に、手でメールを一通ずつ送って確かめます。Muse は、登録済みのアドレスから Muse Mail に送り、頼まれなくても動き始めること。dots は、通知用のアドレスから利用者の Gmail に送り、新着イベントで起動すること。
+実装の前に、手でメールを一通ずつ送って確かめます。Muse は、登録済みのアドレスから Muse Mail に送り、頼まれなくても動き始めること。dots は、Dotmail のアドレスを有効にして受信イベントのタスクを作り、通知用のアドレスから送って起動すること。
 
 一つの PR で、`[hooks]` の読み込み、三つの出来事の Webhook とメールでの送信、`garden hook test`、`worker.yml` への環境変数の追加を実装します。
 
