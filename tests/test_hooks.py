@@ -250,6 +250,14 @@ class NotifyTests(_Case):
         update_loop_record(store, "pr-care", lambda record: record.update(started_ts=2.0))
         self.assertEqual((told(), told()), (1, 0))
 
+        update_loop_record(store, "pr-care", lambda record: record.update(started_ts=3.0))
+        with mock.patch("garden.hooks.update_loop_record", side_effect=PermissionError("lock")):
+            reports, _ = self.notify(
+                {"stale_loops": ["pr-care"]}, store=store, loop_records=records()
+            )
+        self.assertTrue(reports[0]["sent"])
+        self.assertIn("not recorded", reports[0]["detail"])
+
 
 @unittest.skipUnless(shutil.which("openssl"), "needs openssl for a local TLS server")
 class SendTests(_Case):
@@ -341,6 +349,16 @@ class SendTests(_Case):
             with self.subTest(change=change), self.assertRaisesRegex(HookSendError, message) as caught:
                 self._ping("grok", good | change)
             self.assertNotIn("s3cret", str(caught.exception))
+
+    def test_an_unexpected_error_is_a_failed_send_and_shows_only_its_type(self) -> None:
+        env = {"GARDEN_HOOK_GROK_URL": "https://x.example/", "GARDEN_HOOK_GROK_SECRET": "k"}
+        with (
+            mock.patch("garden.hooks._post_webhook", side_effect=OverflowError("s3cret")) as post,
+            self.assertRaises(HookSendError) as caught,
+        ):
+            self._ping("grok", env)
+        self.assertEqual(str(caught.exception), "could not be sent (OverflowError)")
+        self.assertEqual(post.call_count, 1)
 
     def _smtp(self, login_answer: str = "235 ok") -> tuple[int, list[str]]:
         listener = socket.create_server(("localhost", 0))

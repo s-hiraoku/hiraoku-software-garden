@@ -388,6 +388,10 @@ def send_hook(
         except HookSendError as error:
             if not error.retry or attempt == SEND_ATTEMPTS:
                 raise
+        except Exception as error:
+            # A setting that passed the checks can still break a library. Its text may hold the
+            # setting, so only the type is shown.
+            raise HookSendError(f"could not be sent ({type(error).__name__})") from None
     raise AssertionError("unreachable")
 
 
@@ -450,7 +454,7 @@ def notify(
                             "stale_told", {}
                         ).update({name: event_id}),
                     )
-                except StateStoreError as error:
+                except (StateStoreError, OSError) as error:
                     report["detail"] += f"; not recorded, so it may be sent again: {error}"
     return reports
 
