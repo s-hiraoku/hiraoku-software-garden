@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 from dataclasses import dataclass
 import json
 import os
@@ -482,6 +483,12 @@ def run_doctor(
             )
         )
 
+    # 5b-2. Agents that may write need permission to edit without a person there
+    if definition.delegation.mode != "observe_only":
+        unpermitted = _claude_agents_without_permissions(definition.agents.values())
+        if unpermitted:
+            items.append(_agent_permissions_item(unpermitted))
+
     # 5c. Flow Skill resolution check (Step 2/3)
     if anchor is not None:
         flow_adapter = real_adapters[0] if real_adapters else None
@@ -613,6 +620,45 @@ def _parse_github_owner_repo(
     return parse_github_owner_repo(raw)
 
 
+# Any of these lets `claude -p` edit files with nobody there to approve (or names a file that may).
+_CLAUDE_PERMISSION_FLAGS = (
+    "--permission-mode",
+    "--allowedTools",
+    "--allowed-tools",
+    "--dangerously-skip-permissions",
+    "--settings",
+)
+
+
+def _claude_agents_without_permissions(agents: Iterable[AgentConfig]) -> list[str]:
+    """Names of `claude` agents whose command gives no permission to edit files.
+
+    `claude -p` denies every call that needs approval, so such an agent ends without a change.
+    """
+    return sorted(
+        agent.name
+        for agent in agents
+        if agent.adapter == "claude"
+        and not any(
+            arg == flag or arg.startswith(f"{flag}=")
+            for arg in agent.command
+            for flag in _CLAUDE_PERMISSION_FLAGS
+        )
+    )
+
+
+def _agent_permissions_item(agent_labels: list[str]) -> DiagnosticItem:
+    return DiagnosticItem(
+        id="agent_permissions",
+        status="warn",
+        detail=(
+            f"{', '.join(agent_labels)}: `claude -p` runs without permission flags, so edits are denied "
+            'unless a Claude Code settings file allows them. Add "--permission-mode", "acceptEdits" and '
+            '"--allowedTools" to the agent command (docs/guides/quickstart.md step 4)'
+        ),
+    )
+
+
 def _check_gh_version() -> tuple[bool, str]:
     gh_path = shutil.which("gh")
     if not gh_path:
@@ -687,6 +733,18 @@ def _has_gemini_oauth_credentials() -> bool:
     )
 
 
+def required_auth_keys(agent_cfg: AgentConfig) -> tuple[str, ...]:
+    """Environment keys of which the agent needs any one to sign in. Empty when none is known."""
+    required_any = _REQUIRED_ADAPTER_AUTH_ENV_ANY.get(agent_cfg.adapter, ())
+    if not agent_cfg.env_allow_declared:
+        return required_any
+    declared_keys = tuple(agent_cfg.env_allow)
+    overlap_auth = tuple(k for k in required_any if k in declared_keys)
+    return overlap_auth or tuple(
+        k for k in declared_keys if not k.upper().endswith(_OPTIONAL_ENV_ALLOW_SUFFIXES)
+    )
+
+
 def _check_single_agent_availability(
     repo_id: str, agent_cfg: AgentConfig
 ) -> list[str]:
@@ -695,25 +753,10 @@ def _check_single_agent_availability(
         return issues
     if agent_cfg.command and shutil.which(agent_cfg.command[0]) is None:
         issues.append(f"{repo_id}.{agent_cfg.name} CLI not found: {agent_cfg.command[0]}")
-    required_any = _REQUIRED_ADAPTER_AUTH_ENV_ANY.get(agent_cfg.adapter, ())
-    allow_gemini_oauth_file = False
-    if agent_cfg.env_allow_declared:
-        declared_keys = tuple(agent_cfg.env_allow)
-        overlap_auth = tuple(k for k in required_any if k in declared_keys)
-        if overlap_auth:
-            required_candidates = overlap_auth
-        else:
-            required_candidates = tuple(
-                k
-                for k in declared_keys
-                if not k.upper().endswith(_OPTIONAL_ENV_ALLOW_SUFFIXES)
-            )
-            if agent_cfg.adapter == "gemini" and not required_candidates:
-                allow_gemini_oauth_file = True
-    else:
-        required_candidates = required_any
-        if agent_cfg.adapter == "gemini":
-            allow_gemini_oauth_file = True
+    required_candidates = required_auth_keys(agent_cfg)
+    allow_gemini_oauth_file = agent_cfg.adapter == "gemini" and (
+        not agent_cfg.env_allow_declared or not required_candidates
+    )
 
     has_env_auth = bool(required_candidates) and any(
         (os.environ.get(k) or "").strip() for k in required_candidates
@@ -1070,6 +1113,7 @@ def run_cloud_worker_doctor(
     blocking_agent_notes: list[str] = []
     degraded_agent_notes: list[str] = []
     def_error_notes: list[str] = []
+    unpermitted_agents: list[str] = []
     checked_agents = 0
     cli_agent = agent_name.strip() if isinstance(agent_name, str) and agent_name.strip() else None
     env_agent = (os.environ.get("GARDEN_WORKER_AGENT") or "").strip() or None
@@ -1147,6 +1191,14 @@ def run_cloud_worker_doctor(
         if chain_err:
             continue
 
+        if definition.delegation.mode != "observe_only":
+            unpermitted_agents.extend(
+                f"{repo_id}.{name}"
+                for name in _claude_agents_without_permissions(
+                    {cfg.name: cfg for chain in chains for cfg in chain}.values()
+                )
+            )
+
         seen_agent_names: set[str] = set()
         agent_issues: dict[str, list[str]] = {}
         for chain in chains:
@@ -1211,6 +1263,9 @@ def run_cloud_worker_doctor(
                 ),
             )
         )
+
+    if unpermitted_agents:
+        items.append(_agent_permissions_item(unpermitted_agents))
 
     has_error = any(item.status == "error" for item in items)
     return (1 if has_error else 0), items

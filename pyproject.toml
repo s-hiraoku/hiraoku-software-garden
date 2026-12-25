@@ -8,6 +8,7 @@ name = "hiraoku-software-garden"
 dynamic = ["version"]
 description = "Nursery CLI and deterministic verification core for Software Garden."
 readme = "README.md"
+license = { file = "LICENSE" }
 requires-python = ">=3.11"
 dependencies = []
 

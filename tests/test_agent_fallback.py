@@ -807,6 +807,10 @@ class WorkerDoctorAndWiringTests(unittest.TestCase):
                 by_id = {i.id: i for i in items}
                 self.assertEqual(code, 0, [i.to_dict() for i in items])
                 self.assertEqual(by_id["agent_env_allow"].status, "ok")
+                # The claude command here has no permission flags; gemini is not judged by them.
+                self.assertEqual(by_id["agent_permissions"].status, "warn")
+                self.assertIn("app.claude", by_id["agent_permissions"].detail)
+                self.assertNotIn("app.gemini", by_id["agent_permissions"].detail)
 
                 # 1b) Gemini subscription OAuth file (~/.gemini/oauth_creds.json) with NO GEMINI_API_KEY -> ok!
                 oauth_home = tmp_path / "oauth-home"

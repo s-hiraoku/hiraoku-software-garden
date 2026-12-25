@@ -25,6 +25,7 @@ from garden.feedback import (
 from garden.fleet import collect_fleet_status
 from garden.fs_utils import is_strict_int
 from garden.git_utils import GitError, repo_root
+from garden.health import render_health, run_health_check
 from garden.harness_setup import (
     GUIDE_ADAPTERS,
     PSTACK_SYNC_ADAPTERS,
@@ -240,6 +241,7 @@ def build_parser() -> argparse.ArgumentParser:
         prog="garden",
         description="Run Nursery catalog checks and deterministic Garden workflows.",
     )
+    parser.add_argument("--version", action="version", version=f"garden {__version__}")
     parser.add_argument("--catalog", type=Path, default=None)
     parser.add_argument("--workspace", type=Path, default=home.parent)
     commands = parser.add_subparsers(dest="action", required=True)
@@ -272,8 +274,8 @@ def build_parser() -> argparse.ArgumentParser:
     init_cmd.add_argument("--version", type=int, default=None)
     init_cmd.add_argument(
         "--nursery-ref",
-        default="main",
-        help="Nursery Git ref (branch, tag, or commit SHA) to pin in generated workflow",
+        default=f"v{__version__}",
+        help="Nursery Git ref (branch, tag, or commit SHA) to pin in generated workflow (defaults to v<__version__>)",
     )
     init_cmd.add_argument(
         "--with-standard-harness",
@@ -283,7 +285,7 @@ def build_parser() -> argparse.ArgumentParser:
     init_cmd.add_argument("--force", action="store_true")
 
     doc_cmd = commands.add_parser("doctor", help="diagnose a target repository Garden setup")
-    doc_cmd.add_argument("--target", type=Path, default=Path.cwd())
+    doc_cmd.add_argument("--target", type=Path, default=None, help="default: current directory")
     doc_cmd.add_argument("--approval-branch", default="main")
     doc_cmd.add_argument("--json", action="store_true", dest="as_json")
     doc_cmd.add_argument(
@@ -311,6 +313,12 @@ def build_parser() -> argparse.ArgumentParser:
         "--trust-project-mcp",
         action="store_true",
         help="explicitly approve launching stdio MCP commands defined in project-local config files during --probe-mcp",
+    )
+    doc_cmd.add_argument(
+        "--all",
+        action="store_true",
+        dest="check_all",
+        help="check the whole setup (gardens, secrets, worker runs, waiting Issues, versions) and list what to fix first",
     )
     doc_cmd.add_argument(
         "--cloud-worker",
@@ -1373,7 +1381,27 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(result, ensure_ascii=False, indent=2))
         return 0
 
+    if args.action == "doctor" and args.check_all:
+        if args.cloud_worker or args.garden_dir or args.repo_ids:
+            print("error: --all takes neither --cloud-worker, --garden-dir nor --repo", file=sys.stderr)
+            return 2
+        try:
+            root, catalog = _resolve_hub_target(args.target, explicit_catalog, None)
+            health = run_health_check(
+                root,
+                catalog,
+                args.workspace,
+                approval_branch=args.approval_branch,
+                skip_network=args.skip_network,
+            )
+        except (OSError, ValueError, GitError) as error:
+            print(f"error: {error}", file=sys.stderr)
+            return 2
+        print(json.dumps(health, ensure_ascii=False, indent=2) if args.as_json else render_health(health))
+        return int(health["exit_code"])
+
     if args.action == "doctor":
+        args.target = args.target or Path.cwd()
         if args.cloud_worker:
             code, items = run_cloud_worker_doctor(
                 args.catalog,
