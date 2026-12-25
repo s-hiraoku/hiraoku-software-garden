@@ -1,5 +1,7 @@
 # ナーサリーとガーデンの使い方
 
+初めて導入するときは、[最短手順](quickstart.md)から始めてください。
+
 この文書では、対象リポジトリにガーデンを導入して運用する手順、ナーサリーのカタログで複数リポジトリを管理する方法、およびナーサリー自身を開発して検証する手順をまとめます。
 
 設計の全体像は [ソフトウェアガーデン概要設計書](../design/overview.md)、技術仕様と全 CLI オプションは [ソフトウェアガーデン詳細設計書](../design/detailed-design.md)、現在の実装範囲と制約は [現在の MVP 設計](../evolution/current-mvp.md) を参照してください。
@@ -46,7 +48,7 @@ alias garden='uvx --from git+https://github.com/s-hiraoku/hiraoku-software-garde
 
 ```sh
 garden init --target path/to/your-repo
-# 実在するコミット SHA やタグでナーサリーの版を固定する場合:
+# 別の版に固定する場合（既定は、実行した CLI と同じリリース版）:
 garden init --target path/to/your-repo --nursery-ref <commit-sha-or-tag>
 ```
 

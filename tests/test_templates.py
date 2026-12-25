@@ -4,6 +4,7 @@ import shutil
 import tempfile
 import unittest
 
+from garden import __version__
 from garden.definition import load_definition
 from garden.templates import (
     apply_upgrade,
@@ -341,6 +342,18 @@ check = "operator_custom"
             post_run = run_cli("run", "verify_only", "--target", str(repo), "--force", "--json")
             self.assertEqual(post_run.returncode, 0, post_run.stderr)
             self.assertEqual(json.loads(post_run.stdout)["verdict"], "SATISFIED")
+
+    def test_init_pins_the_running_release_by_default(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = init_target_repo(Path(tmp) / "default-ref")
+
+            ok = run_cli("init", "--target", str(repo), "--type", "cli")
+
+            self.assertEqual(ok.returncode, 0, ok.stderr)
+            self.assertEqual(json.loads(ok.stdout)["nursery_ref"], f"v{__version__}")
+            wf_text = (repo / ".github" / "workflows" / "garden.yml").read_text(encoding="utf-8")
+            self.assertIn(f"garden-reusable.yml@v{__version__}", wf_text)
+            self.assertNotIn("@main", wf_text)
 
     def test_init_supports_nursery_ref_version_pinning_and_rejects_invalid_ref(self):
         with tempfile.TemporaryDirectory() as tmp:

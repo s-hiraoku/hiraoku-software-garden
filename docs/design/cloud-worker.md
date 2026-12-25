@@ -400,7 +400,11 @@ store_backend = "state_store"     # local（既定）| state_store。state_store
 ```toml
 [agents.example]
 adapter = "claude"
-command = ["claude", "-p", "{prompt}", "--output-format", "json"]
+command = [
+  "claude", "-p", "--output-format", "json",
+  "--permission-mode", "acceptEdits",
+  "--allowedTools", "Read,Edit,Write,Glob,Grep,Bash(python3 -m unittest:*),Bash(git diff:*),Bash(git status:*)",  # テストのコマンドは対象に合わせる
+]
 env_allow = ["ANTHROPIC_API_KEY"]
 timeout_sec = 900
 max_cost_usd = 1.5

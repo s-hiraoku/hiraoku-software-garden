@@ -164,7 +164,11 @@ garden hub worker-workflow --hub . --nursery-ref v0.9.2  # 版を明示する
 ```toml
 [agents.claude]
 adapter = "claude"
-command = ["claude", "-p", "{prompt}", "--output-format", "json"]
+command = [
+  "claude", "-p", "--output-format", "json",
+  "--permission-mode", "acceptEdits",
+  "--allowedTools", "Read,Edit,Write,Glob,Grep,Bash(python3 -m unittest:*),Bash(git diff:*),Bash(git status:*)",  # テストのコマンドは対象に合わせる
+]
 timeout_sec = 900
 max_cost_usd = 1.5
 
@@ -178,6 +182,8 @@ max_cost_usd = 1.5
 default_agent = "claude"
 fallback_agents = ["codex"]     # 任意。使える認証があるエージェントだけを書く
 ```
+
+`claude -p` では許可を求められないため、`--permission-mode` と `--allowedTools` がないと編集もテストの実行も拒否されます。どちらもない場合、`garden doctor` は `agent_permissions` で警告します。
 
 既定エージェントの優先順位は、① 手動起動の `agent` 入力 / `--agent` / `GARDEN_WORKER_AGENT`、② コントロールプレーンの `[worker].default_agent`（`garden hub init` のひな形は `claude`）、③ 対象定義のステップ / `[workflow].default_agent` です。`garden doctor --cloud-worker` は候補チェーンのうち 1 つ以上が利用可能であれば `warn` にとどめて実行を継続し、すべて利用不可のときだけ `error` で止めます。
 
