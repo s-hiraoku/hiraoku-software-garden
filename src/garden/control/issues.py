@@ -11,7 +11,7 @@ import subprocess
 from typing import Any
 from urllib import parse as urllib_parse
 
-from garden.repo_identity import parse_repo_identity
+from garden.core.repo_identity import parse_repo_identity
 from garden.control.report import parse_garden_markers
 
 

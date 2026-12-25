@@ -7,7 +7,7 @@ from pathlib import Path
 import tempfile
 import unittest
 
-from garden.feedback import add_intervention
+from garden.core.feedback import add_intervention
 from garden.control.fleet import collect_fleet_status
 from tests.helpers import PSTACK_SHA, commit_all, init_target_repo, run_cli
 

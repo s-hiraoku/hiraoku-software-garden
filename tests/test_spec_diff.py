@@ -368,8 +368,8 @@ on_inconclusive = "escalate"
             self.assertIn("仕様差分の解析エラー", broken_summary)
 
     def test_markdown_sanitizes_untrusted_spec_id_and_error_strings(self):
-        from garden.artifacts import render_summary_markdown
-        from garden.spec_diff import render_spec_diff_markdown
+        from garden.core.artifacts import render_summary_markdown
+        from garden.core.spec_diff import render_spec_diff_markdown
 
         diff_payload = {
             "has_spec_changes": True,

@@ -4,8 +4,8 @@ import sys
 import tempfile
 import unittest
 
-from garden.adapters import AgentRequest, run_command_adapter
-from garden.definition import AgentConfig
+from garden.core.adapters import AgentRequest, run_command_adapter
+from garden.core.definition import AgentConfig
 
 
 class ProviderAdapterTests(unittest.TestCase):

@@ -8,7 +8,7 @@ import re
 import tomllib
 from typing import Any
 
-from garden.env_sanitize import (
+from garden.core.env_sanitize import (
     ENV_VAR_NAME_RE,
     FORBIDDEN_CHECK_ENV_ALLOW_KEYS,
     FORBIDDEN_ENV_ALLOW_KEYS,

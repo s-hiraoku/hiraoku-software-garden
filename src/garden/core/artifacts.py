@@ -9,8 +9,8 @@ import re
 from typing import Any
 from urllib import parse as urllib_parse
 
-from garden.fs_utils import atomic_write_private_bytes, ensure_no_symlink_subpath
-from garden.spec_diff import render_spec_diff_markdown, sanitize_markdown_inline
+from garden.core.fs_utils import atomic_write_private_bytes, ensure_no_symlink_subpath
+from garden.core.spec_diff import render_spec_diff_markdown, sanitize_markdown_inline
 
 
 PR_TRIGGER_EVENTS: frozenset[str] = frozenset(

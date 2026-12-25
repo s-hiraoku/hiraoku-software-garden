@@ -10,7 +10,7 @@ import unittest
 from unittest.mock import patch
 
 import garden.control.worker as worker
-from garden.artifacts import render_summary_markdown
+from garden.core.artifacts import render_summary_markdown
 from garden.control.fleet import collect_fleet_status
 from garden.control.hub import add_hub_target, default_plane_lock_file, init_hub, sync_clean_clone
 from garden.control.report import (

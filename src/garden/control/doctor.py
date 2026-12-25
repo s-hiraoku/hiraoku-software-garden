@@ -13,10 +13,10 @@ import subprocess
 import sys
 from typing import Any
 
-from garden.adapters import resolve_agent_candidates
+from garden.core.adapters import resolve_agent_candidates
 from garden.control.catalog import read_catalog
-from garden.resources import nursery_root as _resolve_nursery_root
-from garden.definition import (
+from garden.core.resources import nursery_root as _resolve_nursery_root
+from garden.core.definition import (
     AgentConfig,
     GARDEN_DEF_REL_PATH,
     DefinitionError,
@@ -24,8 +24,8 @@ from garden.definition import (
     VERIFICATION_KINDS,
     load_definition,
 )
-from garden.env_sanitize import DEFAULT_ADAPTER_ALLOWED_ENV_KEYS, build_allowed_env
-from garden.git_utils import GitError, list_remotes, repo_root
+from garden.core.env_sanitize import DEFAULT_ADAPTER_ALLOWED_ENV_KEYS, build_allowed_env
+from garden.core.git_utils import GitError, list_remotes, repo_root
 from garden.control.hub import (
     RUNNER_ID_RE,
     WorkerConfig,
@@ -34,7 +34,7 @@ from garden.control.hub import (
     read_worker_config,
     resolve_garden_layout,
 )
-from garden.harness import (
+from garden.core.harness import (
     FlowSkillError,
     definition_real_adapters,
     evaluate_harness_requirements,
@@ -47,7 +47,7 @@ from garden.control.issues import (
     parse_repo_identity,
 )
 from garden.control.pr_watch import _bwrap_usable
-from garden.spec import verify_trust_anchor
+from garden.core.spec import verify_trust_anchor
 from garden.control.state_store import (
     check_git_branch_repo_private as _check_git_branch_repo_private,
     StateStoreError,

@@ -18,19 +18,19 @@ import tomllib
 from typing import Any
 
 from garden import __version__
-from garden.adapters import resolve_agent_candidates
+from garden.core.adapters import resolve_agent_candidates
 from garden.control.catalog import read_catalog
-from garden.definition import AgentConfig, DefinitionError, load_definition
+from garden.core.definition import AgentConfig, DefinitionError, load_definition
 from garden.control.doctor import (
     DiagnosticItem,
     required_auth_keys,
     run_cloud_worker_doctor,
     run_doctor,
 )
-from garden.git_utils import GitError, list_remotes, repo_root
+from garden.core.git_utils import GitError, list_remotes, repo_root
 from garden.control.hub import read_hub_config, read_worker_config, resolve_garden_layout
 from garden.control.issues import parse_github_owner_repo
-from garden.spec_diff import sanitize_markdown_inline
+from garden.core.spec_diff import sanitize_markdown_inline
 
 NURSERY_REPO = "s-hiraoku/hiraoku-software-garden"
 WORKER_WORKFLOW = "worker.yml"

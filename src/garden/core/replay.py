@@ -15,13 +15,13 @@ import tempfile
 import time
 from typing import Any
 
-from garden.env_sanitize import build_allowed_env
-from garden.fs_utils import (
+from garden.core.env_sanitize import build_allowed_env
+from garden.core.fs_utils import (
     atomic_write_private_bytes,
     ensure_no_symlink_subpath,
     is_strict_int,
 )
-from garden.git_utils import GitError
+from garden.core.git_utils import GitError
 
 
 REPLAY_SCHEMA = "garden-replay/1"

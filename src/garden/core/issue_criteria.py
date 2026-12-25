@@ -10,7 +10,7 @@ import re
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
-    from garden.adapters.base import CriterionReport
+    from garden.core.adapters.base import CriterionReport
 
 
 MAX_CRITERIA = 50

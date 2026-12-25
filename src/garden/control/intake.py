@@ -18,14 +18,14 @@ import sys
 import time
 from typing import Any, Literal, Mapping
 
-from garden.definition import (
+from garden.core.definition import (
     GARDEN_DEF_REL_PATH,
     DefinitionError,
     GardenDefinition,
     load_definition_bytes,
 )
-from garden.fs_utils import atomic_write_private_bytes, ensure_no_symlink_subpath
-from garden.git_utils import (
+from garden.core.fs_utils import atomic_write_private_bytes, ensure_no_symlink_subpath
+from garden.core.git_utils import (
     GitError,
     git_run,
     list_remotes,
@@ -41,7 +41,7 @@ from garden.control.hub import (
     read_intake_config,
 )
 from garden.control.issues import parse_repo_identity
-from garden.proposal import (
+from garden.core.proposal import (
     MAX_PROPOSAL_BYTES,
     VALID_ADOPT_VERBS,
     VALID_REJECT_REASONS,
@@ -64,7 +64,7 @@ from garden.control.proposal_store import (
     utc_today_ymd,
 )
 from garden.control.proposal_store_sync import ProposalStoreSyncError, synced_proposal_store
-from garden.spec import SpecError, parse_spec_markdown
+from garden.core.spec import SpecError, parse_spec_markdown
 
 
 DEFAULT_MIN_FILE_AGE_SEC = 5.0

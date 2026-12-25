@@ -677,7 +677,7 @@ class PrWatchAndWorkIntegrationTests(unittest.TestCase):
                 patch("garden.control.work.mark_github_running", return_value={}),
                 patch("garden.control.work.clear_github_running", return_value={"label_warning": None}),
                 patch("garden.control.work._post_issue_note", side_effect=_fake_note),
-                patch("garden.publish.subprocess.run", side_effect=_fake_publish_run),
+                patch("garden.core.publish.subprocess.run", side_effect=_fake_publish_run),
                 patch("garden.control.work.watch_pr", side_effect=_fake_watch),
             ):
                 full_res = work_issue(

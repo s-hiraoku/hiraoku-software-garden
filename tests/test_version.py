@@ -13,8 +13,8 @@ import tomllib
 import unittest
 
 from garden import __version__
-from garden.engine import CLI_VERSION
-from garden.harness import _MCP_INITIALIZE_PAYLOAD
+from garden.core.engine import CLI_VERSION
+from garden.core.harness import _MCP_INITIALIZE_PAYLOAD
 
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -141,8 +141,8 @@ class VersionSourceTests(unittest.TestCase):
                     "import sys\n"
                     "sys.path.insert(0, 'src')\n"
                     "from garden import __version__\n"
-                    "from garden.engine import CLI_VERSION\n"
-                    "from garden.harness import _MCP_INITIALIZE_PAYLOAD\n"
+                    "from garden.core.engine import CLI_VERSION\n"
+                    "from garden.core.harness import _MCP_INITIALIZE_PAYLOAD\n"
                     "import json\n"
                     "from pathlib import Path\n"
                     "import garden\n"

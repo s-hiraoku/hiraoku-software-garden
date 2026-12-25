@@ -12,7 +12,7 @@ import unittest
 from unittest import mock
 
 from garden.cli import main as cli_main
-from garden.engine import EngineRunResult
+from garden.core.engine import EngineRunResult
 from garden.control.hub import add_hub_target, init_hub
 from garden.control.hub_watch import watch_hub
 from garden.control.worker import _acquire_worker_lock

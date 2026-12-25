@@ -10,10 +10,10 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from garden.definition import DefinitionError, load_definition_bytes
-from garden.engine import resolve_flow_for_trigger, run_flow
-from garden.harness import FlowSkillError, resolve_flow_skill
-from garden.spec import verify_trust_anchor
+from garden.core.definition import DefinitionError, load_definition_bytes
+from garden.core.engine import resolve_flow_for_trigger, run_flow
+from garden.core.harness import FlowSkillError, resolve_flow_skill
+from garden.core.spec import verify_trust_anchor
 from garden.control.pr_watch import (
     PrCheckItem,
     PrReviewFinding,

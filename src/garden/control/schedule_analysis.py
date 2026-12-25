@@ -19,12 +19,12 @@ import subprocess
 import tempfile
 from typing import Any
 
-from garden.adapters.base import AgentUsage
-from garden.adapters.providers import extract_provider_text_and_usage, prepare_provider_command
-from garden.definition import AgentConfig
-from garden.env_sanitize import build_allowed_env
-from garden.fs_utils import is_strict_int
-from garden.git_utils import GitError, git_output, git_run
+from garden.core.adapters.base import AgentUsage
+from garden.core.adapters.providers import extract_provider_text_and_usage, prepare_provider_command
+from garden.core.definition import AgentConfig
+from garden.core.env_sanitize import build_allowed_env
+from garden.core.fs_utils import is_strict_int
+from garden.core.git_utils import GitError, git_output, git_run
 from garden.control.schedule import paths_overlap
 
 ANALYSIS_SCHEMA = "garden-schedule-analysis/1"

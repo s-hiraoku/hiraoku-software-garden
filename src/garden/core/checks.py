@@ -10,14 +10,14 @@ import subprocess
 import time
 from typing import Any
 
-from garden.definition import CheckConfig
-from garden.env_sanitize import FORBIDDEN_CHECK_ENV_ALLOW_KEYS, build_allowed_env
-from garden.fs_utils import (
+from garden.core.definition import CheckConfig
+from garden.core.env_sanitize import FORBIDDEN_CHECK_ENV_ALLOW_KEYS, build_allowed_env
+from garden.core.fs_utils import (
     atomic_write_private_bytes,
     ensure_no_symlink_subpath,
     read_regular_file_bytes,
 )
-from garden.process_utils import run_captured
+from garden.core.process_utils import run_captured
 
 
 FORMAL_RESULTS = ("proved", "counterexample_found", "inconclusive")

@@ -14,7 +14,7 @@ import textwrap
 import unittest
 
 from garden.cli import main
-from garden.definition import load_definition
+from garden.core.definition import load_definition
 
 SKILL = Path(__file__).resolve().parents[1] / "skills" / "garden-hub-setup" / "SKILL.md"
 

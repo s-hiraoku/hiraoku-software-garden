@@ -5,7 +5,7 @@ from pathlib import Path
 from typing import Any
 import json
 
-from garden.fs_utils import is_finite_number, is_strict_int
+from garden.core.fs_utils import is_finite_number, is_strict_int
 from garden.control.proposal_store import parse_iso_utc
 
 

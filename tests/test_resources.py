@@ -6,7 +6,7 @@ from pathlib import Path
 import tomllib
 import unittest
 
-from garden.resources import nursery_root
+from garden.core.resources import nursery_root
 
 
 REPO_ROOT = Path(__file__).resolve().parents[1]

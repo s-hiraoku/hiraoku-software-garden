@@ -23,7 +23,7 @@ try:
 except ImportError:  # pragma: no cover - non-POSIX fallback
     fcntl = None  # type: ignore[assignment]
 
-from garden.fs_utils import atomic_write_private_bytes, is_finite_number, is_strict_int
+from garden.core.fs_utils import atomic_write_private_bytes, is_finite_number, is_strict_int
 from garden.control.hub import WorkerStateConfig
 from garden.control.issues import parse_github_owner_repo
 

@@ -9,10 +9,10 @@ import subprocess
 import tempfile
 from typing import Any
 
-from garden.artifacts import load_run_data, render_summary_markdown
-from garden.git_utils import list_remotes
-from garden.repo_identity import parse_repo_identity
-from garden.spec_diff import sanitize_markdown_inline
+from garden.core.artifacts import load_run_data, render_summary_markdown
+from garden.core.git_utils import list_remotes
+from garden.core.repo_identity import parse_repo_identity
+from garden.core.spec_diff import sanitize_markdown_inline
 
 
 @dataclass(frozen=True)

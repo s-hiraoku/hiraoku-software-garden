@@ -17,9 +17,9 @@ from urllib.parse import urlsplit
 
 from garden import __version__
 from garden.control.catalog import _REPO_ID_RE, _slugify_repo_id, read_catalog
-from garden.definition import GARDEN_DEF_REL_PATH, DefinitionError
-from garden.fs_utils import is_strict_int
-from garden.git_utils import (
+from garden.core.definition import GARDEN_DEF_REL_PATH, DefinitionError
+from garden.core.fs_utils import is_strict_int
+from garden.core.git_utils import (
     GitError,
     git_output,
     git_run,
@@ -28,15 +28,15 @@ from garden.git_utils import (
     repo_root,
     resolve_branch_commit,
 )
-from garden.layout import (
+from garden.core.layout import (
     HUB_ID_RE,
     GardenLayout,
     read_explicit_hub_id,
     resolve_garden_layout,
     resolve_spec_rel_path,
 )
-from garden.resources import nursery_root as _resolve_nursery_root
-from garden.templates import (
+from garden.core.resources import nursery_root as _resolve_nursery_root
+from garden.core.templates import (
     _validate_nursery_ref,
     available_template_versions,
     load_template_meta,

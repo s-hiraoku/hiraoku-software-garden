@@ -307,7 +307,7 @@ class WakeAndWorkflowTests(unittest.TestCase):
         self.assertEqual(wf.count("CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}"), 4)
 
     def test_claude_subscription_token_reaches_agent_but_not_checks(self) -> None:
-        from garden.env_sanitize import build_allowed_env
+        from garden.core.env_sanitize import build_allowed_env
 
         src = {"PATH": "/usr/bin", "CLAUDE_CODE_OAUTH_TOKEN": "sk-ant-oat-x", "GH_TOKEN": "ghp_x"}
         agent_env = build_allowed_env(kind="agent", adapter="claude", source_env=src)
@@ -370,7 +370,7 @@ class TestControlPlaneApprovalFetchToken(unittest.TestCase):
     def test_token_goes_through_git_config_env_only(self) -> None:
         from unittest import mock
         from garden.control import pr_watch
-        from garden.env_sanitize import FORBIDDEN_ENV_ALLOW_KEYS
+        from garden.core.env_sanitize import FORBIDDEN_ENV_ALLOW_KEYS
 
         self.assertIn("GARDEN_CONTROL_PLANE_TOKEN", FORBIDDEN_ENV_ALLOW_KEYS)
         captured = {}

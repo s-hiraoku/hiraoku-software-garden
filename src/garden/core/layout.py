@@ -7,8 +7,8 @@ from pathlib import Path, PurePosixPath
 import re
 import tomllib
 
-from garden.definition import GARDEN_DEF_REL_PATH, DefinitionError
-from garden.git_utils import GitError, repo_root
+from garden.core.definition import GARDEN_DEF_REL_PATH, DefinitionError
+from garden.core.git_utils import GitError, repo_root
 
 
 HUB_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,62}\Z")

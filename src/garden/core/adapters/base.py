@@ -8,7 +8,7 @@ import math
 from pathlib import Path
 from typing import Any
 
-from garden.fs_utils import read_regular_file_bytes
+from garden.core.fs_utils import read_regular_file_bytes
 
 
 VALID_OUTCOMES = ("completed", "needs_spec_decision", "blocked", "failed")

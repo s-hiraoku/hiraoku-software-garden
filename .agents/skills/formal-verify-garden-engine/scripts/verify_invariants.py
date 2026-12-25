@@ -32,11 +32,11 @@ if str(SRC_DIR) not in sys.path:
 # change here fails the run until the invariants are revisited and the
 # fingerprints below are regenerated with --update-fingerprint.
 WATCHED_SOURCE_FILES: tuple[str, ...] = (
-    "src/garden/engine.py",
-    "src/garden/artifacts.py",
-    "src/garden/definition.py",
-    "src/garden/guard.py",
-    "src/garden/publish.py",
+    "src/garden/core/engine.py",
+    "src/garden/core/artifacts.py",
+    "src/garden/core/definition.py",
+    "src/garden/core/guard.py",
+    "src/garden/core/publish.py",
     "src/garden/control/intake.py",
     "src/garden/control/worker.py",
     "src/garden/control/handoff/__init__.py",
@@ -47,13 +47,13 @@ _FINGERPRINT_BEGIN = "# BEGIN SOURCE_FINGERPRINTS"
 _FINGERPRINT_END = "# END SOURCE_FINGERPRINTS"
 # BEGIN SOURCE_FINGERPRINTS
 SOURCE_FINGERPRINTS: dict[str, str] = {
-    "src/garden/engine.py": "5ea2b43f8e81382f3b911013b1b39b3d73490816edefa165e8ddc121c4bd81f9",
-    "src/garden/artifacts.py": "a59a4603c5c23ff3caa40364c5f291c8d9a34d3487ab45366396e9675df9e93a",
-    "src/garden/definition.py": "2a704fd775594f98ce3bbd8c2e517807036e71fe91863d553f8cbbad197970d8",
-    "src/garden/guard.py": "fd7838ac4033a0554baec0dc91e312a1b5d90f3e3d347c52302d728fccc1c131",
-    "src/garden/publish.py": "9f8f9652d6bb88a5b8e55703a257c80d9f6ba3b3c2dc50a6f28f608e5fbeafd0",
-    "src/garden/control/intake.py": "dbcd0d598e885cdf18f57adf2e7f3a5f7c3eff5088da21726bdb0c7832b8153f",
-    "src/garden/control/worker.py": "fa70419ab575b9a4dc5d1f4dcab92cf4939adc72d62cad862acecd9895c0d5fb",
+    "src/garden/core/engine.py": "c584324cb79876c7f637ff8e70e32760a6b07096b7b223fe8f237d5603eafdd4",
+    "src/garden/core/artifacts.py": "41ea2ea1dc738dc2c24d77fb8012de17590a2c9fdfdfb40548777af2a8665d09",
+    "src/garden/core/definition.py": "927f1171e363070f6abfddeb7ec6a833a65f8450310f01470a12b2e8123c3c19",
+    "src/garden/core/guard.py": "40664f184604b62d7d15a0975b6006bc99151cb6d313bc201e79815e236d6872",
+    "src/garden/core/publish.py": "36aa6893e10d6f30a9b1df3b1109a50ce3613a46be035241b84fe47ef086192d",
+    "src/garden/control/intake.py": "32c5007cb8c79e37f9dab5d30026e97683d6e2384e9d4113ce882767645edb5b",
+    "src/garden/control/worker.py": "e8b07986fc23ad18864b2812efb1f192bec04d631f4149d24293f5814217b6ff",
     "src/garden/control/handoff/__init__.py": "c98d79199f0b3bdc2e353664a85a7c464ee812bfff44826449ef95901adea8cb",
 }
 # END SOURCE_FINGERPRINTS
@@ -175,23 +175,23 @@ if __name__ == "__main__":
     if _preflight_code is not None:
         raise SystemExit(_preflight_code)
 
-from garden.adapters.base import AgentResponse, AgentUsage
-from garden.artifacts import (
+from garden.core.adapters.base import AgentResponse, AgentUsage
+from garden.core.artifacts import (
     _spec_web_base_url,
     resolve_report_kind,
     resolve_spec_harvest_decisions,
 )
-from garden.checks import CheckExecutionResult
-from garden.definition import (
+from garden.core.checks import CheckExecutionResult
+from garden.core.definition import (
     MODE_RANK,
     DefinitionError,
     load_definition_bytes,
 )
-from garden.engine import VERDICT_EXIT_CODES, resolve_flow_for_trigger, run_flow
-from garden.guard import GuardResult, match_glob
-from garden.harness import FlowSkillResolution
-from garden.publish import evaluate_reflect_gate
-from garden.spec import ApprovedSpecRecord, SpecDocument, TrustAnchorResult
+from garden.core.engine import VERDICT_EXIT_CODES, resolve_flow_for_trigger, run_flow
+from garden.core.guard import GuardResult, match_glob
+from garden.core.harness import FlowSkillResolution
+from garden.core.publish import evaluate_reflect_gate
+from garden.core.spec import ApprovedSpecRecord, SpecDocument, TrustAnchorResult
 
 PSTACK_SHA = "7a583913eb1b8d1a0ee76753d1a2cf072e7b54f9"
 SPEC_DOC = SpecDocument(
@@ -423,17 +423,17 @@ def check_engine_invariants() -> dict[str, Any]:
         fake_root = Path(tmp)
         h = _ScenarioHarness(fake_root)
         with (
-            patch("garden.engine.repo_root", return_value=fake_root),
-            patch("garden.engine.list_remotes", return_value={"origin": "https://example.invalid/r.git"}),
-            patch("garden.engine.head_commit", return_value="e" * 40),
-            patch("garden.engine.is_dirty", return_value=False),
-            patch("garden.engine.snapshot_untracked_files", return_value={}),
-            patch("garden.engine.verify_trust_anchor", side_effect=h.fake_trust_anchor),
-            patch("garden.engine.run_check", side_effect=h.fake_run_check),
-            patch("garden.engine.run_mock_adapter", side_effect=h.fake_mock_adapter),
-            patch("garden.engine.verify_post_agent_guard", side_effect=h.fake_guard),
-            patch("garden.engine.write_step_json", side_effect=h.fake_write_step),
-            patch("garden.engine.write_run_artifacts", side_effect=h.fake_write_run),
+            patch("garden.core.engine.repo_root", return_value=fake_root),
+            patch("garden.core.engine.list_remotes", return_value={"origin": "https://example.invalid/r.git"}),
+            patch("garden.core.engine.head_commit", return_value="e" * 40),
+            patch("garden.core.engine.is_dirty", return_value=False),
+            patch("garden.core.engine.snapshot_untracked_files", return_value={}),
+            patch("garden.core.engine.verify_trust_anchor", side_effect=h.fake_trust_anchor),
+            patch("garden.core.engine.run_check", side_effect=h.fake_run_check),
+            patch("garden.core.engine.run_mock_adapter", side_effect=h.fake_mock_adapter),
+            patch("garden.core.engine.verify_post_agent_guard", side_effect=h.fake_guard),
+            patch("garden.core.engine.write_step_json", side_effect=h.fake_write_step),
+            patch("garden.core.engine.write_run_artifacts", side_effect=h.fake_write_run),
         ):
             for (
                 specs_approved,
@@ -654,7 +654,7 @@ def check_engine_invariants() -> dict[str, Any]:
 
 def check_delegation_monotonicity() -> dict[str, Any]:
     """Exhaustively check INV-DELEGATION-MONOTONICITY over bounded delegation overrides."""
-    from garden.definition import DelegationConfig, _merge_strict_delegation
+    from garden.core.definition import DelegationConfig, _merge_strict_delegation
 
     states_checked = 0
     violations: list[dict[str, Any]] = []
@@ -1188,27 +1188,27 @@ def check_synthesized_flow_invariants() -> dict[str, Any]:
                 }
 
                 with (
-                    patch("garden.engine.repo_root", return_value=root),
-                    patch("garden.engine.list_remotes", return_value={"origin": "https://example.invalid/r.git"}),
-                    patch("garden.engine.head_commit", return_value=target_sha),
-                    patch("garden.engine.is_dirty", return_value=False),
-                    patch("garden.engine.verify_trust_anchor", return_value=anchor),
-                    patch("garden.engine.snapshot_untracked_files", return_value={}),
-                    patch("garden.engine.run_check", side_effect=fake_run_check),
-                    patch("garden.engine.run_mock_adapter", side_effect=fake_mock_adapter),
-                    patch("garden.engine.verify_post_agent_guard", side_effect=fake_guard),
-                    patch("garden.engine._commit_verified_worktree_changes", side_effect=fake_commit),
-                    patch("garden.engine.build_step_skill_context", return_value=([], [])),
+                    patch("garden.core.engine.repo_root", return_value=root),
+                    patch("garden.core.engine.list_remotes", return_value={"origin": "https://example.invalid/r.git"}),
+                    patch("garden.core.engine.head_commit", return_value=target_sha),
+                    patch("garden.core.engine.is_dirty", return_value=False),
+                    patch("garden.core.engine.verify_trust_anchor", return_value=anchor),
+                    patch("garden.core.engine.snapshot_untracked_files", return_value={}),
+                    patch("garden.core.engine.run_check", side_effect=fake_run_check),
+                    patch("garden.core.engine.run_mock_adapter", side_effect=fake_mock_adapter),
+                    patch("garden.core.engine.verify_post_agent_guard", side_effect=fake_guard),
+                    patch("garden.core.engine._commit_verified_worktree_changes", side_effect=fake_commit),
+                    patch("garden.core.engine.build_step_skill_context", return_value=([], [])),
                     patch(
-                        "garden.engine.resolve_flow_skill",
+                        "garden.core.engine.resolve_flow_skill",
                         return_value=FlowSkillResolution(
                             name="garden-flow",
                             path="/stub/skills/garden-flow/SKILL.md",
                             source="nursery",
                         ),
                     ),
-                    patch("garden.engine.write_run_artifacts"),
-                    patch("garden.engine.write_step_json"),
+                    patch("garden.core.engine.write_run_artifacts"),
+                    patch("garden.core.engine.write_step_json"),
                 ):
                     res = run_flow(
                         root,
@@ -1591,7 +1591,7 @@ def check_work_plan_invariants() -> dict[str, Any]:
       - `order` is a valid topological ordering of the dependency DAG
     """
     from garden.control.planner import PlanValidationError, validate_work_plan
-    from garden.spec import ApprovedSpecRecord, SpecDocument
+    from garden.core.spec import ApprovedSpecRecord, SpecDocument
 
     doc = SpecDocument(
         path=".garden/specs/plan.md",
@@ -1750,10 +1750,10 @@ def check_intake_no_direct_work_invariants() -> dict[str, Any]:
       5. When `origin.flow == "investigate"`, the target's approved `investigate` flow has
          effective delegation mode `observe_only`.
     """
-    from garden.definition import load_definition_bytes
+    from garden.core.definition import load_definition_bytes
     from garden.control.handoff import Origin, format_proposal_origin_marker
     from garden.control.hub import IntakeConfig, IntakeHandoffConfig, IntakeSenderConfig
-    from garden.proposal import build_transcribed_body, compute_summary_sha, check_proposal_bytes, ApprovedSpecView
+    from garden.core.proposal import build_transcribed_body, compute_summary_sha, check_proposal_bytes, ApprovedSpecView
     from garden.control.proposal_store import ProposalStore
     from garden.control.worker import WorkerTarget, _verify_ready_label_authorized
 

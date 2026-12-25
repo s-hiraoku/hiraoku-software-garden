@@ -1,4 +1,4 @@
-"""Unit and CLI tests for `garden.lessons` (`garden-lesson/1`, MVP-13 Phase 3)."""
+"""Unit and CLI tests for `garden.core.lessons` (`garden-lesson/1`, MVP-13 Phase 3)."""
 
 from __future__ import annotations
 
@@ -10,8 +10,8 @@ import stat
 import tempfile
 import unittest
 
-from garden.feedback import add_intervention
-from garden.lessons import (
+from garden.core.feedback import add_intervention
+from garden.core.lessons import (
     LESSON_SCHEMA,
     collect_lessons,
     find_promotion_candidates,

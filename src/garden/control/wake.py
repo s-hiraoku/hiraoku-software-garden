@@ -14,7 +14,7 @@ import re
 import subprocess
 from typing import Any
 
-from garden.git_utils import GitError, list_remotes, repo_root
+from garden.core.git_utils import GitError, list_remotes, repo_root
 from garden.control.issues import parse_github_owner_repo
 
 WAKE_EVENT_TYPE = "garden-wake"

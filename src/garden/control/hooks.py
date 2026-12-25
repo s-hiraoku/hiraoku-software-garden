@@ -29,8 +29,8 @@ from urllib import request as urllib_request
 import uuid
 
 from garden.control.catalog import read_catalog
-from garden.env_sanitize import HOOK_ENV_PREFIX
-from garden.fs_utils import is_strict_int
+from garden.core.env_sanitize import HOOK_ENV_PREFIX
+from garden.core.fs_utils import is_strict_int
 from garden.control.hub import _require_string_list
 from garden.control.issues import parse_repo_identity
 from garden.control.state_store import StateStoreError, update_loop_record

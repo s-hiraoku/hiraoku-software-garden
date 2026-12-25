@@ -4,9 +4,9 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from garden.adapters.base import AgentRequest, AgentResponse
-from garden.adapters.command import run_command_adapter
-from garden.definition import AgentConfig
+from garden.core.adapters.base import AgentRequest, AgentResponse
+from garden.core.adapters.command import run_command_adapter
+from garden.core.definition import AgentConfig
 
 
 def run_mock_adapter(

@@ -11,13 +11,13 @@ import tempfile
 import unittest
 from unittest import mock
 
-from garden.artifacts import (
+from garden.core.artifacts import (
     render_spec_harvest_markdown,
     resolve_spec_harvest_decisions,
 )
 from garden.cli import main as cli_main
-from garden.engine import run_flow
-from garden.feedback import add_intervention, summarize_interventions, update_intervention
+from garden.core.engine import run_flow
+from garden.core.feedback import add_intervention, summarize_interventions, update_intervention
 from garden.control.fleet import collect_fleet_status
 from garden.control.hub import add_hub_target, init_hub
 from garden.control.metrics import collect_garden_metrics
@@ -27,7 +27,7 @@ from garden.control.report import (
     commit_status_state_for_verdict,
     post_github_commit_status,
 )
-from garden.spec_diff import analyze_spec_diff
+from garden.core.spec_diff import analyze_spec_diff
 
 
 def _git(cwd: Path, *args: str) -> str:

@@ -31,7 +31,7 @@ from typing import Any
 import base64
 from urllib.parse import quote as _url_quote, unquote as _url_unquote
 
-from garden.adapters import (
+from garden.core.adapters import (
     AgentRequest,
     AgentResponse,
     classify_agent_fallback_reason,
@@ -39,9 +39,9 @@ from garden.adapters import (
     run_command_adapter,
     run_mock_adapter,
 )
-from garden.adapters.providers import select_pr_fix_findings
-from garden.checks import run_check
-from garden.definition import (
+from garden.core.adapters.providers import select_pr_fix_findings
+from garden.core.checks import run_check
+from garden.core.definition import (
     AgentConfig,
     CheckConfig,
     DelegationConfig,
@@ -50,16 +50,16 @@ from garden.definition import (
     PrWatchConfig,
     load_definition_bytes,
 )
-from garden.engine import (
+from garden.core.engine import (
     VERDICT_EXIT_CODES,
     _apply_effective_delegation,
     _referenced_active_checks,
 )
-from garden.env_sanitize import (
+from garden.core.env_sanitize import (
     DEFAULT_ADAPTER_ALLOWED_ENV_KEYS as _ADAPTER_ALLOWED_ENV_KEYS,
     build_allowed_env,
 )
-from garden.git_utils import (
+from garden.core.git_utils import (
     GitError,
     git_run,
     head_commit,
@@ -68,8 +68,8 @@ from garden.git_utils import (
     repo_root,
     resolve_branch_commit,
 )
-from garden.guard import snapshot_untracked_files, verify_post_agent_guard
-from garden.harness import (
+from garden.core.guard import snapshot_untracked_files, verify_post_agent_guard
+from garden.core.harness import (
     FlowSkillError,
     collect_skill_catalog,
     evaluate_harness_requirements,
@@ -89,7 +89,7 @@ from garden.control.report import (
     filter_trusted_claim_comments,
     parse_garden_markers,
 )
-from garden.spec import verify_trust_anchor
+from garden.core.spec import verify_trust_anchor
 from garden.control.wake import WAKE_SENDER_JOB_NAME, WAKE_SENDER_WORKFLOW_NAME
 
 

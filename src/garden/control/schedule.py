@@ -11,8 +11,8 @@ from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
-from garden.fs_utils import is_strict_int
-from garden.guard import match_glob
+from garden.core.fs_utils import is_strict_int
+from garden.core.guard import match_glob
 
 
 @dataclass(frozen=True, order=True)

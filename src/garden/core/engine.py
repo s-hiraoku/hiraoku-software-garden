@@ -12,7 +12,7 @@ import time
 from typing import Any
 
 from garden import __version__ as CLI_VERSION
-from garden.adapters import (
+from garden.core.adapters import (
     AgentRequest,
     AgentResponse,
     classify_agent_fallback_reason,
@@ -20,15 +20,15 @@ from garden.adapters import (
     run_command_adapter,
     run_mock_adapter,
 )
-from garden.adapters.base import CriterionReport
-from garden.artifacts import (
+from garden.core.adapters.base import CriterionReport
+from garden.core.artifacts import (
     detect_workflow_run_url,
     find_satisfied_marker,
     write_run_artifacts,
     write_step_json,
 )
-from garden.checks import CheckExecutionResult, run_check
-from garden.definition import (
+from garden.core.checks import CheckExecutionResult, run_check
+from garden.core.definition import (
     AgentConfig,
     CheckConfig,
     DelegationConfig,
@@ -38,7 +38,7 @@ from garden.definition import (
     StepConfig,
     ensure_flow_available,
 )
-from garden.git_utils import (
+from garden.core.git_utils import (
     GitError,
     git_run,
     head_commit,
@@ -47,24 +47,24 @@ from garden.git_utils import (
     repo_root,
     resolve_branch_commit,
 )
-from garden.fs_utils import read_regular_file_bytes
-from garden.guard import (
+from garden.core.fs_utils import read_regular_file_bytes
+from garden.core.guard import (
     hash_changes_since,
     snapshot_untracked_files,
     verify_post_agent_guard,
 )
-from garden.harness import (
+from garden.core.harness import (
     FlowSkillError,
     build_step_skill_context,
     evaluate_harness_requirements,
     flow_real_adapters,
     resolve_flow_skill,
 )
-from garden.layout import resolve_garden_layout
-from garden.issue_criteria import extract_issue_criteria, match_criteria_reports
-from garden.plan_core import PlanValidationError, validate_work_plan
-from garden.spec import SpecError, TrustAnchorResult, verify_trust_anchor
-from garden.spec_diff import analyze_spec_diff
+from garden.core.layout import resolve_garden_layout
+from garden.core.issue_criteria import extract_issue_criteria, match_criteria_reports
+from garden.core.plan_core import PlanValidationError, validate_work_plan
+from garden.core.spec import SpecError, TrustAnchorResult, verify_trust_anchor
+from garden.core.spec_diff import analyze_spec_diff
 
 
 VERDICT_EXIT_CODES = {

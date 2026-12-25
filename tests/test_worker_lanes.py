@@ -15,7 +15,7 @@ from unittest import mock
 
 import garden.control.schedule_analysis as analysis
 from garden.cli import main as cli_main
-from garden.definition import AgentConfig
+from garden.core.definition import AgentConfig
 from garden.control.doctor import _check_parallel_schedule
 from garden.control.hub import RUNNER_ID_RE, _render_hub_worker_workflow, read_worker_config
 from garden.control.schedule_analysis import ANALYSIS_SCHEMA, IssueText, parse_analysis

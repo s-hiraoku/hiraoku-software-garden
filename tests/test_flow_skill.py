@@ -11,11 +11,11 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from garden.engine import run_flow
-from garden.harness import FlowSkillError, build_step_skill_context, resolve_flow_skill
+from garden.core.engine import run_flow
+from garden.core.harness import FlowSkillError, build_step_skill_context, resolve_flow_skill
 from garden.control.pr_watch import PrCheckItem, PrReviewFinding, PrSnapshot, watch_pr
-from garden.resources import nursery_root
-from garden.spec import verify_trust_anchor
+from garden.core.resources import nursery_root
+from garden.core.spec import verify_trust_anchor
 from tests.helpers import PSTACK_SHA, commit_all, git, init_target_repo, sample_spec
 
 

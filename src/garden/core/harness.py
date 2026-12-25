@@ -18,11 +18,11 @@ from urllib import parse as urllib_parse
 from urllib import request as urllib_request
 
 from garden import __version__ as _GARDEN_VERSION
-from garden.definition import HARNESS_NAME_RE, FlowConfig, GardenDefinition
-from garden.git_utils import GitError, blob_sha_at, read_file_at, repo_root
-from garden.process_utils import terminate_process_tree
-from garden.resources import nursery_root as resolve_nursery_root
-from garden.spec import (
+from garden.core.definition import HARNESS_NAME_RE, FlowConfig, GardenDefinition
+from garden.core.git_utils import GitError, blob_sha_at, read_file_at, repo_root
+from garden.core.process_utils import terminate_process_tree
+from garden.core.resources import nursery_root as resolve_nursery_root
+from garden.core.spec import (
     DEFAULT_FLOW_SKILL_NAME,
     FLOW_SKILL_REPO_DIRS,
     ApprovedFlowSkillRecord,

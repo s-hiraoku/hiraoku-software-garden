@@ -7,9 +7,9 @@ from pathlib import Path
 import tempfile
 import unittest
 
-from garden.checks import run_check
-from garden.definition import GARDEN_DEF_REL_PATH, load_definition
-from garden.spec import parse_spec_markdown, validate_covers
+from garden.core.checks import run_check
+from garden.core.definition import GARDEN_DEF_REL_PATH, load_definition
+from garden.core.spec import parse_spec_markdown, validate_covers
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 

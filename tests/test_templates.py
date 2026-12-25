@@ -6,8 +6,8 @@ import tempfile
 import unittest
 
 from garden import __version__
-from garden.definition import load_definition
-from garden.templates import (
+from garden.core.definition import load_definition
+from garden.core.templates import (
     apply_upgrade,
     available_template_versions,
     default_nursery_root,

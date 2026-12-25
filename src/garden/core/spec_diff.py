@@ -5,16 +5,16 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
-from garden.definition import GARDEN_DEF_REL_PATH, load_definition, load_definition_bytes
-from garden.git_utils import (
+from garden.core.definition import GARDEN_DEF_REL_PATH, load_definition, load_definition_bytes
+from garden.core.git_utils import (
     GitError,
     git_run,
     read_file_at,
     repo_root,
     resolve_branch_commit,
 )
-from garden.layout import resolve_garden_layout, resolve_spec_rel_path
-from garden.spec import SpecDocument, parse_spec_markdown
+from garden.core.layout import resolve_garden_layout, resolve_spec_rel_path
+from garden.core.spec import SpecDocument, parse_spec_markdown
 
 
 def _resolve_commit_ref(root: Path, ref: str) -> str:

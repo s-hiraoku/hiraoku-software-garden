@@ -8,10 +8,10 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from garden.adapters.base import CriterionReport, load_agent_response
-from garden.adapters.providers import parse_provider_stdout
-from garden.issue_criteria import extract_issue_criteria, match_criteria_reports
-from garden.publish import reflect_run
+from garden.core.adapters.base import CriterionReport, load_agent_response
+from garden.core.adapters.providers import parse_provider_stdout
+from garden.core.issue_criteria import extract_issue_criteria, match_criteria_reports
+from garden.core.publish import reflect_run
 from tests.helpers import commit_all, git, run_cli
 from tests.test_engine import _build_fixture_repo
 
@@ -206,7 +206,7 @@ class PullRequestBodyTests(unittest.TestCase):
                     )
                 return real_run(argv, *args, **kwargs)
 
-            with patch("garden.publish.subprocess.run", side_effect=capture):
+            with patch("garden.core.publish.subprocess.run", side_effect=capture):
                 reflect_run(run_dir, execute=True, allow_auto_merge=False)
             return json.loads((run_dir / "run.json").read_text()), bodies[0]
 

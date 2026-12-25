@@ -22,11 +22,11 @@ import subprocess
 import tempfile
 from typing import Any
 
-from garden.artifacts import _extract_explicit_hub_id
-from garden.definition import DefinitionError, ensure_flow_available
-from garden.engine import VERDICT_EXIT_CODES, run_flow
-from garden.fs_utils import is_strict_int
-from garden.git_utils import repo_root
+from garden.core.artifacts import _extract_explicit_hub_id
+from garden.core.definition import DefinitionError, ensure_flow_available
+from garden.core.engine import VERDICT_EXIT_CODES, run_flow
+from garden.core.fs_utils import is_strict_int
+from garden.core.git_utils import repo_root
 from garden.control.hub import HUB_ID_RE, resolve_garden_layout
 from garden.control.issues import fetch_github_issue, load_issue_context_file
 from garden.control.pr_watch import (
@@ -36,7 +36,7 @@ from garden.control.pr_watch import (
     validate_watch_options,
     watch_pr,
 )
-from garden.publish import reflect_run
+from garden.core.publish import reflect_run
 from garden.control.report import (
     clear_github_running,
     fetch_github_issue_comments,
@@ -44,7 +44,7 @@ from garden.control.report import (
     parse_garden_markers,
     post_github_report,
 )
-from garden.spec import verify_trust_anchor
+from garden.core.spec import verify_trust_anchor
 
 
 def _issue_has_work_pr_created_marker(

@@ -13,15 +13,15 @@ import unittest
 from unittest import mock
 
 from garden import __version__
-from garden.adapters import (
+from garden.core.adapters import (
     AgentResponse,
     AgentUsage,
     classify_agent_fallback_reason,
     resolve_agent_candidates,
 )
-from garden.definition import AgentConfig, DefinitionError, load_definition_bytes
+from garden.core.definition import AgentConfig, DefinitionError, load_definition_bytes
 from garden.control.doctor import _check_single_agent_availability, run_cloud_worker_doctor
-from garden.engine import run_flow
+from garden.core.engine import run_flow
 from garden.control.hub import _render_hub_worker_workflow, init_hub, read_worker_config
 from garden.control.pr_watch import PrCheckItem, PrSnapshot, _run_pr_fix_round
 from garden.control.work import work_issue

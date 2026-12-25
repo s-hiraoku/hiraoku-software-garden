@@ -15,11 +15,11 @@ from unittest import mock
 
 from garden import __version__
 from garden.cli import main
-from garden.definition import load_definition
-from garden.harness import build_step_skill_context
+from garden.core.definition import load_definition
+from garden.core.harness import build_step_skill_context
 from garden.control.health import GitHubReadError, render_health, run_health_check
 from garden.control.hub import add_hub_target, init_hub
-from garden.templates import init_garden
+from garden.core.templates import init_garden
 
 ROOT = Path(__file__).resolve().parents[1]
 NOW = datetime(2026, 12, 25, 12, 0, tzinfo=timezone.utc)

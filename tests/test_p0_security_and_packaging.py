@@ -20,9 +20,9 @@ import tomllib
 import unittest
 from unittest import mock
 
-from garden.adapters.base import AgentRequest
-from garden.adapters.command import run_command_adapter
-from garden.definition import AgentConfig
+from garden.core.adapters.base import AgentRequest
+from garden.core.adapters.command import run_command_adapter
+from garden.core.definition import AgentConfig
 from garden.control.hub import IntakeConfig, IntakeHandoffConfig, IntakeSenderConfig, WorkerStateConfig
 from garden.control.pr_watch import (
     DEFAULT_TRUSTED_REVIEW_BOTS,
@@ -39,7 +39,7 @@ from garden.control.proposal_store_sync import (
     synced_proposal_store,
 )
 from garden.control.report import fetch_github_issue_comments, filter_trusted_marker_comments
-from garden.spec import verify_trust_anchor
+from garden.core.spec import verify_trust_anchor
 from garden.control.state_store import DirectoryStateStore
 from tests.helpers import PSTACK_SHA, commit_all, git, init_target_repo, sample_spec
 
@@ -256,7 +256,7 @@ class P0SecurityAndPackagingTests(unittest.TestCase):
                 self.assertEqual(outside.read_text(encoding="utf-8"), "ORIGINAL")
 
     def test_h4_engine_rejects_symlinked_plan_json(self) -> None:
-        from garden.engine import run_flow
+        from garden.core.engine import run_flow
 
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -338,9 +338,9 @@ purpose = "plan"
             self.assertIn("symlink", result.run_data["escalation"]["detail"].lower())
 
     def test_h4_checks_and_write_step_json_reject_symlinks(self) -> None:
-        from garden.artifacts import write_step_json
-        from garden.checks import run_check
-        from garden.definition import CheckConfig
+        from garden.core.artifacts import write_step_json
+        from garden.core.checks import run_check
+        from garden.core.definition import CheckConfig
 
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -735,7 +735,7 @@ check = "c1"
             self.assertNotIn("lease", after_corrupt[PROPOSAL_STORE_STATE_KEY])
 
     def test_coderabbit_followups_check_step_tamper_and_typed_comment_enrichment(self) -> None:
-        from garden.engine import run_flow
+        from garden.core.engine import run_flow
         from garden.control.pr_watch import _hydrate_pr_watch_round_state
         from garden.control.worker import WorkerTarget, _fetch_issue_claim_comments
 

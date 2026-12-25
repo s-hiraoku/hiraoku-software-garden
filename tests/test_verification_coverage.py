@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import unittest
 
-from garden.definition import DefinitionError, load_definition_bytes
+from garden.core.definition import DefinitionError, load_definition_bytes
 from garden.control.doctor import _verification_coverage_item
 from tests.helpers import PSTACK_SHA
 

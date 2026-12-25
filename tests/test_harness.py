@@ -16,21 +16,21 @@ import tomllib
 import unittest
 from unittest.mock import patch
 
-from garden.definition import DefinitionError, load_definition, load_definition_bytes
+from garden.core.definition import DefinitionError, load_definition, load_definition_bytes
 from garden.control.doctor import run_doctor
-from garden.engine import run_flow
-from garden.git_utils import head_commit
-from garden.harness import (
+from garden.core.engine import run_flow
+from garden.core.git_utils import head_commit
+from garden.core.harness import (
     discover_configured_mcp_servers,
     discover_installed_skills,
     probe_mcp_server,
 )
-from garden.harness_setup import (
+from garden.core.harness_setup import (
     build_harness_guide,
     format_harness_guide_markdown,
     sync_pstack,
 )
-from garden.templates import init_garden
+from garden.core.templates import init_garden
 from tests.helpers import PSTACK_SHA, commit_all, init_target_repo, run_cli, sample_spec
 
 
@@ -409,7 +409,7 @@ check = "c1"
                 )
 
             # Real-agent preflight blocks with INCONCLUSIVE when manifest cannot be loaded
-            with patch("garden.harness.load_pstack_manifest", return_value=None):
+            with patch("garden.core.harness.load_pstack_manifest", return_value=None):
                 run_res = run_flow(repo_agent, "verify", force=True)
             self.assertEqual(run_res.verdict, "INCONCLUSIVE")
             self.assertEqual(run_res.exit_code, 3)
@@ -1826,7 +1826,7 @@ agent = "custom_a"
                 "0" * 40 + "\n", encoding="utf-8"
             )
 
-            from garden import harness_setup as hs
+            from garden.core import harness_setup as hs
 
             def _interrupt_commit(prep):
                 existing = prep.dest_path / "poteto-mode"
@@ -1996,8 +1996,8 @@ agent = "custom_a"
                 )
 
     def test_pluggable_common_harnesses_registry_multi_declaration_and_sync(self):
-        from garden.definition import DefinitionError, load_definition_bytes
-        from garden.harness_setup import list_registered_harnesses, sync_harness, sync_harnesses
+        from garden.core.definition import DefinitionError, load_definition_bytes
+        from garden.core.harness_setup import list_registered_harnesses, sync_harness, sync_harnesses
 
         # 1. Built-in nursery registry lists both pstack and mattpocock-skills
         proc = run_cli("harness", "list", "--json")
@@ -2220,7 +2220,7 @@ check = "smoke"
                 self.assertFalse((plugin_dest / ".git").exists())
 
             # Commit-time marker check refuses to clobber a skill replaced by another harness mid-sync
-            from garden.harness_setup import _commit_prepared_install, _prepare_install, _rollback_prepared_install
+            from garden.core.harness_setup import _commit_prepared_install, _prepare_install, _rollback_prepared_install
 
             race_dest = base / "race-skills"
             race_dest.mkdir()

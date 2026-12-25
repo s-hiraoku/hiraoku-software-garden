@@ -12,10 +12,10 @@ import time
 import unittest
 from unittest import mock
 
-from garden.checks import run_check
-from garden.definition import CheckConfig
-from garden import process_utils
-from garden.process_utils import run_captured
+from garden.core.checks import run_check
+from garden.core.definition import CheckConfig
+from garden.core import process_utils
+from garden.core.process_utils import run_captured
 
 # Writes its pid to argv[1], then keeps running. With argv[2] == "ignore" it survives SIGTERM; with
 # "move" it also moves to a session of its own on SIGTERM; otherwise it records a clean stop

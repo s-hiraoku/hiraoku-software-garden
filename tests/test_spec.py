@@ -2,8 +2,8 @@ from pathlib import Path
 import tempfile
 import unittest
 
-from garden.definition import DefinitionError
-from garden.spec import SpecError, parse_spec_markdown, verify_trust_anchor
+from garden.core.definition import DefinitionError
+from garden.core.spec import SpecError, parse_spec_markdown, verify_trust_anchor
 from tests.helpers import PSTACK_SHA, commit_all, git, init_target_repo, sample_spec
 
 

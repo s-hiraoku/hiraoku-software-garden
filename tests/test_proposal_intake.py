@@ -26,7 +26,7 @@ from garden.control.intake import (
     scan_intake,
     show_proposal,
 )
-from garden.proposal import (
+from garden.core.proposal import (
     MAX_PROPOSAL_BYTES,
     ApprovedSpecView,
     build_transcribed_body,
@@ -815,7 +815,7 @@ class IntakeScanAndLifecycleTests(unittest.TestCase):
                 read_intake_config(catalog)
 
         # Also test trailing newline rejected by filename validator and proposal_id
-        from garden.proposal import is_valid_proposal_filename, PROPOSAL_ID_RE
+        from garden.core.proposal import is_valid_proposal_filename, PROPOSAL_ID_RE
 
         self.assertFalse(is_valid_proposal_filename("foo.md\n"))
         self.assertIsNone(PROPOSAL_ID_RE.match("P-20261208-0001\n"))

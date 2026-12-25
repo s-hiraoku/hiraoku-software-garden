@@ -6,8 +6,8 @@ from dataclasses import dataclass
 import re
 from typing import Any
 
-from garden.spec import ApprovedSpecRecord
-from garden.spec_diff import sanitize_markdown_inline
+from garden.core.spec import ApprovedSpecRecord
+from garden.core.spec_diff import sanitize_markdown_inline
 
 
 class PlanValidationError(ValueError):
