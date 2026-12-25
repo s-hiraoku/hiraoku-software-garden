@@ -15,6 +15,9 @@ This skill runs a bounded exhaustive verifier directly against the real Python p
   - `src/garden/definition.py`: `load_definition_bytes`, `_merge_strict_delegation`, `_synthesize_default_flows`, `_synthesize_default_triggers`, `MODE_RANK`
   - `src/garden/guard.py`: `match_glob`, `_strip_dot_slash`
   - `src/garden/publish.py`: `evaluate_reflect_gate`
+  - `src/garden/intake.py`: `verify_adoption`
+  - `src/garden/worker.py`: `_verify_ready_label_authorized`
+  - `src/garden/handoff/__init__.py`: `parse_proposal_origin_marker`
 
 `scripts/verify_invariants.py` stores a sha256 fingerprint of each covered file. The hash is taken after converting CRLF to LF, so a checkout that rewrites line endings does not fail the gate when the text is unchanged. CI runs that script with no arguments. When a fingerprint does not match the file on disk, the script exits `1` before exploring states and tells you to revisit the invariants, then refresh the fingerprints with `--update-fingerprint`. There is no sync-commit SHA to copy forward.
 

@@ -11,7 +11,12 @@ import time
 from typing import Any
 
 from garden.artifacts import (
+    KV_RE,
+    MARKER_RE,
     _extract_explicit_hub_id,
+    find_satisfied_marker,
+    load_run_data,
+    parse_garden_markers,
     render_spec_harvest_markdown,
     render_summary_markdown,
     resolve_report_kind,
@@ -32,26 +37,14 @@ MANAGED_LABEL_SPECS: dict[str, tuple[str, str]] = {
     "garden:running": ("1d76db", "Software Garden verification is in progress"),
     "garden:work": ("5319e7", "Software Garden split work item tied to approved spec criteria"),
 }
-MARKER_RE = re.compile(r"<!--\s*garden:v1\s+([^>]+?)\s*-->")
 CLAIM_MARKER_RE = re.compile(r"<!--\s*garden:claim\s+v1\s+([^>]+?)\s*-->")
 HUB_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,62}$")
 RUNNER_ID_RE = HUB_ID_RE
-KV_RE = re.compile(r"([a-zA-Z0-9_]+)=([^\s]+)")
 DEFAULT_CLAIM_TTL_SEC = 7200
 VALID_CLAIM_OUTCOMES = ("succeeded", "failed")
 TRUSTED_CLAIM_ASSOCIATIONS: frozenset[str] = frozenset(
     {"OWNER", "MEMBER", "COLLABORATOR"}
 )
-
-
-def parse_garden_markers(text: str) -> list[dict[str, str]]:
-    """Extract all `<!-- garden:v1 key=value ... -->` markers from comment text."""
-    markers: list[dict[str, str]] = []
-    for match in MARKER_RE.finditer(text):
-        pairs = dict(KV_RE.findall(match.group(1)))
-        if pairs:
-            markers.append(pairs)
-    return markers
 
 
 def parse_claim_markers(text: str) -> list[dict[str, str]]:
@@ -428,24 +421,6 @@ def post_github_claim_marker(
     return proc.stdout.strip(), stamp
 
 
-def find_satisfied_marker(
-    comments: list[str],
-    idempotency_key: str,
-    *,
-    hub_id: str | None = None,
-) -> dict[str, str] | None:
-    """Return the most recent SATISFIED marker matching idempotency_key and hub_id, if any."""
-    for body in reversed(comments):
-        for marker in reversed(parse_garden_markers(body)):
-            if (
-                marker.get("idempotency_key") == idempotency_key
-                and marker.get("verdict") == "SATISFIED"
-                and marker.get("hub") == hub_id
-            ):
-                return marker
-    return None
-
-
 def find_spec_harvest_marker(
     comments: list[str],
     *,
@@ -785,16 +760,6 @@ def fetch_github_issue_comments(
         )
         or []
     )
-
-
-def load_run_data(run_dir: Path) -> dict[str, Any]:
-    run_json = run_dir / "run.json"
-    if not run_json.is_file():
-        raise ValueError(f"{run_json}: run.json not found")
-    data = json.loads(run_json.read_text(encoding="utf-8"))
-    if not isinstance(data, dict) or data.get("schema_version") != 1:
-        raise ValueError(f"{run_json}: invalid run.json schema")
-    return data
 
 
 def format_report(run_dir: Path, fmt: str = "md") -> str:

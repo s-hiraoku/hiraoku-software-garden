@@ -21,6 +21,46 @@ _SCP_REMOTE_RE = re.compile(
 )
 _COMMIT_SHA_RE = re.compile(r"^[0-9a-fA-F]{7,64}$")
 _HUB_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,62}$")
+MARKER_RE = re.compile(r"<!--\s*garden:v1\s+([^>]+?)\s*-->")
+KV_RE = re.compile(r"([a-zA-Z0-9_]+)=([^\s]+)")
+
+
+def parse_garden_markers(text: str) -> list[dict[str, str]]:
+    """Extract all `<!-- garden:v1 key=value ... -->` markers from comment text."""
+    markers: list[dict[str, str]] = []
+    for match in MARKER_RE.finditer(text):
+        pairs = dict(KV_RE.findall(match.group(1)))
+        if pairs:
+            markers.append(pairs)
+    return markers
+
+
+def find_satisfied_marker(
+    comments: list[str],
+    idempotency_key: str,
+    *,
+    hub_id: str | None = None,
+) -> dict[str, str] | None:
+    """Return the most recent SATISFIED marker matching idempotency_key and hub_id, if any."""
+    for body in reversed(comments):
+        for marker in reversed(parse_garden_markers(body)):
+            if (
+                marker.get("idempotency_key") == idempotency_key
+                and marker.get("verdict") == "SATISFIED"
+                and marker.get("hub") == hub_id
+            ):
+                return marker
+    return None
+
+
+def load_run_data(run_dir: Path) -> dict[str, Any]:
+    run_json = run_dir / "run.json"
+    if not run_json.is_file():
+        raise ValueError(f"{run_json}: run.json not found")
+    data = json.loads(run_json.read_text(encoding="utf-8"))
+    if not isinstance(data, dict) or data.get("schema_version") != 1:
+        raise ValueError(f"{run_json}: invalid run.json schema")
+    return data
 
 
 def _extract_explicit_hub_id(run_data: dict[str, Any]) -> str | None:
