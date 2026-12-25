@@ -733,6 +733,18 @@ def _has_gemini_oauth_credentials() -> bool:
     )
 
 
+def required_auth_keys(agent_cfg: AgentConfig) -> tuple[str, ...]:
+    """Environment keys of which the agent needs any one to sign in. Empty when none is known."""
+    required_any = _REQUIRED_ADAPTER_AUTH_ENV_ANY.get(agent_cfg.adapter, ())
+    if not agent_cfg.env_allow_declared:
+        return required_any
+    declared_keys = tuple(agent_cfg.env_allow)
+    overlap_auth = tuple(k for k in required_any if k in declared_keys)
+    return overlap_auth or tuple(
+        k for k in declared_keys if not k.upper().endswith(_OPTIONAL_ENV_ALLOW_SUFFIXES)
+    )
+
+
 def _check_single_agent_availability(
     repo_id: str, agent_cfg: AgentConfig
 ) -> list[str]:
@@ -741,25 +753,10 @@ def _check_single_agent_availability(
         return issues
     if agent_cfg.command and shutil.which(agent_cfg.command[0]) is None:
         issues.append(f"{repo_id}.{agent_cfg.name} CLI not found: {agent_cfg.command[0]}")
-    required_any = _REQUIRED_ADAPTER_AUTH_ENV_ANY.get(agent_cfg.adapter, ())
-    allow_gemini_oauth_file = False
-    if agent_cfg.env_allow_declared:
-        declared_keys = tuple(agent_cfg.env_allow)
-        overlap_auth = tuple(k for k in required_any if k in declared_keys)
-        if overlap_auth:
-            required_candidates = overlap_auth
-        else:
-            required_candidates = tuple(
-                k
-                for k in declared_keys
-                if not k.upper().endswith(_OPTIONAL_ENV_ALLOW_SUFFIXES)
-            )
-            if agent_cfg.adapter == "gemini" and not required_candidates:
-                allow_gemini_oauth_file = True
-    else:
-        required_candidates = required_any
-        if agent_cfg.adapter == "gemini":
-            allow_gemini_oauth_file = True
+    required_candidates = required_auth_keys(agent_cfg)
+    allow_gemini_oauth_file = agent_cfg.adapter == "gemini" and (
+        not agent_cfg.env_allow_declared or not required_candidates
+    )
 
     has_env_auth = bool(required_candidates) and any(
         (os.environ.get(k) or "").strip() for k in required_candidates

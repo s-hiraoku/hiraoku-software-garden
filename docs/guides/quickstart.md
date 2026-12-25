@@ -24,6 +24,21 @@ uv tool install --force "git+https://github.com/s-hiraoku/hiraoku-software-garde
 
 新しい版に上げるときも、同じ 2 行を実行します。
 
+### Claude Code に手伝ってもらう
+
+手順 3〜5 は、Claude Code と相談しながら進めることもできます。次のコマンドで、導入用と点検用のスキルを入れます。
+
+```sh
+for name in garden-setup garden-doctor; do
+  mkdir -p ~/.claude/skills/$name
+  gh api -H "Accept: application/vnd.github.raw" \
+    "repos/s-hiraoku/hiraoku-software-garden/contents/skills/$name/SKILL.md?ref=$GARDEN_VERSION" \
+    > ~/.claude/skills/$name/SKILL.md
+done
+```
+
+対象リポジトリで Claude Code を開き、`/garden-setup` と入力します。リポジトリを読んだうえで、守りたい条件と任せる範囲を順に聞いてくれます。自分で設定する場合は、このまま手順 3 へ進みます。
+
 ## 3. ガーデンを導入する
 
 対象リポジトリのルートで実行します。
@@ -106,6 +121,16 @@ garden work --target . --issue 1
 ```
 
 実装、チェック、PR の作成に続けて、CI の失敗やレビューの指摘にも対応します。マージできる状態になると、PR に `garden:pr-ready` が付きます。内容を確かめて、自分でマージしてください。
+
+## 全体を点検する
+
+動かなくなったときや版を上げたあとは、次のコマンドで全体を点検します。直すものが、急ぐ順に直し方と一緒に出ます。何も書き換えません。
+
+```sh
+garden doctor --target . --all
+```
+
+Claude Code で `/garden-doctor` と入力すると、結果の説明と、確認しながらの修正まで任せられます。
 
 ## うまくいかないとき
 
