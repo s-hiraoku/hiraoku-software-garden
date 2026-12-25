@@ -262,6 +262,13 @@ def init_garden(
         ),
     ]
 
+    for item in meta.get("files") or []:
+        if any(next(target.glob(pattern), None) for pattern in item.get("skip_if_any") or []):
+            continue
+        planned_files.append(
+            (target / item["target"], (tdir / item["source"]).read_text(encoding="utf-8"))
+        )
+
     if not force:
         existing = [str(p.relative_to(target)) for p, _ in planned_files if p.exists()]
         if existing:
