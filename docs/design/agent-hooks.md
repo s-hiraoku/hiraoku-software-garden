@@ -1,6 +1,6 @@
 # エージェント Hook 設計書（ガーデンの出来事をパーソナルエージェントに知らせる）
 
-この文書は、ガーデンで起きた出来事を Hook（Webhook）で外へ送り、Grok Bot や Orca Bots などのパーソナルエージェントを呼び出すための設計案です。用語は [用語集（ユビキタス言語）](../../GLOSSARY.md) に従います。
+この文書は、ガーデンで起きた出来事を Hook（Webhook またはメール）で外へ送り、Grok Bot や Orca Bots などのパーソナルエージェントを呼び出すための設計案です。用語は [用語集（ユビキタス言語）](../../GLOSSARY.md) に従います。
 
 > **文書の状態（提案・未実装）**
 > 2026-12-25 に運用担当者から示された「Hook だけを用意し、呼ばれた後の振る舞いはエージェントに任せる」という方針に沿った案です。
@@ -74,12 +74,31 @@ secret_env = "GARDEN_HOOK_GROK_SECRET"
 | キー | 意味 |
 | --- | --- |
 | `events` | 送る出来事 |
+| `via` | `webhook`（既定）か `mail`（§3.1） |
 | `url_env` | 宛先の URL を入れた環境変数の名前。URL を知っていれば呼び出せる製品があるので、URL も秘密として扱い、設定には書かない |
 | `auth` | `bearer`（`Authorization: Bearer`）、`hmac`（時刻付きの HMAC-SHA256 署名）、`none`（URL だけで認証する製品） |
 | `secret_env` | 鍵を入れた環境変数の名前。`none` では書かない |
 | `repos` | 対象のガーデン。省略すると登録済みの全部 |
 
-`[hooks]` がなければ、今と同じ動きをします。製品名は設定に現れないので、Webhook を受けられる製品なら、宛先を書くだけで足せます。
+`[hooks]` がなければ、今と同じ動きをします。製品名は設定に現れないので、Webhook かメールを受けられる製品なら、宛先を書くだけで足せます。
+
+### 3.1 メールで送る
+
+Webhook の受け口がなく、専用のメールアドレスを持つ製品には、メールで送ります。Meta Muse の Muse Mail（`@muse.ai`）が最初の対象です。
+
+```toml
+[hooks.muse]
+via = "mail"
+events = ["pr_ready", "needs_human", "loop_stale"]
+to_env = "GARDEN_HOOK_MUSE_TO"
+from_env = "GARDEN_HOOK_MUSE_FROM"
+smtp_env = "GARDEN_HOOK_MUSE_SMTP"       # smtps://<利用者名>:<パスワード>@<ホスト>:465
+```
+
+- 件名は `[garden] needs_human example-app#42` の形に固定し、本文は §2 の項目だけを書く。何をしてほしいかはメールに書かず、エージェント側の指示として先に覚えさせる。
+- 送信元には、Muse に登録して確認を済ませたアドレスを使う。Muse は、そのアドレスからのメールを **利用者本人の指示** として扱う（[Muse のヘルプ](https://www.meta.com/help/superintelligence/1149305437517250/)）。
+- そのため、送信元には **この通知だけに使うメールアカウント** を用意する。普段のアカウントの鍵を GitHub に置くと、漏れたときに、受信箱を読まれることと、Muse に本人として指示されることの両方が起こりうる。
+- `url_env`、`auth`、`secret_env` は書かない。
 
 ---
 
@@ -87,8 +106,8 @@ secret_env = "GARDEN_HOOK_GROK_SECRET"
 
 - **場所**: `worker.yml` の `finish` ジョブと、手元の `garden worker` の終わりに送る。`finish` はレーンの結果を集めるだけで、エージェントを動かさない。Hook の鍵をここだけに渡せば、実装や PR の世話をするエージェントからは見えない。
 - **失敗**: 10 秒で打ち切り、一回だけ送り直す。それでも届かなければ実行要約に注意を出し、ワーカーの結果は失敗にしない。
-- **制限**: 宛先は `https` だけにし、リダイレクトには従わない。URL、鍵、応答の本文はログに出さない。
-- **確認**: `garden hook test <名前>` で `ping` を送り、HTTP の応答コードを表示する。成功は「受け付けられた」ことだけを示し、エージェントの処理が終わったことは示さない。
+- **制限**: Webhook の宛先は `https` だけ、メールは TLS の接続だけにし、リダイレクトには従わない。URL、鍵、応答の本文はログに出さない。
+- **確認**: `garden hook test <名前>` で `ping` を送り、HTTP か SMTP の応答コードを表示する。成功は「受け付けられた」ことだけを示し、エージェントの処理が終わったことは示さない。
 
 ガーデンが Hook を送るのにトークンは使いません。受けたエージェントは一回ごとに契約の枠を使うので、出来事は必要なものだけを選びます。
 
@@ -103,13 +122,13 @@ secret_env = "GARDEN_HOOK_GROK_SECRET"
 | **Hermes Agent** | 呼べる | Webhook の受け口。`auth = "hmac"`。インターネットから届く場所で動かす必要がある（[Webhook](https://github.com/NousResearch/hermes-agent/blob/main/website/docs/user-guide/messaging/webhooks.md)） |
 | **dots** | そのままでは呼べない | 外からの起動は MCP Events で、購読を管理する MCP サーバーが要る（[MCP Events](https://developers.openai.com/plugins/build/mcp-events)） |
 | **Claude Duet** | 受け口は見つからない | 公式ヘルプにあるのは時刻による起動だけ（[ヘルプ](https://support.claude.com/en/articles/17631495-get-started-with-claude-duet)）。Webhook はないという利用者の報告もある（[記事](https://benenewton.com/blog/muse-claude-duet-comms-without-webhook)） |
-| **Meta Muse** | 受け口は見つからない | 公式ヘルプにあるのは時刻と場所による起動だけ（[ヘルプ](https://www.meta.com/help/superintelligence/1484325780075655/)）。Webhook の受け口はないと、Muse 自身も運用担当者に答えている。エージェント側のスクリプトが定期的に確認し、変化があったときだけ起きる（§5.1） |
+| **Meta Muse** | メールなら送れる | `via = "mail"` で Muse Mail に送る。Webhook の受け口はないと、Muse 自身も運用担当者に答えている。メールが届いたときに自分から動き始めるかは、公式ヘルプに記載がなく未確認（[ヘルプ](https://www.meta.com/help/superintelligence/1149305437517250/)） |
 
 いずれも公式の文書と公開記事、Muse の回答による調査で、Hook は実機では試していません。
 
 ### 5.1 確認しに来る製品
 
-Muse のように自分から確認しに来る製品には、Hook を送りません。`pr_ready` と `needs_human` は GitHub のラベルとして見えるので、ガーデンに読み出し口を足さなくても、エージェント側の小さなスクリプトで気付けます。変化がなければ何も出力しないので、見回りだけでエージェントを動かさずに済みます。
+Muse は、自分のスクリプトで定期的に確認し、変化があったときだけ起きることもできます。メールで起きない場合や、メールアカウントを用意しない場合はこの方法を使います。`pr_ready` と `needs_human` は GitHub のラベルとして見えるので、ガーデンに読み出し口を足さなくても、エージェント側の小さなスクリプトで気付けます。変化がなければ何も出力しないので、見回りだけでエージェントを動かさずに済みます。
 
 ```bash
 #!/bin/bash
@@ -158,9 +177,11 @@ Claude Duet と dots も、GitHub を読める接続があれば定期実行で�
 
 ## 7. 作る範囲と確かめ方
 
-一つの PR で、`[hooks]` の読み込み、三つの出来事の送信、`garden hook test`、`worker.yml` への環境変数の追加を実装します。
+実装の前に、登録済みのアドレスから Muse Mail に一通送り、Muse が頼まれなくても動き始めることを確かめます。
 
-完了は、実際の製品を一つ使って確かめます。`garden hook test` でエージェントが起き、続いて本物の `needs_human` で PR の内容を読んで知らせてくるところまでを見ます。Webhook の形式が公式文書に書かれている Grok Bot を最初の候補とします。
+一つの PR で、`[hooks]` の読み込み、三つの出来事の Webhook とメールでの送信、`garden hook test`、`worker.yml` への環境変数の追加を実装します。
+
+完了は、実際の製品を一つ使って確かめます。`garden hook test` でエージェントが起き、続いて本物の `needs_human` で PR の内容を読んで知らせてくるところまでを見ます。Muse のメールが動けば Muse を、動かなければ Webhook の形式が公式文書に書かれている Grok Bot を最初に使います。
 
 ---
 
