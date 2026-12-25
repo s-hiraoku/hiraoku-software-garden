@@ -177,6 +177,7 @@ class TestWakeSenderWorkflow(unittest.TestCase):
         expected = render_wake_sender_workflow(
             control_plane=None,
             ci_workflows=["Nursery CI", "Garden Self-Dogfood"],
+            loops=("implement", "pr-care"),
         )
         self.assertEqual(text, expected)
 
