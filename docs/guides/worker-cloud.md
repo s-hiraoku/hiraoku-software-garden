@@ -57,7 +57,7 @@ require_review = true
 ```toml
 [hub]
 id = "personal-hub"
-nursery_ref = "v0.9.3"
+nursery_ref = "v0.10.0"
 
 [worker]
 runner_id = "cloud-ci"
@@ -113,10 +113,10 @@ garden proposal migrate-store
 
 ```sh
 garden hub worker-workflow --hub .                       # [hub].nursery_ref の版で固定する
-garden hub worker-workflow --hub . --nursery-ref v0.9.3  # 版を明示する
+garden hub worker-workflow --hub . --nursery-ref v0.10.0 # 版を明示する
 ```
 
-`worker.yml` が使うオプション（`--repo` など）は v0.6.0 で、非公開のコントロールプレーンから承認ブランチを取り直すための `GARDEN_CONTROL_PLANE_TOKEN` は v0.6.1 で、作者情報のない CI ランナーで PR の世話が commit するための代わりの作者は v0.6.2 で、対応したレビュー会話の resolve は v0.6.3 で、PR の世話のサンドボックスで一時フォルダやステップのフォルダから親の git リポジトリを見つけない設定は v0.6.4 で、レビューを待つ `[pr_watch] require_review` は v0.7.0 で、順番を決める `[worker.schedule]` は v0.8.0 で、`garden:pr-ready` の後に付いた指摘を拾う PR の世話は v0.8.1 で、レーンに分ける `--plan`・`--lane`・`--finish` は v0.9.0 で、複数アダプターの `GARDEN_PSTACK_ADAPTER`・レート制限時の自動フォールバックと既定エージェント設定は v0.9.2 で、別のアカウントの PR を世話する `[worker].care_pr_authors` は v0.9.3 で入ったため、`v0.9.3` より古い版のタグは拒否します。ブランチ名やコミットは確かめずに使います。
+`worker.yml` が使うオプション（`--repo` など）は v0.6.0 で、非公開のコントロールプレーンから承認ブランチを取り直すための `GARDEN_CONTROL_PLANE_TOKEN` は v0.6.1 で、作者情報のない CI ランナーで PR の世話が commit するための代わりの作者は v0.6.2 で、対応したレビュー会話の resolve は v0.6.3 で、PR の世話のサンドボックスで一時フォルダやステップのフォルダから親の git リポジトリを見つけない設定は v0.6.4 で、レビューを待つ `[pr_watch] require_review` は v0.7.0 で、順番を決める `[worker.schedule]` は v0.8.0 で、`garden:pr-ready` の後に付いた指摘を拾う PR の世話は v0.8.1 で、レーンに分ける `--plan`・`--lane`・`--finish` は v0.9.0 で、複数アダプターの `GARDEN_PSTACK_ADAPTER`・レート制限時の自動フォールバックと既定エージェント設定は v0.9.2 で、別のアカウントの PR を世話する `[worker].care_pr_authors` は v0.9.3 で、運用ループを選ぶ `--loop` は v0.10.0 で入ったため、`v0.10.0` より古い版のタグは拒否します。ブランチ名やコミットは確かめずに使います。
 
 ### 2.6 秘密と変数を登録する
 
@@ -190,13 +190,13 @@ fallback_agents = ["codex"]     # 任意。使える認証があるエージェ�
 
 ## 3. 起動と停止
 
-- **定期起動**: 30 分ごと。`worker.yml` の `cron` で変えられます。
+- **定期起動**: 30 分ごと。`worker.yml` の `cron` で変えられます。`[loops]` を使うときは、間隔を `garden.toml` に書きます（§3.4）。
 - **手動起動**: Actions → Garden Cloud Worker → Run workflow。`repo` に対象リポジトリ ID、`agent` に一時的な優先エージェント（例: `claude`）、`dry_run` で書き込みなしの確認ができます。
 - **起床通知**: `garden hub wake`（コントロールプレーンの `origin` へ `repository_dispatch` の `garden-wake` を送る）で一回早く起こします。中身は運ばないので、偽の起床通知が届いても余分に一回動くだけです。届かなかった分は定期起動が拾います。送る側には、コントロールプレーンへのワークフロー起動権限（Contents の書き込み）が要ります。
 - **Issue と PR の変化で起こす（任意）**: 対象リポジトリに送信用のワークフローを置くと、Issue に `garden:ready` が付いたときと、ワーカーの PR が変化したとき（開かれた、CI が終わった、レビューが付いた、マージされた、閉じられた）に起床通知を送ります。次の定期起動を待たずに、着手と「PR の世話」が動きます。詳しくは §3.1。
 - **止める**: Actions の画面で `worker.yml` を Disable にします。実行中の一回は最後まで進みます。着手マーカーは期限（`max_runtime_sec` ＋余裕）で切れます。
 
-同じコントロールプレーンの実行は `garden-worker-<hub_id>` の同時実行グループで一本になります。手元のワーカーと同じ対象・同じ受付ラベルを定常的に両方で動かす構成は採りません。手元から移すときは、クラウドを `dry_run` で動かして候補が手元と一致することを確かめ、手元の定期起動を止めてから、クラウドの書き込みを有効にします。
+同じコントロールプレーンの実行は `garden-worker-<hub_id>` の同時実行グループで一本になります（`[loops]` を使うときは運用ループごとに一本）。手元のワーカーと同じ対象・同じ受付ラベルを定常的に両方で動かす構成は採りません。手元から移すときは、クラウドを `dry_run` で動かして候補が手元と一致することを確かめ、手元の定期起動を止めてから、クラウドの書き込みを有効にします。
 
 ### 3.1 Issue と PR の変化で起こす送信ワークフロー
 
@@ -214,7 +214,7 @@ garden hub wake-workflow --target . --repository-from-variable --ci-workflow "CI
   - PR にレビューが付いた
   - PR が開かれた、開き直された、マージされた、または閉じられた
 - **すぐには起きない操作**: 対象リポジトリの GitHub Actions が、標準の `GITHUB_TOKEN` でラベルを付けたり PR をマージしたりしたときは、このワークフロー自体が起動しません（[GitHub の仕様](https://docs.github.com/en/actions/how-tos/write-workflows/choose-when-workflows-run/trigger-a-workflow#triggering-a-workflow-from-a-workflow)）。`GARDEN_WAKE_TOKEN` を登録しても変わらず、次の定期起動が拾います。すぐに起こしたい場合は、その操作に GitHub App のトークンか個人のアクセストークンを使うか、操作の後に `garden hub wake` を実行します。
-- **送るもの**: 固定の `garden-wake` だけで、中身は付けません。ワーカーは通知の内容ではなく GitHub の今の状態から、PR の世話と着手を決めます。同じ入力からは常に同じファイルが生成されます。
+- **送るもの**: 固定の `garden-wake`（`[loops]` があれば `garden-wake-<運用ループ>`）だけで、中身は付けません。ワーカーは通知の内容ではなく GitHub の今の状態から、PR の世話と着手を決めます。同じ入力からは常に同じファイルが生成されます。
 - **秘密と変数**（対象リポジトリに登録）:
   - `GARDEN_WAKE_TOKEN`: コントロールプレーンだけを対象にした細かい権限のトークン（Contents: Read and write）。未登録なら警告だけ出して終わり、定期起動が拾います
   - `GARDEN_CONTROL_PLANE`（`--repository-from-variable` のときだけ）: コントロールプレーンの `owner/repo`
@@ -280,6 +280,59 @@ garden hub wake-workflow --target . --repository-from-variable --ci-workflow "CI
 - **元に戻すとき**は `mode` を `off` にします。`worker.yml` はそのままで、一本のレーンが今までと同じように動きます。
 - `garden doctor --cloud-worker` は、設定と `worker.yml` が食い違って並列にならないときに `worker_schedule` の警告を出します。
 
+### 3.4 PR の世話を分け、定期起動を登録する
+
+`[loops]`（v0.10.0 以降）を使うと、PR の世話と Issue の実装が別々に動きます。実装のレーンが動いている間も、PR の世話は待ちません。設計は [運用ループ設計書](../design/operation-loops.md) にあります。
+
+**トークンの使い方**: PR の世話を起こす主役は、対象リポジトリからの起床通知（PR が開いた、レビューが付いた、CI が終わった、マージされた）です。定期起動は、届かなかった通知を拾う保険です。見回りは GitHub の状態をプログラムで読むだけで、CI の失敗、レビュー指摘、コンフリクトのどれかがあるときだけエージェントを起動します。Issue の分析もしません。非公開のコントロールプレーンでは、見回りの回数だけ GitHub Actions の実行時間を使います。
+
+次の順に進めます。先に受け側を直すのは、新しい種類の通知を受け取れるようにするためです。
+
+1. `garden.toml` に次を足します。`[worker.state]` が必要です。
+
+   ```toml
+   [loops.pr-care]
+   run = "pr_care"
+   every = "15m"
+   schedulers = ["github_actions", "launchd"]   # launchd は Mac があるときだけ
+   runs_on = "github_actions"
+
+   [loops.implement]
+   run = "implement"
+   every = "30m"
+   schedulers = ["github_actions"]
+   runs_on = "github_actions"
+   ```
+
+2. `worker.yml` に反映し、両方のファイルを承認ブランチへマージします。書き換えるのは `garden-loops` の目印で囲んだ部分だけです。古い `worker.yml` には目印がないので、`garden hub worker-workflow --force` で作り直すか、表示された行を手で入れます。
+
+   ```sh
+   garden loop register pr-care --scheduler github_actions            # 変わる行を見る
+   garden loop register pr-care --scheduler github_actions --apply
+   garden loop register implement --scheduler github_actions --apply
+   ```
+
+3. 対象リポジトリの `garden-wake.yml` を作り直します（§3.1 のコマンドに `--hub <コントロールプレーン>` と `--force` を付ける）。出来事に合った運用ループを起こすようになります。作り直すまでの古い通知は `implement` だけを起こすので、PR の世話は定期起動を待ちます。
+4. GitHub の定期起動の遅れを補うなら、Mac で登録します。Mac が送るのは起床通知だけです。コントロールプレーンの clone で `git fetch` してから実行します。
+
+   ```sh
+   garden loop register pr-care --scheduler launchd --apply
+   ```
+
+5. 登録と実行を確かめます。
+
+   ```sh
+   garden loop check
+   ```
+
+`check` は、登録がない、定義と違う、動いた記録がないのどれかがあれば 1 で終わります。その機械から何も確かめられなければ 3 です。運用ループは互いの最後の実行も見ており、`stale_after`（既定は間隔の 3 倍）を過ぎた相手に起床通知を送ります。
+
+`daily_max_runs` を運用ループに書くと、`[worker]` の一日の上限のうち、その運用ループが使える分を決められます。上限の合計は変わりません。
+
+元に戻すには、`[loops]` を消して `garden hub worker-workflow --force` で `worker.yml` を作り直します。Mac の登録は、`[loops]` を消す前に `garden loop unregister pr-care --scheduler launchd --apply` で外します。
+
+---
+
 ## 4. 常駐ホストで動かす（任意）
 
 CI の実行時間や起動間隔が合わない場合は、同じ契約の上で常駐ホスト（VPS など）でも動かせます。違うのは起動・秘密の注入・同時実行の制御のつなぎ方だけです。
@@ -308,7 +361,7 @@ CI の実行時間や起動間隔が合わない場合は、同じ契約の上�
 
 - [ ] 機械用の身元が、対象リポジトリと状態ストアの協力者（Write）になっている
 - [ ] 承認ブランチで、機械用の身元の直接 push が拒否される
-- [ ] `garden.toml` の `[hub].nursery_ref` と `worker.yml` の版が、クラウドワーカーを含む版（`v0.9.3` 以降）になっている
+- [ ] `garden.toml` の `[hub].nursery_ref` と `worker.yml` の版が、クラウドワーカーを含む版（`v0.10.0` 以降）になっている
 - [ ] 秘密 `GARDEN_TARGET_TOKEN`・`GARDEN_STATE_TOKEN`・Claude Code の認証（`CLAUDE_CODE_OAUTH_TOKEN` か `ANTHROPIC_API_KEY` の一方）と、変数 `GARDEN_AGENT_NPM_PACKAGES`・`GARDEN_PSTACK_ADAPTER`・`GARDEN_WORKER_REPOS`・`GARDEN_TRUST_PR_CODE` を登録した
 
 ### 5.2 書き込みなしの確認

@@ -4,7 +4,7 @@
 
 最終マージは常に人が行います（`garden worker` / `garden work` / `garden pr-watch` は自動マージを実行しません）。
 
-手元の機械に依存せずクラウドで動かす手順は [クラウドワーカー運用ガイド](worker-cloud.md)、設計は [ワーカーのクラウド実行設計書](../design/cloud-worker.md) にあります。
+手元の機械に依存せずクラウドで動かす手順は [クラウドワーカー運用ガイド](worker-cloud.md)、設計は [ワーカーのクラウド実行設計書](../design/cloud-worker.md) にあります。クラウドで動かし、Mac からは起床通知だけを送るなら、このガイドの plist は使わず `garden loop register` で登録します（[同ガイド §3.4](worker-cloud.md#34-pr-の世話を分け定期起動を登録する)）。
 
 ---
 
