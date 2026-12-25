@@ -1187,6 +1187,104 @@ def check_worker_version_alignment(repo_root: Path = REPO_ROOT) -> list[str]:
     return errors
 
 
+# Current-version pins outside worker-cloud.md. Historical mentions such as
+# "v0.6.0 で実装済み" stay untouched; only phrases that claim the live version
+# must match garden.__version__. PR #141 bumped to 0.9.2 and left these stale.
+_CURRENT_DOC_PIN_SPECS: tuple[tuple[str, re.Pattern[str], str, str], ...] = (
+    (
+        "docs/guides/usage.md",
+        re.compile(
+            r"garden hub init --target \. --hub-id personal-hub --nursery-ref (v\d+\.\d+\.\d+)"
+        ),
+        "--nursery-ref {tag}",
+        "usage hub init example",
+    ),
+    (
+        "docs/guides/usage.md",
+        re.compile(r"いまの `__version__` は `(\d+\.\d+\.\d+)`"),
+        "いまの `__version__` は `{version}`",
+        "usage current __version__ sentence",
+    ),
+    (
+        "docs/design/external-control-plane.md",
+        re.compile(r"garden hub init --target \. --nursery-ref (v\d+\.\d+\.\d+)"),
+        "--nursery-ref {tag}",
+        "external control plane hub init example",
+    ),
+    (
+        "docs/evolution/current-mvp.md",
+        re.compile(r"最新版は `(v\d+\.\d+\.\d+)`"),
+        "最新版は `{tag}`",
+        "current MVP latest version",
+    ),
+    (
+        "docs/evolution/current-mvp.md",
+        re.compile(r"最新リリースは `(v\d+\.\d+\.\d+)`"),
+        "最新リリースは `{tag}`",
+        "current MVP latest release",
+    ),
+)
+
+
+def _check_current_doc_pins(repo_root: Path, version: str) -> list[str]:
+    tag = f"v{version}"
+    errors: list[str] = []
+    texts: dict[str, str] = {}
+    for rel, pattern, template, label in _CURRENT_DOC_PIN_SPECS:
+        if rel not in texts:
+            path = repo_root / rel
+            if not path.is_file():
+                errors.append(
+                    f"{rel}: required for the current-version doc pin check but not found"
+                )
+                texts[rel] = ""
+                continue
+            texts[rel] = path.read_text(encoding="utf-8")
+        text = texts[rel]
+        if not text:
+            continue
+        expected = template.format(tag=tag, version=version)
+        matches = list(pattern.finditer(text))
+        if not matches:
+            errors.append(
+                f"{rel}: missing {label}; add {expected} so the current-version pin "
+                f"matches garden.__version__ {version}"
+            )
+            continue
+        want = version if "{version}" in template else tag
+        for match in matches:
+            found = match.group(1)
+            if found == want:
+                continue
+            errors.append(
+                f"{rel}:{_line_of(text, match.start())}: {label} pins {found} "
+                f"but garden.__version__ is {version}; replace it with {expected}"
+            )
+    return errors
+
+
+def check_current_doc_version_pins(repo_root: Path = REPO_ROOT) -> list[str]:
+    """Fail when docs that name the live nursery version lag garden.__version__.
+
+    Operative pins in usage.md, external-control-plane.md, and current-mvp.md
+    must match the canonical version. Historical release notes are not scanned.
+    """
+    version_path = repo_root / "src" / "garden" / "__init__.py"
+    if not version_path.is_file():
+        return [
+            "src/garden/__init__.py: required for the current-version doc pin check "
+            "but not found"
+        ]
+    version, errors = _read_canonical_version(
+        version_path.read_text(encoding="utf-8"),
+        "src/garden/__init__.py",
+    )
+    if version is None:
+        return errors
+    errors.extend(_check_current_doc_pins(repo_root, version))
+    return errors
+
+
 def check_pyproject_packages(repo_root: Path = REPO_ROOT) -> list[str]:
     """Verify every Python package under src/garden/ is listed in pyproject.toml packages."""
     pyproject_path = repo_root / "pyproject.toml"
@@ -1223,6 +1321,7 @@ def run_all_checks(repo_root: Path = REPO_ROOT) -> list[str]:
         *check_control_plane_workflow_checkout_credentials(repo_root=repo_root),
         *check_catalog_hub_resolution(repo_root),
         *check_worker_version_alignment(repo_root),
+        *check_current_doc_version_pins(repo_root),
         *check_pyproject_packages(repo_root),
     ]
 

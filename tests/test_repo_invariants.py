@@ -327,6 +327,79 @@ class RepoInvariantsTests(unittest.TestCase):
         self.assertIn('nursery_ref="v0.6.0"', blob)
         self.assertIn("expected worker floor text is 'v0.6.0'", blob)
 
+    def test_current_doc_version_pins_name_the_fix_for_stale_docs(self) -> None:
+        version = '"""doc"""\n__version__ = "0.9.2"\n'
+        usage = (
+            "garden hub init --target . --hub-id personal-hub --nursery-ref v0.9.1\n"
+            "いまの `__version__` は `0.7.0` なので、合わせる前に別バージョンのタグを push すると失敗します。\n"
+        )
+        control_plane = "garden hub init --target . --nursery-ref v0.9.1\n"
+        current_mvp = (
+            "全段階の実装が完了した（最新版は `v0.9.1`）。\n"
+            "最新リリースは `v0.9.1`。\n"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for rel, text in (
+                ("src/garden/__init__.py", version),
+                ("docs/guides/usage.md", usage),
+                ("docs/design/external-control-plane.md", control_plane),
+                ("docs/evolution/current-mvp.md", current_mvp),
+            ):
+                path = root / rel
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(text, encoding="utf-8")
+            errors = self.chk.check_current_doc_version_pins(root)
+        blob = "\n".join(errors)
+        self.assertEqual(len(errors), 5, blob)
+        self.assertIn("docs/guides/usage.md:1:", blob)
+        self.assertIn("--nursery-ref v0.9.2", blob)
+        self.assertIn("docs/guides/usage.md:2:", blob)
+        self.assertIn("いまの `__version__` は `0.9.2`", blob)
+        self.assertIn("docs/design/external-control-plane.md:1:", blob)
+        self.assertIn("docs/evolution/current-mvp.md:1:", blob)
+        self.assertIn("最新版は `v0.9.2`", blob)
+        self.assertIn("docs/evolution/current-mvp.md:2:", blob)
+        self.assertIn("最新リリースは `v0.9.2`", blob)
+
+    def test_current_doc_version_pins_fail_on_v092_bump_tree(self) -> None:
+        rev = "8e3672d7692988a24f64c97f8e3b95ea5d2e1a30"
+        probe = subprocess.run(
+            ["git", "cat-file", "-e", f"{rev}^{{commit}}"],
+            cwd=REPO_ROOT,
+            capture_output=True,
+            text=True,
+        )
+        if probe.returncode != 0:
+            self.skipTest("PR #141 merge commit is not in this clone")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for rel in (
+                "src/garden/__init__.py",
+                "docs/guides/usage.md",
+                "docs/design/external-control-plane.md",
+                "docs/evolution/current-mvp.md",
+            ):
+                text = subprocess.check_output(
+                    ["git", "show", f"{rev}:{rel}"],
+                    cwd=REPO_ROOT,
+                    text=True,
+                )
+                dest = root / rel
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                dest.write_text(text, encoding="utf-8")
+            errors = self.chk.check_current_doc_version_pins(root)
+        blob = "\n".join(errors)
+        self.assertGreaterEqual(len(errors), 5, blob)
+        self.assertIn("garden.__version__ is 0.9.2", blob)
+        self.assertIn("docs/guides/usage.md:", blob)
+        self.assertIn("--nursery-ref v0.9.2", blob)
+        self.assertIn("いまの `__version__` は `0.9.2`", blob)
+        self.assertIn("docs/design/external-control-plane.md:", blob)
+        self.assertIn("docs/evolution/current-mvp.md:", blob)
+        self.assertIn("最新版は `v0.9.2`", blob)
+        self.assertIn("最新リリースは `v0.9.2`", blob)
+
 
 class CanonicalHelperUnitTests(unittest.TestCase):
     def test_strict_numeric_helpers_reject_bool_and_non_finite(self) -> None:
