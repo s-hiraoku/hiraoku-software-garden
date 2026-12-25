@@ -486,6 +486,24 @@ class WorkerTests(unittest.TestCase):
         self.assertEqual((first["event"], first["repo"], first["number"]), ("needs_human", "org/app", 11))
         self.assertEqual(first["id"], again["id"])
 
+    def test_a_rerun_repeats_the_id_without_a_plan_too(self) -> None:
+        self.fx.write_lanes_catalog(mode="off")
+        self.fx.outcome = {
+            "verdict": "NEEDS_HUMAN",
+            "exit_code": 4,
+            "issue_report": {"added_labels": ["garden:needs-human"]},
+        }
+        with self.fx.receiver():
+            self.fx.issues = [_issue(1)]
+            self.fx.lane("all", "all")
+            self.fx.finish("all")
+            self.fx.finish("all")
+            self.fx.lane("all", "all")  # another run
+            self.fx.finish("all")
+        first, again, other = (body["id"] for body in self.fx.sent)
+        self.assertEqual(first, again)
+        self.assertNotEqual(first, other)
+
     def test_a_failed_hook_leaves_the_run_as_it_was(self) -> None:
         self.fx.open_prs, self.fx.pr_states = {"app": [11]}, {11: "needs_fix"}
         self.fx.pr_label = "garden:pr-ready"

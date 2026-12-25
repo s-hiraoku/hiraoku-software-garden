@@ -84,6 +84,8 @@ def write_lane_result(
         "schema": LANE_RESULT_SCHEMA,
         "lane": lane_id,
         "plan_id": plan_id,
+        # Names this run where no plan does, so a finish that runs twice gives the same event IDs.
+        "run_id": uuid.uuid4().hex,
         "result": {
             key: result.get(key)
             for key in (
@@ -190,6 +192,7 @@ def finish_worker_run(
     ]
 
     lanes.pop(PLAN_RESULT, None)
+    run_id = plan_id if planned else lanes.get(UNPLANNED_LANE, {}).get("run_id")
     merged = summarize_lanes([lane["result"] for lane in lanes.values()])
 
     snapshot = store.read() if store is not None else None
@@ -304,8 +307,8 @@ def finish_worker_run(
         catalog_path,
         result,
         hub_id=hub_id,
-        # The same plan gives the same event IDs, so a finish that runs twice is recognized.
-        run_key=plan_id if planned else uuid.uuid4().hex,
+        # The same run gives the same event IDs, so a finish that runs twice is recognized.
+        run_key=run_id if isinstance(run_id, str) and run_id else uuid.uuid4().hex,
         store=store,
         loop_records=records,
     )
