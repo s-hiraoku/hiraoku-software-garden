@@ -11,7 +11,13 @@ import tempfile
 import unittest
 
 from garden.lessons import collect_lessons, find_promotion_candidates
-from garden.replay import REPLAY_SCHEMA, ReplayCase, evaluate_replay_gate, run_replay
+from garden.replay import (
+    REPLAY_SCHEMA,
+    ReplayCase,
+    evaluate_replay_gate,
+    load_replay_spec,
+    run_replay,
+)
 from tests.helpers import commit_all, git, init_target_repo, run_cli
 
 
@@ -233,6 +239,167 @@ class ReplayGateTests(unittest.TestCase):
             payload = json.loads(proc.stdout)
             self.assertEqual(payload["verdict"], "passed")
             self.assertTrue(evidence_file.is_file())
+
+    def test_directory_overlay_rejects_descendant_symlink_escape(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            outside = Path(tmp) / "outside.txt"
+            outside.write_text("ORIGINAL_OUTSIDE", encoding="utf-8")
+
+            repo = Path(tmp) / "repo"
+            init_target_repo(repo)
+            (repo / "checks").mkdir()
+            (repo / "checks" / "rule.py").symlink_to(outside)
+            bad_sha = commit_all(repo, "bad: symlink inside checks/")
+
+            (repo / "checks" / "rule.py").unlink()
+            (repo / "checks" / "rule.py").write_text("print('overlaid')\n", encoding="utf-8")
+            good_sha = commit_all(repo, "good: regular file inside checks/")
+
+            res = run_replay(
+                repo,
+                check_command=[sys.executable, "checks/rule.py"],
+                fail_cases=[ReplayCase(kind="git_ref", ref=bad_sha)],
+                pass_cases=[ReplayCase(kind="git_ref", ref=good_sha)],
+                overlay_paths=["checks"],
+            )
+            self.assertEqual(res["verdict"], "inconclusive")
+            self.assertEqual(outside.read_text(encoding="utf-8"), "ORIGINAL_OUTSIDE")
+
+    def test_overlay_replaces_existing_directory_at_file_destination(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            init_target_repo(repo)
+            (repo / "check_rule.py").mkdir()
+            (repo / "check_rule.py" / "nested.txt").write_text("old dir", encoding="utf-8")
+            (repo / "state.txt").write_text("BAD", encoding="utf-8")
+            bad_sha = commit_all(repo, "bad: directory at check_rule.py")
+
+            import shutil
+
+            shutil.rmtree(repo / "check_rule.py")
+            (repo / "check_rule.py").write_text(
+                "import pathlib, sys\n"
+                "raise SystemExit(0 if pathlib.Path('state.txt').read_text() == 'GOOD' else 1)\n",
+                encoding="utf-8",
+            )
+            (repo / "state.txt").write_text("GOOD", encoding="utf-8")
+            good_sha = commit_all(repo, "good: file at check_rule.py")
+
+            res = run_replay(
+                repo,
+                check_command=[sys.executable, "check_rule.py"],
+                fail_cases=[ReplayCase(kind="git_ref", ref=bad_sha)],
+                pass_cases=[ReplayCase(kind="git_ref", ref=good_sha)],
+                overlay_paths=["check_rule.py"],
+            )
+            self.assertEqual(res["verdict"], "passed")
+
+    def test_preserves_empty_args_rejects_crash_exit_and_evidence_symlink_and_invalid_spec_kind(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            bad_dir = Path(tmp) / "bad"
+            good_dir = Path(tmp) / "good"
+            bad_dir.mkdir()
+            good_dir.mkdir()
+            (bad_dir / "flag.txt").write_text("BAD", encoding="utf-8")
+            (good_dir / "flag.txt").write_text("GOOD", encoding="utf-8")
+
+            # Empty-string argument is preserved and reaches the subprocess.
+            res_empty_arg = run_replay(
+                Path(tmp),
+                check_command=[
+                    sys.executable,
+                    "-c",
+                    "import pathlib, sys; assert sys.argv[1] == ''; "
+                    "raise SystemExit(0 if pathlib.Path('flag.txt').read_text() == 'GOOD' else 1)",
+                    "",
+                ],
+                fail_cases=[ReplayCase(kind="directory", ref=str(bad_dir))],
+                pass_cases=[ReplayCase(kind="directory", ref=str(good_dir))],
+            )
+            self.assertEqual(res_empty_arg["verdict"], "passed")
+
+            # Shell crash/not-found exit code (127) on fail case -> inconclusive, not detected.
+            res_crash = run_replay(
+                Path(tmp),
+                check_command=[sys.executable, "-c", "raise SystemExit(127)"],
+                fail_cases=[ReplayCase(kind="directory", ref=str(bad_dir))],
+                pass_cases=[ReplayCase(kind="directory", ref=str(good_dir))],
+            )
+            self.assertEqual(res_crash["verdict"], "inconclusive")
+
+            # Symlink inside directory fixture -> inconclusive (not silently dropped).
+            sym_dir = Path(tmp) / "sym_bad"
+            sym_dir.mkdir()
+            (sym_dir / "link.txt").symlink_to(bad_dir / "flag.txt")
+            res_sym = run_replay(
+                Path(tmp),
+                check_command=[sys.executable, "-c", "raise SystemExit(1)"],
+                fail_cases=[ReplayCase(kind="directory", ref=str(sym_dir))],
+                pass_cases=[ReplayCase(kind="directory", ref=str(good_dir))],
+            )
+            self.assertEqual(res_sym["verdict"], "inconclusive")
+
+            # Final-component symlink for evidence_out is rejected without overwriting target.
+            victim = Path(tmp) / "victim.txt"
+            victim.write_text("KEEP", encoding="utf-8")
+            ev_link = Path(tmp) / "evidence.json"
+            ev_link.symlink_to(victim)
+            with self.assertRaises(ValueError):
+                run_replay(
+                    Path(tmp),
+                    check_command=[
+                        sys.executable,
+                        "-c",
+                        "import pathlib; raise SystemExit(0 if pathlib.Path('flag.txt').read_text() == 'GOOD' else 1)",
+                    ],
+                    fail_cases=[ReplayCase(kind="directory", ref=str(bad_dir))],
+                    pass_cases=[ReplayCase(kind="directory", ref=str(good_dir))],
+                    evidence_out=ev_link,
+                )
+            self.assertEqual(victim.read_text(encoding="utf-8"), "KEEP")
+
+            # Invalid case kind in replay spec raises ValueError (exit 2 at CLI).
+            spec_path = Path(tmp) / "bad-spec.json"
+            spec_path.write_text(
+                json.dumps(
+                    {
+                        "check_command": ["true"],
+                        "fail_cases": [{"kind": "git_reff", "ref": "HEAD"}],
+                        "pass_cases": [{"kind": "git_ref", "ref": "HEAD"}],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            with self.assertRaises(ValueError):
+                load_replay_spec(spec_path)
+
+    def test_git_discovery_ignores_inherited_git_dir_env(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            bad_sha, good_sha = _create_history_repo(repo)
+            other = Path(tmp) / "other"
+            init_target_repo(other)
+            (other / "x.txt").write_text("other", encoding="utf-8")
+            commit_all(other, "other")
+
+            old_git_dir = os.environ.get("GIT_DIR")
+            os.environ["GIT_DIR"] = str(other / ".git")
+            try:
+                res = run_replay(
+                    repo,
+                    check_command=[sys.executable, "check_rule.py"],
+                    fail_cases=[ReplayCase(kind="git_ref", ref=bad_sha)],
+                    pass_cases=[ReplayCase(kind="git_ref", ref=good_sha)],
+                    overlay_paths=["check_rule.py"],
+                )
+            finally:
+                if old_git_dir is None:
+                    os.environ.pop("GIT_DIR", None)
+                else:
+                    os.environ["GIT_DIR"] = old_git_dir
+            self.assertEqual(res["verdict"], "passed")
 
 
 if __name__ == "__main__":
