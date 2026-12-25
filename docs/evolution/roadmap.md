@@ -25,7 +25,8 @@ flowchart LR
     M9 --> M10["MVP-10 (実装済み・運用実証前)<br/>外部エージェント連携<br/>外の世界からの提案の受け口"]
     M10 --> M11["MVP-11 (実装済み・残りの確認も完了)<br/>ワーカーのクラウド実行<br/>手元の機械なしで着手から PR まで"]
     M11 --> M12["MVP-12 (実装済み・並列は運用実証中)<br/>ワーカーの実行計画<br/>順番と直列・並列を自動で決める"]
-    M12 --> T["最終形 (Target)<br/>docs/design/ の完成像"]
+    M12 --> M13["MVP-13 (設計済み・最優先)<br/>核と実行アダプタの境界固定<br/>Issue沈殿・自己改善ループ"]
+    M13 --> T["最終形 (Target)<br/>docs/design/ の完成像"]
 ```
 
 ### 段階ごとの広がり
@@ -43,6 +44,7 @@ flowchart LR
 | **MVP-10** | Step 1〜4 実装済み（実際の外部エージェントでの運用実証はこれから） | コントロールプレーン × 外部エージェント | 提案は人が採用（採用後は対象リポジトリの委譲モードに従う） | **外部エージェント連携**: ソフトウェアガーデンの外側にある自律型 AI エージェントが、自分の手段でコントロールプレーンの受付箱に仕事の提案を置き、運用担当者が採用した提案だけを仕事にし、状態ファイルで結果を返す受け口（[設計書](../design/external-agent.md)） |
 | **MVP-11** | Step 1〜4 実装済み・残りの確認も完了（クラウドのワーカーが Issue #97 → PR #100 で、2026-12-22 に人の修正なしで `garden:pr-ready` に到達） | コントロールプレーン × クラウドの実行基盤 | 対象リポジトリの委譲モードに従う（自動マージはしない） | **ワーカーのクラウド実行**: `garden worker` を使い捨ての CI ランナーで動かす。実行者 ID・有効期限付きの着手マーカー、許可リスト方式の環境変数、状態ストアと一日の上限、提案ストアの写し、起床通知（[設計書](../design/cloud-worker.md)・[運用ガイド](../guides/worker-cloud.md)） |
 | **MVP-12** | 実装済み・並列は運用実証中 | コントロールプレーン × 複数対象リポジトリ | 対象リポジトリの委譲モードに従う（自動マージはしない） | **ワーカーの実行計画**: ワーカーが `garden:ready` の Issue の依存と変更ファイルの重なりを調べ、順番と直列・並列を自分で決めて処理する（[設計書](../design/worker-schedule.md)） |
+| **MVP-13** | 設計済み（最優先フェーズ） | ナーサリー自身 × コントロールプレーン × ガーデン群 | 改善 PR の最終承認・マージは人 | **核・実行アダプタ境界と自己改善ループ（[ADR-0001](../adr/0001-nursery-as-core-asset-and-self-improvement.md)）**: `module-direction` による核と配管の依存分離、Issue 完了条件の決定論的仕様への沈殿、教訓レコード自動収集、過去事例リプレイ検証（`garden replay`）、資産の剪定と配管の引き算（[設計書](../design/self-improvement-and-core-boundary.md)） |
 | **最終形** | 目標 | 全管理対象リポジトリ | 仕事ごとの委譲ポリシー | 日常変更はイベント起点で結実まで自律進行し、人は仕様・収穫・例外判断に集中する |
 
 ---
@@ -225,6 +227,18 @@ flowchart LR
 - **完了条件**
   - 実際の対象リポジトリで、重なる Issue が直列に、別のガーデンの Issue が並列に処理され、人が順番のためにラベルを付け外ししていない。
   - 並列でも二重着手がなく、一日の上限を超えないことを回帰テストで確かめている。
+
+### MVP-13（設計済み・最優先）: 核と実行アダプタの境界固定・Issue 沈殿・自己改善ループ
+- **目的**: [ADR-0001](../adr/0001-nursery-as-core-asset-and-self-improvement.md) に基づき、唯一の恒久資産であるナーサリーの核を実行アダプタ（配管）から構造分離したうえで、「確率論 → 決定論」への沈殿（4 段階沈殿ラダー）と過去事例リプレイ検証つきの自己改善ループを 1 周通す。完了までは実行アダプタの新規機能増築を凍結する。
+- **設計書**: [自己改善ループと核・実行アダプタ境界の設計書](../design/self-improvement-and-core-boundary.md)
+- **取り組み（段階）**:
+  1. **Phase 1（境界固定）**: `garden.layout` の切り出しと `scripts/check_repo_invariants.py` の `check_module_direction()` による一方向依存の CI 強制（[samwise の台帳](../samwise/ledger.md) の `module-direction` を `pass` にする）。
+  2. **Phase 2（Issue 沈殿）**: `CriterionReport` の検証マッピング拡張と `skills/garden-flow/SKILL.md` の指針追加により、Issue（Delta）を PR で決定論的テスト・living spec（State）へ沈殿させる。
+  3. **Phase 3（教訓の自動収集）**: `garden lesson collect|list|candidates|promote` で失敗・ガード違反・介入から再現条件つき教訓レコード（`garden-lesson/1`）を自動蓄積し、ノイズを抑えて改善候補を抽出する。
+  4. **Phase 4（過去事例リプレイ検証）**: `garden replay` で過去の失敗検出 100%・正常誤検知 0% を機械証明（`replay-evidence.json`）し、資産の剪定・実行アダプタの引き算・3 層還流（ナーサリー昇格）の土台を完成させる。
+- **完了条件**:
+  - `check_module_direction()` が CI で核への逆流を阻止し、`tests/test_lessons.py`・`tests/test_replay.py` で教訓抽出からリプレイ検証ゲートまでが実証されている。
+  - ナーサリー自身のリポジトリで `lesson collect` → `lesson candidates` → `replay` を 1 周実行し、証拠を残している。
 
 ### 最終形（Target Architecture）
 [ソフトウェアガーデン概要設計書](../design/overview.md) および [ソフトウェアガーデン詳細設計書](../design/detailed-design.md) が定義する到達状態である。
