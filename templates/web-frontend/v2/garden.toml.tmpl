@@ -32,9 +32,11 @@ require_checks = ["ui_smoke"]
 
 [checks.ui_smoke]
 kind = "check"
-command = ["python3", "-c", "print('replace with Playwright/UI smoke check')"]
-timeout_sec = 300
-covers = ["AC-001"]
+command = ["node", ".garden/harness/ui-smoke.mjs"]
+timeout_sec = 600
+covers = ["AC-001", "INV-001"]
+verifies = ["ui"]
+required_evidence = ["ui-smoke-result.json"]
 inconclusive_exit_codes = [75]
 status = "active"
 

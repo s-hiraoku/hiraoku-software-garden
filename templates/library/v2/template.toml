@@ -30,7 +30,7 @@ max_cost_usd = 3.0
 
 [defaults.checks.public_api]
 kind = "check"
-command = ["python3", "-c", "print('replace with public API contract check')"]
+command = ["python3", "-c", "import sys; print('replace with public API contract check'); sys.exit(75)"]
 timeout_sec = 180
 covers = ["AC-001"]
 inconclusive_exit_codes = [75]

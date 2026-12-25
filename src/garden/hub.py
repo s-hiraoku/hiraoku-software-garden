@@ -1692,7 +1692,7 @@ def add_hub_target(
         garden_dir_rel = f"gardens/{resolved_id}"
         gdir = root / garden_dir_rel
         spec_rel = f"specs/{resolved_id}.md"
-        smoke_cmd = list(check_command) if check_command else ["python3", "-c", "print('replace-with-external-smoke-check')"]
+        smoke_cmd = list(check_command) if check_command else ["python3", "-c", "import sys; print('replace-with-external-smoke-check'); sys.exit(75)"]
         scaffold_files = {
             gdir / "garden.toml": _render_external_garden_toml(
                 template_type=template_type,

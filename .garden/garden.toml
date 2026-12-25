@@ -60,6 +60,7 @@ kind = "check"
 command = ["python3", "-m", "unittest", "discover", "-s", "tests", "-v"]
 timeout_sec = 180
 covers = ["AC-002"]
+verifies = ["tests"]
 inconclusive_exit_codes = [75]
 status = "active"
 
