@@ -8,7 +8,7 @@ from unittest.mock import patch
 
 from garden.artifacts import render_summary_markdown, resolve_report_kind
 from garden.spec import parse_spec_markdown
-from garden.report import (
+from garden.control.report import (
     clear_github_running,
     label_transition_for,
     mark_github_running,
@@ -170,7 +170,7 @@ class FeedbackAndReportTests(unittest.TestCase):
                     )
                 return subprocess.CompletedProcess(cmd, 0, "", "")
 
-            with patch("garden.report.subprocess.run", side_effect=fake_run):
+            with patch("garden.control.report.subprocess.run", side_effect=fake_run):
                 res = post_github_report(run_dir, 1)
 
             self.assertIsNone(res["label_warning"])
@@ -226,7 +226,7 @@ class FeedbackAndReportTests(unittest.TestCase):
                     return subprocess.CompletedProcess(cmd, 1, "", "HTTP 502 Bad Gateway")
                 return subprocess.CompletedProcess(cmd, 0, "", "")
 
-            with patch("garden.report.subprocess.run", side_effect=fake_run):
+            with patch("garden.control.report.subprocess.run", side_effect=fake_run):
                 res = post_github_report(run_dir, 1)
 
             self.assertEqual(res["added_labels"], [])
@@ -248,7 +248,7 @@ class FeedbackAndReportTests(unittest.TestCase):
                 )
             return subprocess.CompletedProcess(cmd, 0, "", "")
 
-        with patch("garden.report.subprocess.run", side_effect=fake_run):
+        with patch("garden.control.report.subprocess.run", side_effect=fake_run):
             marked = mark_github_running(7)
             cleared = clear_github_running(7)
 
@@ -271,7 +271,7 @@ class FeedbackAndReportTests(unittest.TestCase):
                 return subprocess.CompletedProcess(cmd, 0, json.dumps({"labels": []}), "")
             return subprocess.CompletedProcess(cmd, 0, "", "")
 
-        with patch("garden.report.subprocess.run", side_effect=fake_not_attached):
+        with patch("garden.control.report.subprocess.run", side_effect=fake_not_attached):
             noop = clear_github_running(7)
         self.assertEqual(noop["removed_labels"], [])
         self.assertFalse(any("--remove-label" in c for c in calls))

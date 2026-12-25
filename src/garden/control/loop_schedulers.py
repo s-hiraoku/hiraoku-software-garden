@@ -23,8 +23,8 @@ from typing import Any
 
 from garden.fs_utils import atomic_write_private_bytes
 from garden.git_utils import GitError, read_file_at, resolve_branch_commit
-from garden.hub import WorkerConfig, read_hub_config, read_worker_config
-from garden.loops import (
+from garden.control.hub import WorkerConfig, read_hub_config, read_worker_config
+from garden.control.loops import (
     SCHEDULER_GITHUB,
     SCHEDULER_LAUNCHD,
     WORKER_WORKFLOW_PATH,
@@ -36,13 +36,13 @@ from garden.loops import (
     scheduled_loops,
     worker_workflow_blocks,
 )
-from garden.state_store import (
+from garden.control.state_store import (
     LOOPS_STATE_KEY,
     StateStoreError,
     normalize_loops_section,
     open_state_store,
 )
-from garden.wake import resolve_wake_repository, wake_event_type
+from garden.control.wake import resolve_wake_repository, wake_event_type
 
 EPHEMERAL_ENV = ("CI", "CLAUDE_CODE_REMOTE", "CODESPACES")
 FAILING_STATES = ("not_registered", "drifted", "registered", "stale")

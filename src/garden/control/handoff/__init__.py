@@ -129,7 +129,7 @@ def create_handoff_adapter(cfg: Any) -> HandoffAdapter | None:
     if adapter == "none":
         return None
     if adapter == "github_issue":
-        from garden.handoff.github_issue import GitHubIssueHandoffAdapter
+        from garden.control.handoff.github_issue import GitHubIssueHandoffAdapter
 
         return GitHubIssueHandoffAdapter(cfg)
     raise ValueError(f"unsupported handoff adapter: {adapter!r}")

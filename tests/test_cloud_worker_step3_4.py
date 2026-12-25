@@ -14,9 +14,9 @@ import unittest
 from unittest import mock
 
 from garden import __version__
-from garden.doctor import run_cloud_worker_doctor
-from garden.hub import _render_hub_worker_workflow, read_intake_config, write_worker_workflow
-from garden.intake import (
+from garden.control.doctor import run_cloud_worker_doctor
+from garden.control.hub import _render_hub_worker_workflow, read_intake_config, write_worker_workflow
+from garden.control.intake import (
     IntakeConfigError,
     check_proposal_file,
     list_proposals,
@@ -25,20 +25,20 @@ from garden.intake import (
     show_proposal,
     verify_adoption,
 )
-from garden.proposal_store_sync import (
+from garden.control.proposal_store_sync import (
     LEASE_TTL_SEC,
     ProposalStoreSyncError,
     migrate_local_store,
     parse_bundle,
     synced_proposal_store,
 )
-from garden.state_store import (
+from garden.control.state_store import (
     PROPOSAL_STORE_STATE_KEY,
     DirectoryStateStore,
     StateSnapshot,
     empty_worker_state,
 )
-from garden.wake import WAKE_EVENT_TYPE, send_wake
+from garden.control.wake import WAKE_EVENT_TYPE, send_wake
 
 from tests.test_proposal_intake import _commit_all, _init_control_plane, _make_proposal_md
 
@@ -183,10 +183,10 @@ class ProposalStoreMirrorTests(unittest.TestCase):
         catalog = _init_control_plane(other)
         _use_state_store(catalog, 'backend = "git_branch"\nrepository = "acme/garden-state"\nbranch = "garden-state"\n')
         with mock.patch(
-            "garden.state_store.check_git_branch_repo_private",
+            "garden.control.state_store.check_git_branch_repo_private",
             return_value=(False, "acme/garden-state is PUBLIC"),
-        ), mock.patch("garden.state_store.GitBranchStateStore.write") as write, mock.patch(
-            "garden.state_store.GitBranchStateStore.read",
+        ), mock.patch("garden.control.state_store.GitBranchStateStore.write") as write, mock.patch(
+            "garden.control.state_store.GitBranchStateStore.read",
             return_value=StateSnapshot(data=empty_worker_state(hub_id=HUB_ID), version=None),
         ):
             with self.assertRaisesRegex(IntakeConfigError, "PUBLIC"):
@@ -350,7 +350,7 @@ class WakeAndWorkflowTests(unittest.TestCase):
             )
             self.assertEqual(send_wake(root, dry_run=True)["repository"], "acme/cp")
             ok = subprocess.CompletedProcess([], 0, stdout="", stderr="")
-            with mock.patch("garden.wake.subprocess.run", return_value=ok) as run:
+            with mock.patch("garden.control.wake.subprocess.run", return_value=ok) as run:
                 res = send_wake(root, repository="other/plane")
             self.assertTrue(res["sent"])
             argv = run.call_args.args[0]
@@ -369,7 +369,7 @@ if __name__ == "__main__":
 class TestControlPlaneApprovalFetchToken(unittest.TestCase):
     def test_token_goes_through_git_config_env_only(self) -> None:
         from unittest import mock
-        from garden import pr_watch
+        from garden.control import pr_watch
         from garden.env_sanitize import FORBIDDEN_ENV_ALLOW_KEYS
 
         self.assertIn("GARDEN_CONTROL_PLANE_TOKEN", FORBIDDEN_ENV_ALLOW_KEYS)
@@ -401,7 +401,7 @@ class TestControlPlaneApprovalFetchToken(unittest.TestCase):
 
     def test_commit_identity_fallback_only_when_git_has_none(self) -> None:
         from unittest import mock
-        from garden import pr_watch
+        from garden.control import pr_watch
 
         clean = {k: v for k, v in os.environ.items() if not k.startswith(("GIT_", "EMAIL"))}
         with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, clean, clear=True):
@@ -440,7 +440,7 @@ class TestControlPlaneApprovalFetchToken(unittest.TestCase):
             self.assertEqual(log, "Op <op@example.invalid>|Software Garden <garden@local.invalid>")
 
     def test_worker_workflow_passes_job_token_for_control_plane(self) -> None:
-        from garden.hub import _render_hub_worker_workflow
+        from garden.control.hub import _render_hub_worker_workflow
 
         text = _render_hub_worker_workflow(hub_id="h", nursery_ref="v0.6.1")
         self.assertEqual(text.count("GARDEN_CONTROL_PLANE_TOKEN: ${{ github.token }}"), 2)

@@ -8,8 +8,8 @@ from pathlib import Path
 import tempfile
 import unittest
 
-from garden.intake import reject_proposal, scan_intake
-from garden.metrics import collect_proposal_metrics
+from garden.control.intake import reject_proposal, scan_intake
+from garden.control.metrics import collect_proposal_metrics
 from tests.helpers import run_cli
 from tests.test_proposal_intake import _init_control_plane, _make_proposal_md
 
@@ -197,7 +197,7 @@ class ProposalMetricsTests(unittest.TestCase):
         self.assertEqual(len(errors["by_reason"]), 2, errors["by_reason"])
 
     def test_retrying_a_leftover_rejected_claim_does_not_add_a_placement(self) -> None:
-        import garden.intake as intake_mod
+        import garden.control.intake as intake_mod
 
         with tempfile.TemporaryDirectory() as tmp:
             cp = Path(tmp) / "hub"

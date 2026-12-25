@@ -24,13 +24,13 @@ except ImportError:  # pragma: no cover - non-POSIX fallback
     fcntl = None  # type: ignore[assignment]
 
 from garden.fs_utils import atomic_write_private_bytes, is_finite_number, is_strict_int
-from garden.hub import WorkerStateConfig
-from garden.issues import parse_github_owner_repo
+from garden.control.hub import WorkerStateConfig
+from garden.control.issues import parse_github_owner_repo
 
 
 STATE_SCHEMA_VERSION = 1
 STATE_FILENAME = "state.json"
-# Mirrored Proposal Store bundle (MVP-11 Step 3); validated by garden.proposal_store_sync.
+# Mirrored Proposal Store bundle (MVP-11 Step 3); validated by garden.control.proposal_store_sync.
 PROPOSAL_STORE_STATE_KEY = "proposal_store"
 # Latest execution plan (worker-schedule design §6.1). Unlike the ledger it can be rebuilt.
 SCHEDULE_STATE_KEY = "schedule"

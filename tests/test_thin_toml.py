@@ -14,15 +14,15 @@ from garden.definition import DefinitionError, load_definition_bytes
 from garden.engine import resolve_flow_for_trigger, run_flow
 from garden.harness import FlowSkillError, resolve_flow_skill
 from garden.spec import verify_trust_anchor
-from garden.pr_watch import (
+from garden.control.pr_watch import (
     PrCheckItem,
     PrReviewFinding,
     PrSnapshot,
     _select_flow_and_agent,
     watch_pr,
 )
-from garden.work import _resolve_work_flow_name, work_issue
-from garden.worker import WorkerTarget, poll_worker_once
+from garden.control.work import _resolve_work_flow_name, work_issue
+from garden.control.worker import WorkerTarget, poll_worker_once
 from tests.helpers import PSTACK_SHA, commit_all, git, init_target_repo, run_cli, sample_spec
 
 
@@ -367,7 +367,7 @@ class ThinTomlEndToEndTests(unittest.TestCase):
                 work_issue(repo, issue_file=issue_file, watch=False, dry_run=True, post_issue_updates=False)
 
             # Explicit --flow implement must also fail BEFORE touching GitHub labels/comments
-            with patch("garden.work.mark_github_running") as mock_mark:
+            with patch("garden.control.work.mark_github_running") as mock_mark:
                 with self.assertRaisesRegex(DefinitionError, "observe_only"):
                     work_issue(
                         repo,
@@ -454,11 +454,11 @@ class ThinTomlEndToEndTests(unittest.TestCase):
                 }
 
             with (
-                patch("garden.worker._fetch_open_linked_issue_numbers", side_effect=_fake_open_prs),
-                patch("garden.worker._fetch_ready_issues", side_effect=_fake_ready_issues),
-                patch("garden.worker._admit_issue_for_launch", return_value=(True, "ok", False)),
-                patch("garden.worker._remove_ready_label", return_value=None),
-                patch("garden.worker.work_issue", side_effect=_fake_work_issue),
+                patch("garden.control.worker._fetch_open_linked_issue_numbers", side_effect=_fake_open_prs),
+                patch("garden.control.worker._fetch_ready_issues", side_effect=_fake_ready_issues),
+                patch("garden.control.worker._admit_issue_for_launch", return_value=(True, "ok", False)),
+                patch("garden.control.worker._remove_ready_label", return_value=None),
+                patch("garden.control.worker.work_issue", side_effect=_fake_work_issue),
             ):
                 res = poll_worker_once(
                     targets,
@@ -567,9 +567,9 @@ class ThinTomlEndToEndTests(unittest.TestCase):
                 return {"added_labels": [target_label] if target_label else [], "removed_labels": [], "label_warning": None}
 
             with (
-                patch("garden.pr_watch.fetch_pr_snapshot", side_effect=_fake_fetch),
-                patch("garden.pr_watch._set_pr_managed_label", side_effect=_fake_label),
-                patch("garden.pr_watch.time.sleep"),
+                patch("garden.control.pr_watch.fetch_pr_snapshot", side_effect=_fake_fetch),
+                patch("garden.control.pr_watch._set_pr_managed_label", side_effect=_fake_label),
+                patch("garden.control.pr_watch.time.sleep"),
             ):
                 res = watch_pr(repo, 91, poll_interval_sec=1, max_rounds=2, trust_pr_code=True)
 

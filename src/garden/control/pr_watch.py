@@ -75,13 +75,13 @@ from garden.harness import (
     evaluate_harness_requirements,
     resolve_flow_skill,
 )
-from garden.hub import HUB_ID_RE, GardenLayout, resolve_garden_layout
-from garden.issues import (
+from garden.control.hub import HUB_ID_RE, GardenLayout, resolve_garden_layout
+from garden.control.issues import (
     _is_bot_author,
     fetch_authenticated_gh_login,
     parse_repo_identity,
 )
-from garden.report import (
+from garden.control.report import (
     MANAGED_LABEL_SPECS,
     _fetch_issue_comments_graphql,
     _resolve_github_target,
@@ -90,7 +90,7 @@ from garden.report import (
     parse_garden_markers,
 )
 from garden.spec import verify_trust_anchor
-from garden.wake import WAKE_SENDER_JOB_NAME, WAKE_SENDER_WORKFLOW_NAME
+from garden.control.wake import WAKE_SENDER_JOB_NAME, WAKE_SENDER_WORKFLOW_NAME
 
 
 DEFAULT_TRUSTED_REVIEW_BOTS: frozenset[str] = frozenset(

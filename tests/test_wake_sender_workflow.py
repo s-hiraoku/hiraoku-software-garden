@@ -12,8 +12,8 @@ from pathlib import Path
 from typing import Any
 
 from garden.cli import main as garden_main
-from garden.handoff.github_issue import DEFAULT_READY_LABEL
-from garden.wake import (
+from garden.control.handoff.github_issue import DEFAULT_READY_LABEL
+from garden.control.wake import (
     WAKE_READY_LABEL,
     WAKE_SENDER_WORKFLOW_PATH,
     discover_ci_workflow_names,

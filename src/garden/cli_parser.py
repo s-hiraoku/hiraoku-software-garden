@@ -9,15 +9,15 @@ from garden import __version__
 from garden.definition import MODE_RANK
 from garden.feedback import VALID_CATEGORIES, VALID_STATUSES
 from garden.harness_setup import GUIDE_ADAPTERS, PSTACK_SYNC_ADAPTERS
-from garden.hub import VALID_REPO_MODES
-from garden.loops import LOOP_SCHEDULERS
+from garden.control.hub import VALID_REPO_MODES
+from garden.control.loops import LOOP_SCHEDULERS
 from garden.lessons import (
     DEFAULT_MIN_OCCURRENCES,
     VALID_LESSON_STATUSES,
     VALID_TARGET_LAYERS,
 )
-from garden.pr_watch import DEFAULT_TRUSTED_REVIEW_BOTS
-from garden.worker import (
+from garden.control.pr_watch import DEFAULT_TRUSTED_REVIEW_BOTS
+from garden.control.worker import (
     DEFAULT_LOCK_FILE,
     DEFAULT_PAUSED_LABEL,
     DEFAULT_PRIORITY_LABEL,

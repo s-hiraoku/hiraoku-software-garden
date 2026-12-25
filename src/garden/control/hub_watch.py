@@ -6,18 +6,18 @@ import json
 from pathlib import Path
 from typing import Any
 
-from garden.catalog import read_catalog
+from garden.control.catalog import read_catalog
 from garden.definition import DefinitionError
 from garden.engine import EngineRunResult, run_flow
 from garden.git_utils import GitError
-from garden.hub import (
+from garden.control.hub import (
     default_plane_hub_watch_clone_cache,
     default_plane_hub_watch_lock_file,
     read_hub_config,
     sync_clean_clone,
 )
-from garden.report import post_github_commit_status
-from garden.worker import _acquire_worker_lock
+from garden.control.report import post_github_commit_status
+from garden.control.worker import _acquire_worker_lock
 
 
 def _failure_diagnostic(run: EngineRunResult) -> dict[str, Any]:

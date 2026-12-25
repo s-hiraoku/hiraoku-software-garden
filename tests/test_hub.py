@@ -14,11 +14,11 @@ from unittest.mock import patch
 
 from garden import __version__
 import garden.cli as cli
-from garden.catalog import check_repository, read_catalog
+from garden.control.catalog import check_repository, read_catalog
 from garden.definition import DefinitionError
-from garden.doctor import run_doctor
+from garden.control.doctor import run_doctor
 from garden.engine import run_flow
-from garden.hub import add_hub_target, init_hub, read_hub_config, resolve_garden_layout
+from garden.control.hub import add_hub_target, init_hub, read_hub_config, resolve_garden_layout
 from garden.spec import verify_trust_anchor
 
 

@@ -7,8 +7,8 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from garden.pr_watch import watch_pr
-from garden.wake import render_wake_sender_workflow
+from garden.control.pr_watch import watch_pr
+from garden.control.wake import render_wake_sender_workflow
 from tests.helpers import init_target_repo
 
 
@@ -72,9 +72,9 @@ class CancelledCheckTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             repo = init_target_repo(Path(tmp) / "repo", remote="https://github.com/o/r.git")
             with (
-                patch("garden.pr_watch._run_gh", side_effect=fake_gh),
+                patch("garden.control.pr_watch._run_gh", side_effect=fake_gh),
                 patch(
-                    "garden.pr_watch._run_pr_fix_round",
+                    "garden.control.pr_watch._run_pr_fix_round",
                     return_value={"outcome": "waiting", "cost_usd": 0.0},
                 ) as fix_round,
             ):

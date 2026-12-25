@@ -7,7 +7,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from garden.pr_watch import (
+from garden.control.pr_watch import (
     PrCheckItem,
     PrReviewFinding,
     PrSnapshot,
@@ -17,8 +17,8 @@ from garden.pr_watch import (
     parse_pr_number_from_url,
     watch_pr,
 )
-from garden.report import parse_garden_markers
-from garden.work import work_issue
+from garden.control.report import parse_garden_markers
+from garden.control.work import work_issue
 from tests.helpers import PSTACK_SHA, commit_all, init_target_repo, run_cli, sample_spec
 
 
@@ -398,9 +398,9 @@ class PrWatchAndWorkIntegrationTests(unittest.TestCase):
 
             with (
                 patch.dict(os.environ, {"GH_TOKEN": "secret-gh", "AWS_SECRET_ACCESS_KEY": "secret-aws"}),
-                patch("garden.pr_watch.fetch_pr_snapshot", side_effect=_fake_fetch),
-                patch("garden.pr_watch._set_pr_managed_label", side_effect=_fake_label),
-                patch("garden.pr_watch.time.sleep"),
+                patch("garden.control.pr_watch.fetch_pr_snapshot", side_effect=_fake_fetch),
+                patch("garden.control.pr_watch._set_pr_managed_label", side_effect=_fake_label),
+                patch("garden.control.pr_watch.time.sleep"),
             ):
                 res = watch_pr(repo, 42, poll_interval_sec=1, max_rounds=3, trust_pr_code=True)
 
@@ -450,10 +450,10 @@ class PrWatchAndWorkIntegrationTests(unittest.TestCase):
             )
             # 1) No sandbox available & trust_pr_code=False -> fail-closed pr_sandbox_unavailable!
             with (
-                patch("garden.pr_watch.fetch_pr_snapshot", return_value=snap),
-                patch("garden.pr_watch._resolve_pr_sandbox_prefix", return_value=None),
-                patch("garden.pr_watch._set_pr_managed_label", return_value={}),
-                patch("garden.pr_watch._post_pr_comment", return_value=None),
+                patch("garden.control.pr_watch.fetch_pr_snapshot", return_value=snap),
+                patch("garden.control.pr_watch._resolve_pr_sandbox_prefix", return_value=None),
+                patch("garden.control.pr_watch._set_pr_managed_label", return_value={}),
+                patch("garden.control.pr_watch._post_pr_comment", return_value=None),
             ):
                 res_sbx = watch_pr(repo, 47, poll_interval_sec=1, max_rounds=1, trust_pr_code=False)
             self.assertEqual(res_sbx["exit_code"], 4)
@@ -476,9 +476,9 @@ class PrWatchAndWorkIntegrationTests(unittest.TestCase):
 
             # Local repo/main is STILL propose_pr, but pr-watch MUST fetch & enforce origin/main!
             with (
-                patch("garden.pr_watch.fetch_pr_snapshot", return_value=snap),
-                patch("garden.pr_watch._set_pr_managed_label", return_value={}),
-                patch("garden.pr_watch._post_pr_comment", return_value=None),
+                patch("garden.control.pr_watch.fetch_pr_snapshot", return_value=snap),
+                patch("garden.control.pr_watch._set_pr_managed_label", return_value={}),
+                patch("garden.control.pr_watch._post_pr_comment", return_value=None),
             ):
                 res_remote = watch_pr(repo, 47, poll_interval_sec=1, max_rounds=1, trust_pr_code=True)
             self.assertEqual(res_remote["exit_code"], 4)
@@ -540,14 +540,14 @@ class PrWatchAndWorkIntegrationTests(unittest.TestCase):
                 findings=(),
             )
             with (
-                patch("garden.pr_watch.fetch_pr_snapshot", return_value=conflict_snap),
+                patch("garden.control.pr_watch.fetch_pr_snapshot", return_value=conflict_snap),
                 patch(
-                    "garden.pr_watch._hydrate_pr_watch_round_state",
+                    "garden.control.pr_watch._hydrate_pr_watch_round_state",
                     return_value=(0, set(), None, True, None),
                 ),
-                patch("garden.pr_watch._fetch_authenticated_pr_watch_login", return_value=None),
-                patch("garden.pr_watch._post_pr_comment", return_value="https://github.com/example/app/pull/45#c1"),
-                patch("garden.pr_watch._set_pr_managed_label", return_value={}),
+                patch("garden.control.pr_watch._fetch_authenticated_pr_watch_login", return_value=None),
+                patch("garden.control.pr_watch._post_pr_comment", return_value="https://github.com/example/app/pull/45#c1"),
+                patch("garden.control.pr_watch._set_pr_managed_label", return_value={}),
             ):
                 res_conf = watch_pr(
                     repo, 45, poll_interval_sec=1, max_rounds=2, once=True, trust_pr_code=True
@@ -594,7 +594,7 @@ class PrWatchAndWorkIntegrationTests(unittest.TestCase):
                 checks=(),
                 findings=(),
             )
-            with patch("garden.pr_watch.fetch_pr_snapshot", return_value=upstream_snap):
+            with patch("garden.control.pr_watch.fetch_pr_snapshot", return_value=upstream_snap):
                 res = watch_pr(repo, 99, poll_interval_sec=1, max_rounds=1)
             self.assertEqual(res["exit_code"], 4)
             self.assertIn("pr_origin_repo_mismatch", res["reasons"])
@@ -634,7 +634,7 @@ class PrWatchAndWorkIntegrationTests(unittest.TestCase):
             )
 
             # 1) Invalid --watch-max-rounds MUST fail BEFORE running agent or creating PR!
-            with patch("garden.work.run_flow") as mock_run_flow:
+            with patch("garden.control.work.run_flow") as mock_run_flow:
                 with self.assertRaises(ValueError):
                     work_issue(
                         repo,
@@ -672,13 +672,13 @@ class PrWatchAndWorkIntegrationTests(unittest.TestCase):
                 return {"pr_number": pr_num, "status": "merge_ready", "exit_code": 0}
 
             with (
-                patch("garden.work._find_existing_open_pr", return_value=None),
-                patch("garden.work._resolve_origin_repo", return_value=("github.com/example/app", "example/app")),
-                patch("garden.work.mark_github_running", return_value={}),
-                patch("garden.work.clear_github_running", return_value={"label_warning": None}),
-                patch("garden.work._post_issue_note", side_effect=_fake_note),
+                patch("garden.control.work._find_existing_open_pr", return_value=None),
+                patch("garden.control.work._resolve_origin_repo", return_value=("github.com/example/app", "example/app")),
+                patch("garden.control.work.mark_github_running", return_value={}),
+                patch("garden.control.work.clear_github_running", return_value={"label_warning": None}),
+                patch("garden.control.work._post_issue_note", side_effect=_fake_note),
                 patch("garden.publish.subprocess.run", side_effect=_fake_publish_run),
-                patch("garden.work.watch_pr", side_effect=_fake_watch),
+                patch("garden.control.work.watch_pr", side_effect=_fake_watch),
             ):
                 full_res = work_issue(
                     repo,
@@ -696,10 +696,10 @@ class PrWatchAndWorkIntegrationTests(unittest.TestCase):
 
             # 2b) Unverified/mismatched --issue-file repo MUST NOT touch live GitHub Issue even with post_issue_updates=True
             with (
-                patch("garden.work._find_existing_open_pr", return_value=(105, "https://github.com/example/app/pull/105")),
-                patch("garden.work._resolve_origin_repo", return_value=("github.com/other/repo", "other/repo")),
-                patch("garden.work.mark_github_running") as mock_mark,
-                patch("garden.work.watch_pr", side_effect=_fake_watch),
+                patch("garden.control.work._find_existing_open_pr", return_value=(105, "https://github.com/example/app/pull/105")),
+                patch("garden.control.work._resolve_origin_repo", return_value=("github.com/other/repo", "other/repo")),
+                patch("garden.control.work.mark_github_running") as mock_mark,
+                patch("garden.control.work.watch_pr", side_effect=_fake_watch),
             ):
                 work_issue(repo, issue_file=issue_file, post_issue_updates=True)
             mock_mark.assert_not_called()
@@ -707,9 +707,9 @@ class PrWatchAndWorkIntegrationTests(unittest.TestCase):
             # 3) Retrying `work_issue` after PR creation resumes existing PR without re-running reflect_run!
             watch_calls.clear()
             with (
-                patch("garden.work._find_existing_open_pr", return_value=(105, "https://github.com/example/app/pull/105")),
-                patch("garden.work.reflect_run") as mock_reflect,
-                patch("garden.work.watch_pr", side_effect=_fake_watch),
+                patch("garden.control.work._find_existing_open_pr", return_value=(105, "https://github.com/example/app/pull/105")),
+                patch("garden.control.work.reflect_run") as mock_reflect,
+                patch("garden.control.work.watch_pr", side_effect=_fake_watch),
             ):
                 retry_res = work_issue(
                     repo,
@@ -735,11 +735,11 @@ class PrWatchAndWorkIntegrationTests(unittest.TestCase):
                 self.assertEqual(chk_env_allowed.get("SAFE_VAR"), "ok")
                 self.assertNotIn("GH_TOKEN", chk_env_allowed)
 
-            from garden.pr_watch import _resolve_pr_sandbox_prefix
+            from garden.control.pr_watch import _resolve_pr_sandbox_prefix
 
             with (
-                patch("garden.pr_watch.platform.system", return_value="Linux"),
-                patch("garden.pr_watch._bwrap_usable", return_value=True),
+                patch("garden.control.pr_watch.platform.system", return_value="Linux"),
+                patch("garden.control.pr_watch._bwrap_usable", return_value=True),
             ):
                 bwrap_prefix = _resolve_pr_sandbox_prefix(
                     repo, base / "step-bwrap", allow_network=False
@@ -763,7 +763,7 @@ class ResolveAddressedReviewThreadsTests(unittest.TestCase):
         import subprocess as _sp
         from unittest.mock import patch as _patch
 
-        from garden import pr_watch
+        from garden.control import pr_watch
 
         calls: list[list[str]] = []
 
@@ -774,7 +774,7 @@ class ResolveAddressedReviewThreadsTests(unittest.TestCase):
                 return _sp.CompletedProcess(args, 0, _json.dumps({"errors": [{"message": "no"}]}), "")
             return _sp.CompletedProcess(args, 0, _json.dumps({"data": {}}), "")
 
-        with _patch("garden.pr_watch._run_gh", side_effect=fake_run_gh):
+        with _patch("garden.control.pr_watch._run_gh", side_effect=fake_run_gh):
             warnings = pr_watch._resolve_addressed_review_threads(
                 ["PRRT_ok", "PRRT_bad"], "abcdef1234567", cwd=Path(".")
             )
@@ -788,6 +788,6 @@ class ResolveAddressedReviewThreadsTests(unittest.TestCase):
         self.assertEqual(len(warnings), 1)
         self.assertIn("PRRT_bad", warnings[0])
 
-        with _patch("garden.pr_watch._run_gh") as never:
+        with _patch("garden.control.pr_watch._run_gh") as never:
             self.assertEqual(pr_watch._resolve_addressed_review_threads([], "abc", cwd=Path(".")), [])
             never.assert_not_called()

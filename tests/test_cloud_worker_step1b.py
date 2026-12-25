@@ -11,11 +11,11 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-import garden.worker as worker
+import garden.control.worker as worker
 from garden.definition import DefinitionError, load_definition_bytes
 from garden.engine import run_flow
 from garden.env_sanitize import build_allowed_env
-from garden.work import work_issue
+from garden.control.work import work_issue
 from tests.helpers import commit_all, init_target_repo
 
 
@@ -413,15 +413,15 @@ class TestCloudWorkerPrCareAndNoWatchSplit(unittest.TestCase):
         ]
 
         with (
-            patch("garden.worker._fetch_open_prs_for_care", return_value=(open_prs, True, None)),
-            patch("garden.worker._fetch_open_linked_issue_numbers", return_value=({11, 12, 13, 14, 15, 16}, True, None)),
-            patch("garden.worker._fetch_ready_issues", return_value=(ready_issues, True, None)),
-            patch("garden.worker._verify_ready_label_authorized", return_value=(True, "authorized:owner(admin)", False)),
-            patch("garden.worker._run_gh", side_effect=fake_run_gh),
-            patch("garden.worker.post_github_claim_marker", return_value=("url", 1000)),
-            patch("garden.worker.watch_pr", side_effect=fake_watch_pr),
-            patch("garden.worker.work_issue", side_effect=fake_work_issue),
-            patch("garden.worker._remove_ready_label", return_value=None),
+            patch("garden.control.worker._fetch_open_prs_for_care", return_value=(open_prs, True, None)),
+            patch("garden.control.worker._fetch_open_linked_issue_numbers", return_value=({11, 12, 13, 14, 15, 16}, True, None)),
+            patch("garden.control.worker._fetch_ready_issues", return_value=(ready_issues, True, None)),
+            patch("garden.control.worker._verify_ready_label_authorized", return_value=(True, "authorized:owner(admin)", False)),
+            patch("garden.control.worker._run_gh", side_effect=fake_run_gh),
+            patch("garden.control.worker.post_github_claim_marker", return_value=("url", 1000)),
+            patch("garden.control.worker.watch_pr", side_effect=fake_watch_pr),
+            patch("garden.control.worker.work_issue", side_effect=fake_work_issue),
+            patch("garden.control.worker._remove_ready_label", return_value=None),
         ):
             res = worker.poll_worker_once(
                 [self.target],
@@ -497,16 +497,16 @@ class TestCloudWorkerPrCareAndNoWatchSplit(unittest.TestCase):
             )
 
         with (
-            patch("garden.worker._fetch_open_prs_for_care", return_value=(open_prs, True, None)),
-            patch("garden.worker._fetch_open_linked_issue_numbers", return_value=({30}, True, None)),
-            patch("garden.worker._fetch_ready_issues", return_value=([ready_issue_30], True, None)),
-            patch("garden.worker._run_gh", side_effect=fake_run_gh_30),
+            patch("garden.control.worker._fetch_open_prs_for_care", return_value=(open_prs, True, None)),
+            patch("garden.control.worker._fetch_open_linked_issue_numbers", return_value=({30}, True, None)),
+            patch("garden.control.worker._fetch_ready_issues", return_value=([ready_issue_30], True, None)),
+            patch("garden.control.worker._run_gh", side_effect=fake_run_gh_30),
             patch(
-                "garden.worker.watch_pr",
+                "garden.control.worker.watch_pr",
                 side_effect=lambda root, num, **kw: watched.append(num)
                 or {"pr_number": num, "pr_url": "u", "status": "merge_ready", "reasons": [], "rounds_used": 0, "exit_code": 0},
             ),
-            patch("garden.worker.work_issue") as mock_work,
+            patch("garden.control.worker.work_issue") as mock_work,
         ):
             res = worker.poll_worker_once(
                 [self.target],
@@ -526,9 +526,9 @@ class TestCloudWorkerPrCareAndNoWatchSplit(unittest.TestCase):
 
     def test_pr_care_fails_closed_when_self_login_is_unknown_and_supports_dry_run(self) -> None:
         with (
-            patch("garden.worker._fetch_open_prs_for_care") as mock_fetch_prs,
-            patch("garden.worker._fetch_open_linked_issue_numbers", return_value=(set(), True, None)),
-            patch("garden.worker._fetch_ready_issues", return_value=([], True, None)),
+            patch("garden.control.worker._fetch_open_prs_for_care") as mock_fetch_prs,
+            patch("garden.control.worker._fetch_open_linked_issue_numbers", return_value=(set(), True, None)),
+            patch("garden.control.worker._fetch_ready_issues", return_value=([], True, None)),
         ):
             res = worker.poll_worker_once(
                 [self.target],
@@ -558,16 +558,16 @@ class TestCloudWorkerPrCareAndNoWatchSplit(unittest.TestCase):
             }
         ]
         with (
-            patch("garden.worker._fetch_open_prs_for_care", return_value=(open_prs, True, None)),
-            patch("garden.worker._fetch_open_linked_issue_numbers", return_value=({40}, True, None)),
-            patch("garden.worker._fetch_ready_issues", return_value=([], True, None)),
+            patch("garden.control.worker._fetch_open_prs_for_care", return_value=(open_prs, True, None)),
+            patch("garden.control.worker._fetch_open_linked_issue_numbers", return_value=({40}, True, None)),
+            patch("garden.control.worker._fetch_ready_issues", return_value=([], True, None)),
             patch(
-                "garden.worker._run_gh",
+                "garden.control.worker._run_gh",
                 return_value=subprocess.CompletedProcess(
                     ["gh"], 0, json.dumps({"comments": issue_40_comments}), ""
                 ),
             ),
-            patch("garden.worker.watch_pr") as mock_watch,
+            patch("garden.control.worker.watch_pr") as mock_watch,
         ):
             def preview(**kwargs):
                 return worker.poll_worker_once(
@@ -609,14 +609,14 @@ class TestCloudWorkerPrCareAndNoWatchSplit(unittest.TestCase):
         )()
 
         with (
-            patch("garden.work.fetch_github_issue", return_value={"number": 55, "title": "t", "body": "b"}),
-            patch("garden.work._resolve_work_flow_name", return_value="implement"),
-            patch("garden.work.mark_github_running"),
-            patch("garden.work.clear_github_running", return_value={"label_warning": None}),
-            patch("garden.work.run_flow", return_value=fake_run_res),
-            patch("garden.work._find_existing_open_pr", return_value=None),
+            patch("garden.control.work.fetch_github_issue", return_value={"number": 55, "title": "t", "body": "b"}),
+            patch("garden.control.work._resolve_work_flow_name", return_value="implement"),
+            patch("garden.control.work.mark_github_running"),
+            patch("garden.control.work.clear_github_running", return_value={"label_warning": None}),
+            patch("garden.control.work.run_flow", return_value=fake_run_res),
+            patch("garden.control.work._find_existing_open_pr", return_value=None),
             patch(
-                "garden.work.reflect_run",
+                "garden.control.work.reflect_run",
                 return_value={
                     "allowed_action": "propose_pr",
                     "executed": True,
@@ -624,7 +624,7 @@ class TestCloudWorkerPrCareAndNoWatchSplit(unittest.TestCase):
                 },
             ),
             patch(
-                "garden.work._post_issue_note",
+                "garden.control.work._post_issue_note",
                 side_effect=lambda num, body, **kw: posted_notes.append(body) or None,
             ),
         ):
@@ -655,17 +655,17 @@ class TestCloudWorkerPrCareAndNoWatchSplit(unittest.TestCase):
         )()
         report = {"added_labels": ["garden:needs-human"]}
         with (
-            patch("garden.work.fetch_github_issue", return_value={"number": 55, "title": "t", "body": "b"}),
-            patch("garden.work._resolve_work_flow_name", return_value="implement"),
-            patch("garden.work.mark_github_running"),
-            patch("garden.work.run_flow", return_value=run),
-            patch("garden.work.post_github_report", return_value=report),
+            patch("garden.control.work.fetch_github_issue", return_value={"number": 55, "title": "t", "body": "b"}),
+            patch("garden.control.work._resolve_work_flow_name", return_value="implement"),
+            patch("garden.control.work.mark_github_running"),
+            patch("garden.control.work.run_flow", return_value=run),
+            patch("garden.control.work.post_github_report", return_value=report),
         ):
             res = work_issue(self.repo, issue_number=55, watch=False)
         self.assertEqual((res["exit_code"], res["issue_report"]), (4, report))
 
     def test_stateless_pr_watch_once_persists_rounds_and_addressed_findings_across_runs(self) -> None:
-        from garden.pr_watch import PrCheckItem, PrReviewFinding, PrSnapshot, watch_pr
+        from garden.control.pr_watch import PrCheckItem, PrReviewFinding, PrSnapshot, watch_pr
 
         pr_comments: list[dict] = []
         finding = PrReviewFinding(
@@ -741,11 +741,11 @@ class TestCloudWorkerPrCareAndNoWatchSplit(unittest.TestCase):
 
         # Run 1 (once=True, max_rounds=1): executes round 1 and posts pr_watch_round marker
         with (
-            patch("garden.pr_watch.fetch_pr_snapshot", return_value=snap_needs_fix),
-            patch("garden.pr_watch._run_gh", side_effect=fake_run_gh),
-            patch("garden.pr_watch._run_pr_fix_round", side_effect=fake_round),
-            patch("garden.pr_watch._post_pr_comment", side_effect=fake_post_comment),
-            patch("garden.pr_watch._set_pr_managed_label", return_value={"added_labels": []}),
+            patch("garden.control.pr_watch.fetch_pr_snapshot", return_value=snap_needs_fix),
+            patch("garden.control.pr_watch._run_gh", side_effect=fake_run_gh),
+            patch("garden.control.pr_watch._run_pr_fix_round", side_effect=fake_round),
+            patch("garden.control.pr_watch._post_pr_comment", side_effect=fake_post_comment),
+            patch("garden.control.pr_watch._set_pr_managed_label", return_value={"added_labels": []}),
         ):
             r1 = watch_pr(
                 self.repo,
@@ -764,11 +764,11 @@ class TestCloudWorkerPrCareAndNoWatchSplit(unittest.TestCase):
 
         # Run 2 (fresh once=True, CI green but thread still unresolved): hydrates addressed -> awaiting_review_thread_resolution!
         with (
-            patch("garden.pr_watch.fetch_pr_snapshot", return_value=snap_ci_green_unresolved_finding),
-            patch("garden.pr_watch._run_gh", side_effect=fake_run_gh),
-            patch("garden.pr_watch._run_pr_fix_round") as mock_round2,
-            patch("garden.pr_watch._post_pr_comment", side_effect=fake_post_comment),
-            patch("garden.pr_watch._set_pr_managed_label", return_value={"added_labels": ["garden:needs-human"]}),
+            patch("garden.control.pr_watch.fetch_pr_snapshot", return_value=snap_ci_green_unresolved_finding),
+            patch("garden.control.pr_watch._run_gh", side_effect=fake_run_gh),
+            patch("garden.control.pr_watch._run_pr_fix_round") as mock_round2,
+            patch("garden.control.pr_watch._post_pr_comment", side_effect=fake_post_comment),
+            patch("garden.control.pr_watch._set_pr_managed_label", return_value={"added_labels": ["garden:needs-human"]}),
         ):
             r2 = watch_pr(
                 self.repo,
@@ -798,11 +798,11 @@ class TestCloudWorkerPrCareAndNoWatchSplit(unittest.TestCase):
             findings=(finding,),
         )
         with (
-            patch("garden.pr_watch.fetch_pr_snapshot", return_value=snap_needs_fix_new_head),
-            patch("garden.pr_watch._run_gh", side_effect=fake_run_gh),
-            patch("garden.pr_watch._run_pr_fix_round") as mock_round3,
-            patch("garden.pr_watch._post_pr_comment", side_effect=fake_post_comment),
-            patch("garden.pr_watch._set_pr_managed_label", return_value={"added_labels": ["garden:needs-human"]}),
+            patch("garden.control.pr_watch.fetch_pr_snapshot", return_value=snap_needs_fix_new_head),
+            patch("garden.control.pr_watch._run_gh", side_effect=fake_run_gh),
+            patch("garden.control.pr_watch._run_pr_fix_round") as mock_round3,
+            patch("garden.control.pr_watch._post_pr_comment", side_effect=fake_post_comment),
+            patch("garden.control.pr_watch._set_pr_managed_label", return_value={"added_labels": ["garden:needs-human"]}),
         ):
             r3 = watch_pr(
                 self.repo,
@@ -818,9 +818,9 @@ class TestCloudWorkerPrCareAndNoWatchSplit(unittest.TestCase):
 
         # Run 4 (stale head 'a'*40 from prev_head in marker): skips agent and returns waiting!
         with (
-            patch("garden.pr_watch.fetch_pr_snapshot", return_value=snap_needs_fix),
-            patch("garden.pr_watch._run_gh", side_effect=fake_run_gh),
-            patch("garden.pr_watch._run_pr_fix_round") as mock_round4,
+            patch("garden.control.pr_watch.fetch_pr_snapshot", return_value=snap_needs_fix),
+            patch("garden.control.pr_watch._run_gh", side_effect=fake_run_gh),
+            patch("garden.control.pr_watch._run_pr_fix_round") as mock_round4,
         ):
             r4 = watch_pr(
                 self.repo,
@@ -837,10 +837,10 @@ class TestCloudWorkerPrCareAndNoWatchSplit(unittest.TestCase):
         # Run 5: hydration lookup failure fails closed with INCONCLUSIVE (never resets to 0!)
         with (
             patch(
-                "garden.pr_watch._run_gh",
+                "garden.control.pr_watch._run_gh",
                 return_value=subprocess.CompletedProcess(["gh"], 1, "", "HTTP 502"),
             ),
-            patch("garden.pr_watch._run_pr_fix_round") as mock_round5,
+            patch("garden.control.pr_watch._run_pr_fix_round") as mock_round5,
         ):
             r5 = watch_pr(
                 self.repo,
@@ -860,11 +860,11 @@ class TestCloudWorkerPrCareAndNoWatchSplit(unittest.TestCase):
             {"messageHeadline": "fix(garden): address PR #77 CI/review feedback (round 1)"}
         )
         with (
-            patch("garden.pr_watch.fetch_pr_snapshot", return_value=snap_needs_fix_new_head),
-            patch("garden.pr_watch._run_gh", side_effect=fake_run_gh),
-            patch("garden.pr_watch._run_pr_fix_round") as mock_round6,
-            patch("garden.pr_watch._post_pr_comment", side_effect=fake_post_comment),
-            patch("garden.pr_watch._set_pr_managed_label", return_value={"added_labels": ["garden:needs-human"]}),
+            patch("garden.control.pr_watch.fetch_pr_snapshot", return_value=snap_needs_fix_new_head),
+            patch("garden.control.pr_watch._run_gh", side_effect=fake_run_gh),
+            patch("garden.control.pr_watch._run_pr_fix_round") as mock_round6,
+            patch("garden.control.pr_watch._post_pr_comment", side_effect=fake_post_comment),
+            patch("garden.control.pr_watch._set_pr_managed_label", return_value={"added_labels": ["garden:needs-human"]}),
         ):
             r6 = watch_pr(
                 self.repo,
@@ -924,12 +924,12 @@ class TestCloudWorkerPrCareAndNoWatchSplit(unittest.TestCase):
             cycle_watched: list[int] = []
             now[0] += 10.0
             with (
-                patch("garden.worker._fetch_open_prs_for_care", return_value=(open_prs, True, None)),
-                patch("garden.worker._fetch_open_linked_issue_numbers", return_value=({1, 2, 3}, True, None)),
-                patch("garden.worker._fetch_ready_issues", return_value=([], True, None)),
-                patch("garden.worker._run_gh", side_effect=fake_gh_rot),
+                patch("garden.control.worker._fetch_open_prs_for_care", return_value=(open_prs, True, None)),
+                patch("garden.control.worker._fetch_open_linked_issue_numbers", return_value=({1, 2, 3}, True, None)),
+                patch("garden.control.worker._fetch_ready_issues", return_value=([], True, None)),
+                patch("garden.control.worker._run_gh", side_effect=fake_gh_rot),
                 patch(
-                    "garden.worker.watch_pr",
+                    "garden.control.worker.watch_pr",
                     side_effect=lambda root, num, **kw: cycle_watched.append(num)
                     or {"pr_number": num, "pr_url": "u", "status": "waiting", "reasons": ["ci_pending"], "rounds_used": 0, "exit_code": 0},
                 ),
@@ -950,11 +950,11 @@ class TestCloudWorkerPrCareAndNoWatchSplit(unittest.TestCase):
         # 2. Pre-dispatch pause check stops watch_pr if PR is paused mid-cycle
         pr_labels_live[3] = ["garden:paused"]
         with (
-            patch("garden.worker._fetch_open_prs_for_care", return_value=([open_prs[2]], True, None)),
-            patch("garden.worker._fetch_open_linked_issue_numbers", return_value=({3}, True, None)),
-            patch("garden.worker._fetch_ready_issues", return_value=([], True, None)),
-            patch("garden.worker._run_gh", side_effect=fake_gh_rot),
-            patch("garden.worker.watch_pr") as mock_watch_paused,
+            patch("garden.control.worker._fetch_open_prs_for_care", return_value=([open_prs[2]], True, None)),
+            patch("garden.control.worker._fetch_open_linked_issue_numbers", return_value=({3}, True, None)),
+            patch("garden.control.worker._fetch_ready_issues", return_value=([], True, None)),
+            patch("garden.control.worker._run_gh", side_effect=fake_gh_rot),
+            patch("garden.control.worker.watch_pr") as mock_watch_paused,
         ):
             res_paused = worker.poll_worker_once(
                 [self.target],
@@ -984,21 +984,21 @@ class TestCloudWorkerPrCareAndNoWatchSplit(unittest.TestCase):
             },
         )()
         with (
-            patch("garden.work.fetch_github_issue", return_value={"number": 60, "title": "t", "body": "b"}),
-            patch("garden.work._resolve_work_flow_name", return_value="implement"),
-            patch("garden.work.mark_github_running"),
-            patch("garden.work.clear_github_running", return_value={"label_warning": None}),
-            patch("garden.work.run_flow", return_value=fake_run_res),
-            patch("garden.work._find_existing_open_pr", return_value=None),
+            patch("garden.control.work.fetch_github_issue", return_value={"number": 60, "title": "t", "body": "b"}),
+            patch("garden.control.work._resolve_work_flow_name", return_value="implement"),
+            patch("garden.control.work.mark_github_running"),
+            patch("garden.control.work.clear_github_running", return_value={"label_warning": None}),
+            patch("garden.control.work.run_flow", return_value=fake_run_res),
+            patch("garden.control.work._find_existing_open_pr", return_value=None),
             patch(
-                "garden.work.reflect_run",
+                "garden.control.work.reflect_run",
                 return_value={
                     "allowed_action": "propose_pr",
                     "executed": True,
                     "pr_url": "https://github.com/s-hiraoku/app/pull/600",
                 },
             ),
-            patch("garden.work._post_issue_note", return_value="HTTP 502 comment failed"),
+            patch("garden.control.work._post_issue_note", return_value="HTTP 502 comment failed"),
         ):
             fail_handoff = work_issue(
                 self.repo, issue_number=60, watch=False, hub_id="personal-hub"
@@ -1009,14 +1009,14 @@ class TestCloudWorkerPrCareAndNoWatchSplit(unittest.TestCase):
         # On resume of existing PR #600 with missing marker, work_issue repairs the marker!
         repaired_notes: list[str] = []
         with (
-            patch("garden.work.fetch_github_issue", return_value={"number": 60, "title": "t", "body": "b"}),
-            patch("garden.work._resolve_work_flow_name", return_value="implement"),
-            patch("garden.work.mark_github_running"),
-            patch("garden.work.clear_github_running", return_value={"label_warning": None}),
-            patch("garden.work.run_flow", return_value=fake_run_res),
-            patch("garden.work._find_existing_open_pr", return_value=(600, "https://github.com/s-hiraoku/app/pull/600")),
-            patch("garden.work.fetch_github_issue_comments", return_value=[]),
-            patch("garden.work._post_issue_note", side_effect=lambda num, body, **kw: repaired_notes.append(body) or None),
+            patch("garden.control.work.fetch_github_issue", return_value={"number": 60, "title": "t", "body": "b"}),
+            patch("garden.control.work._resolve_work_flow_name", return_value="implement"),
+            patch("garden.control.work.mark_github_running"),
+            patch("garden.control.work.clear_github_running", return_value={"label_warning": None}),
+            patch("garden.control.work.run_flow", return_value=fake_run_res),
+            patch("garden.control.work._find_existing_open_pr", return_value=(600, "https://github.com/s-hiraoku/app/pull/600")),
+            patch("garden.control.work.fetch_github_issue_comments", return_value=[]),
+            patch("garden.control.work._post_issue_note", side_effect=lambda num, body, **kw: repaired_notes.append(body) or None),
         ):
             res_repaired = work_issue(
                 self.repo, issue_number=60, watch=False, hub_id="personal-hub"

@@ -17,12 +17,12 @@ from typing import Any
 import uuid
 
 from garden.fs_utils import atomic_write_private_bytes, is_finite_number, is_strict_int
-from garden.hooks import notify
-from garden.hub import RUNNER_ID_RE, WorkerConfig
-from garden.loops import RUN_PR_CARE, implement_loop, is_stale, read_loops
-from garden.schedule import IssueRef, startable_after_run, summarize_lanes
-from garden.schedule_analysis import summarize_accuracy
-from garden.state_store import (
+from garden.control.hooks import notify
+from garden.control.hub import RUNNER_ID_RE, WorkerConfig
+from garden.control.loops import RUN_PR_CARE, implement_loop, is_stale, read_loops
+from garden.control.schedule import IssueRef, startable_after_run, summarize_lanes
+from garden.control.schedule_analysis import summarize_accuracy
+from garden.control.state_store import (
     LOOPS_STATE_KEY,
     SCHEDULE_STATE_KEY,
     StateStoreError,
@@ -34,7 +34,7 @@ from garden.state_store import (
     reconcile_state_store_usage,
     update_schedule_section,
 )
-from garden.wake import send_wake
+from garden.control.wake import send_wake
 
 LANE_RESULT_SCHEMA = "garden-lane-result/1"
 # The one "lane" of a run without a plan to follow (`mode` is not "on"): an ordinary worker run.

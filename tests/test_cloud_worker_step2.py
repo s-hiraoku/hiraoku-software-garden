@@ -16,11 +16,11 @@ from unittest import mock
 
 from garden import __version__
 from garden.cli import main as cli_main
-from garden.doctor import _parse_github_owner_repo, run_cloud_worker_doctor
-from garden.fleet import collect_fleet_status
-from garden.hub import WorkerStateConfig, init_hub, read_worker_config
-from garden.pr_watch import PrCheckItem, PrSnapshot, watch_pr
-from garden.state_store import (
+from garden.control.doctor import _parse_github_owner_repo, run_cloud_worker_doctor
+from garden.control.fleet import collect_fleet_status
+from garden.control.hub import WorkerStateConfig, init_hub, read_worker_config
+from garden.control.pr_watch import PrCheckItem, PrSnapshot, watch_pr
+from garden.control.state_store import (
     CommandStateStore,
     DirectoryStateStore,
     GitBranchStateStore,
@@ -35,8 +35,8 @@ from garden.state_store import (
     record_ledger_usage,
     reserve_state_store_run,
 )
-from garden.work import _count_executed_agent_steps
-from garden.worker import (
+from garden.control.work import _count_executed_agent_steps
+from garden.control.worker import (
     WorkerTarget,
     _record_watch_round_usage,
     _record_work_usage_payload,
@@ -265,11 +265,11 @@ class TestDailyBudgetAndWorkerIntegration(unittest.TestCase):
                 review_threads_error=None,
             )
             with (
-                mock.patch("garden.pr_watch._hydrate_pr_watch_round_state", return_value=(0, set(), None, True, None)),
-                mock.patch("garden.pr_watch._fetch_authenticated_pr_watch_login", return_value="garden-bot"),
-                mock.patch("garden.pr_watch.fetch_pr_snapshot", return_value=snapshot),
-                mock.patch("garden.pr_watch._set_pr_managed_label") as set_lbl,
-                mock.patch("garden.pr_watch._run_pr_fix_round") as run_round,
+                mock.patch("garden.control.pr_watch._hydrate_pr_watch_round_state", return_value=(0, set(), None, True, None)),
+                mock.patch("garden.control.pr_watch._fetch_authenticated_pr_watch_login", return_value="garden-bot"),
+                mock.patch("garden.control.pr_watch.fetch_pr_snapshot", return_value=snapshot),
+                mock.patch("garden.control.pr_watch._set_pr_managed_label") as set_lbl,
+                mock.patch("garden.control.pr_watch._run_pr_fix_round") as run_round,
             ):
                 res = watch_pr(
                     repo,
@@ -341,15 +341,15 @@ class TestDailyBudgetAndWorkerIntegration(unittest.TestCase):
                 }
 
             with (
-                mock.patch("garden.worker._fetch_open_prs_for_care", return_value=([open_pr], True, None)),
-                mock.patch("garden.worker._issue_has_trusted_work_pr_marker", return_value=True),
-                mock.patch("garden.worker._verify_pr_still_care_eligible", return_value=(True, "eligible", False)),
-                mock.patch("garden.worker.watch_pr", side_effect=fake_watch_pr),
-                mock.patch("garden.worker._fetch_open_linked_issue_numbers", return_value=(set(), True, None)),
-                mock.patch("garden.worker._fetch_ready_issues", return_value=([ready_issue], True, None)),
-                mock.patch("garden.worker._verify_ready_label_authorized", return_value=(True, "authorized:owner", False)),
-                mock.patch("garden.worker._fetch_issue_claim_comments", return_value=[]),
-                mock.patch("garden.worker.work_issue") as mock_work,
+                mock.patch("garden.control.worker._fetch_open_prs_for_care", return_value=([open_pr], True, None)),
+                mock.patch("garden.control.worker._issue_has_trusted_work_pr_marker", return_value=True),
+                mock.patch("garden.control.worker._verify_pr_still_care_eligible", return_value=(True, "eligible", False)),
+                mock.patch("garden.control.worker.watch_pr", side_effect=fake_watch_pr),
+                mock.patch("garden.control.worker._fetch_open_linked_issue_numbers", return_value=(set(), True, None)),
+                mock.patch("garden.control.worker._fetch_ready_issues", return_value=([ready_issue], True, None)),
+                mock.patch("garden.control.worker._verify_ready_label_authorized", return_value=(True, "authorized:owner", False)),
+                mock.patch("garden.control.worker._fetch_issue_claim_comments", return_value=[]),
+                mock.patch("garden.control.worker.work_issue") as mock_work,
             ):
                 res = poll_worker_once(
                     [target],
@@ -402,17 +402,17 @@ class TestDailyBudgetAndWorkerIntegration(unittest.TestCase):
                 "labels": [{"name": "garden:ready"}],
             }
             with (
-                mock.patch("garden.worker._fetch_open_prs_for_care", return_value=([], True, None)),
-                mock.patch("garden.worker._fetch_open_linked_issue_numbers", return_value=(set(), True, None)),
-                mock.patch("garden.worker._fetch_ready_issues", return_value=([ready_issue], True, None)),
-                mock.patch("garden.worker._verify_ready_label_authorized", return_value=(True, "authorized:owner", False)),
-                mock.patch("garden.worker._fetch_issue_claim_comments", return_value=[]),
-                mock.patch("garden.worker._admit_issue_for_launch", return_value=(True, "admitted", False)),
-                mock.patch("garden.worker.post_github_claim_marker", return_value=("url", 1796731200)),
-                mock.patch("garden.worker._run_gh", return_value=subprocess.CompletedProcess(["gh"], 0, '{"comments": []}', "")),
-                mock.patch("garden.worker._remove_ready_label", return_value=None),
+                mock.patch("garden.control.worker._fetch_open_prs_for_care", return_value=([], True, None)),
+                mock.patch("garden.control.worker._fetch_open_linked_issue_numbers", return_value=(set(), True, None)),
+                mock.patch("garden.control.worker._fetch_ready_issues", return_value=([ready_issue], True, None)),
+                mock.patch("garden.control.worker._verify_ready_label_authorized", return_value=(True, "authorized:owner", False)),
+                mock.patch("garden.control.worker._fetch_issue_claim_comments", return_value=[]),
+                mock.patch("garden.control.worker._admit_issue_for_launch", return_value=(True, "admitted", False)),
+                mock.patch("garden.control.worker.post_github_claim_marker", return_value=("url", 1796731200)),
+                mock.patch("garden.control.worker._run_gh", return_value=subprocess.CompletedProcess(["gh"], 0, '{"comments": []}', "")),
+                mock.patch("garden.control.worker._remove_ready_label", return_value=None),
                 mock.patch(
-                    "garden.worker.work_issue",
+                    "garden.control.worker.work_issue",
                     return_value={
                         "verdict": "SATISFIED",
                         "skipped_duplicate": False,
@@ -483,13 +483,13 @@ class TestDailyBudgetAndWorkerIntegration(unittest.TestCase):
                 "labels": [{"name": "garden:ready"}],
             }
             with (
-                mock.patch("garden.worker._fetch_authenticated_gh_login", return_value="garden-bot"),
-                mock.patch("garden.worker._fetch_open_prs_for_care", return_value=([], True, None)),
-                mock.patch("garden.worker._fetch_open_linked_issue_numbers", return_value=(set(), True, None)),
-                mock.patch("garden.worker._fetch_ready_issues", return_value=([ready_issue], True, None)),
-                mock.patch("garden.worker._verify_ready_label_authorized", return_value=(True, "authorized:owner", False)),
-                mock.patch("garden.worker._fetch_issue_claim_comments", return_value=[]),
-                mock.patch("garden.worker.work_issue") as mock_work,
+                mock.patch("garden.control.worker._fetch_authenticated_gh_login", return_value="garden-bot"),
+                mock.patch("garden.control.worker._fetch_open_prs_for_care", return_value=([], True, None)),
+                mock.patch("garden.control.worker._fetch_open_linked_issue_numbers", return_value=(set(), True, None)),
+                mock.patch("garden.control.worker._fetch_ready_issues", return_value=([ready_issue], True, None)),
+                mock.patch("garden.control.worker._verify_ready_label_authorized", return_value=(True, "authorized:owner", False)),
+                mock.patch("garden.control.worker._fetch_issue_claim_comments", return_value=[]),
+                mock.patch("garden.control.worker.work_issue") as mock_work,
             ):
                 res = run_worker(
                     catalog_path=catalog,
@@ -556,20 +556,20 @@ class TestDailyBudgetAndWorkerIntegration(unittest.TestCase):
                     return {"status": "merge_ready", "reasons": [], "exit_code": 0}
 
                 with (
-                    mock.patch("garden.worker._fetch_authenticated_gh_login", return_value=own_login),
-                    mock.patch("garden.worker._fetch_open_prs_for_care", return_value=(prs, True, None)),
+                    mock.patch("garden.control.worker._fetch_authenticated_gh_login", return_value=own_login),
+                    mock.patch("garden.control.worker._fetch_open_prs_for_care", return_value=(prs, True, None)),
                     # PR 4 was opened by hand: no work_pr_created marker.
                     mock.patch(
-                        "garden.worker._issue_has_trusted_work_pr_marker",
+                        "garden.control.worker._issue_has_trusted_work_pr_marker",
                         side_effect=lambda _t, _i, *, pr_number, **_k: pr_number != 4,
                     ),
                     mock.patch(
-                        "garden.worker._verify_pr_still_care_eligible",
+                        "garden.control.worker._verify_pr_still_care_eligible",
                         return_value=(True, "eligible", False),
                     ),
-                    mock.patch("garden.worker._fetch_open_linked_issue_numbers", return_value=(set(), True, None)),
-                    mock.patch("garden.worker._fetch_ready_issues", return_value=([], True, None)),
-                    mock.patch("garden.worker.watch_pr", side_effect=_watch),
+                    mock.patch("garden.control.worker._fetch_open_linked_issue_numbers", return_value=(set(), True, None)),
+                    mock.patch("garden.control.worker._fetch_ready_issues", return_value=([], True, None)),
+                    mock.patch("garden.control.worker.watch_pr", side_effect=_watch),
                 ):
                     run_worker(
                         catalog_path=catalog,
@@ -612,18 +612,18 @@ class TestDailyBudgetAndWorkerIntegration(unittest.TestCase):
                 "labels": [{"name": "garden:ready"}],
             }
             with (
-                mock.patch("garden.worker._fetch_authenticated_gh_login", return_value="garden-bot"),
-                mock.patch("garden.worker._fetch_open_prs_for_care", return_value=([], True, None)),
-                mock.patch("garden.worker._fetch_open_linked_issue_numbers", return_value=(set(), True, None)),
-                mock.patch("garden.worker._fetch_ready_issues", return_value=([ready_issue], True, None)),
-                mock.patch("garden.worker._verify_ready_label_authorized", return_value=(True, "authorized:owner", False)),
-                mock.patch("garden.worker._fetch_issue_claim_comments", return_value=[]),
-                mock.patch("garden.worker._admit_issue_for_launch", return_value=(True, "admitted", False)),
-                mock.patch("garden.worker.post_github_claim_marker", return_value=("url", 1796731200)),
-                mock.patch("garden.worker._run_gh", return_value=subprocess.CompletedProcess(["gh"], 0, '{"comments": []}', "")),
-                mock.patch("garden.worker._remove_ready_label", return_value=None),
+                mock.patch("garden.control.worker._fetch_authenticated_gh_login", return_value="garden-bot"),
+                mock.patch("garden.control.worker._fetch_open_prs_for_care", return_value=([], True, None)),
+                mock.patch("garden.control.worker._fetch_open_linked_issue_numbers", return_value=(set(), True, None)),
+                mock.patch("garden.control.worker._fetch_ready_issues", return_value=([ready_issue], True, None)),
+                mock.patch("garden.control.worker._verify_ready_label_authorized", return_value=(True, "authorized:owner", False)),
+                mock.patch("garden.control.worker._fetch_issue_claim_comments", return_value=[]),
+                mock.patch("garden.control.worker._admit_issue_for_launch", return_value=(True, "admitted", False)),
+                mock.patch("garden.control.worker.post_github_claim_marker", return_value=("url", 1796731200)),
+                mock.patch("garden.control.worker._run_gh", return_value=subprocess.CompletedProcess(["gh"], 0, '{"comments": []}', "")),
+                mock.patch("garden.control.worker._remove_ready_label", return_value=None),
                 mock.patch(
-                    "garden.worker.work_issue",
+                    "garden.control.worker.work_issue",
                     return_value={
                         "verdict": "SATISFIED",
                         "pr_number": 70,
@@ -741,8 +741,8 @@ class TestHubInitWorkerWorkflowAndCloudDoctor(unittest.TestCase):
                 encoding="utf-8",
             )
             with (
-                mock.patch("garden.doctor._check_gh_version", return_value=(True, "gh 2.60.0")),
-                mock.patch("garden.doctor._check_cloud_machine_identity", return_value=("garden-bot", None)),
+                mock.patch("garden.control.doctor._check_gh_version", return_value=(True, "gh 2.60.0")),
+                mock.patch("garden.control.doctor._check_cloud_machine_identity", return_value=("garden-bot", None)),
             ):
                 code, items = run_cloud_worker_doctor(catalog, skip_network=False)
             self.assertEqual(code, 0, [i.to_dict() for i in items])
@@ -754,8 +754,8 @@ class TestHubInitWorkerWorkflowAndCloudDoctor(unittest.TestCase):
             # CLI wiring check (`garden --catalog ... doctor --cloud-worker --json`)
             buf = io.StringIO()
             with (
-                mock.patch("garden.doctor._check_gh_version", return_value=(True, "gh 2.60.0")),
-                mock.patch("garden.doctor._check_cloud_machine_identity", return_value=("garden-bot", None)),
+                mock.patch("garden.control.doctor._check_gh_version", return_value=(True, "gh 2.60.0")),
+                mock.patch("garden.control.doctor._check_cloud_machine_identity", return_value=("garden-bot", None)),
                 contextlib.redirect_stdout(buf),
             ):
                 cli_rc = cli_main(
@@ -780,10 +780,10 @@ class TestHubInitWorkerWorkflowAndCloudDoctor(unittest.TestCase):
                 encoding="utf-8",
             )
             with (
-                mock.patch("garden.doctor._check_gh_version", return_value=(True, "gh 2.60.0")),
-                mock.patch("garden.doctor._check_cloud_machine_identity", return_value=("garden-bot", None)),
+                mock.patch("garden.control.doctor._check_gh_version", return_value=(True, "gh 2.60.0")),
+                mock.patch("garden.control.doctor._check_cloud_machine_identity", return_value=("garden-bot", None)),
                 mock.patch(
-                    "garden.doctor._check_git_branch_repo_private",
+                    "garden.control.doctor._check_git_branch_repo_private",
                     return_value=(False, "owner/public-state is PUBLIC"),
                 ),
             ):
@@ -804,8 +804,8 @@ class TestHubInitWorkerWorkflowAndCloudDoctor(unittest.TestCase):
                 encoding="utf-8",
             )
             with (
-                mock.patch("garden.doctor._check_gh_version", return_value=(True, "gh 2.60.0")),
-                mock.patch("garden.doctor._check_cloud_machine_identity", return_value=(None, "not logged in")),
+                mock.patch("garden.control.doctor._check_gh_version", return_value=(True, "gh 2.60.0")),
+                mock.patch("garden.control.doctor._check_cloud_machine_identity", return_value=(None, "not logged in")),
             ):
                 code, items = run_cloud_worker_doctor(catalog, skip_network=False)
             self.assertEqual(code, 1)
@@ -953,15 +953,15 @@ class TestStep2AdversarialHardening(unittest.TestCase):
                 raise RuntimeError("post-agent reflect network failure")
 
             with (
-                mock.patch("garden.worker._fetch_open_prs_for_care", return_value=([], True, None)),
-                mock.patch("garden.worker._fetch_open_linked_issue_numbers", return_value=(set(), True, None)),
-                mock.patch("garden.worker._fetch_ready_issues", return_value=([ready_issue], True, None)),
-                mock.patch("garden.worker._verify_ready_label_authorized", return_value=(True, "authorized:owner", False)),
-                mock.patch("garden.worker._fetch_issue_claim_comments", return_value=[]),
-                mock.patch("garden.worker._admit_issue_for_launch", return_value=(True, "admitted", False)),
-                mock.patch("garden.worker.post_github_claim_marker", return_value=("url", 1796731200)),
-                mock.patch("garden.worker._run_gh", return_value=subprocess.CompletedProcess(["gh"], 0, '{"comments": []}', "")),
-                mock.patch("garden.worker.work_issue", side_effect=crashing_work_issue),
+                mock.patch("garden.control.worker._fetch_open_prs_for_care", return_value=([], True, None)),
+                mock.patch("garden.control.worker._fetch_open_linked_issue_numbers", return_value=(set(), True, None)),
+                mock.patch("garden.control.worker._fetch_ready_issues", return_value=([ready_issue], True, None)),
+                mock.patch("garden.control.worker._verify_ready_label_authorized", return_value=(True, "authorized:owner", False)),
+                mock.patch("garden.control.worker._fetch_issue_claim_comments", return_value=[]),
+                mock.patch("garden.control.worker._admit_issue_for_launch", return_value=(True, "admitted", False)),
+                mock.patch("garden.control.worker.post_github_claim_marker", return_value=("url", 1796731200)),
+                mock.patch("garden.control.worker._run_gh", return_value=subprocess.CompletedProcess(["gh"], 0, '{"comments": []}', "")),
+                mock.patch("garden.control.worker.work_issue", side_effect=crashing_work_issue),
             ):
                 res = poll_worker_once(
                     [target],
@@ -1071,11 +1071,11 @@ class TestStep2AdversarialHardening(unittest.TestCase):
                 "labels": [{"name": "garden:ready"}],
             }
             with (
-                mock.patch("garden.worker._fetch_open_prs_for_care", return_value=([], True, None)),
-                mock.patch("garden.worker._fetch_open_linked_issue_numbers", return_value=(set(), True, None)),
-                mock.patch("garden.worker._fetch_ready_issues", return_value=([ready_issue], True, None)),
-                mock.patch("garden.worker._verify_ready_label_authorized", return_value=(True, "authorized:owner", False)),
-                mock.patch("garden.worker._fetch_issue_claim_comments", return_value=[]),
+                mock.patch("garden.control.worker._fetch_open_prs_for_care", return_value=([], True, None)),
+                mock.patch("garden.control.worker._fetch_open_linked_issue_numbers", return_value=(set(), True, None)),
+                mock.patch("garden.control.worker._fetch_ready_issues", return_value=([ready_issue], True, None)),
+                mock.patch("garden.control.worker._verify_ready_label_authorized", return_value=(True, "authorized:owner", False)),
+                mock.patch("garden.control.worker._fetch_issue_claim_comments", return_value=[]),
             ):
                 res = poll_worker_once(
                     [target],
@@ -1132,10 +1132,10 @@ class TestStep2AdversarialHardening(unittest.TestCase):
                 return True
 
             with (
-                mock.patch("garden.doctor.sys.platform", "linux"),
-                mock.patch("garden.doctor._bwrap_usable", side_effect=fake_bwrap),
-                mock.patch("garden.doctor._check_gh_version", return_value=(True, "gh 2.60.0")),
-                mock.patch("garden.doctor._check_cloud_machine_identity", return_value=("garden-bot", None)),
+                mock.patch("garden.control.doctor.sys.platform", "linux"),
+                mock.patch("garden.control.doctor._bwrap_usable", side_effect=fake_bwrap),
+                mock.patch("garden.control.doctor._check_gh_version", return_value=(True, "gh 2.60.0")),
+                mock.patch("garden.control.doctor._check_cloud_machine_identity", return_value=("garden-bot", None)),
             ):
                 code, items = run_cloud_worker_doctor(catalog, skip_network=False)
             self.assertEqual(code, 0)
@@ -1181,9 +1181,9 @@ class TestStep2AdversarialHardening(unittest.TestCase):
             env_without_base_url["OPENAI_API_KEY"] = "sk-test-key"
             with (
                 mock.patch.dict(os.environ, env_without_base_url, clear=True),
-                mock.patch("garden.doctor._check_gh_version", return_value=(True, "gh 2.60.0")),
-                mock.patch("garden.doctor._check_cloud_machine_identity", return_value=("garden-bot", None)),
-                mock.patch("garden.doctor._bwrap_usable", return_value=True),
+                mock.patch("garden.control.doctor._check_gh_version", return_value=(True, "gh 2.60.0")),
+                mock.patch("garden.control.doctor._check_cloud_machine_identity", return_value=("garden-bot", None)),
+                mock.patch("garden.control.doctor._bwrap_usable", return_value=True),
             ):
                 code, items = run_cloud_worker_doctor(catalog, skip_network=False)
             by_id = {i.id: i for i in items}
@@ -1298,11 +1298,11 @@ class TestStep2AdversarialHardening(unittest.TestCase):
                 review_threads_error=None,
             )
             with (
-                mock.patch("garden.pr_watch._hydrate_pr_watch_round_state", return_value=(0, set(), None, True, None)),
-                mock.patch("garden.pr_watch._fetch_authenticated_pr_watch_login", return_value="garden-bot"),
-                mock.patch("garden.pr_watch.fetch_pr_snapshot", return_value=snapshot),
-                mock.patch("garden.pr_watch._set_pr_managed_label") as set_lbl,
-                mock.patch("garden.pr_watch._run_pr_fix_round") as run_round,
+                mock.patch("garden.control.pr_watch._hydrate_pr_watch_round_state", return_value=(0, set(), None, True, None)),
+                mock.patch("garden.control.pr_watch._fetch_authenticated_pr_watch_login", return_value="garden-bot"),
+                mock.patch("garden.control.pr_watch.fetch_pr_snapshot", return_value=snapshot),
+                mock.patch("garden.control.pr_watch._set_pr_managed_label") as set_lbl,
+                mock.patch("garden.control.pr_watch._run_pr_fix_round") as run_round,
             ):
                 res = watch_pr(
                     repo,
@@ -1440,15 +1440,15 @@ class TestStep2AdversarialHardening(unittest.TestCase):
                 "labels": [{"name": "garden:ready"}],
             }
             with (
-                mock.patch("garden.worker._fetch_open_prs_for_care", return_value=([], True, None)),
-                mock.patch("garden.worker._fetch_open_linked_issue_numbers", return_value=(set(), True, None)),
-                mock.patch("garden.worker._fetch_ready_issues", return_value=([ready_issue], True, None)),
-                mock.patch("garden.worker._verify_ready_label_authorized", return_value=(True, "authorized:owner", False)),
-                mock.patch("garden.worker._fetch_issue_claim_comments", return_value=[]),
-                mock.patch("garden.worker._admit_issue_for_launch", return_value=(True, "admitted", False)),
-                mock.patch("garden.worker.post_github_claim_marker", return_value=("url", 1796731200)),
-                mock.patch("garden.worker._run_gh", return_value=subprocess.CompletedProcess(["gh"], 0, '{"comments": []}', "")),
-                mock.patch("garden.worker.work_issue", side_effect=fake_multi_step_work),
+                mock.patch("garden.control.worker._fetch_open_prs_for_care", return_value=([], True, None)),
+                mock.patch("garden.control.worker._fetch_open_linked_issue_numbers", return_value=(set(), True, None)),
+                mock.patch("garden.control.worker._fetch_ready_issues", return_value=([ready_issue], True, None)),
+                mock.patch("garden.control.worker._verify_ready_label_authorized", return_value=(True, "authorized:owner", False)),
+                mock.patch("garden.control.worker._fetch_issue_claim_comments", return_value=[]),
+                mock.patch("garden.control.worker._admit_issue_for_launch", return_value=(True, "admitted", False)),
+                mock.patch("garden.control.worker.post_github_claim_marker", return_value=("url", 1796731200)),
+                mock.patch("garden.control.worker._run_gh", return_value=subprocess.CompletedProcess(["gh"], 0, '{"comments": []}', "")),
+                mock.patch("garden.control.worker.work_issue", side_effect=fake_multi_step_work),
             ):
                 poll_worker_once(
                     [target],
@@ -1552,16 +1552,16 @@ class TestStep2AdversarialHardening(unittest.TestCase):
                 "labels": [{"name": "garden:ready"}],
             }
             with (
-                mock.patch("garden.worker._fetch_open_prs_for_care", return_value=([], True, None)),
-                mock.patch("garden.worker._fetch_open_linked_issue_numbers", return_value=(set(), True, None)),
-                mock.patch("garden.worker._fetch_ready_issues", return_value=([ready_issue], True, None)),
-                mock.patch("garden.worker._verify_ready_label_authorized", return_value=(True, "authorized:owner", False)),
-                mock.patch("garden.worker._fetch_issue_claim_comments", return_value=[]),
-                mock.patch("garden.worker._admit_issue_for_launch", return_value=(True, "admitted", False)),
-                mock.patch("garden.worker.post_github_claim_marker", return_value=("url", 1796731200)),
-                mock.patch("garden.worker._run_gh", return_value=subprocess.CompletedProcess(["gh"], 0, '{"comments": []}', "")),
-                mock.patch("garden.worker._remove_ready_label", return_value=None),
-                mock.patch("garden.worker.work_issue", side_effect=fake_work),
+                mock.patch("garden.control.worker._fetch_open_prs_for_care", return_value=([], True, None)),
+                mock.patch("garden.control.worker._fetch_open_linked_issue_numbers", return_value=(set(), True, None)),
+                mock.patch("garden.control.worker._fetch_ready_issues", return_value=([ready_issue], True, None)),
+                mock.patch("garden.control.worker._verify_ready_label_authorized", return_value=(True, "authorized:owner", False)),
+                mock.patch("garden.control.worker._fetch_issue_claim_comments", return_value=[]),
+                mock.patch("garden.control.worker._admit_issue_for_launch", return_value=(True, "admitted", False)),
+                mock.patch("garden.control.worker.post_github_claim_marker", return_value=("url", 1796731200)),
+                mock.patch("garden.control.worker._run_gh", return_value=subprocess.CompletedProcess(["gh"], 0, '{"comments": []}', "")),
+                mock.patch("garden.control.worker._remove_ready_label", return_value=None),
+                mock.patch("garden.control.worker.work_issue", side_effect=fake_work),
             ):
                 poll_worker_once(
                     [target],
@@ -1643,15 +1643,15 @@ class TestStep2AdversarialHardening(unittest.TestCase):
                 "labels": [{"name": "garden:ready"}],
             }
             with (
-                mock.patch("garden.worker._fetch_open_prs_for_care", return_value=([], True, None)),
-                mock.patch("garden.worker._fetch_open_linked_issue_numbers", return_value=(set(), True, None)),
-                mock.patch("garden.worker._fetch_ready_issues", return_value=([ready_issue], True, None)),
-                mock.patch("garden.worker._verify_ready_label_authorized", return_value=(True, "authorized:owner", False)),
-                mock.patch("garden.worker._fetch_issue_claim_comments", return_value=[]),
-                mock.patch("garden.worker._admit_issue_for_launch", return_value=(True, "admitted", False)),
-                mock.patch("garden.worker.post_github_claim_marker", return_value=("url", 1796731200)),
-                mock.patch("garden.worker._run_gh", return_value=subprocess.CompletedProcess(["gh"], 0, '{"comments": []}', "")),
-                mock.patch("garden.worker.work_issue", side_effect=fake_work),
+                mock.patch("garden.control.worker._fetch_open_prs_for_care", return_value=([], True, None)),
+                mock.patch("garden.control.worker._fetch_open_linked_issue_numbers", return_value=(set(), True, None)),
+                mock.patch("garden.control.worker._fetch_ready_issues", return_value=([ready_issue], True, None)),
+                mock.patch("garden.control.worker._verify_ready_label_authorized", return_value=(True, "authorized:owner", False)),
+                mock.patch("garden.control.worker._fetch_issue_claim_comments", return_value=[]),
+                mock.patch("garden.control.worker._admit_issue_for_launch", return_value=(True, "admitted", False)),
+                mock.patch("garden.control.worker.post_github_claim_marker", return_value=("url", 1796731200)),
+                mock.patch("garden.control.worker._run_gh", return_value=subprocess.CompletedProcess(["gh"], 0, '{"comments": []}', "")),
+                mock.patch("garden.control.worker.work_issue", side_effect=fake_work),
             ):
                 poll_worker_once(
                     [target],

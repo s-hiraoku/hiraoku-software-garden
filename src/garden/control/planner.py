@@ -25,7 +25,7 @@ from garden.plan_core import (
     render_work_marker,
     validate_work_plan,
 )
-from garden.report import _ensure_managed_label, _with_repo
+from garden.control.report import _ensure_managed_label, _with_repo
 
 
 def _parse_created_issue_number(url_or_stdout: str) -> int:

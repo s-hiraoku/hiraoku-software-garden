@@ -16,7 +16,7 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from garden import __version__
-from garden.catalog import _REPO_ID_RE, _slugify_repo_id, read_catalog
+from garden.control.catalog import _REPO_ID_RE, _slugify_repo_id, read_catalog
 from garden.definition import GARDEN_DEF_REL_PATH, DefinitionError
 from garden.fs_utils import is_strict_int
 from garden.git_utils import (
@@ -214,7 +214,7 @@ class IntakeConfig:
     @property
     def store_path(self) -> Path:
         # A mirrored Proposal Store (store_backend = "state_store") is worked on in a
-        # per-operation scratch directory; see garden.proposal_store_sync.
+        # per-operation scratch directory; see garden.control.proposal_store_sync.
         override = PROPOSAL_STORE_PATH_OVERRIDE.get()
         if override is not None:
             return override
@@ -1321,8 +1321,8 @@ def _render_hub_worker_workflow(
     loops: Mapping[str, Any] | None = None,
     hook_env: Sequence[str] = (),
 ) -> str:
-    # `garden.loops` reads this module's worker settings.
-    from garden.loops import worker_workflow_blocks
+    # `garden.control.loops` reads this module's worker settings.
+    from garden.control.loops import worker_workflow_blocks
 
     triggers, select = worker_workflow_blocks(hub_id, loops or {})
     text = _WORKER_WORKFLOW.replace("@LOOP_TRIGGERS@\n", triggers).replace(
@@ -1554,8 +1554,8 @@ def write_worker_workflow(
     path = root / ".github" / "workflows" / "worker.yml"
     if path.exists() and not force:
         raise ValueError(f"{path.relative_to(root).as_posix()} already exists; pass --force to overwrite")
-    from garden.hooks import hook_env_names, read_hooks
-    from garden.loops import read_loops
+    from garden.control.hooks import hook_env_names, read_hooks
+    from garden.control.loops import read_loops
 
     loops = read_loops(catalog)
     hook_env = hook_env_names(read_hooks(catalog))

@@ -8,7 +8,7 @@ import unittest
 from unittest.mock import patch
 
 from garden.definition import DefinitionError, load_definition_bytes
-from garden.pr_watch import watch_pr
+from garden.control.pr_watch import watch_pr
 from tests.helpers import commit_all, git
 from tests.test_engine import _build_fixture_repo
 
@@ -107,9 +107,9 @@ class RequireReviewTests(unittest.TestCase):
                 definition.write_text(base + local_config)
                 commit_all(repo)
             with (
-                patch("garden.pr_watch._run_gh", side_effect=fake_gh),
+                patch("garden.control.pr_watch._run_gh", side_effect=fake_gh),
                 patch(
-                    "garden.pr_watch._run_pr_fix_round",
+                    "garden.control.pr_watch._run_pr_fix_round",
                     return_value={"outcome": "waiting", "cost_usd": 0.0},
                 ) as fix_round,
             ):
@@ -202,7 +202,7 @@ class RequireReviewTests(unittest.TestCase):
         self.assertEqual(self.fix_rounds, 1)
         self.assertIn(name, reasons)
         with patch(
-            "garden.pr_watch._fetch_review_threads_graphql", return_value=([], False, "down")
+            "garden.control.pr_watch._fetch_review_threads_graphql", return_value=([], False, "down")
         ):
             outcome = self._watch(statusCheckRollup=cancelled)
         self.assertEqual(outcome, ("inconclusive", ["review_threads_incomplete", name]))

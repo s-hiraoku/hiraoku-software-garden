@@ -10,15 +10,15 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-import garden.worker as worker
+import garden.control.worker as worker
 from garden.definition import DefinitionError
-from garden.hub import (
+from garden.control.hub import (
     DEFAULT_CLAIM_TTL_MARGIN_SEC,
     DEFAULT_WORKER_CLAIM_TTL_SEC,
     init_hub,
     read_worker_config,
 )
-from garden.report import (
+from garden.control.report import (
     filter_trusted_claim_comments,
     find_earlier_foreign_active_claim,
     find_foreign_active_claim,
@@ -455,13 +455,13 @@ class TestStatelessFailureBackoffAndRelabel(unittest.TestCase):
         def run_ephemeral_cycle():
             # Every call passes a fresh empty `failure_state={}` simulating a brand-new cloud runner!
             with (
-                patch("garden.worker._fetch_open_linked_issue_numbers", return_value=(set(), True, None)),
-                patch("garden.worker._fetch_ready_issues", return_value=([_issue(10)], True, None)),
-                patch("garden.worker._run_gh", side_effect=fake_run_gh),
-                patch("garden.worker._fetch_user_repo_permission", return_value="admin"),
-                patch("garden.worker.post_github_claim_marker", side_effect=fake_claim),
-                patch("garden.worker.work_issue", side_effect=fake_work),
-                patch("garden.worker._remove_ready_label", return_value=None),
+                patch("garden.control.worker._fetch_open_linked_issue_numbers", return_value=(set(), True, None)),
+                patch("garden.control.worker._fetch_ready_issues", return_value=([_issue(10)], True, None)),
+                patch("garden.control.worker._run_gh", side_effect=fake_run_gh),
+                patch("garden.control.worker._fetch_user_repo_permission", return_value="admin"),
+                patch("garden.control.worker.post_github_claim_marker", side_effect=fake_claim),
+                patch("garden.control.worker.work_issue", side_effect=fake_work),
+                patch("garden.control.worker._remove_ready_label", return_value=None),
             ):
                 return worker.poll_worker_once(
                     [self.target],
@@ -550,17 +550,17 @@ class TestStatelessFailureBackoffAndRelabel(unittest.TestCase):
 
         def run_with_relabel(lbl_ts: float):
             with (
-                patch("garden.worker._fetch_open_linked_issue_numbers", return_value=(set(), True, None)),
-                patch("garden.worker._fetch_ready_issues", return_value=([_issue(33)], True, None)),
-                patch("garden.worker._fetch_ready_label_timestamp", return_value=lbl_ts),
-                patch("garden.worker._verify_ready_label_authorized", return_value=(True, "ok", False)),
-                patch("garden.worker._verify_issue_still_eligible", return_value=(True, "eligible", False)),
+                patch("garden.control.worker._fetch_open_linked_issue_numbers", return_value=(set(), True, None)),
+                patch("garden.control.worker._fetch_ready_issues", return_value=([_issue(33)], True, None)),
+                patch("garden.control.worker._fetch_ready_label_timestamp", return_value=lbl_ts),
+                patch("garden.control.worker._verify_ready_label_authorized", return_value=(True, "ok", False)),
+                patch("garden.control.worker._verify_issue_still_eligible", return_value=(True, "eligible", False)),
                 patch(
-                    "garden.worker.work_issue",
+                    "garden.control.worker.work_issue",
                     side_effect=lambda root, *, issue_number, **kw: executed.append(issue_number)
                     or {"verdict": "SATISFIED", "pr_number": 1, "exit_code": 0},
                 ),
-                patch("garden.worker._remove_ready_label", return_value=None),
+                patch("garden.control.worker._remove_ready_label", return_value=None),
             ):
                 return worker.poll_worker_once(
                     [local_target],
@@ -650,8 +650,8 @@ check = ["python3", "-c", "pass"]
                 return {"status": "idle", "processed": [], "exit_code": 0}
 
             with (
-                patch("garden.worker._run_gh", side_effect=fake_gh),
-                patch("garden.worker.poll_worker_once", side_effect=fake_poll),
+                patch("garden.control.worker._run_gh", side_effect=fake_gh),
+                patch("garden.control.worker.poll_worker_once", side_effect=fake_poll),
             ):
                 res = worker.run_worker(
                     catalog_path=catalog,
@@ -695,7 +695,7 @@ check = ["python3", "-c", "pass"]
             ):
                 ev_payload = [[{"event": "labeled", "label": {"name": "garden:ready"}, "actor": actor}]]
                 with patch(
-                    "garden.worker._run_gh",
+                    "garden.control.worker._run_gh",
                     return_value=subprocess.CompletedProcess(["gh"], 0, json.dumps(ev_payload), ""),
                 ):
                     ok, reason, is_err = worker._verify_ready_label_authorized(
@@ -767,13 +767,13 @@ check = ["python3", "-c", "pass"]
                 return "https://github.com/s-hiraoku/app/issues/1#c1", int(kwargs.get("ts") or 1000)
 
             with (
-                patch("garden.worker._fetch_authenticated_gh_login", return_value="my-app[bot]"),
-                patch("garden.worker._fetch_open_prs_for_care", return_value=([], True, None)),
-                patch("garden.worker._fetch_open_linked_issue_numbers", return_value=(set(), True, None)),
-                patch("garden.worker._fetch_ready_issues", return_value=([_issue(1)], True, None)),
-                patch("garden.worker._verify_ready_label_authorized", return_value=(True, "authorized:owner(admin)", False)),
+                patch("garden.control.worker._fetch_authenticated_gh_login", return_value="my-app[bot]"),
+                patch("garden.control.worker._fetch_open_prs_for_care", return_value=([], True, None)),
+                patch("garden.control.worker._fetch_open_linked_issue_numbers", return_value=(set(), True, None)),
+                patch("garden.control.worker._fetch_ready_issues", return_value=([_issue(1)], True, None)),
+                patch("garden.control.worker._verify_ready_label_authorized", return_value=(True, "authorized:owner(admin)", False)),
                 patch(
-                    "garden.worker._run_gh",
+                    "garden.control.worker._run_gh",
                     return_value=subprocess.CompletedProcess(
                         ["gh"],
                         0,
@@ -781,12 +781,12 @@ check = ["python3", "-c", "pass"]
                         "",
                     ),
                 ),
-                patch("garden.worker.post_github_claim_marker", side_effect=fake_claim),
+                patch("garden.control.worker.post_github_claim_marker", side_effect=fake_claim),
                 patch(
-                    "garden.worker.work_issue",
+                    "garden.control.worker.work_issue",
                     return_value={"verdict": "SATISFIED", "pr_number": 9, "pr_url": "u", "exit_code": 0},
                 ),
-                patch("garden.worker._remove_ready_label", return_value=None),
+                patch("garden.control.worker._remove_ready_label", return_value=None),
             ):
                 res_ok = worker.run_worker(
                     catalog_path=cat_with_hub,

@@ -13,14 +13,14 @@ from types import SimpleNamespace
 import unittest
 from unittest import mock
 
-import garden.schedule_analysis as analysis
+import garden.control.schedule_analysis as analysis
 from garden.cli import main as cli_main
 from garden.definition import AgentConfig
-from garden.doctor import _check_parallel_schedule
-from garden.hub import RUNNER_ID_RE, _render_hub_worker_workflow, read_worker_config
-from garden.schedule_analysis import ANALYSIS_SCHEMA, IssueText, parse_analysis
-from garden.schedule_lanes import finish_worker_run, lane_runner_id, split_lane_id
-from garden.state_store import (
+from garden.control.doctor import _check_parallel_schedule
+from garden.control.hub import RUNNER_ID_RE, _render_hub_worker_workflow, read_worker_config
+from garden.control.schedule_analysis import ANALYSIS_SCHEMA, IssueText, parse_analysis
+from garden.control.schedule_lanes import finish_worker_run, lane_runner_id, split_lane_id
+from garden.control.state_store import (
     DirectoryStateStore,
     StateStoreConflictError,
     StateStoreError,
@@ -29,7 +29,7 @@ from garden.state_store import (
     reserve_state_store_run,
     update_schedule_section,
 )
-from garden.worker import run_worker
+from garden.control.worker import run_worker
 from tests.helpers import commit_all, git, init_target_repo
 from tests.test_worker_schedule import _Fixture, _dep, _issue, _pr, _work_marker
 
@@ -126,7 +126,7 @@ class _LanesFixture(_Fixture):
     def github(self):
         with (
             super().github(),
-            mock.patch("garden.worker._approved_definition", side_effect=self._definition),
+            mock.patch("garden.control.worker._approved_definition", side_effect=self._definition),
         ):
             yield
 
@@ -158,7 +158,7 @@ class _LanesFixture(_Fixture):
 
     def finish(self, plan_id: str, *, wake=None) -> dict:
         with mock.patch(
-            "garden.schedule_lanes.send_wake", side_effect=wake, return_value={"sent": True}
+            "garden.control.schedule_lanes.send_wake", side_effect=wake, return_value={"sent": True}
         ) as self.wake:
             return finish_worker_run(
                 self.catalog,
@@ -258,7 +258,7 @@ class ScopeEstimateTests(_Case):
         self.fx.blocked_by = {2: [_dep(9)]}
         self.fx.agent_says({1: ["src/a.py"], 2: ["src/b.py"]}, deps={1: [2, 404], 2: []})
         with mock.patch(
-            "garden.schedule_estimates.existing_issues", side_effect=lambda t, n: set(n) - {404}
+            "garden.control.schedule_estimates.existing_issues", side_effect=lambda t, n: set(n) - {404}
         ):
             result = self.fx.plan()
         self.assertEqual(self._lanes(result), {})
@@ -447,7 +447,7 @@ class LaneTests(_Case):
         care = []
         for lane_id in ("app-1", "app-2"):
             with mock.patch(
-                "garden.worker._care_for_open_prs", return_value=([], [], [], [], False)
+                "garden.control.worker._care_for_open_prs", return_value=([], [], [], [], False)
             ) as cared:
                 self.fx.lane(lane_id, plan["plan_id"])
             started.append(self.fx.started())
@@ -481,7 +481,7 @@ class LaneTests(_Case):
         self.fx.issues = [_issue(1)]
         old = self.fx.plan()["plan_id"]
         self.fx.plan()
-        with mock.patch("garden.worker._care_for_open_prs") as cared:
+        with mock.patch("garden.control.worker._care_for_open_prs") as cared:
             result = self.fx.lane("app-1", old)
         self.assertEqual(self.fx.started(), [])
         cared.assert_not_called()
@@ -499,13 +499,13 @@ class LaneTests(_Case):
 
     def test_claim_left_by_a_killed_lane_does_not_block_a_new_plan(self) -> None:
         self.fx.issues = [_issue(1)]
-        with mock.patch("garden.worker.find_foreign_active_claim", return_value=None) as find:
+        with mock.patch("garden.control.worker.find_foreign_active_claim", return_value=None) as find:
             self.fx.plan()
         self.assertEqual(find.call_args.kwargs["own_lane_runner_ids"], ("cloud-ci-app-1",))
 
     def test_open_pr_alone_gets_a_lane_unless_it_only_waits(self) -> None:
         care_result = ([], [{"repo": "app", "pr_number": 70}], [], [], False)
-        with mock.patch("garden.worker._care_for_open_prs", return_value=care_result) as cared:
+        with mock.patch("garden.control.worker._care_for_open_prs", return_value=care_result) as cared:
             plan = self.fx.plan()
         self.assertTrue(cared.call_args.kwargs["skip_waiting"])
         self.assertEqual(plan["lanes"], [{"id": "app-1", "repo": "app"}])
@@ -579,7 +579,7 @@ class LaneTests(_Case):
                     raise StateStoreConflictError("busy")
                 return super().write(data, expected_version=expected_version)
 
-        with tempfile.TemporaryDirectory() as tmp, mock.patch("garden.state_store.time.sleep"):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch("garden.control.state_store.time.sleep"):
             ok, _, _ = reserve_state_store_run(
                 BusyStore(Path(tmp), hub_id="h"),
                 daily_cost_usd=None,
@@ -604,8 +604,8 @@ class LaneTests(_Case):
 
         with (
             tempfile.TemporaryDirectory() as tmp,
-            mock.patch("garden.state_store.time.sleep"),
-            mock.patch("garden.state_store.datetime") as fake,
+            mock.patch("garden.control.state_store.time.sleep"),
+            mock.patch("garden.control.state_store.datetime") as fake,
         ):
             fake.now.side_effect = lambda tz=None: datetime.fromtimestamp(clock[0], tz)
             _, _, snap = reserve_state_store_run(
@@ -626,8 +626,8 @@ class FinishTests(_Case):
         self.fx.issues = [_issue(1), _issue(2)]
         self.fx.agent_says({1: ["src/a.py"], 2: ["src/b.py"]})
         with (
-            mock.patch("garden.worker.reconcile_state_store_usage", side_effect=StateStoreError("x")),
-            mock.patch("garden.worker.update_schedule_section", side_effect=StateStoreError("x")),
+            mock.patch("garden.control.worker.reconcile_state_store_usage", side_effect=StateStoreError("x")),
+            mock.patch("garden.control.worker.update_schedule_section", side_effect=StateStoreError("x")),
         ):
             plan = self.fx._run(
                 "plan", plan_only=True, result_file=self.fx.results_dir / "plan" / "plan.json"
@@ -731,7 +731,7 @@ class FinishTests(_Case):
             planned += [n for issues in self._lanes(plan).values() for n in issues]
             lane_id = plan["lanes"][0]["id"]
             with mock.patch(
-                "garden.worker.recheck_before_launch", return_value=("waiting_merge:#9",)
+                "garden.control.worker.recheck_before_launch", return_value=("waiting_merge:#9",)
             ):
                 self.fx.lane(lane_id, plan["plan_id"])
             done = self.fx.finish(plan["plan_id"])

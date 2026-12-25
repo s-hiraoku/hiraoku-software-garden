@@ -10,8 +10,8 @@ import unittest
 from pathlib import Path
 
 from garden.cli import main as cli_main
-from garden.hub import read_worker_config
-from garden.loops import read_loops, scheduled_loops
+from garden.control.hub import read_worker_config
+from garden.control.loops import read_loops, scheduled_loops
 from tests.helpers import git
 
 WAKE = ".github/workflows/garden-wake.yml"

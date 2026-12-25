@@ -37,9 +37,9 @@ WATCHED_SOURCE_FILES: tuple[str, ...] = (
     "src/garden/definition.py",
     "src/garden/guard.py",
     "src/garden/publish.py",
-    "src/garden/intake.py",
-    "src/garden/worker.py",
-    "src/garden/handoff/__init__.py",
+    "src/garden/control/intake.py",
+    "src/garden/control/worker.py",
+    "src/garden/control/handoff/__init__.py",
 )
 
 # --update-fingerprint rewrites the dict between these two comment lines.
@@ -52,9 +52,9 @@ SOURCE_FINGERPRINTS: dict[str, str] = {
     "src/garden/definition.py": "2a704fd775594f98ce3bbd8c2e517807036e71fe91863d553f8cbbad197970d8",
     "src/garden/guard.py": "fd7838ac4033a0554baec0dc91e312a1b5d90f3e3d347c52302d728fccc1c131",
     "src/garden/publish.py": "9f8f9652d6bb88a5b8e55703a257c80d9f6ba3b3c2dc50a6f28f608e5fbeafd0",
-    "src/garden/intake.py": "07493c31b5c38af3f0d727190ad5716e20cbee7dfe941d8a748251082ef861af",
-    "src/garden/worker.py": "44a258359669993536a54db784896934ccadc8611f22d66a755a830a1bd17307",
-    "src/garden/handoff/__init__.py": "6775ac6c4bad944dfffed9009e84e8d4332a567bf2e0744db80b17458b3c56c8",
+    "src/garden/control/intake.py": "dbcd0d598e885cdf18f57adf2e7f3a5f7c3eff5088da21726bdb0c7832b8153f",
+    "src/garden/control/worker.py": "fa70419ab575b9a4dc5d1f4dcab92cf4939adc72d62cad862acecd9895c0d5fb",
+    "src/garden/control/handoff/__init__.py": "c98d79199f0b3bdc2e353664a85a7c464ee812bfff44826449ef95901adea8cb",
 }
 # END SOURCE_FINGERPRINTS
 
@@ -1590,7 +1590,7 @@ def check_work_plan_invariants() -> dict[str, Any]:
       - dependency graph is acyclic (no self-deps or cycles)
       - `order` is a valid topological ordering of the dependency DAG
     """
-    from garden.planner import PlanValidationError, validate_work_plan
+    from garden.control.planner import PlanValidationError, validate_work_plan
     from garden.spec import ApprovedSpecRecord, SpecDocument
 
     doc = SpecDocument(
@@ -1751,11 +1751,11 @@ def check_intake_no_direct_work_invariants() -> dict[str, Any]:
          effective delegation mode `observe_only`.
     """
     from garden.definition import load_definition_bytes
-    from garden.handoff import Origin, format_proposal_origin_marker
-    from garden.hub import IntakeConfig, IntakeHandoffConfig, IntakeSenderConfig
+    from garden.control.handoff import Origin, format_proposal_origin_marker
+    from garden.control.hub import IntakeConfig, IntakeHandoffConfig, IntakeSenderConfig
     from garden.proposal import build_transcribed_body, compute_summary_sha, check_proposal_bytes, ApprovedSpecView
-    from garden.proposal_store import ProposalStore
-    from garden.worker import WorkerTarget, _verify_ready_label_authorized
+    from garden.control.proposal_store import ProposalStore
+    from garden.control.worker import WorkerTarget, _verify_ready_label_authorized
 
     violations: list[dict[str, Any]] = []
     states_checked = 0
@@ -2000,8 +2000,8 @@ def check_intake_no_direct_work_invariants() -> dict[str, Any]:
         )
 
         with (
-            patch("garden.intake.read_intake_config", return_value=cfg),
-            patch("garden.intake._validate_intake_git_safety", return_value=None),
+            patch("garden.control.intake.read_intake_config", return_value=cfg),
+            patch("garden.control.intake._validate_intake_git_safety", return_value=None),
         ):
             for actor_kind, marker_state, st_kind, ref_mode, body_tamper, flow_kind in itertools.product(
                 ("app_bot_in_list", "machine_user_in_list", "unlisted_bot"),
@@ -2081,15 +2081,15 @@ def check_intake_no_direct_work_invariants() -> dict[str, Any]:
                 verified_out: dict[str, Any] = {}
                 with (
                     patch(
-                        "garden.worker._fetch_ready_label_event",
+                        "garden.control.worker._fetch_ready_label_event",
                         return_value=(actor_specs[actor_kind], 1000.0, None),
                     ),
                     patch(
-                        "garden.worker._fetch_live_issue_for_proposal",
+                        "garden.control.worker._fetch_live_issue_for_proposal",
                         return_value=(live_issue, None),
                     ),
                     patch(
-                        "garden.intake._load_approved_definition_for_repo",
+                        "garden.control.intake._load_approved_definition_for_repo",
                         return_value=(chosen_def, cp_root, "a" * 40, ""),
                     ),
                 ):
@@ -2208,15 +2208,15 @@ def check_intake_no_direct_work_invariants() -> dict[str, Any]:
                     h_out: dict[str, Any] = {}
                     with (
                         patch(
-                            "garden.worker._fetch_ready_label_event",
+                            "garden.control.worker._fetch_ready_label_event",
                             return_value=(actor_specs["app_bot_in_list"], 1000.0, None),
                         ),
                         patch(
-                            "garden.worker._fetch_live_issue_for_proposal",
+                            "garden.control.worker._fetch_live_issue_for_proposal",
                             return_value=(h_issue, None),
                         ),
                         patch(
-                            "garden.intake._load_approved_definition_for_repo",
+                            "garden.control.intake._load_approved_definition_for_repo",
                             return_value=(def_observe_only, cp_root, "a" * 40, ""),
                         ),
                     ):

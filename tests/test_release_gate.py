@@ -7,7 +7,7 @@ from pathlib import Path
 import tempfile
 import unittest
 
-from garden.release_gate import run_template_release_gate
+from garden.control.release_gate import run_template_release_gate
 from tests.helpers import run_cli
 
 

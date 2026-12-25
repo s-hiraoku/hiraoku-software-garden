@@ -469,20 +469,20 @@ def check_single_source_helpers(src_root: Path = SRC_ROOT) -> list[str]:
         rel_to_src = path.relative_to(src_root).as_posix()
         rel_disp = path.relative_to(REPO_ROOT) if path.is_relative_to(REPO_ROOT) else path
         for lineno, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
-            if rel_to_src != "issues.py" and _VIEWER_LOGIN_RE.search(line):
+            if rel_to_src != "control/issues.py" and _VIEWER_LOGIN_RE.search(line):
                 errors.append(
                     f"{rel_disp}:{lineno}: duplicate gh viewer login query; "
-                    "use garden.issues.fetch_authenticated_gh_login instead"
+                    "use garden.control.issues.fetch_authenticated_gh_login instead"
                 )
             if _PID_TMP_RE.search(line):
                 errors.append(
                     f"{rel_disp}:{lineno}: predictable PID temp file write; "
                     "use garden.fs_utils.atomic_write_private_bytes instead"
                 )
-            if rel_to_src not in ("issues.py", "repo_identity.py") and _GITHUB_URL_REGEX_RE.search(line):
+            if rel_to_src not in ("control/issues.py", "repo_identity.py") and _GITHUB_URL_REGEX_RE.search(line):
                 errors.append(
                     f"{rel_disp}:{lineno}: hand-rolled github.com remote regex; "
-                    "use garden.repo_identity.parse_repo_identity or garden.issues.parse_github_owner_repo instead"
+                    "use garden.repo_identity.parse_repo_identity or garden.control.issues.parse_github_owner_repo instead"
                 )
     return errors
 
@@ -570,7 +570,7 @@ def check_control_plane_workflow_checkout_credentials(
         src_parent = str(SRC_ROOT.parent)
         if src_parent not in sys.path:
             sys.path.insert(0, src_parent)
-        from garden.hub import _render_hub_watch_workflow, _render_hub_worker_workflow
+        from garden.control.hub import _render_hub_watch_workflow, _render_hub_worker_workflow
 
         workflows = {
             "hub-watch.yml": _render_hub_watch_workflow("v0.0.0"),
@@ -1154,12 +1154,18 @@ def _check_worker_test_pins(test_text: str, filename: str, version: str) -> list
 def check_worker_version_alignment(repo_root: Path = REPO_ROOT) -> list[str]:
     """Fail when the worker.yml floor or its operative pins lag garden.__version__.
 
-    The floor in src/garden/hub.py must be derived from __version__. Operative pins in
+    The floor in src/garden/control/hub.py must be derived from __version__. Operative pins in
     docs/guides/worker-cloud.md, ``older than vX.Y.Z`` assertions, and literal
     nursery_ref values passed with with_worker_workflow=True must match that version.
     """
     version_path = repo_root / "src" / "garden" / "__init__.py"
-    hub_path = repo_root / "src" / "garden" / "hub.py"
+    hub_path = repo_root / "src" / "garden" / "control" / "hub.py"
+    hub_rel = "src/garden/control/hub.py"
+    if not hub_path.is_file():
+        legacy_hub_path = repo_root / "src" / "garden" / "hub.py"
+        if legacy_hub_path.is_file():
+            hub_path = legacy_hub_path
+            hub_rel = "src/garden/hub.py"
     guide_path = repo_root / "docs" / "guides" / "worker-cloud.md"
     missing = [path for path in (version_path, hub_path, guide_path) if not path.is_file()]
     if missing:
@@ -1176,7 +1182,7 @@ def check_worker_version_alignment(repo_root: Path = REPO_ROOT) -> list[str]:
     errors.extend(
         _check_min_worker_assignment(
             hub_path.read_text(encoding="utf-8"),
-            "src/garden/hub.py",
+            hub_rel,
             version,
         )
     )
@@ -1367,38 +1373,39 @@ MODULE_LAYERS: dict[str, int] = {
     "garden.lessons": 1,
     "garden.replay": 1,
     "garden.harness_setup": 1,
-    # 2. Execution Adapters: GitHub API, control plane, workers, PR watch, loops, scheduling, intake.
-    "garden.catalog": 2,
-    "garden.issues": 2,
-    "garden.report": 2,
-    "garden.planner": 2,
-    "garden.release_gate": 2,
-    "garden.hub": 2,
-    "garden.hub_watch": 2,
-    "garden.wake": 2,
-    "garden.hooks": 2,
-    "garden.state_store": 2,
-    "garden.work": 2,
-    "garden.pr_watch": 2,
-    "garden.worker": 2,
-    "garden.worker_state": 2,
-    "garden.loops": 2,
-    "garden.loop_schedulers": 2,
-    "garden.schedule": 2,
-    "garden.schedule_analysis": 2,
-    "garden.schedule_estimates": 2,
-    "garden.schedule_inputs": 2,
-    "garden.schedule_lanes": 2,
-    "garden.intake": 2,
-    "garden.handoff": 2,
-    "garden.handoff.github_issue": 2,
-    "garden.proposal_store": 2,
-    "garden.proposal_store_sync": 2,
-    "garden.doctor": 2,
-    "garden.health": 2,
-    "garden.fleet": 2,
-    "garden.metrics": 2,
-    "garden.work_metrics": 2,
+    # 2. Execution Adapters / Control Plane: GitHub API, control plane, workers, PR watch, loops, scheduling, intake.
+    "garden.control": 2,
+    "garden.control.catalog": 2,
+    "garden.control.issues": 2,
+    "garden.control.report": 2,
+    "garden.control.planner": 2,
+    "garden.control.release_gate": 2,
+    "garden.control.hub": 2,
+    "garden.control.hub_watch": 2,
+    "garden.control.wake": 2,
+    "garden.control.hooks": 2,
+    "garden.control.state_store": 2,
+    "garden.control.work": 2,
+    "garden.control.pr_watch": 2,
+    "garden.control.worker": 2,
+    "garden.control.worker_state": 2,
+    "garden.control.loops": 2,
+    "garden.control.loop_schedulers": 2,
+    "garden.control.schedule": 2,
+    "garden.control.schedule_analysis": 2,
+    "garden.control.schedule_estimates": 2,
+    "garden.control.schedule_inputs": 2,
+    "garden.control.schedule_lanes": 2,
+    "garden.control.intake": 2,
+    "garden.control.handoff": 2,
+    "garden.control.handoff.github_issue": 2,
+    "garden.control.proposal_store": 2,
+    "garden.control.proposal_store_sync": 2,
+    "garden.control.doctor": 2,
+    "garden.control.health": 2,
+    "garden.control.fleet": 2,
+    "garden.control.metrics": 2,
+    "garden.control.work_metrics": 2,
     # 3. Entrypoint: CLI wiring.
     "garden.cli": 3,
     "garden.cli_parser": 3,

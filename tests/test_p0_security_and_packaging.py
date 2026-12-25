@@ -1,7 +1,7 @@
 """Regression tests for P0 security & packaging hardening (audit 2026-12-17).
 
 Covers:
-- Packaging: `pyproject.toml` includes every `src/garden/**` package (including `garden.handoff`).
+- Packaging: `pyproject.toml` includes every `src/garden/**` package (including `garden.control.handoff`).
 - C1: Unauthenticated PR/Issue comment markers cannot bypass `run_flow` / `notify_tracking_issues`.
 - H3: Linux `bwrap` masks regular home credential files via `--ro-bind /dev/null` and isolates PID/IPC.
 - H4: `$GARDEN_AGENT_RESPONSE` and `plan.json` symlinks are rejected before read/write.
@@ -23,8 +23,8 @@ from unittest import mock
 from garden.adapters.base import AgentRequest
 from garden.adapters.command import run_command_adapter
 from garden.definition import AgentConfig
-from garden.hub import IntakeConfig, IntakeHandoffConfig, IntakeSenderConfig, WorkerStateConfig
-from garden.pr_watch import (
+from garden.control.hub import IntakeConfig, IntakeHandoffConfig, IntakeSenderConfig, WorkerStateConfig
+from garden.control.pr_watch import (
     DEFAULT_TRUSTED_REVIEW_BOTS,
     _bwrap_usable,
     _detect_review_bot_pending,
@@ -32,15 +32,15 @@ from garden.pr_watch import (
     _resolve_pr_sandbox_prefix,
     fetch_pr_snapshot,
 )
-from garden.proposal_store_sync import (
+from garden.control.proposal_store_sync import (
     PROPOSAL_STORE_STATE_KEY,
     ProposalStoreSyncError,
     encode_bundle,
     synced_proposal_store,
 )
-from garden.report import fetch_github_issue_comments, filter_trusted_marker_comments
+from garden.control.report import fetch_github_issue_comments, filter_trusted_marker_comments
 from garden.spec import verify_trust_anchor
-from garden.state_store import DirectoryStateStore
+from garden.control.state_store import DirectoryStateStore
 from tests.helpers import PSTACK_SHA, commit_all, git, init_target_repo, sample_spec
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -50,7 +50,7 @@ class P0SecurityAndPackagingTests(unittest.TestCase):
     def test_pyproject_declares_every_src_garden_package(self) -> None:
         data = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
         declared = set(data["tool"]["setuptools"]["packages"])
-        self.assertIn("garden.handoff", declared)
+        self.assertIn("garden.control.handoff", declared)
         for init_py in (REPO_ROOT / "src" / "garden").rglob("__init__.py"):
             pkg = ".".join(init_py.parent.relative_to(REPO_ROOT / "src").parts)
             self.assertIn(pkg, declared, f"missing package in pyproject.toml: {pkg}")
@@ -113,7 +113,7 @@ class P0SecurityAndPackagingTests(unittest.TestCase):
         proc = subprocess.CompletedProcess(
             ["gh"], 0, stdout=json.dumps({"comments": raw_comments}), stderr=""
         )
-        with mock.patch("garden.report.subprocess.run", return_value=proc):
+        with mock.patch("garden.control.report.subprocess.run", return_value=proc):
             fetched = fetch_github_issue_comments(42)
         self.assertEqual(
             fetched,
@@ -152,7 +152,7 @@ class P0SecurityAndPackagingTests(unittest.TestCase):
             calls.append(list(cmd))
             return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(graphql_payload), stderr="")
 
-        with mock.patch("garden.report.subprocess.run", side_effect=_fake_gql):
+        with mock.patch("garden.control.report.subprocess.run", side_effect=_fake_gql):
             fetched_gql = fetch_github_issue_comments(42, gh_repo="github.com/s-hiraoku/example")
         self.assertEqual(fetched_gql, ["real-gha-bot-marker"])
         self.assertEqual(calls[0][:3], ["gh", "api", "graphql"])
@@ -179,9 +179,9 @@ class P0SecurityAndPackagingTests(unittest.TestCase):
             step_dir.mkdir()
 
             with (
-                mock.patch("garden.pr_watch.platform.system", return_value="Linux"),
-                mock.patch("garden.pr_watch._bwrap_usable", return_value=True),
-                mock.patch("garden.pr_watch.Path.home", return_value=fake_home),
+                mock.patch("garden.control.pr_watch.platform.system", return_value="Linux"),
+                mock.patch("garden.control.pr_watch._bwrap_usable", return_value=True),
+                mock.patch("garden.control.pr_watch.Path.home", return_value=fake_home),
             ):
                 prefix = _resolve_pr_sandbox_prefix(wt, step_dir, allow_network=False)
 
@@ -661,7 +661,7 @@ check = "c1"
                 return subprocess.CompletedProcess(["gh", *args], 0, stdout="none\n", stderr="")
             raise AssertionError(f"unexpected gh call: {args}")
 
-        with mock.patch("garden.pr_watch._run_gh", side_effect=_fake_pr_watch_gh):
+        with mock.patch("garden.control.pr_watch._run_gh", side_effect=_fake_pr_watch_gh):
             snap = fetch_pr_snapshot(73, cwd=REPO_ROOT, fetch_failed_logs=False)
         self.assertTrue(snap.review_threads_complete)
         self.assertTrue(snap.review_pending)
@@ -700,7 +700,7 @@ check = "c1"
             )
 
             with mock.patch(
-                "garden.proposal_store_sync.materialize",
+                "garden.control.proposal_store_sync.materialize",
                 side_effect=ProposalStoreSyncError("simulated disk full during materialize"),
             ):
                 with self.assertRaisesRegex(
@@ -736,8 +736,8 @@ check = "c1"
 
     def test_coderabbit_followups_check_step_tamper_and_typed_comment_enrichment(self) -> None:
         from garden.engine import run_flow
-        from garden.pr_watch import _hydrate_pr_watch_round_state
-        from garden.worker import WorkerTarget, _fetch_issue_claim_comments
+        from garden.control.pr_watch import _hydrate_pr_watch_round_state
+        from garden.control.worker import WorkerTarget, _fetch_issue_claim_comments
 
         # 1) Check step creating a symlinked step.json must finalize cleanly as NEEDS_HUMAN (no crash)
         with tempfile.TemporaryDirectory() as tmp:
@@ -867,7 +867,7 @@ on_inconclusive = "retry"
                 )
             raise AssertionError(f"unexpected gh args: {args}")
 
-        with mock.patch("garden.pr_watch._run_gh", side_effect=_fake_untyped_then_graphql):
+        with mock.patch("garden.control.pr_watch._run_gh", side_effect=_fake_untyped_then_graphql):
             rounds, _, _, ok, err = _hydrate_pr_watch_round_state(
                 99,
                 cwd=REPO_ROOT,
@@ -886,7 +886,7 @@ on_inconclusive = "retry"
             gh_repo="github.com/s-hiraoku/example",
             hub_id="h1",
         )
-        with mock.patch("garden.worker._run_gh", side_effect=_fake_untyped_then_graphql):
+        with mock.patch("garden.control.worker._run_gh", side_effect=_fake_untyped_then_graphql):
             claim_bodies = _fetch_issue_claim_comments(
                 target,
                 5,
@@ -899,7 +899,7 @@ on_inconclusive = "retry"
         self.assertNotIn("hub=spoof", claim_bodies[0])
 
         # 3) Post-claim race arbitration must stop launch if GraphQL author-type enrichment fails
-        from garden.worker import poll_worker_once
+        from garden.control.worker import poll_worker_once
 
         with tempfile.TemporaryDirectory() as tmp:
             wt_repo = init_target_repo(Path(tmp) / "app", remote="https://github.com/s-hiraoku/example.git")
@@ -969,13 +969,13 @@ on_inconclusive = "retry"
                 "updatedAt": "2026-12-20T00:00:00Z",
             }
             with (
-                mock.patch("garden.worker._run_gh", side_effect=_fake_race_gh),
-                mock.patch("garden.worker._fetch_ready_issues", return_value=([ready_issue], True, None)),
-                mock.patch("garden.worker._fetch_open_linked_issue_numbers", return_value=(set(), True, None)),
-                mock.patch("garden.worker._fetch_open_prs_for_care", return_value=([], True, None)),
-                mock.patch("garden.worker._verify_ready_label_authorized", return_value=(True, "ok", {})),
-                mock.patch("garden.worker.post_github_claim_marker", side_effect=_fake_post_claim),
-                mock.patch("garden.worker.work_issue") as mock_work_issue,
+                mock.patch("garden.control.worker._run_gh", side_effect=_fake_race_gh),
+                mock.patch("garden.control.worker._fetch_ready_issues", return_value=([ready_issue], True, None)),
+                mock.patch("garden.control.worker._fetch_open_linked_issue_numbers", return_value=(set(), True, None)),
+                mock.patch("garden.control.worker._fetch_open_prs_for_care", return_value=([], True, None)),
+                mock.patch("garden.control.worker._verify_ready_label_authorized", return_value=(True, "ok", {})),
+                mock.patch("garden.control.worker.post_github_claim_marker", side_effect=_fake_post_claim),
+                mock.patch("garden.control.worker.work_issue") as mock_work_issue,
             ):
                 report = poll_worker_once(
                     [race_target],

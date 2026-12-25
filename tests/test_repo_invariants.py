@@ -12,14 +12,14 @@ import tempfile
 import unittest
 from unittest import mock
 
-from garden.doctor import _check_branch_protection
+from garden.control.doctor import _check_branch_protection
 from garden.fs_utils import (
     atomic_write_private_bytes,
     is_finite_number,
     is_strict_int,
 )
 from garden.git_utils import is_valid_git_ref_name
-from garden.issues import fetch_authenticated_gh_login, parse_github_owner_repo
+from garden.control.issues import fetch_authenticated_gh_login, parse_github_owner_repo
 
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -90,7 +90,7 @@ class RepoInvariantsTests(unittest.TestCase):
             p = Path(tmp) / "bad_linux.py"
             p.write_text(
                 "import sys\n"
-                "from garden.pr_watch import _bwrap_usable\n"
+                "from garden.control.pr_watch import _bwrap_usable\n"
                 "def probe_shadowed(_bwrap_usable):\n"
                 "    return _bwrap_usable()\n"
                 "class Probe:\n"
@@ -256,7 +256,7 @@ class RepoInvariantsTests(unittest.TestCase):
             root = Path(tmp)
             for rel, text in (
                 ("src/garden/__init__.py", version),
-                ("src/garden/hub.py", hub),
+                ("src/garden/control/hub.py", hub),
                 ("docs/guides/worker-cloud.md", guide),
                 ("tests/test_cloud_worker_step2.py", step2),
                 ("tests/test_cloud_worker_step3_4.py", step3),
@@ -539,8 +539,8 @@ class CanonicalHelperUnitTests(unittest.TestCase):
             return subprocess.CompletedProcess(cmd, 0, stdout="{}", stderr="")
 
         with (
-            mock.patch("garden.doctor.shutil.which", return_value="/usr/bin/gh"),
-            mock.patch("garden.doctor.subprocess.run", side_effect=fake_run),
+            mock.patch("garden.control.doctor.shutil.which", return_value="/usr/bin/gh"),
+            mock.patch("garden.control.doctor.subprocess.run", side_effect=fake_run),
         ):
             item = _check_branch_protection(
                 {"local": "../target.git", "origin": "https://github.com/org/app.git"},
@@ -590,15 +590,16 @@ class CanonicalHelperUnitTests(unittest.TestCase):
     def test_module_direction_rejects_upward_and_unclassified_imports(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            # Core importing adapter (forbidden: direct, module import, and `from garden import worker`)
+            # Core importing adapter (forbidden: direct, module import, and `from garden.control import ...`)
             (root / "guard.py").write_text(
-                "from garden.worker import run_worker\n"
-                "import garden.hub\n"
-                "from garden import pr_watch\n",
+                "from garden.control.worker import run_worker\n"
+                "import garden.control.hub\n"
+                "from garden.control import pr_watch\n",
                 encoding="utf-8",
             )
             # Adapter importing core (allowed)
-            (root / "worker.py").write_text(
+            (root / "control").mkdir()
+            (root / "control" / "worker.py").write_text(
                 "from garden.layout import resolve_garden_layout\n"
                 "from garden.engine import run_flow\n",
                 encoding="utf-8",
@@ -607,10 +608,11 @@ class CanonicalHelperUnitTests(unittest.TestCase):
             (root / "unregistered_mod.py").write_text("X = 1\n", encoding="utf-8")
 
             errs = _load_invariants_module().check_module_direction(root)
-            self.assertEqual(len(errs), 4, errs)
-            self.assertTrue(any("garden.guard" in e and "garden.worker" in e for e in errs), errs)
-            self.assertTrue(any("garden.guard" in e and "garden.hub" in e for e in errs), errs)
-            self.assertTrue(any("garden.guard" in e and "garden.pr_watch" in e for e in errs), errs)
+            self.assertEqual(len(errs), 5, errs)
+            self.assertTrue(any("garden.guard" in e and "garden.control.worker" in e for e in errs), errs)
+            self.assertTrue(any("garden.guard" in e and "garden.control.hub" in e for e in errs), errs)
+            self.assertTrue(any("garden.guard" in e and "'garden.control'" in e for e in errs), errs)
+            self.assertTrue(any("garden.guard" in e and "garden.control.pr_watch" in e for e in errs), errs)
             self.assertTrue(any("unclassified module 'garden.unregistered_mod'" in e for e in errs), errs)
 
 

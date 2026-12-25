@@ -10,14 +10,14 @@ import subprocess
 from typing import Any, Callable, Literal
 from urllib.parse import quote
 
-from garden.handoff import (
+from garden.control.handoff import (
     Origin,
     WorkState,
     format_proposal_origin_marker,
     parse_proposal_origin_marker,
 )
-from garden.hub import IntakeConfig
-from garden.issues import parse_repo_identity
+from garden.control.hub import IntakeConfig
+from garden.control.issues import parse_repo_identity
 
 
 WORK_REF_RE = re.compile(r"^([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)#([1-9]\d*)\Z")

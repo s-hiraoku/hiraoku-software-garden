@@ -15,9 +15,9 @@ This skill runs a bounded exhaustive verifier directly against the real Python p
   - `src/garden/definition.py`: `load_definition_bytes`, `_merge_strict_delegation`, `_synthesize_default_flows`, `_synthesize_default_triggers`, `MODE_RANK`
   - `src/garden/guard.py`: `match_glob`, `_strip_dot_slash`
   - `src/garden/publish.py`: `evaluate_reflect_gate`
-  - `src/garden/intake.py`: `verify_adoption`
-  - `src/garden/worker.py`: `_verify_ready_label_authorized`
-  - `src/garden/handoff/__init__.py`: `parse_proposal_origin_marker`
+  - `src/garden/control/intake.py`: `verify_adoption`
+  - `src/garden/control/worker.py`: `_verify_ready_label_authorized`
+  - `src/garden/control/handoff/__init__.py`: `parse_proposal_origin_marker`
 
 `scripts/verify_invariants.py` stores a sha256 fingerprint of each covered file. The hash is taken after converting CRLF to LF, so a checkout that rewrites line endings does not fail the gate when the text is unchanged. CI runs that script with no arguments. When a fingerprint does not match the file on disk, the script exits `1` before exploring states and tells you to revisit the invariants, then refresh the fingerprints with `--update-fingerprint`. There is no sync-commit SHA to copy forward.
 
@@ -48,7 +48,7 @@ Fingerprints cover only those five modules. The verifier also imports types from
 - **Out of scope (not proved by this check):**
   - Subprocess I/O, Git CLI behavior, symlink/OS filesystem semantics, and real `git diff --no-renames` execution (covered instead by `tests/test_guard.py`, `tests/test_engine.py`, and `.agents/skills/verify-garden/`).
   - Multi-step flows with more than 2 distinct checks, `max_retries > 2`, or concurrent multi-process execution across separate OS processes.
-  - Phase 2/3 orchestration and PR/worker safety logic (`src/garden/pr_watch.py`, `src/garden/work.py`, and `src/garden/worker.py` other than the intake authorization path `_verify_ready_label_authorized` → `intake.verify_adoption` that `INV-INTAKE-NO-DIRECT-WORK` covers), `publish.reflect_run(..., allow_auto_merge=False)`, and `guard.verify_post_agent_guard(..., ignore_paths=...)` (currently covered by unit/integration tests in `tests/test_pr_watch_and_work.py` and `tests/test_worker.py`).
+  - Phase 2/3 orchestration and PR/worker safety logic (`src/garden/control/pr_watch.py`, `src/garden/control/work.py`, and `src/garden/control/worker.py` other than the intake authorization path `_verify_ready_label_authorized` → `intake.verify_adoption` that `INV-INTAKE-NO-DIRECT-WORK` covers), `publish.reflect_run(..., allow_auto_merge=False)`, and `guard.verify_post_agent_guard(..., ignore_paths=...)` (currently covered by unit/integration tests in `tests/test_pr_watch_and_work.py` and `tests/test_worker.py`).
 
 ## Run the verifier
 

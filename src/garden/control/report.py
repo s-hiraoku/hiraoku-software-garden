@@ -549,13 +549,13 @@ query($owner: String!, $repo: String!, $number: Int!, $after: String) {
 def _resolve_github_target(
     cwd: Path | None, gh_repo: str | None
 ) -> tuple[str | None, str, str] | None:
-    """Resolve `(hostname, owner, repo)` using `garden.issues` single-owner parsers.
+    """Resolve `(hostname, owner, repo)` using `garden.control.issues` single-owner parsers.
 
     Preserves explicit hostnames (including `github.com`) from host-qualified selectors
     and inferred remote URLs so an enterprise `GH_HOST` can never hijack queries.
     """
     from garden.git_utils import list_remotes
-    from garden.issues import parse_github_owner_repo, parse_repo_identity
+    from garden.control.issues import parse_github_owner_repo, parse_repo_identity
 
     if gh_repo:
         raw = gh_repo.strip()

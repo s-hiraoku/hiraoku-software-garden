@@ -6,7 +6,7 @@ from typing import Any
 import json
 
 from garden.fs_utils import is_finite_number, is_strict_int
-from garden.proposal_store import parse_iso_utc
+from garden.control.proposal_store import parse_iso_utc
 
 
 def collect_work_metrics(

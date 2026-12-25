@@ -13,9 +13,9 @@ from unittest import mock
 
 from garden.cli import main as cli_main
 from garden.engine import EngineRunResult
-from garden.hub import add_hub_target, init_hub
-from garden.hub_watch import watch_hub
-from garden.worker import _acquire_worker_lock
+from garden.control.hub import add_hub_target, init_hub
+from garden.control.hub_watch import watch_hub
+from garden.control.worker import _acquire_worker_lock
 
 
 def _git(cwd: Path, *args: str) -> str:
@@ -175,7 +175,7 @@ class TestHubWatchOrchestrator(unittest.TestCase):
             "artifacts_url": "https://example.org/actions/runs/1",
         }
         run = EngineRunResult(3, "INCONCLUSIVE", "run", root, data)
-        with mock.patch("garden.hub_watch.run_flow", return_value=run):
+        with mock.patch("garden.control.hub_watch.run_flow", return_value=run):
             item = watch_hub(catalog, workspace=root)["results"][0]
             self.assertEqual(item["diagnostic"]["step_id"], "gate")
             self.assertEqual(item["diagnostic"]["check"], "node")
@@ -272,7 +272,7 @@ class TestHubWatchOrchestrator(unittest.TestCase):
             self.assertFalse((cache_dir / "app-bad" / ".garden").exists())
 
             # 3) Repeated watch on app-ok skips duplicate commit status write unless --force
-            with mock.patch("garden.hub_watch.post_github_commit_status") as mock_post:
+            with mock.patch("garden.control.hub_watch.post_github_commit_status") as mock_post:
                 dup_res = watch_hub(
                     hub / "garden.toml",
                     repo_ids=["app-ok"],
@@ -286,7 +286,7 @@ class TestHubWatchOrchestrator(unittest.TestCase):
 
             # With --force and --post-commit-status, posts Commit Status for app-ok
             with mock.patch(
-                "garden.hub_watch.post_github_commit_status",
+                "garden.control.hub_watch.post_github_commit_status",
                 return_value={"state": "success", "context": "garden/fleet-hub/verify", "posted": True},
             ) as mock_post_force:
                 forced_res = watch_hub(
@@ -307,7 +307,7 @@ class TestHubWatchOrchestrator(unittest.TestCase):
             # 4) Locked watch exits 0 without touching sync_clean_clone
             with _acquire_worker_lock(lock_file) as held:
                 self.assertTrue(held)
-                with mock.patch("garden.hub_watch.sync_clean_clone") as mock_sync:
+                with mock.patch("garden.control.hub_watch.sync_clean_clone") as mock_sync:
                     locked_res = watch_hub(
                         hub / "garden.toml",
                         clean_clone_cache=cache_dir,
@@ -333,14 +333,14 @@ class TestHubWatchOrchestrator(unittest.TestCase):
             self.assertEqual(rc_unk, 2)
 
             # 6) Unexpected exception (e.g. KeyError) in one target is isolated so the other still finishes
-            orig_run_flow = __import__("garden.hub_watch", fromlist=["run_flow"]).run_flow
+            orig_run_flow = __import__("garden.control.hub_watch", fromlist=["run_flow"]).run_flow
 
             def _boom_on_first(*args, **kwargs):
                 if kwargs.get("trigger_id") == "hub-watch-app-bad":
                     raise KeyError("simulated unexpected failure")
                 return orig_run_flow(*args, **kwargs)
 
-            with mock.patch("garden.hub_watch.run_flow", side_effect=_boom_on_first):
+            with mock.patch("garden.control.hub_watch.run_flow", side_effect=_boom_on_first):
                 iso_res = watch_hub(
                     hub / "garden.toml",
                     clean_clone_cache=cache_dir,

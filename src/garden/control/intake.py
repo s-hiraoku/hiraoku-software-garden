@@ -1,7 +1,7 @@
 """External Agent Intake orchestration: scan, check, list, show, adopt, reject, resolve, sync (MVP-10).
 
 This module deliberately knows nothing about GitHub APIs. External work creation
-and completion polling are delegated strictly through HandoffAdapter (`garden.handoff`).
+and completion polling are delegated strictly through HandoffAdapter (`garden.control.handoff`).
 """
 
 from __future__ import annotations
@@ -33,14 +33,14 @@ from garden.git_utils import (
     resolve_branch_commit,
     try_git_output,
 )
-from garden.handoff import HandoffAdapter, Origin, create_handoff_adapter
-from garden.hub import (
+from garden.control.handoff import HandoffAdapter, Origin, create_handoff_adapter
+from garden.control.hub import (
     IntakeConfig,
     IntakeSenderConfig,
     ensure_path_git_ignored,
     read_intake_config,
 )
-from garden.issues import parse_repo_identity
+from garden.control.issues import parse_repo_identity
 from garden.proposal import (
     MAX_PROPOSAL_BYTES,
     VALID_ADOPT_VERBS,
@@ -54,7 +54,7 @@ from garden.proposal import (
     format_public_result,
     is_valid_proposal_filename,
 )
-from garden.proposal_store import (
+from garden.control.proposal_store import (
     ProposalSnapshot,
     ProposalStore,
     ReceiptRecord,
@@ -63,7 +63,7 @@ from garden.proposal_store import (
     utc_today_iso_date,
     utc_today_ymd,
 )
-from garden.proposal_store_sync import ProposalStoreSyncError, synced_proposal_store
+from garden.control.proposal_store_sync import ProposalStoreSyncError, synced_proposal_store
 from garden.spec import SpecError, parse_spec_markdown
 
 

@@ -12,16 +12,16 @@ import unittest
 from unittest import mock
 
 from garden.cli import main as cli_main
-from garden.hub import read_worker_config
-from garden.planner import render_work_marker
-from garden.state_store import (
+from garden.control.hub import read_worker_config
+from garden.control.planner import render_work_marker
+from garden.control.state_store import (
     DirectoryStateStore,
     StateStoreError,
     get_daily_ledger_entry,
     normalize_schedule_section,
     save_schedule_plan,
 )
-from garden.worker import WorkerTarget, run_worker
+from garden.control.worker import WorkerTarget, run_worker
 from tests.helpers import commit_all, init_target_repo
 
 READ_ERROR = object()
@@ -138,25 +138,25 @@ class _Fixture:
             "exit_code": 0,
         }
         with (
-            mock.patch("garden.worker._fetch_authenticated_gh_login", return_value="garden-bot"),
-            mock.patch("garden.worker._fetch_open_prs_for_care", return_value=([], True, None)),
+            mock.patch("garden.control.worker._fetch_authenticated_gh_login", return_value="garden-bot"),
+            mock.patch("garden.control.worker._fetch_open_prs_for_care", return_value=([], True, None)),
             mock.patch(
-                "garden.worker._fetch_open_linked_issue_numbers", return_value=(set(), True, None)
+                "garden.control.worker._fetch_open_linked_issue_numbers", return_value=(set(), True, None)
             ),
             mock.patch(
-                "garden.worker._fetch_ready_issues", side_effect=self._ready_issues
+                "garden.control.worker._fetch_ready_issues", side_effect=self._ready_issues
             ),
             mock.patch(
-                "garden.worker._verify_ready_label_authorized",
+                "garden.control.worker._verify_ready_label_authorized",
                 return_value=(True, "authorized:owner", False),
             ),
-            mock.patch("garden.worker._fetch_issue_claim_comments", return_value=[]),
-            mock.patch("garden.worker._admit_issue_for_launch", return_value=(True, "admitted", False)),
-            mock.patch("garden.worker.post_github_claim_marker", return_value=("url", 1796731200)) as claim,
-            mock.patch("garden.worker._remove_ready_label", return_value=None) as unlabel,
-            mock.patch("garden.worker._run_gh", side_effect=self._worker_gh),
-            mock.patch("garden.schedule_inputs._run_gh", side_effect=self._schedule_gh),
-            mock.patch("garden.worker.work_issue", return_value=outcome) as work,
+            mock.patch("garden.control.worker._fetch_issue_claim_comments", return_value=[]),
+            mock.patch("garden.control.worker._admit_issue_for_launch", return_value=(True, "admitted", False)),
+            mock.patch("garden.control.worker.post_github_claim_marker", return_value=("url", 1796731200)) as claim,
+            mock.patch("garden.control.worker._remove_ready_label", return_value=None) as unlabel,
+            mock.patch("garden.control.worker._run_gh", side_effect=self._worker_gh),
+            mock.patch("garden.control.schedule_inputs._run_gh", side_effect=self._schedule_gh),
+            mock.patch("garden.control.worker.work_issue", return_value=outcome) as work,
         ):
             self.claim, self.unlabel, self.work = claim, unlabel, work
             yield
@@ -240,7 +240,7 @@ class WorkerScheduleTests(unittest.TestCase):
         self.assertEqual(self.fx.started(), [1])
 
         self.fx.prs = []
-        with mock.patch("garden.worker.save_schedule_plan", side_effect=StateStoreError("down")):
+        with mock.patch("garden.control.worker.save_schedule_plan", side_effect=StateStoreError("down")):
             result = self.fx.run_worker()
         self.assertEqual(result["schedule"]["error"], "schedule_save_failed: down")
         self.assertEqual(self.fx.started(), [1])
@@ -284,9 +284,9 @@ class WorkerScheduleTests(unittest.TestCase):
         self.fx.issues = [_issue(2)]
         marker = {"depends_on": (1,)}
         with (
-            mock.patch("garden.worker.parse_work_marker", return_value=marker),
+            mock.patch("garden.control.worker.parse_work_marker", return_value=marker),
             mock.patch(
-                "garden.worker._inspect_work_issue_gates", return_value=(set(), {1}, [])
+                "garden.control.worker._inspect_work_issue_gates", return_value=(set(), {1}, [])
             ),
         ):
             code, out = self.fx.run_schedule("--json")
@@ -402,7 +402,7 @@ class ScheduledLaunchTests(unittest.TestCase):
     def test_work_marker_dependency_is_read_again(self) -> None:
         self.fx.issues = [_issue(2, body=_work_marker(1))]
         with mock.patch(
-            "garden.worker._inspect_work_issue_gates", return_value=(set(), set(), [])
+            "garden.control.worker._inspect_work_issue_gates", return_value=(set(), set(), [])
         ):
             self.fx.work_deps = {1: _dep(1)}
             result = self.fx.run_worker()
@@ -434,9 +434,9 @@ class ScheduledLaunchTests(unittest.TestCase):
 
         with (
             self.fx.github(),
-            mock.patch("garden.worker.recheck_before_launch", side_effect=remove_label),
+            mock.patch("garden.control.worker.recheck_before_launch", side_effect=remove_label),
             mock.patch(
-                "garden.worker._admit_issue_for_launch",
+                "garden.control.worker._admit_issue_for_launch",
                 side_effect=lambda *a, **k: (admitted["now"], "pre_exec_missing_ready_label", False),
             ),
         ):
@@ -450,7 +450,7 @@ class ScheduledLaunchTests(unittest.TestCase):
 
         with (
             self.fx.github(),
-            mock.patch("garden.worker.recheck_before_launch", side_effect=request_stop),
+            mock.patch("garden.control.worker.recheck_before_launch", side_effect=request_stop),
         ):
             result = self.fx.call_worker()
             self.assertEqual(self.fx.started(), [])
@@ -484,7 +484,7 @@ class ScheduledLaunchTests(unittest.TestCase):
             save_schedule_plan(store, plan)
             save_schedule_plan(store, plan | {"plan_id": "newer"})
 
-        with mock.patch("garden.worker.save_schedule_plan", side_effect=save_then_replace):
+        with mock.patch("garden.control.worker.save_schedule_plan", side_effect=save_then_replace):
             result = self.fx.run_worker()
         self.assertEqual(self.fx.started(), [])
         self.assertEqual(self._skipped(result), {1: "schedule_superseded"})
@@ -492,7 +492,7 @@ class ScheduledLaunchTests(unittest.TestCase):
     def test_plan_does_not_authorize_an_unauthorized_label(self) -> None:
         self.fx.issues = [_issue(1)]
         with self.fx.github(), mock.patch(
-            "garden.worker._admit_issue_for_launch",
+            "garden.control.worker._admit_issue_for_launch",
             return_value=(False, "pre_exec_unauthorized_labeler", False),
         ):
             result = self.fx.call_worker()
@@ -509,7 +509,7 @@ class ScheduledLaunchTests(unittest.TestCase):
         for needed, started in ((3600, []), (1200, [1]), (None, [1])):
             with (
                 self.subTest(needed=needed),
-                mock.patch("garden.worker._garden_max_duration_sec", return_value=needed),
+                mock.patch("garden.control.worker._garden_max_duration_sec", return_value=needed),
             ):
                 result = self.fx.run_worker()
                 self.assertEqual(self.fx.started(), started)
@@ -518,7 +518,7 @@ class ScheduledLaunchTests(unittest.TestCase):
 
     def test_unsaved_or_unreadable_state_starts_nothing(self) -> None:
         self.fx.issues = [_issue(1)]
-        with mock.patch("garden.worker.save_schedule_plan", side_effect=StateStoreError("down")):
+        with mock.patch("garden.control.worker.save_schedule_plan", side_effect=StateStoreError("down")):
             result = self.fx.run_worker()
         self.assertEqual(self.fx.started(), [])
         self.assertEqual(result["exit_code"], 1)
@@ -580,9 +580,9 @@ class SecondLaunchRefreshTests(unittest.TestCase):
             fx.issues = [_issue(1)]
             with (
                 fx.github(),
-                mock.patch("garden.worker.resolve_worker_targets", return_value=(targets, [])),
-                mock.patch("garden.worker._check_worker_target_flow_ready", return_value=None),
-                mock.patch("garden.worker.sync_clean_clone") as sync,
+                mock.patch("garden.control.worker.resolve_worker_targets", return_value=(targets, [])),
+                mock.patch("garden.control.worker._check_worker_target_flow_ready", return_value=None),
+                mock.patch("garden.control.worker.sync_clean_clone") as sync,
             ):
                 run_worker(
                     catalog_path=fx.catalog,

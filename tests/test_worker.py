@@ -5,7 +5,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from garden.worker import (
+from garden.control.worker import (
     WorkerTarget,
     _acquire_worker_lock,
     _fetch_ready_issues,
@@ -140,7 +140,7 @@ class WorkerExecutionAndLockTests(unittest.TestCase):
 
             # 1) Bot labeler rejected
             with patch(
-                "garden.worker._run_gh",
+                "garden.control.worker._run_gh",
                 return_value=_events_resp(
                     [
                         {
@@ -161,7 +161,7 @@ class WorkerExecutionAndLockTests(unittest.TestCase):
             # 2) Triage-only human rejected
             with (
                 patch(
-                    "garden.worker._run_gh",
+                    "garden.control.worker._run_gh",
                     return_value=_events_resp(
                         [
                             {
@@ -172,7 +172,7 @@ class WorkerExecutionAndLockTests(unittest.TestCase):
                         ]
                     ),
                 ),
-                patch("garden.worker._fetch_user_repo_permission", return_value="triage"),
+                patch("garden.control.worker._fetch_user_repo_permission", return_value="triage"),
             ):
                 ok2, reason2, _ = _verify_ready_label_authorized(
                     target, 2, ready_label="garden:ready", trusted_reviewers=frozenset(), permission_cache={}
@@ -183,7 +183,7 @@ class WorkerExecutionAndLockTests(unittest.TestCase):
             # 3) Write-permission human allowed
             with (
                 patch(
-                    "garden.worker._run_gh",
+                    "garden.control.worker._run_gh",
                     return_value=_events_resp(
                         [
                             {
@@ -194,7 +194,7 @@ class WorkerExecutionAndLockTests(unittest.TestCase):
                         ]
                     ),
                 ),
-                patch("garden.worker._fetch_user_repo_permission", return_value="admin"),
+                patch("garden.control.worker._fetch_user_repo_permission", return_value="admin"),
             ):
                 ok3, reason3, _ = _verify_ready_label_authorized(
                     target, 3, ready_label="garden:ready", trusted_reviewers=frozenset(), permission_cache={}
@@ -213,7 +213,7 @@ class WorkerExecutionAndLockTests(unittest.TestCase):
             with _acquire_worker_lock(lock_path) as first_acq:
                 self.assertTrue(first_acq)
                 # While first lock is held, a second run_worker MUST return status=locked without polling
-                with patch("garden.worker.poll_worker_once") as mock_poll:
+                with patch("garden.control.worker.poll_worker_once") as mock_poll:
                     res = run_worker(targets=[repo], once=True, lock_file=lock_path)
                 self.assertEqual(res["status"], "locked")
                 self.assertEqual(res["exit_code"], 0)
@@ -258,10 +258,10 @@ class WorkerExecutionAndLockTests(unittest.TestCase):
 
             # 1) Dry-run selects priority #22 first without invoking work_issue
             with (
-                patch("garden.worker._fetch_open_linked_issue_numbers", return_value=(set(), True, None)),
-                patch("garden.worker._fetch_ready_issues", return_value=(issues, True, None)),
-                patch("garden.worker._verify_ready_label_authorized", return_value=(True, "authorized:s-hiraoku(admin)", False)),
-                patch("garden.worker.work_issue") as mock_work,
+                patch("garden.control.worker._fetch_open_linked_issue_numbers", return_value=(set(), True, None)),
+                patch("garden.control.worker._fetch_ready_issues", return_value=(issues, True, None)),
+                patch("garden.control.worker._verify_ready_label_authorized", return_value=(True, "authorized:s-hiraoku(admin)", False)),
+                patch("garden.control.worker.work_issue") as mock_work,
             ):
                 dry_res = poll_worker_once([target], max_issues=1, dry_run=True)
             self.assertEqual(dry_res["status"], "dry_run")
@@ -272,12 +272,12 @@ class WorkerExecutionAndLockTests(unittest.TestCase):
             # 2) Live run executes work_issue on #22 and removes garden:ready label after PR creation
             removed_labels: list[tuple[int, str]] = []
             with (
-                patch("garden.worker._fetch_open_linked_issue_numbers", return_value=(set(), True, None)),
-                patch("garden.worker._fetch_ready_issues", return_value=(issues, True, None)),
-                patch("garden.worker._verify_ready_label_authorized", return_value=(True, "authorized:s-hiraoku(admin)", False)),
-                patch("garden.worker._verify_issue_still_eligible", return_value=(True, "eligible", False)),
+                patch("garden.control.worker._fetch_open_linked_issue_numbers", return_value=(set(), True, None)),
+                patch("garden.control.worker._fetch_ready_issues", return_value=(issues, True, None)),
+                patch("garden.control.worker._verify_ready_label_authorized", return_value=(True, "authorized:s-hiraoku(admin)", False)),
+                patch("garden.control.worker._verify_issue_still_eligible", return_value=(True, "eligible", False)),
                 patch(
-                    "garden.worker.work_issue",
+                    "garden.control.worker.work_issue",
                     return_value={
                         "verdict": "SATISFIED",
                         "pr_number": 88,
@@ -287,7 +287,7 @@ class WorkerExecutionAndLockTests(unittest.TestCase):
                     },
                 ) as mock_work2,
                 patch(
-                    "garden.worker._remove_ready_label",
+                    "garden.control.worker._remove_ready_label",
                     side_effect=lambda t, num, ready_label: removed_labels.append((num, ready_label)) or None,
                 ),
             ):
@@ -391,12 +391,12 @@ class WorkerExecutionAndLockTests(unittest.TestCase):
                 }
 
             with (
-                patch("garden.worker._fetch_open_linked_issue_numbers", return_value=(set(), True, None)),
-                patch("garden.worker._fetch_ready_issues", return_value=(issues, True, None)),
-                patch("garden.worker._verify_ready_label_authorized", return_value=(True, "authorized:s-hiraoku(admin)", False)),
-                patch("garden.worker._run_gh", side_effect=fake_run_gh),
-                patch("garden.worker.work_issue", side_effect=fake_work_issue),
-                patch("garden.worker._remove_ready_label", return_value=None),
+                patch("garden.control.worker._fetch_open_linked_issue_numbers", return_value=(set(), True, None)),
+                patch("garden.control.worker._fetch_ready_issues", return_value=(issues, True, None)),
+                patch("garden.control.worker._verify_ready_label_authorized", return_value=(True, "authorized:s-hiraoku(admin)", False)),
+                patch("garden.control.worker._run_gh", side_effect=fake_run_gh),
+                patch("garden.control.worker.work_issue", side_effect=fake_work_issue),
+                patch("garden.control.worker._remove_ready_label", return_value=None),
             ):
                 res = poll_worker_once([target], max_issues=4, dry_run=False)
 
@@ -410,7 +410,7 @@ class WorkerExecutionAndLockTests(unittest.TestCase):
 
             # Also verify fail-closed error propagation when pre-exec fetch fails
             with patch(
-                "garden.worker._run_gh",
+                "garden.control.worker._run_gh",
                 return_value=subprocess.CompletedProcess(["gh"], 1, "", "api timeout"),
             ):
                 ok_err, reason_err, is_err = _verify_issue_still_eligible(
@@ -468,7 +468,7 @@ class WorkerExecutionAndLockTests(unittest.TestCase):
                     ["gh", *args], 0, json.dumps([page1, page2]), ""
                 )
 
-            with patch("garden.worker._run_gh", side_effect=fake_run_gh):
+            with patch("garden.control.worker._run_gh", side_effect=fake_run_gh):
                 raw_issues, ok, err = _fetch_ready_issues(target, ready_label="garden:ready")
 
             self.assertTrue(ok)
@@ -521,7 +521,7 @@ class WorkerReviewFixTests(unittest.TestCase):
 
     def test_lock_fails_closed_without_fcntl(self):
         lock_path = Path(self._tmp.name) / "nofcntl.lock"
-        with patch("garden.worker.fcntl", None):
+        with patch("garden.control.worker.fcntl", None):
             with self.assertRaises(RuntimeError):
                 with _acquire_worker_lock(lock_path):
                     pass
@@ -570,9 +570,9 @@ class WorkerReviewFixTests(unittest.TestCase):
                 ["gh"], 0, json.dumps([_page(page1_nodes, True), _page(page2_nodes, False)]), ""
             )
 
-        from garden.worker import _fetch_open_linked_issue_numbers
+        from garden.control.worker import _fetch_open_linked_issue_numbers
 
-        with patch("garden.worker._run_gh", side_effect=fake_run_gh):
+        with patch("garden.control.worker._run_gh", side_effect=fake_run_gh):
             linked, ok, err = _fetch_open_linked_issue_numbers(self.target)
         self.assertTrue(ok, err)
         self.assertEqual(linked, {7, 9, 11, 12})
@@ -582,7 +582,7 @@ class WorkerReviewFixTests(unittest.TestCase):
 
         # GraphQL errors / failed lookups are never treated as "no links"
         with patch(
-            "garden.worker._run_gh",
+            "garden.control.worker._run_gh",
             return_value=subprocess.CompletedProcess(["gh"], 0, json.dumps([{"errors": [{"message": "x"}]}]), ""),
         ):
             linked2, ok2, _ = _fetch_open_linked_issue_numbers(self.target)
@@ -601,8 +601,8 @@ class WorkerReviewFixTests(unittest.TestCase):
                 return subprocess.CompletedProcess(["gh"], 0, "write\n", "")
             return subprocess.CompletedProcess(["gh"], 0, json.dumps([[]]), "")
 
-        with patch("garden.worker._run_gh", side_effect=fake_run_gh), patch(
-            "garden.pr_watch._run_gh", side_effect=fake_run_gh
+        with patch("garden.control.worker._run_gh", side_effect=fake_run_gh), patch(
+            "garden.control.pr_watch._run_gh", side_effect=fake_run_gh
         ):
             _fetch_ready_issues(self.target, ready_label="garden:ready")
             ok, reason, is_err = _verify_ready_label_authorized(
@@ -618,10 +618,10 @@ class WorkerReviewFixTests(unittest.TestCase):
     def test_authorization_lookup_failure_is_repo_error_not_silent_skip(self):
         issues = [_issue(31, created="2026-11-01T00:00:00Z")]
         with (
-            patch("garden.worker._fetch_open_linked_issue_numbers", return_value=(set(), True, None)),
-            patch("garden.worker._fetch_ready_issues", return_value=(issues, True, None)),
+            patch("garden.control.worker._fetch_open_linked_issue_numbers", return_value=(set(), True, None)),
+            patch("garden.control.worker._fetch_ready_issues", return_value=(issues, True, None)),
             patch(
-                "garden.worker._run_gh",
+                "garden.control.worker._run_gh",
                 return_value=subprocess.CompletedProcess(["gh"], 1, "", "HTTP 502"),
             ),
         ):
@@ -632,7 +632,7 @@ class WorkerReviewFixTests(unittest.TestCase):
 
     def test_dry_run_scan_failure_returns_nonzero(self):
         with patch(
-            "garden.worker._fetch_open_linked_issue_numbers",
+            "garden.control.worker._fetch_open_linked_issue_numbers",
             return_value=(set(), False, "boom"),
         ):
             res = poll_worker_once([self.target], dry_run=True)
@@ -684,13 +684,13 @@ class WorkerReviewFixTests(unittest.TestCase):
             return True, "eligible", False
 
         with (
-            patch("garden.worker._fetch_open_linked_issue_numbers", side_effect=fake_links),
-            patch("garden.worker._fetch_ready_issues", return_value=(issues, True, None)),
-            patch("garden.worker._run_gh", side_effect=fake_events),
-            patch("garden.worker._fetch_user_repo_permission", side_effect=fake_perm),
-            patch("garden.worker._verify_issue_still_eligible", side_effect=fake_still_eligible),
-            patch("garden.worker.work_issue", side_effect=fake_work),
-            patch("garden.worker._remove_ready_label", return_value=None),
+            patch("garden.control.worker._fetch_open_linked_issue_numbers", side_effect=fake_links),
+            patch("garden.control.worker._fetch_ready_issues", return_value=(issues, True, None)),
+            patch("garden.control.worker._run_gh", side_effect=fake_events),
+            patch("garden.control.worker._fetch_user_repo_permission", side_effect=fake_perm),
+            patch("garden.control.worker._verify_issue_still_eligible", side_effect=fake_still_eligible),
+            patch("garden.control.worker.work_issue", side_effect=fake_work),
+            patch("garden.control.worker._remove_ready_label", return_value=None),
         ):
             res = poll_worker_once([self.target], max_issues=4)
 
@@ -712,15 +712,15 @@ class WorkerReviewFixTests(unittest.TestCase):
             return True, "authorized:dev(write)", False
 
         with (
-            patch("garden.worker._fetch_open_linked_issue_numbers", return_value=(set(), True, None)),
+            patch("garden.control.worker._fetch_open_linked_issue_numbers", return_value=(set(), True, None)),
             patch(
-                "garden.worker._fetch_ready_issues",
+                "garden.control.worker._fetch_ready_issues",
                 return_value=([_issue(51, created="2026-11-01T00:00:00Z"), _issue(52, created="2026-11-02T00:00:00Z")], True, None),
             ),
-            patch("garden.worker._verify_ready_label_authorized", side_effect=fake_auth),
-            patch("garden.worker._verify_issue_still_eligible", return_value=(True, "eligible", False)),
-            patch("garden.worker.work_issue", return_value={"verdict": "SATISFIED", "pr_number": 1, "exit_code": 0}),
-            patch("garden.worker._remove_ready_label", return_value=None),
+            patch("garden.control.worker._verify_ready_label_authorized", side_effect=fake_auth),
+            patch("garden.control.worker._verify_issue_still_eligible", return_value=(True, "eligible", False)),
+            patch("garden.control.worker.work_issue", return_value={"verdict": "SATISFIED", "pr_number": 1, "exit_code": 0}),
+            patch("garden.control.worker._remove_ready_label", return_value=None),
         ):
             poll_worker_once([self.target], max_issues=2)
         # 2 discovery checks share one cache; each of 2 launch checks gets its own empty cache
@@ -745,13 +745,13 @@ class WorkerReviewFixTests(unittest.TestCase):
 
         failure_state: dict = {}
         with (
-            patch("garden.worker._fetch_open_linked_issue_numbers", return_value=(set(), True, None)),
-            patch("garden.worker._fetch_ready_issues", return_value=(issues, True, None)),
-            patch("garden.worker._fetch_ready_label_timestamp", return_value=None),
-            patch("garden.worker._verify_ready_label_authorized", return_value=(True, "ok", False)),
-            patch("garden.worker._verify_issue_still_eligible", return_value=(True, "eligible", False)),
-            patch("garden.worker.work_issue", side_effect=fake_work),
-            patch("garden.worker._remove_ready_label", return_value=None),
+            patch("garden.control.worker._fetch_open_linked_issue_numbers", return_value=(set(), True, None)),
+            patch("garden.control.worker._fetch_ready_issues", return_value=(issues, True, None)),
+            patch("garden.control.worker._fetch_ready_label_timestamp", return_value=None),
+            patch("garden.control.worker._verify_ready_label_authorized", return_value=(True, "ok", False)),
+            patch("garden.control.worker._verify_issue_still_eligible", return_value=(True, "eligible", False)),
+            patch("garden.control.worker.work_issue", side_effect=fake_work),
+            patch("garden.control.worker._remove_ready_label", return_value=None),
         ):
             first = poll_worker_once(
                 [self.target], failure_state=failure_state, failure_retry_sec=60, clock=lambda: now[0]
@@ -791,13 +791,13 @@ class WorkerReviewFixTests(unittest.TestCase):
         def launch():
             # Each call is a fresh `garden worker --once` (as launchd StartInterval runs it)
             with (
-                patch("garden.worker._fetch_open_linked_issue_numbers", return_value=(set(), True, None)),
-                patch("garden.worker._fetch_ready_issues", return_value=(issues, True, None)),
-                patch("garden.worker._fetch_ready_label_timestamp", return_value=None),
-                patch("garden.worker._verify_ready_label_authorized", return_value=(True, "ok", False)),
-                patch("garden.worker._verify_issue_still_eligible", return_value=(True, "eligible", False)),
-                patch("garden.worker.work_issue", side_effect=fake_work),
-                patch("garden.worker._remove_ready_label", return_value=None),
+                patch("garden.control.worker._fetch_open_linked_issue_numbers", return_value=(set(), True, None)),
+                patch("garden.control.worker._fetch_ready_issues", return_value=(issues, True, None)),
+                patch("garden.control.worker._fetch_ready_label_timestamp", return_value=None),
+                patch("garden.control.worker._verify_ready_label_authorized", return_value=(True, "ok", False)),
+                patch("garden.control.worker._verify_issue_still_eligible", return_value=(True, "eligible", False)),
+                patch("garden.control.worker.work_issue", side_effect=fake_work),
+                patch("garden.control.worker._remove_ready_label", return_value=None),
             ):
                 return run_worker(targets=[self.repo], once=True, max_issues=1, lock_file=lock_path)
 
@@ -825,15 +825,15 @@ class WorkerReviewFixTests(unittest.TestCase):
     def test_blocked_reflect_keeps_ready_label_and_defers(self):
         removed: list[int] = []
         with (
-            patch("garden.worker._fetch_open_linked_issue_numbers", return_value=(set(), True, None)),
-            patch("garden.worker._fetch_ready_issues", return_value=([_issue(71, created="2026-11-01T00:00:00Z")], True, None)),
-            patch("garden.worker._verify_ready_label_authorized", return_value=(True, "ok", False)),
-            patch("garden.worker._verify_issue_still_eligible", return_value=(True, "eligible", False)),
+            patch("garden.control.worker._fetch_open_linked_issue_numbers", return_value=(set(), True, None)),
+            patch("garden.control.worker._fetch_ready_issues", return_value=([_issue(71, created="2026-11-01T00:00:00Z")], True, None)),
+            patch("garden.control.worker._verify_ready_label_authorized", return_value=(True, "ok", False)),
+            patch("garden.control.worker._verify_issue_still_eligible", return_value=(True, "eligible", False)),
             patch(
-                "garden.worker.work_issue",
+                "garden.control.worker.work_issue",
                 return_value={"verdict": "SATISFIED", "pr_number": None, "reflect": {"allowed_action": "blocked"}, "exit_code": 4},
             ),
-            patch("garden.worker._remove_ready_label", side_effect=lambda t, n, ready_label: removed.append(n)),
+            patch("garden.control.worker._remove_ready_label", side_effect=lambda t, n, ready_label: removed.append(n)),
         ):
             res = poll_worker_once([self.target])
         self.assertEqual(removed, [])
@@ -850,15 +850,15 @@ class WorkerReviewFixTests(unittest.TestCase):
             return {"verdict": "SATISFIED", "pr_number": 1, "exit_code": 0}
 
         with (
-            patch("garden.worker._fetch_open_linked_issue_numbers", return_value=(set(), True, None)),
+            patch("garden.control.worker._fetch_open_linked_issue_numbers", return_value=(set(), True, None)),
             patch(
-                "garden.worker._fetch_ready_issues",
+                "garden.control.worker._fetch_ready_issues",
                 return_value=([_issue(81, created="2026-11-01T00:00:00Z"), _issue(82, created="2026-11-02T00:00:00Z")], True, None),
             ),
-            patch("garden.worker._verify_ready_label_authorized", return_value=(True, "ok", False)),
-            patch("garden.worker._verify_issue_still_eligible", return_value=(True, "eligible", False)),
-            patch("garden.worker.work_issue", side_effect=fake_work),
-            patch("garden.worker._remove_ready_label", return_value=None),
+            patch("garden.control.worker._verify_ready_label_authorized", return_value=(True, "ok", False)),
+            patch("garden.control.worker._verify_issue_still_eligible", return_value=(True, "eligible", False)),
+            patch("garden.control.worker.work_issue", side_effect=fake_work),
+            patch("garden.control.worker._remove_ready_label", return_value=None),
         ):
             res = poll_worker_once([self.target], max_issues=2, should_stop=lambda: stop["flag"])
         self.assertEqual(executed, [81])
@@ -874,11 +874,11 @@ class WorkerReviewFixTests(unittest.TestCase):
             return True, "admitted", False
 
         with (
-            patch("garden.worker._fetch_open_linked_issue_numbers", return_value=(set(), True, None)),
-            patch("garden.worker._fetch_ready_issues", return_value=([_issue(85, created="2026-11-01T00:00:00Z")], True, None)),
-            patch("garden.worker._verify_ready_label_authorized", return_value=(True, "ok", False)),
-            patch("garden.worker._admit_issue_for_launch", side_effect=fake_admit),
-            patch("garden.worker.work_issue") as mock_work,
+            patch("garden.control.worker._fetch_open_linked_issue_numbers", return_value=(set(), True, None)),
+            patch("garden.control.worker._fetch_ready_issues", return_value=([_issue(85, created="2026-11-01T00:00:00Z")], True, None)),
+            patch("garden.control.worker._verify_ready_label_authorized", return_value=(True, "ok", False)),
+            patch("garden.control.worker._admit_issue_for_launch", side_effect=fake_admit),
+            patch("garden.control.worker.work_issue") as mock_work,
         ):
             res = poll_worker_once([self.target], should_stop=lambda: stop["flag"])
         mock_work.assert_not_called()
@@ -904,12 +904,12 @@ class WorkerReviewFixTests(unittest.TestCase):
             self.assertEqual(args[:2], ["issue", "view"])
             return subprocess.CompletedProcess(["gh"], 0, json.dumps(live), "")
 
-        from garden.worker import _admit_issue_for_launch
+        from garden.control.worker import _admit_issue_for_launch
 
         with (
-            patch("garden.worker._fetch_open_linked_issue_numbers", side_effect=fake_links),
-            patch("garden.worker._verify_ready_label_authorized", side_effect=fake_auth),
-            patch("garden.worker._run_gh", side_effect=fake_run_gh),
+            patch("garden.control.worker._fetch_open_linked_issue_numbers", side_effect=fake_links),
+            patch("garden.control.worker._verify_ready_label_authorized", side_effect=fake_auth),
+            patch("garden.control.worker._run_gh", side_effect=fake_run_gh),
         ):
             ok, reason, is_err = _admit_issue_for_launch(
                 self.target,
@@ -935,12 +935,12 @@ class WorkerReviewFixTests(unittest.TestCase):
             return True, "ok", False
 
         with (
-            patch("garden.worker._fetch_open_linked_issue_numbers", return_value=(set(), True, None)),
-            patch("garden.worker._fetch_ready_issues", return_value=([_issue(86, created="2026-11-01T00:00:00Z")], True, None)),
+            patch("garden.control.worker._fetch_open_linked_issue_numbers", return_value=(set(), True, None)),
+            patch("garden.control.worker._fetch_ready_issues", return_value=([_issue(86, created="2026-11-01T00:00:00Z")], True, None)),
             # The Issue is closed while the launch-time permission lookup is in flight
-            patch("garden.worker._verify_ready_label_authorized", side_effect=close_during_auth),
-            patch("garden.worker._run_gh", side_effect=fake_run_gh),
-            patch("garden.worker.work_issue") as mock_work,
+            patch("garden.control.worker._verify_ready_label_authorized", side_effect=close_during_auth),
+            patch("garden.control.worker._run_gh", side_effect=fake_run_gh),
+            patch("garden.control.worker.work_issue") as mock_work,
         ):
             res = poll_worker_once([self.target])
         mock_work.assert_not_called()
@@ -962,7 +962,7 @@ class WorkerReviewFixTests(unittest.TestCase):
         self.assertEqual(skipped, [])
         live = {"state": "OPEN", "labels": raw[0]["labels"]}
         with patch(
-            "garden.worker._run_gh",
+            "garden.control.worker._run_gh",
             return_value=subprocess.CompletedProcess(["gh"], 0, json.dumps(live), ""),
         ):
             ok, reason, _ = _verify_issue_still_eligible(
@@ -978,8 +978,8 @@ class WorkerReviewFixTests(unittest.TestCase):
         for issues, ok, outcome in [([], True, "idle"), ([], False, "error"), ([paused], True, "skipped")]:
             with (
                 self.subTest(outcome=outcome),
-                patch("garden.worker._fetch_open_linked_issue_numbers", return_value=(set(), True, None)),
-                patch("garden.worker._fetch_ready_issues", return_value=(issues, ok, None if ok else "timeout")),
+                patch("garden.control.worker._fetch_open_linked_issue_numbers", return_value=(set(), True, None)),
+                patch("garden.control.worker._fetch_ready_issues", return_value=(issues, ok, None if ok else "timeout")),
             ):
                 result = run_worker(targets=[self.repo], once=True, lock_file=self.repo.parent / "lock")
                 self.assertEqual(result["exit_code"], 0 if ok else 1)
@@ -995,8 +995,8 @@ class WorkerReviewFixTests(unittest.TestCase):
             {"status": "idle", "exit_code": 0},
         ]
         with (
-            patch("garden.worker.poll_worker_once", side_effect=polls),
-            patch("garden.worker._sleep_until_stop") as sleep,
+            patch("garden.control.worker.poll_worker_once", side_effect=polls),
+            patch("garden.control.worker._sleep_until_stop") as sleep,
         ):
             def end_after_third(stop, seconds):
                 if sleep.call_count == 3:
@@ -1022,7 +1022,7 @@ class WorkerReviewFixTests(unittest.TestCase):
             return {"status": "idle", "processed": [], "exit_code": 0}
 
         before = _signal.getsignal(_signal.SIGTERM)
-        with patch("garden.worker.poll_worker_once", side_effect=fake_poll):
+        with patch("garden.control.worker.poll_worker_once", side_effect=fake_poll):
             res = run_worker(targets=[self.repo], once=True, lock_file=lock_path)
         self.assertEqual(res["exit_code"], 0)
         self.assertNotEqual(seen_handlers[0], before)
@@ -1052,8 +1052,8 @@ check = ["python3", "-c", "pass"]
 
 class IssueCallsPinRepositoryTests(unittest.TestCase):
     def test_fetch_github_issue_and_report_pass_repo_flag(self):
-        from garden import issues as issues_mod
-        from garden import report as report_mod
+        from garden.control import issues as issues_mod
+        from garden.control import report as report_mod
 
         calls: list[list[str]] = []
 
@@ -1067,11 +1067,11 @@ class IssueCallsPinRepositoryTests(unittest.TestCase):
             return subprocess.CompletedProcess(cmd, 0, "", "")
 
         with (
-            patch("garden.issues.shutil.which", return_value="/usr/bin/gh"),
-            patch("garden.issues.subprocess.run", side_effect=fake_run),
+            patch("garden.control.issues.shutil.which", return_value="/usr/bin/gh"),
+            patch("garden.control.issues.subprocess.run", side_effect=fake_run),
         ):
             issues_mod.fetch_github_issue(3, cwd=Path("."), gh_repo="o/r")
-        with patch("garden.report.subprocess.run", side_effect=fake_run):
+        with patch("garden.control.report.subprocess.run", side_effect=fake_run):
             report_mod.mark_github_running(3, gh_repo="o/r")
             report_mod.clear_github_running(3, gh_repo="o/r")
         self.assertTrue(calls)
@@ -1082,7 +1082,7 @@ class IssueCallsPinRepositoryTests(unittest.TestCase):
 
 class OriginSelectorAndReflectRepoTests(unittest.TestCase):
     def test_resolve_origin_repo_always_host_qualifies_selector(self):
-        from garden.pr_watch import _resolve_origin_repo
+        from garden.control.pr_watch import _resolve_origin_repo
 
         with tempfile.TemporaryDirectory() as tmp:
             repo = init_target_repo(Path(tmp) / "a", remote="git@github.com:s-hiraoku/app.git")
@@ -1257,8 +1257,8 @@ class ThreeTierPriorityTests(unittest.TestCase):
                 WorkerTarget("repo-b", repo_b, "github.com/s-hiraoku/repo-b", "github.com/s-hiraoku/repo-b"),
             ]
             with (
-                patch("garden.worker._fetch_ready_issues", side_effect=_fake_list_issues),
-                patch("garden.worker._fetch_open_linked_issue_numbers", return_value=(set(), True, None)),
+                patch("garden.control.worker._fetch_ready_issues", side_effect=_fake_list_issues),
+                patch("garden.control.worker._fetch_open_linked_issue_numbers", return_value=(set(), True, None)),
             ):
                 res = poll_worker_once(
                     targets,

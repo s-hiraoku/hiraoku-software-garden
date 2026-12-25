@@ -10,9 +10,9 @@ import sys
 from typing import Any
 
 from garden import __version__
-from garden.catalog import check_repository, read_catalog, register_repository
+from garden.control.catalog import check_repository, read_catalog, register_repository
 from garden.definition import MODE_RANK, DefinitionError
-from garden.doctor import run_cloud_worker_doctor, run_doctor
+from garden.control.doctor import run_cloud_worker_doctor, run_doctor
 from garden.engine import run_flow
 from garden.feedback import (
     VALID_CATEGORIES,
@@ -22,10 +22,10 @@ from garden.feedback import (
     summarize_interventions,
     update_intervention,
 )
-from garden.fleet import collect_fleet_status
+from garden.control.fleet import collect_fleet_status
 from garden.fs_utils import is_strict_int
 from garden.git_utils import GitError, repo_root
-from garden.health import render_health, run_health_check
+from garden.control.health import render_health, run_health_check
 from garden.harness_setup import (
     GUIDE_ADAPTERS,
     PSTACK_SYNC_ADAPTERS,
@@ -35,7 +35,7 @@ from garden.harness_setup import (
     sync_harnesses,
     sync_pstack,
 )
-from garden.hub import (
+from garden.control.hub import (
     VALID_REPO_MODES,
     add_hub_target,
     init_hub,
@@ -45,14 +45,14 @@ from garden.hub import (
     read_worker_config,
     write_worker_workflow,
 )
-from garden.hub_watch import watch_hub
-from garden.wake import (
+from garden.control.hub_watch import watch_hub
+from garden.control.wake import (
     WAKE_SENDER_WORKFLOW_PATH,
     resolve_wake_repository,
     send_wake,
     write_wake_sender_workflow,
 )
-from garden.intake import (
+from garden.control.intake import (
     IntakeConfigError,
     IntakeHandoffError,
     IntakeOperationError,
@@ -65,7 +65,7 @@ from garden.intake import (
     show_proposal,
     sync_intake,
 )
-from garden.issues import fetch_github_issue, load_issue_context_file
+from garden.control.issues import fetch_github_issue, load_issue_context_file
 from garden.lessons import (
     DEFAULT_MIN_OCCURRENCES,
     VALID_LESSON_STATUSES,
@@ -76,19 +76,19 @@ from garden.lessons import (
     promote_lesson,
     render_lessons_markdown,
 )
-from garden.loop_schedulers import change_registration, loop_report, open_loop_hub
-from garden.hooks import HookSendError, ping_event, read_hooks, render_hook_markdown, send_hook
-from garden.loops import LOOP_SCHEDULERS, loops_for_target, read_loops, render_loop_markdown
-from garden.metrics import collect_garden_metrics, collect_hub_proposal_metrics
-from garden.proposal_store_sync import ProposalStoreSyncError, migrate_local_store
-from garden.planner import (
+from garden.control.loop_schedulers import change_registration, loop_report, open_loop_hub
+from garden.control.hooks import HookSendError, ping_event, read_hooks, render_hook_markdown, send_hook
+from garden.control.loops import LOOP_SCHEDULERS, loops_for_target, read_loops, render_loop_markdown
+from garden.control.metrics import collect_garden_metrics, collect_hub_proposal_metrics
+from garden.control.proposal_store_sync import ProposalStoreSyncError, migrate_local_store
+from garden.control.planner import (
     PlanApplyError,
     PlanValidationError,
     compute_replan_scope,
     materialize_work_plan,
     validate_work_plan,
 )
-from garden.pr_watch import DEFAULT_TRUSTED_REVIEW_BOTS, watch_pr
+from garden.control.pr_watch import DEFAULT_TRUSTED_REVIEW_BOTS, watch_pr
 from garden.publish import reflect_run
 from garden.replay import (
     DEFAULT_INCONCLUSIVE_EXIT_CODES,
@@ -97,8 +97,8 @@ from garden.replay import (
     load_replay_spec,
     run_replay,
 )
-from garden.release_gate import run_template_release_gate
-from garden.report import (
+from garden.control.release_gate import run_template_release_gate
+from garden.control.report import (
     clear_github_running,
     fetch_github_issue_comments,
     format_report,
@@ -107,13 +107,13 @@ from garden.report import (
     post_github_commit_status,
     post_github_report,
 )
-from garden.schedule import render_schedule_markdown
-from garden.schedule_lanes import finish_worker_run
+from garden.control.schedule import render_schedule_markdown
+from garden.control.schedule_lanes import finish_worker_run
 from garden.spec import SpecError, verify_trust_anchor
 from garden.spec_diff import analyze_spec_diff, render_spec_diff_markdown
 from garden.templates import apply_upgrade, init_garden, plan_upgrade
-from garden.work import work_issue
-from garden.worker import (
+from garden.control.work import work_issue
+from garden.control.worker import (
     DEFAULT_LOCK_FILE,
     DEFAULT_PAUSED_LABEL,
     DEFAULT_PRIORITY_LABEL,
