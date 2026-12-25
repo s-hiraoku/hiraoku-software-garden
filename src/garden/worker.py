@@ -24,7 +24,7 @@ from __future__ import annotations
 
 from collections import Counter
 from contextlib import contextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 import json
 import os
@@ -35,7 +35,7 @@ import signal
 import tempfile
 import threading
 import time
-from typing import Any, Callable, Collection, Iterator
+from typing import Any, Callable, Collection, Iterator, Mapping
 from urllib.parse import urlencode
 import uuid
 
@@ -54,6 +54,7 @@ from garden.hub import (
     HUB_ID_RE,
     RUNNER_ID_RE,
     WorkerConfig,
+    WorkerScheduleConfig,
     default_plane_lock_file,
     read_hub_config,
     read_intake_config,
@@ -2522,6 +2523,7 @@ def poll_worker_once(
     care_only: bool = False,
     care_repo_ids: Collection[str] | None = None,
     loop_share: tuple[str, int] | None = None,
+    other_runner_repos: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
     """Execute a single poll cycle across resolved_targets, processing up to max_issues.
 
@@ -2550,6 +2552,9 @@ def poll_worker_once(
     `care_only` (a PR care loop) looks at no Issue at all, so it neither starts nor analyzes one.
     `care_repo_ids` limits PR care to these gardens; another loop owns the others. `loop_share` is
     the loop and its part of `daily_max_runs`.
+
+    `other_runner_repos` maps the gardens whose Issues another runner implements to that runner.
+    Their Issues are not looked at; their PRs are still cared for.
     """
     if runner_id is not None:
         if not isinstance(runner_id, str) or not RUNNER_ID_RE.match(runner_id):
@@ -2637,6 +2642,12 @@ def poll_worker_once(
     dependency_waiting: list[ScheduleItem] = []
     unresolved_work_deps: dict[str, set[int]] = {}
     for target in () if care_only else resolved_targets:
+        other_runner = (other_runner_repos or {}).get(target.repo_id)
+        if other_runner is not None:
+            skipped_targets.append(
+                {"repo": target.repo_id, "reason": f"assigned_to_runner:{other_runner}"}
+            )
+            continue
         readiness = _check_worker_target_flow_ready(
             target,
             flow_name=flow_name,
@@ -3588,6 +3599,9 @@ def run_worker(
     `loop` is the operation loop to run (operation-loops design §5.1). A PR care loop only cares
     for PRs. The implement loop, also the one that runs without a name, leaves the PRs of a
     garden to the PR care loop that owns it.
+
+    A runner ID named in `[worker.runners]` only implements the Issues of its own gardens, with
+    its own agent. PR care, the state store, the plan and the loops stay with the base runner.
     """
     if schedule_preview and not dry_run:
         raise ValueError("schedule_preview requires dry_run")
@@ -3615,7 +3629,41 @@ def run_worker(
         worker_cfg,
     )
     effective_runner_id = resolve_runner_id(runner_id, worker_cfg)
-    cloud_mode = effective_runner_id is not None
+    assigned_runner = worker_cfg.runners.get(effective_runner_id or "") if not targets else None
+    if assigned_runner is not None:
+        repo_ids = [r for r in (repo_ids or assigned_runner.repos) if r in assigned_runner.repos]
+        if not repo_ids:
+            raise ValueError(
+                f"runner {effective_runner_id} is assigned none of the requested repositories"
+            )
+        worker_cfg = replace(
+            worker_cfg,
+            default_agent=assigned_runner.default_agent,
+            fallback_agents=assigned_runner.fallback_agents,
+            max_issues_per_run=None,
+            daily_cost_usd=None,
+            daily_max_runs=None,
+            care_pr_authors=(),
+            state=None,
+            schedule=WorkerScheduleConfig(),
+        )
+    elif (
+        worker_cfg.runners
+        and worker_cfg.runner_id is not None
+        and effective_runner_id != worker_cfg.runner_id
+    ):
+        # A misspelled name must not act as the base runner, with its plan and state store.
+        raise ValueError(
+            f"runner {effective_runner_id} is neither [worker].runner_id nor in [worker.runners]"
+        )
+    other_runner_repos = {
+        repo: name
+        for name, runner in worker_cfg.runners.items()
+        if name != effective_runner_id and not targets
+        for repo in runner.repos
+    }
+    named_runner = effective_runner_id is not None
+    cloud_mode = named_runner and assigned_runner is None
     if (plan_only or lane is not None) and not cloud_mode:
         raise ValueError("--plan and --lane require a runner ID")
     loops = (
@@ -3710,12 +3758,12 @@ def run_worker(
         paused_label=paused_label,
         interval_sec=interval_sec,
         max_issues=effective_max_issues,
-        watch=watch or cloud_mode,
+        watch=watch or named_runner,
         watch_poll_sec=watch_poll_sec,
         watch_max_rounds=watch_max_rounds,
         watch_max_wait_sec=watch_max_wait_sec,
     )
-    if cloud_mode and effective_hub_id is None:
+    if named_runner and effective_hub_id is None:
         raise ValueError(
             f"cloud worker execution (runner_id={effective_runner_id!r}) requires an explicit "
             "hub_id in [hub].id or [worker].hub_id"
@@ -3753,9 +3801,9 @@ def run_worker(
             if intake_cfg.hub_id is not None:
                 effective_hub_id = intake_cfg.hub_id
 
-    # Trust resolution (§8 #3 & §6.4 #6): in cloud mode, approved `[worker]` config
+    # Trust resolution (§8 #3 & §6.4 #6): with a runner ID, approved `[worker]` config
     # takes precedence so CLI arguments cannot widen trusted reviewers or bots.
-    if cloud_mode:
+    if named_runner:
         effective_trusted_reviewers = frozenset(worker_cfg.trusted_reviewers)
         effective_trusted_bots = DEFAULT_TRUSTED_REVIEW_BOTS | frozenset(worker_cfg.trusted_bots)
     else:
@@ -3769,7 +3817,7 @@ def run_worker(
     effective_claim_ttl_sec = (
         worker_cfg.effective_claim_ttl_sec
         if (
-            cloud_mode
+            named_runner
             or worker_cfg.claim_ttl_sec is not None
             or worker_cfg.max_runtime_sec is not None
         )
@@ -3824,7 +3872,7 @@ def run_worker(
         # added to `claim_trusted_bots`; only `[worker].trusted_bots` and own identity are.
         self_logins: set[str] = set()
         self_logins_by_host: dict[str, frozenset[str]] = {}
-        if cloud_mode:
+        if named_runner:
             probed_hosts: set[str] = set()
             for tgt in resolved_targets:
                 ident = _split_repo_identity(tgt)
@@ -4383,6 +4431,7 @@ def run_worker(
                     else [t.repo_id for t in resolved_targets if pr_care_loop(loops, t.repo_id) is None]
                 ),
                 loop_share=loop_share,
+                other_runner_repos=other_runner_repos,
             )
             if loop_cfg is not None:
                 result = result | {"loop": loop_cfg.name, "stale_loops": stale_loops}

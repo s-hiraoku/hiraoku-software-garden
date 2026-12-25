@@ -57,7 +57,7 @@ require_review = true
 ```toml
 [hub]
 id = "personal-hub"
-nursery_ref = "v0.10.0"
+nursery_ref = "v0.10.1"
 
 [worker]
 runner_id = "cloud-ci"
@@ -121,10 +121,10 @@ garden proposal migrate-store
 
 ```sh
 garden hub worker-workflow --hub .                       # [hub].nursery_ref の版で固定する
-garden hub worker-workflow --hub . --nursery-ref v0.10.0 # 版を明示する
+garden hub worker-workflow --hub . --nursery-ref v0.10.1 # 版を明示する
 ```
 
-`worker.yml` が使うオプション（`--repo` など）は v0.6.0 で、非公開のコントロールプレーンから承認ブランチを取り直すための `GARDEN_CONTROL_PLANE_TOKEN` は v0.6.1 で、作者情報のない CI ランナーで PR の世話が commit するための代わりの作者は v0.6.2 で、対応したレビュー会話の resolve は v0.6.3 で、PR の世話のサンドボックスで一時フォルダやステップのフォルダから親の git リポジトリを見つけない設定は v0.6.4 で、レビューを待つ `[pr_watch] require_review` は v0.7.0 で、順番を決める `[worker.schedule]` は v0.8.0 で、`garden:pr-ready` の後に付いた指摘を拾う PR の世話は v0.8.1 で、レーンに分ける `--plan`・`--lane`・`--finish` は v0.9.0 で、複数アダプターの `GARDEN_PSTACK_ADAPTER`・レート制限時の自動フォールバックと既定エージェント設定は v0.9.2 で、別のアカウントの PR を世話する `[worker].care_pr_authors` は v0.9.3 で、運用ループを選ぶ `--loop` は v0.10.0 で入ったため、`v0.10.0` より古い版のタグは拒否します。ブランチ名やコミットは確かめずに使います。
+`worker.yml` が使うオプション（`--repo` など）は v0.6.0 で、非公開のコントロールプレーンから承認ブランチを取り直すための `GARDEN_CONTROL_PLANE_TOKEN` は v0.6.1 で、作者情報のない CI ランナーで PR の世話が commit するための代わりの作者は v0.6.2 で、対応したレビュー会話の resolve は v0.6.3 で、PR の世話のサンドボックスで一時フォルダやステップのフォルダから親の git リポジトリを見つけない設定は v0.6.4 で、レビューを待つ `[pr_watch] require_review` は v0.7.0 で、順番を決める `[worker.schedule]` は v0.8.0 で、`garden:pr-ready` の後に付いた指摘を拾う PR の世話は v0.8.1 で、レーンに分ける `--plan`・`--lane`・`--finish` は v0.9.0 で、複数アダプターの `GARDEN_PSTACK_ADAPTER`・レート制限時の自動フォールバックと既定エージェント設定は v0.9.2 で、別のアカウントの PR を世話する `[worker].care_pr_authors` は v0.9.3 で、運用ループを選ぶ `--loop` は v0.10.0 で、実装の担当を分ける `[worker.runners]` は v0.10.1 で入ったため、`v0.10.1` より古い版のタグは拒否します。ブランチ名やコミットは確かめずに使います。
 
 ### 2.6 秘密と変数を登録する
 
@@ -204,7 +204,7 @@ fallback_agents = ["codex"]     # 任意。使える認証があるエージェ�
 - **Issue と PR の変化で起こす（任意）**: 対象リポジトリに送信用のワークフローを置くと、Issue に `garden:ready` が付いたときと、ワーカーの PR が変化したとき（開かれた、CI が終わった、レビューが付いた、マージされた、閉じられた）に起床通知を送ります。次の定期起動を待たずに、着手と「PR の世話」が動きます。詳しくは §3.1。
 - **止める**: Actions の画面で `worker.yml` を Disable にします。実行中の一回は最後まで進みます。着手マーカーは期限（`max_runtime_sec` ＋余裕）で切れます。
 
-同じコントロールプレーンの実行は `garden-worker-<hub_id>` の同時実行グループで一本になります（`[loops]` を使うときは運用ループごとに一本）。手元のワーカーと同じ対象・同じ受付ラベルを定常的に両方で動かす構成は採りません。手元から移すときは、クラウドを `dry_run` で動かして候補が手元と一致することを確かめ、手元の定期起動を止めてから、クラウドの書き込みを有効にします。
+同じコントロールプレーンの実行は `garden-worker-<hub_id>` の同時実行グループで一本になります（`[loops]` を使うときは運用ループごとに一本）。同じ対象の Issue を手元とクラウドの両方で定常的に実装する構成は採りません。一部のガーデンだけを手元に任せるときは、`[worker.runners]` で担当を分けます（[手元のワーカーの定期実行](worker-launchd.md#pr-の後半をクラウドワーカーに任せる)）。手元から移すときは、クラウドを `dry_run` で動かして候補が手元と一致することを確かめ、手元の定期起動を止めてから、クラウドの書き込みを有効にします。
 
 ### 3.1 Issue と PR の変化で起こす送信ワークフロー
 
@@ -379,7 +379,7 @@ CI の実行時間や起動間隔が合わない場合は、同じ契約の上�
 
 - [ ] 機械用の身元が、対象リポジトリと状態ストアの協力者（Write）になっている
 - [ ] 承認ブランチで、機械用の身元の直接 push が拒否される
-- [ ] `garden.toml` の `[hub].nursery_ref` と `worker.yml` の版が、クラウドワーカーを含む版（`v0.10.0` 以降）になっている
+- [ ] `garden.toml` の `[hub].nursery_ref` と `worker.yml` の版が、クラウドワーカーを含む版（`v0.10.1` 以降）になっている
 - [ ] 秘密 `GARDEN_TARGET_TOKEN`・`GARDEN_STATE_TOKEN`・Claude Code の認証（`CLAUDE_CODE_OAUTH_TOKEN` か `ANTHROPIC_API_KEY` の一方）と、変数 `GARDEN_AGENT_NPM_PACKAGES`・`GARDEN_PSTACK_ADAPTER`・`GARDEN_WORKER_REPOS`・`GARDEN_TRUST_PR_CODE` を登録した
 
 ### 5.2 書き込みなしの確認

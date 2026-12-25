@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import hashlib
 import json
 import math
@@ -78,8 +78,10 @@ _WORKER_ALLOWED_KEYS = frozenset(
         "care_pr_authors",
         "state",
         "schedule",
+        "runners",
     }
 )
+_WORKER_RUNNER_ALLOWED_KEYS = frozenset({"repos", "default_agent", "fallback_agents"})
 _WORKER_SCHEDULE_ALLOWED_KEYS = frozenset(
     {
         "mode",
@@ -136,6 +138,15 @@ class WorkerScheduleConfig:
 
 
 @dataclass(frozen=True)
+class WorkerRunnerConfig:
+    """`[worker.runners.<name>]`: a runner that implements the Issues of `repos` and nothing else."""
+
+    repos: tuple[str, ...]
+    default_agent: str
+    fallback_agents: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
 class WorkerConfig:
     hub_id: str | None = None
     runner_id: str | None = None
@@ -153,6 +164,7 @@ class WorkerConfig:
     care_pr_authors: tuple[str, ...] = ()
     state: WorkerStateConfig | None = None
     schedule: WorkerScheduleConfig = WorkerScheduleConfig()
+    runners: dict[str, WorkerRunnerConfig] = field(default_factory=dict)
     declared: bool = False
 
     @property
@@ -420,8 +432,54 @@ def _parse_worker_schedule_config(raw: Any, *, source: Path) -> WorkerScheduleCo
     )
 
 
+def _parse_worker_runners(
+    raw: Any, *, base_runner_id: str | None, gardens: set[str], source: Path
+) -> dict[str, WorkerRunnerConfig]:
+    if not isinstance(raw, dict):
+        raise ValueError(f"{source}: [worker.runners] must be a table")
+    runners: dict[str, WorkerRunnerConfig] = {}
+    owner: dict[str, str] = {}
+    for name, table in raw.items():
+        label = f"[worker.runners.{name}]"
+        if not RUNNER_ID_RE.match(name):
+            raise ValueError(f"{source}: {label} name must match {RUNNER_ID_RE.pattern}")
+        if name == base_runner_id:
+            raise ValueError(f"{source}: {label} must differ from [worker].runner_id")
+        if not isinstance(table, dict):
+            raise ValueError(f"{source}: {label} must be a table")
+        unknown = sorted(set(table) - _WORKER_RUNNER_ALLOWED_KEYS)
+        if unknown:
+            raise ValueError(f"{source}: unknown {label} key(s): {', '.join(unknown)}")
+        repos = _require_string_list(
+            table.get("repos", []), field=f"{label}.repos", source=source, normalize_lower=False
+        )
+        if not repos:
+            raise ValueError(f"{source}: {label}.repos must name at least one garden")
+        for repo in repos:
+            if repo not in gardens:
+                raise ValueError(f"{source}: {label}.repos names an unknown garden: {repo}")
+            if owner.setdefault(repo, name) != name:
+                raise ValueError(
+                    f"{source}: {repo} is assigned to both runner {owner[repo]} and runner {name}"
+                )
+        agent = table.get("default_agent")
+        if not isinstance(agent, str) or not agent.strip():
+            raise ValueError(f"{source}: {label}.default_agent must be a non-empty string")
+        runners[name] = WorkerRunnerConfig(
+            repos=repos,
+            default_agent=agent.strip(),
+            fallback_agents=_require_string_list(
+                table.get("fallback_agents", []),
+                field=f"{label}.fallback_agents",
+                source=source,
+                normalize_lower=False,
+            ),
+        )
+    return runners
+
+
 def read_worker_config(catalog_path: Path) -> WorkerConfig:
-    """Read optional `[worker]`, `[worker.state]` and `[worker.schedule]` from a catalog `garden.toml`."""
+    """Read optional `[worker]` and its sub-tables from a catalog `garden.toml`."""
     resolved = catalog_path.resolve()
     if not resolved.is_file():
         return WorkerConfig()
@@ -582,6 +640,16 @@ def read_worker_config(catalog_path: Path) -> WorkerConfig:
         care_pr_authors=care_pr_authors,
         state=state_cfg,
         schedule=schedule_cfg,
+        runners=(
+            _parse_worker_runners(
+                worker_tbl["runners"],
+                base_runner_id=runner_id,
+                gardens=set(data.get("repositories") or {}),
+                source=resolved,
+            )
+            if worker_tbl.get("runners") is not None
+            else {}
+        ),
         declared=True,
     )
 
@@ -1560,7 +1628,7 @@ def init_hub(
 # review-thread resolve, v0.6.4 git ceiling in the PR-care sandbox, v0.7.0 [pr_watch] require_review,
 # which older versions silently ignore, v0.8.0 [worker.schedule],
 # v0.8.1 PR care of garden:pr-ready PRs, v0.9.0 worker --plan / --lane / --finish,
-# v0.10.0 worker --loop).
+# v0.10.0 worker --loop, v0.10.1 [worker.runners]).
 _SEMVER_TAG_RE = re.compile(r"^v(\d+)\.(\d+)\.(\d+)$")
 
 

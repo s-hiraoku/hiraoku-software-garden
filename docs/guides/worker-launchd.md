@@ -125,11 +125,20 @@ launchctl bootout gui/$(id -u) ~/Library/LaunchAgents/com.hiraoku.garden-worker.
 
 同じコントロールプレーンでクラウドワーカーも動かしているなら、手元のワーカーは PR を作るところまでにして、CI の失敗やレビュー指摘への対応を任せられます。macOS の隔離の中では動かないチェック（通信するもの、`sandbox-exec` を使うものなど）がある対象で役立ちます。
 
-1. 手元のワーカーを `--no-watch` 付きで動かします。
-2. 手元のワーカーには、`[worker].runner_id` のないカタログを渡します。`runner_id` があるとクラウドと同じ動きになり、`--no-watch` を付けても PR の世話をするためです。クラウドと同じ `garden.toml` を使っているなら、`[worker]` の表を除いた写しを同じフォルダに作り、plist の `ProgramArguments` の `worker` の前に `--catalog` と写しのパスを足します。`[hub].id` は両方で同じ値にします。環境変数 `GARDEN_RUNNER_ID` も設定しないでください。
-3. 手元のワーカーが使う GitHub アカウントを、承認ブランチの `garden.toml` の `[worker].care_pr_authors` に書きます（v0.9.3 以降）。GitHub のアプリの身元を使っているなら、同じ身元を `[worker].trusted_bots` にも書きます。アプリの書いた印は、そのままでは信頼されないためです。
+1. 承認ブランチの `garden.toml` で、手元が受け持つガーデンとエージェントを決めます（v0.10.1 以降）。
 
-クラウドワーカーは、ワーカーが作った印のある PR だけを引き継ぎ、`garden:pr-ready` が付くまで世話をします。同じアカウントで手で作った PR には触りません。手元とクラウドで拾うラベル（`--ready-label`）は分けてください。
+   ```toml
+   [worker.runners.mac]            # 実行者 ID。エージェントではなく、動かす場所の名前にする
+   repos = ["desktop-app"]
+   default_agent = "antigravity"   # ガーデンの [agents.*] にある名前
+   ```
+
+2. 手元のワーカーに `--runner-id mac` を付けます。クラウドと同じ `garden.toml` をそのまま使えます。担当のガーデンの Issue だけを実装し、PR を作ったら終わります。PR の世話はせず、クラウドの状態ストアと実行計画にも触りません。
+3. 手元のワーカーが使う GitHub アカウントを、`[worker].care_pr_authors` に書きます。GitHub のアプリの身元を使っているなら、同じ身元を `[worker].trusted_bots` にも書きます。アプリの書いた印は、そのままでは信頼されないためです。
+
+Issue に付けるラベルは、どちらが実装する場合も `garden:ready` です。クラウドワーカーは、手元に割り当てたガーデンの Issue には着手しません。担当やエージェントを替えるときは、設定だけを変えます。
+
+クラウドワーカーは、ワーカーが作った印のある PR だけを引き継ぎ、`garden:pr-ready` が付くまで世話をします。同じアカウントで手で作った PR には触りません。
 
 ### 緊急停止
 

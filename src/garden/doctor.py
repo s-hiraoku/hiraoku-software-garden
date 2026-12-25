@@ -971,6 +971,10 @@ def run_cloud_worker_doctor(
                 detail=(
                     f"hub_id={effective_hub_id}, runner_id={effective_runner_id}, "
                     f"targets={len(repositories)}, claim_ttl={worker_cfg.effective_claim_ttl_sec}s"
+                    + "".join(
+                        f"; {name} implements {', '.join(runner.repos)} with {runner.default_agent}"
+                        for name, runner in worker_cfg.runners.items()
+                    )
                 ),
             )
         )
