@@ -138,7 +138,7 @@ Claude Code で `/garden-doctor` と入力すると、結果の説明と、確�
 | --- | --- |
 | `garden_definition_not_approved` | 設定がまだ `main` にない。手順 5 の push か、PR のマージを済ませる |
 | `spec_not_approved` | 仕様が `status: draft` のまま。`approved` に変えて `main` に反映する |
-| `INCONCLUSIVE` | チェックのない条件があるか、チェックを動かせない。`covers` とコマンドを見直す |
+| `INCONCLUSIVE` | チェックのない条件があるか、雛形の仮のチェックが残っているか、チェックを動かせない。`covers` とコマンドを見直す |
 | `missing required skill(s)` | pstack のスキルがない。手順 5 の `garden harness sync` を実行する |
 | `agent_permissions` の `WARN` | Claude に編集の許可がない。手順 4 の引数を足す |
 | `agent_blocked` | 許可していないコマンドが必要だった。`--allowedTools` に足すか、Issue を小さくする |
