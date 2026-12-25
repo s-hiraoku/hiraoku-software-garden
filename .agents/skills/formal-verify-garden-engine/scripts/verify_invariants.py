@@ -53,7 +53,7 @@ SOURCE_FINGERPRINTS: dict[str, str] = {
     "src/garden/guard.py": "fd7838ac4033a0554baec0dc91e312a1b5d90f3e3d347c52302d728fccc1c131",
     "src/garden/publish.py": "a0c5ac5bae5822b8f42b340384db220fb77dcc0cf61cfbab891f394687cea2dd",
     "src/garden/intake.py": "07493c31b5c38af3f0d727190ad5716e20cbee7dfe941d8a748251082ef861af",
-    "src/garden/worker.py": "d4d5467b747d78514b145fecfcb2ba4e74913a589f4007c581a12d2b1b2a8671",
+    "src/garden/worker.py": "a5aec871aef2091cf585142c96c2d12af96cecf93d9a17d7950b17086a31d2d2",
     "src/garden/handoff/__init__.py": "6775ac6c4bad944dfffed9009e84e8d4332a567bf2e0744db80b17458b3c56c8",
 }
 # END SOURCE_FINGERPRINTS

@@ -121,6 +121,15 @@ tail -f ~/Library/Logs/garden-worker.out.log ~/Library/Logs/garden-worker.err.lo
 launchctl bootout gui/$(id -u) ~/Library/LaunchAgents/com.hiraoku.garden-worker.plist
 ```
 
+### PR の後半をクラウドワーカーに任せる
+
+同じコントロールプレーンでクラウドワーカーも動かしているなら、手元のワーカーは PR を作るところまでにして、CI の失敗やレビュー指摘への対応を任せられます。macOS の隔離の中では動かないチェック（通信するもの、`sandbox-exec` を使うものなど）がある対象で役立ちます。
+
+1. 手元のワーカーを `--no-watch` 付きで動かします。
+2. 手元のワーカーが使う GitHub アカウントを、承認ブランチの `garden.toml` の `[worker].care_pr_authors` に書きます（v0.9.3 以降）。
+
+クラウドワーカーは、ワーカーが作った印のある PR だけを引き継ぎ、`garden:pr-ready` が付くまで世話をします。同じアカウントで手で作った PR には触りません。手元とクラウドで拾うラベル（`--ready-label`）は分けてください。
+
 ### 緊急停止
 
 - 特定の Issue だけを止めたい場合: GitHub 上でその Issue に `garden:paused` ラベルを付けます。`garden worker` は候補収集時だけでなく各 Issue の起動直前にも最新の状態・ラベルを再取得するため、`--max-issues 2` 以上で先行 Issue の実行中に後続 Issue へ `garden:paused` を付けた場合や、クローズ・`garden:ready` 解除を行った場合も新規着手をスキップします。なお、`garden:paused` はすでに実行中のエージェント処理までは中断しません。

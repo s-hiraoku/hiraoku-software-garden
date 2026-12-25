@@ -3777,6 +3777,11 @@ def run_worker(
                 else:
                     self_logins_by_host[host] = frozenset()
         claim_trusted_bots = frozenset(worker_cfg.trusted_bots) | frozenset(self_logins)
+        # An unknown own login stays empty, so PR care still stops on that host.
+        care_pr_authors_by_host = {
+            host: logins | frozenset(worker_cfg.care_pr_authors) if logins else logins
+            for host, logins in self_logins_by_host.items()
+        }
         # A preview runs as the operator, whose own labels are the ones that count.
         disallowed_ready_labelers = (
             frozenset(self_logins) if cloud_mode and not schedule_preview else frozenset()
@@ -4251,7 +4256,7 @@ def run_worker(
                 care_open_prs=cloud_mode and not schedule_preview and lane_index == 1,
                 max_prs_per_run=effective_max_prs_per_run,
                 own_pr_authors=frozenset(self_logins),
-                own_pr_authors_by_host=self_logins_by_host if cloud_mode else None,
+                own_pr_authors_by_host=care_pr_authors_by_host if cloud_mode else None,
                 pr_care_state=pr_care_state,
                 state_data=state_snapshot.data if state_snapshot is not None else None,
                 daily_cost_usd=worker_cfg.daily_cost_usd,

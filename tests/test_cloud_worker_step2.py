@@ -510,6 +510,71 @@ class TestDailyBudgetAndWorkerIntegration(unittest.TestCase):
                 )
             )
 
+    def test_care_pr_authors_adds_only_marked_prs_of_the_listed_login(self) -> None:
+        def _pr(number: int, author: str) -> dict:
+            return {
+                "number": number,
+                "url": f"https://github.com/org/app/pull/{number}",
+                "created_at": "2026-12-08T11:00:00Z",
+                "author": {"login": author, "__typename": "User"},
+                "labels": [],
+                "linked_issues": [number + 100],
+            }
+
+        prs = [_pr(1, "garden-bot"), _pr(2, "Operator"), _pr(3, "stranger"), _pr(4, "operator")]
+        cases = [
+            ('care_pr_authors = ["Operator"]\n', "garden-bot", [1, 2]),
+            ("", "garden-bot", [1]),
+            ('care_pr_authors = ["Operator"]\n', None, []),
+        ]
+        for setting, own_login, expected in cases:
+            with (
+                self.subTest(setting=setting, own_login=own_login),
+                tempfile.TemporaryDirectory() as tmp,
+            ):
+                tmp_path = Path(tmp)
+                hub_dir = tmp_path / "hub"
+                hub_dir.mkdir()
+                _init_git_repo(tmp_path / "app", remote_url="https://github.com/org/app.git")
+                catalog = hub_dir / "garden.toml"
+                catalog.write_text(
+                    f'[hub]\nid = "cloud-hub"\n\n[worker]\nrunner_id = "cloud-ci"\n{setting}\n'
+                    '[repositories.app]\nmode = "in_repo"\npath = "app"\n'
+                    'description = "Test app"\ncheck = ["true"]\n'
+                    'remote = "https://github.com/org/app.git"\n',
+                    encoding="utf-8",
+                )
+                watched: list[int] = []
+
+                def _watch(_root, number, **_kwargs):
+                    watched.append(number)
+                    return {"status": "merge_ready", "reasons": [], "exit_code": 0}
+
+                with (
+                    mock.patch("garden.worker._fetch_authenticated_gh_login", return_value=own_login),
+                    mock.patch("garden.worker._fetch_open_prs_for_care", return_value=(prs, True, None)),
+                    # PR 4 was opened by hand: no work_pr_created marker.
+                    mock.patch(
+                        "garden.worker._issue_has_trusted_work_pr_marker",
+                        side_effect=lambda _t, _i, *, pr_number, **_k: pr_number != 4,
+                    ),
+                    mock.patch(
+                        "garden.worker._verify_pr_still_care_eligible",
+                        return_value=(True, "eligible", False),
+                    ),
+                    mock.patch("garden.worker._fetch_open_linked_issue_numbers", return_value=(set(), True, None)),
+                    mock.patch("garden.worker._fetch_ready_issues", return_value=([], True, None)),
+                    mock.patch("garden.worker.watch_pr", side_effect=_watch),
+                ):
+                    run_worker(
+                        catalog_path=catalog,
+                        workspace=tmp_path,
+                        once=True,
+                        runner_id="cloud-ci",
+                        lock_file=tmp_path / "worker.lock",
+                    )
+                self.assertEqual(sorted(watched), expected)
+
     def test_run_worker_persists_last_run_and_ledger_to_git_branch_state_store(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)

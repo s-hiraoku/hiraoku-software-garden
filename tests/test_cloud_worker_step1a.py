@@ -59,6 +59,7 @@ daily_cost_usd = 10.5
 daily_max_runs = 20
 trusted_reviewers = ["Alice", "alice", "Bob"]
 trusted_bots = ["Other-Hub-Bot[bot]"]
+care_pr_authors = ["Alice"]
 
 [worker.state]
 backend = "git_branch"
@@ -78,6 +79,7 @@ branch = "garden-state"
             self.assertEqual(cfg.daily_cost_usd, 10.5)
             self.assertEqual(cfg.daily_max_runs, 20)
             self.assertEqual(cfg.trusted_reviewers, ("alice", "bob"))
+            self.assertEqual(cfg.care_pr_authors, ("alice",))
             self.assertEqual(cfg.trusted_bots, ("other-hub-bot[bot]",))
             assert cfg.state is not None
             self.assertEqual(cfg.state.backend, "git_branch")
