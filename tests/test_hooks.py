@@ -20,7 +20,7 @@ import threading
 import unittest
 from unittest import mock
 
-from garden.cli import main as cli_main
+from garden.cli import _print_hook_failures, main as cli_main
 from garden.env_sanitize import build_allowed_env
 from garden.hooks import (
     HookSendError,
@@ -256,7 +256,10 @@ class NotifyTests(_Case):
                 {"stale_loops": ["pr-care"]}, store=store, loop_records=records()
             )
         self.assertTrue(reports[0]["sent"])
-        self.assertIn("not recorded", reports[0]["detail"])
+        self.assertIn("記録できませんでした", render_hook_markdown(reports))
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            _print_hook_failures({"hooks": reports})
+        self.assertIn("sent but not recorded", err.getvalue())
 
 
 @unittest.skipUnless(shutil.which("openssl"), "needs openssl for a local TLS server")

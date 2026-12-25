@@ -184,6 +184,12 @@ def _print_hook_failures(result: dict[str, Any]) -> None:
                 f"not sent: {report['detail']}",
                 file=sys.stderr,
             )
+        elif "not_recorded" in report:
+            print(
+                f"warning: hook {report['hook']} {report['event']} sent but not recorded, "
+                f"so it may be sent again: {report['not_recorded']}",
+                file=sys.stderr,
+            )
 
 
 def _schedule_lines(result: dict[str, Any]) -> list[str]:

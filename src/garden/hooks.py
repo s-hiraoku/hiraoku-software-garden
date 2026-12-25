@@ -455,17 +455,24 @@ def notify(
                         ).update({name: event_id}),
                     )
                 except (StateStoreError, OSError) as error:
-                    report["detail"] += f"; not recorded, so it may be sent again: {error}"
+                    report["not_recorded"] = str(error)  # so it may be sent again
     return reports
 
 
 def render_hook_markdown(reports: Collection[Mapping[str, Any]]) -> str:
-    """The failed hooks for the CI run page."""
-    lines = [
-        f"> **注意**: Hook `{report['hook']}` に `{report['event']}` を送れませんでした: {report['detail']}"
-        if report.get("hook")
-        else f"> **注意**: Hook の設定を読めないため、何も送っていません: {report['detail']}"
-        for report in reports
-        if not report.get("sent")
-    ]
+    """The hooks that need attention, for the CI run page."""
+    lines = []
+    for report in reports:
+        if not report.get("hook"):
+            text = f"Hook の設定を読めないため、何も送っていません: {report['detail']}"
+        elif not report.get("sent"):
+            text = f"Hook `{report['hook']}` に `{report['event']}` を送れませんでした: {report['detail']}"
+        elif "not_recorded" in report:
+            text = (
+                f"Hook `{report['hook']}` に `{report['event']}` を送りましたが、記録できませんでした。"
+                f"もう一度送ることがあります: {report['not_recorded']}"
+            )
+        else:
+            continue
+        lines.append(f"> **注意**: {text}")
     return "\n>\n".join(lines) + "\n\n" if lines else ""
