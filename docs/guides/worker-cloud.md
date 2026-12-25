@@ -334,6 +334,25 @@ CI の実行時間や起動間隔が合わない場合は、同じ契約の上�
 - [ ] `garden hub wake` で Garden Cloud Worker が一回起動し、定期起動と同じ規則で候補を選ぶ
 - [ ] §3.1 の送信ワークフローを置いた対象で、`garden:ready` を付けてから 10 分以内に着手する（ほかの実行がなく、一日の上限に達していないとき）
 
+### 5.5 全体を点検する
+
+コントロールプレーンのルートで実行します。`gh` には、コントロールプレーンの管理権限があるアカウントでログインしておきます。
+
+```sh
+garden doctor --target . --all
+```
+
+各ガーデンの診断に加えて、次を調べ、直すものを急ぐ順に並べます。読むだけで、何も書き換えません。
+
+| 項目 | 調べること |
+| --- | --- |
+| `secrets` / `variables` | 必要な秘密と変数の名前が登録されているか。値が正しいかは分からない |
+| `worker_runs` | ワーカーが止められていないか、直近の実行が続けて失敗していないか（3 回で `error`）、48 時間以上動いていないか |
+| `needs_human` | `garden:needs-human` が付いたまま開いている Issue と PR |
+| `versions` | CLI、`worker.yml`、`hub-watch.yml`、`[hub].nursery_ref` の版が最新のリリースより古くないか |
+
+エージェントのログインやサンドボックスなど、ランナーの中でしか分からないことは調べません。それらは、実行のたびに Preflight の `garden doctor --cloud-worker` が確かめます。`--skip-network` を付けると、GitHub に問い合わせる項目を省きます。
+
 ### 5.5 外部エージェント連携を使う場合
 
 - [ ] `garden proposal migrate-store` の後、状態ストアの `state.json` に `proposal_store` が入っている
