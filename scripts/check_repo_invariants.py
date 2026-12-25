@@ -1365,6 +1365,7 @@ MODULE_LAYERS: dict[str, int] = {
     "garden.work": 2,
     "garden.pr_watch": 2,
     "garden.worker": 2,
+    "garden.worker_state": 2,
     "garden.loops": 2,
     "garden.loop_schedulers": 2,
     "garden.schedule": 2,
@@ -1384,6 +1385,7 @@ MODULE_LAYERS: dict[str, int] = {
     "garden.work_metrics": 2,
     # 3. Entrypoint: CLI wiring.
     "garden.cli": 3,
+    "garden.cli_parser": 3,
     "garden.__main__": 3,
 }
 
