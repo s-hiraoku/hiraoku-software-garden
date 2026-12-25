@@ -37,6 +37,10 @@ _SECRET_PATTERNS: tuple[re.Pattern[str], ...] = (
 )
 
 
+# The engine joins guard violations as "code: text; code: text" in `escalation.detail`.
+_GUARD_DETAIL_SEPARATOR = re.compile(r"; (?=[a-z_]+: )")
+
+
 def _sanitize_text(raw: Any, *, max_len: int = MAX_SUMMARY_CHARS) -> str:
     text = str(raw or "")
     text = re.sub(r"[\x00-\x1f\x7f]+", " ", text)
@@ -203,6 +207,15 @@ def _extract_signals_from_run(
         if v_text and v_text not in violations:
             violations.append(v_text)
 
+    # Runs copied from a cloud worker have no step.json (only run.json and summary.md are uploaded).
+    escalation = run_data.get("escalation") if isinstance(run_data.get("escalation"), dict) else {}
+    detail = escalation.get("detail")
+    if not violations and escalation.get("reason") == "delegation_violation" and isinstance(detail, str):
+        for raw_v in _GUARD_DETAIL_SEPARATOR.split(detail):
+            v_text = _sanitize_text(raw_v, max_len=240)
+            if v_text and v_text not in violations:
+                violations.append(v_text)
+
     for v_text in violations:
         fp = _sanitize_text(
             f"guard:{_stable_key_token(v_text, max_len=120)}",
@@ -248,7 +261,6 @@ def _extract_signals_from_run(
                 cmd = step.get("command")
                 if not failed_cmd and isinstance(cmd, list) and all(isinstance(c, str) for c in cmd):
                     failed_cmd = list(cmd)
-        escalation = run_data.get("escalation") if isinstance(run_data.get("escalation"), dict) else {}
         esc_reason = _sanitize_text(escalation.get("reason") or "", max_len=120)
         detail_key = (
             ",".join(failed_steps[:3])

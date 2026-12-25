@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+import shutil
 import stat
 import tempfile
 import unittest
@@ -33,6 +34,7 @@ def _write_engine_run(
     retries_used: int = 0,
     failed_check: str | None = None,
     escalation_reason: str | None = None,
+    escalation_detail: str | None = None,
     evaluation_criteria_changed: bool = False,
     garden_dir: Path | None = None,
 ) -> Path:
@@ -95,6 +97,8 @@ def _write_engine_run(
     }
     if escalation_reason:
         data["escalation"] = {"reason": escalation_reason}
+        if escalation_detail is not None:
+            data["escalation"]["detail"] = escalation_detail
     path = run_dir / "run.json"
     path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
     return path
@@ -175,6 +179,56 @@ class LessonCollectionTests(unittest.TestCase):
             self.assertNotIn("ghp_1234567890abcdef123456", guard_rec["summary"])
             self.assertIn("[REDACTED]", guard_rec["summary"])
             self.assertEqual(sources["run_failure"]["severity"], "high")
+
+    def test_guard_violations_survive_without_step_json(self) -> None:
+        violations = [
+            "forbidden_path_violation: 'docs/a; b.md' matches forbidden pattern 'docs/**'",
+            "allowed_path_violation: 'Package.swift' is outside allowed_paths",
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "cloud-app"
+            repo.mkdir()
+            run_json = _write_engine_run(
+                repo,
+                "run-cloud-1",
+                verdict="NEEDS_HUMAN",
+                guard_violations=violations,
+                escalation_reason="delegation_violation",
+                escalation_detail="; ".join(violations),
+            )
+
+            def guard_lessons() -> dict[str, dict]:
+                return {
+                    rec["signal_fingerprint"]: rec
+                    for rec in list_lessons(repo)
+                    if rec["source"] == "guard_violation"
+                }
+
+            collect_lessons(repo)
+            with_steps = guard_lessons()
+            shutil.rmtree(run_json.parent / "steps")
+            shutil.rmtree(repo / ".garden" / "lessons")
+            collect_lessons(repo)
+            without_steps = guard_lessons()
+
+            self.assertEqual(len(with_steps), 2)
+            self.assertEqual(set(without_steps), set(with_steps))
+            self.assertEqual({r["severity"] for r in without_steps.values()}, {"high"})
+            self.assertEqual({r["occurrences"] for r in without_steps.values()}, {1})
+
+    def test_other_escalation_details_are_not_guard_violations(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "blocked-app"
+            repo.mkdir()
+            _write_engine_run(
+                repo,
+                "run-blocked-1",
+                verdict="NEEDS_HUMAN",
+                escalation_reason="agent_blocked",
+                escalation_detail="note: the agent stopped",
+            )
+            collect_lessons(repo)
+            self.assertEqual([r["source"] for r in list_lessons(repo)], ["run_failure"])
 
     def test_non_ascii_interventions_preserve_distinct_fingerprints(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
