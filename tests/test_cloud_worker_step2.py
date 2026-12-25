@@ -546,8 +546,13 @@ class TestDailyBudgetAndWorkerIntegration(unittest.TestCase):
                 )
                 watched: list[int] = []
 
-                def _watch(_root, number, **_kwargs):
+                def _watch(_root, number, **kwargs):
                     watched.append(number)
+                    # Rounds recorded by the runner that opened the PR stay readable after takeover.
+                    self.assertEqual(
+                        {login.lower() for login in kwargs["claim_trusted_bots"]},
+                        {"garden-bot", "operator"} if setting else {"garden-bot"},
+                    )
                     return {"status": "merge_ready", "reasons": [], "exit_code": 0}
 
                 with (
