@@ -120,7 +120,7 @@ smtp_env = "GARDEN_HOOK_MUSE_SMTP"       # smtps://<利用者名>:<パスワー�
 | **Grok Bot** | 呼べる | ルーティンの Webhook。`auth = "bearer"`。JSON の本文が指示文と一緒に渡る（[起動条件](https://docs.grok.com/grok-bot/routine-triggers)） |
 | **Orca Bots** | 呼べる | 自動化の Webhook。URL で認証するので `auth = "none"`。署名の鍵も足せるが、署名の形式は未確認。コンピューターが眠っている間は最大 1 日保留される（[接続](https://orca.dev/docs/bots/connectors)、[安全](https://orca.dev/docs/bots/security)） |
 | **Hermes Agent** | 呼べる | Webhook の受け口。`auth = "hmac"`。インターネットから届く場所で動かす必要がある（[Webhook](https://github.com/NousResearch/hermes-agent/blob/main/website/docs/user-guide/messaging/webhooks.md)） |
-| **dots** | そのままでは呼べない | 外からの起動は MCP Events で、購読を管理する MCP サーバーが要る（[MCP Events](https://developers.openai.com/plugins/build/mcp-events)） |
+| **dots** | ガーデンからは送らない | dots の側で GitHub の PR の動きを見る（§5.2） |
 | **Claude Duet** | 受け口は見つからない | 公式ヘルプにあるのは時刻による起動だけ（[ヘルプ](https://support.claude.com/en/articles/17631495-get-started-with-claude-duet)）。Webhook はないという利用者の報告もある（[記事](https://benenewton.com/blog/muse-claude-duet-comms-without-webhook)） |
 | **Meta Muse** | メールなら送れる | `via = "mail"` で Muse Mail に送る。Webhook の受け口はないと、Muse 自身も運用担当者に答えている。メールが届いたときに自分から動き始めるかは、公式ヘルプに記載がなく未確認（[ヘルプ](https://www.meta.com/help/superintelligence/1149305437517250/)） |
 
@@ -154,7 +154,23 @@ printf '%s\n' "$now" > "$state"
 - 確認の合間に付いて外れたラベルには気付かない。今の状態を知るためのもので、出来事の記録ではない。
 - `loop_stale` はラベルに現れないので、この方法では分からない。
 
-Claude Duet と dots も、GitHub を読める接続があれば定期実行で同じラベルを見られます。ただし、スクリプトだけで変化を確かめられるかは未確認で、できなければ確認のたびに契約の枠を使います。
+Claude Duet も、GitHub を読める接続があれば定期実行で同じラベルを見られます。ただし、スクリプトだけで変化を確かめられるかは未確認で、できなければ確認のたびに契約の枠を使います。
+
+### 5.2 dots
+
+ガーデンから直接送る方法は、どちらも見送ります。
+
+- **メール（Dotmail）**: 仕事を頼めるのは、ChatGPT のアカウントに登録した本人のアドレスだけで、別名や別のアカウントからのメールは受け付けない（[解説記事](https://maccus.fr/en/chatgpt-dot-email/)。元の公式ヘルプは確認時に開けなかった）。通知専用のアカウントを使えず、本人のメールの鍵を GitHub に置くことになる。
+- **MCP Events**: 購読を管理し続けるサーバーが要る。
+
+代わりに、dots の側に設定します。
+
+| 出来事 | 気付き方 |
+| --- | --- |
+| PR の `needs_human` | ChatGPT の GitHub のイベントで起動する。ワーカーは `garden:needs-human` を付けた後に理由をコメントするので、コメントで起動し、このラベルで絞り込む |
+| `pr_ready` | ワーカーはラベルを付けるだけでコメントしない。ラベルは絞り込みの条件にはなるが起動のきっかけとしては書かれていないので、定期的な確認で見る |
+
+GitHub のイベントは ChatGPT の定期タスクの機能です（[公式の文書](https://learn.chatgpt.com/docs/automations.md)）。MCP Events が dots でも使えることは公式に書かれていますが、dots で GitHub のイベントを選べるかは未確認です。使えない場合は、どちらも定期的な確認で見ます。
 
 ---
 
