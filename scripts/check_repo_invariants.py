@@ -1312,6 +1312,167 @@ def check_pyproject_packages(repo_root: Path = REPO_ROOT) -> list[str]:
     ]
 
 
+_LAYER_NAMES: dict[int, str] = {
+    0: "foundation",
+    1: "core",
+    2: "adapter",
+    3: "entrypoint",
+}
+
+MODULE_LAYERS: dict[str, int] = {
+    # 0. Foundation: pure utilities with no execution-platform dependency.
+    "garden": 0,
+    "garden.fs_utils": 0,
+    "garden.git_utils": 0,
+    "garden.env_sanitize": 0,
+    "garden.resources": 0,
+    "garden.proposal": 0,
+    "garden.feedback": 0,
+    # 1. Core Asset: specs, Trust Anchor, guard, checks, engine, templates, self-improvement core.
+    "garden.definition": 1,
+    "garden.layout": 1,
+    "garden.spec": 1,
+    "garden.spec_diff": 1,
+    "garden.guard": 1,
+    "garden.checks": 1,
+    "garden.harness": 1,
+    "garden.issue_criteria": 1,
+    "garden.artifacts": 1,
+    "garden.templates": 1,
+    "garden.adapters": 1,
+    "garden.adapters.base": 1,
+    "garden.adapters.command": 1,
+    "garden.adapters.fallback": 1,
+    "garden.adapters.mock": 1,
+    "garden.adapters.providers": 1,
+    "garden.engine": 1,
+    "garden.planner": 1,
+    "garden.publish": 1,
+    "garden.release_gate": 1,
+    "garden.harness_setup": 1,
+    # 2. Execution Adapters: GitHub API, control plane, workers, PR watch, loops, scheduling, intake.
+    "garden.catalog": 2,
+    "garden.issues": 2,
+    "garden.report": 2,
+    "garden.hub": 2,
+    "garden.hub_watch": 2,
+    "garden.wake": 2,
+    "garden.state_store": 2,
+    "garden.work": 2,
+    "garden.pr_watch": 2,
+    "garden.worker": 2,
+    "garden.loops": 2,
+    "garden.loop_schedulers": 2,
+    "garden.schedule": 2,
+    "garden.schedule_analysis": 2,
+    "garden.schedule_estimates": 2,
+    "garden.schedule_inputs": 2,
+    "garden.schedule_lanes": 2,
+    "garden.intake": 2,
+    "garden.handoff": 2,
+    "garden.handoff.github_issue": 2,
+    "garden.proposal_store": 2,
+    "garden.proposal_store_sync": 2,
+    "garden.doctor": 2,
+    "garden.health": 2,
+    "garden.fleet": 2,
+    "garden.metrics": 2,
+    "garden.work_metrics": 2,
+    # 3. Entrypoint: CLI wiring.
+    "garden.cli": 3,
+    "garden.__main__": 3,
+}
+
+# Frozen pre-existing core -> adapter edges tracked for gradual decoupling (ADR-0001).
+# Never add new entries here; remove each entry as soon as the edge is decoupled.
+ALLOWED_LEGACY_CORE_EDGES: dict[tuple[str, str], str] = {
+    ("garden.engine", "garden.issues"): "legacy GitHub issue fetch in engine",
+    ("garden.engine", "garden.report"): "legacy GitHub marker lookup in engine",
+    ("garden.planner", "garden.report"): "legacy GitHub marker formatting in planner",
+    ("garden.publish", "garden.issues"): "legacy GitHub PR creation helper in publish",
+    ("garden.publish", "garden.report"): "legacy GitHub report helper in publish",
+    ("garden.release_gate", "garden.doctor"): "legacy doctor invocation in release_gate",
+}
+
+
+def _module_name_for_path(path: Path, src_root: Path) -> str:
+    rel = path.relative_to(src_root).with_suffix("")
+    parts = list(rel.parts)
+    if parts and parts[-1] == "__init__":
+        parts = parts[:-1]
+    return ".".join(["garden", *parts])
+
+
+def _resolve_relative_import(current_mod: str, is_package: bool, level: int, module: str | None) -> str | None:
+    pkg_parts = current_mod.split(".") if is_package else current_mod.split(".")[:-1]
+    ascend = level - 1
+    if ascend > len(pkg_parts):
+        return None
+    base_parts = pkg_parts[: len(pkg_parts) - ascend] if ascend else pkg_parts
+    if module:
+        return ".".join([*base_parts, *module.split(".")])
+    return ".".join(base_parts) if base_parts else None
+
+
+def _iter_garden_imports(tree: ast.AST, current_mod: str, is_package: bool) -> list[tuple[int, str]]:
+    found: list[tuple[int, str]] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name == "garden" or alias.name.startswith("garden."):
+                    found.append((node.lineno, alias.name))
+        elif isinstance(node, ast.ImportFrom):
+            if node.level > 0:
+                base = _resolve_relative_import(current_mod, is_package, node.level, node.module)
+            else:
+                base = node.module
+            if not base or not (base == "garden" or base.startswith("garden.")):
+                continue
+            found.append((node.lineno, base))
+            for alias in node.names:
+                if alias.name == "*":
+                    continue
+                candidate = f"{base}.{alias.name}"
+                if candidate in MODULE_LAYERS:
+                    found.append((node.lineno, candidate))
+    return found
+
+
+def check_module_direction(src_root: Path = SRC_ROOT) -> list[str]:
+    """Enforce one-way module dependency direction across src/garden/ (ADR-0001).
+
+    Allowed direction: entrypoint (3) -> adapter (2) -> core (1) -> foundation (0).
+    Every module under src/garden/ must be classified in MODULE_LAYERS.
+    """
+    errors: list[str] = []
+    for path in _iter_source_files(src_root):
+        mod = _module_name_for_path(path, src_root)
+        rel = path.relative_to(REPO_ROOT) if path.is_relative_to(REPO_ROOT) else path
+        if mod not in MODULE_LAYERS:
+            errors.append(
+                f"{rel}: unclassified module '{mod}'; register it in "
+                "scripts/check_repo_invariants.py MODULE_LAYERS (ADR-0001)"
+            )
+            continue
+        src_layer = MODULE_LAYERS[mod]
+        text = path.read_text(encoding="utf-8")
+        tree = ast.parse(text, filename=str(path))
+        is_pkg = path.name == "__init__.py"
+        for lineno, target in _iter_garden_imports(tree, mod, is_pkg):
+            if target == mod or target not in MODULE_LAYERS:
+                continue
+            dst_layer = MODULE_LAYERS[target]
+            if dst_layer > src_layer:
+                if (mod, target) in ALLOWED_LEGACY_CORE_EDGES:
+                    continue
+                errors.append(
+                    f"{rel}:{lineno}: forbidden upward import '{mod}' ({_LAYER_NAMES[src_layer]}) "
+                    f"-> '{target}' ({_LAYER_NAMES[dst_layer]}); keep dependencies flowing "
+                    "entrypoint -> adapter -> core -> foundation (ADR-0001)"
+                )
+    return errors
+
+
 def run_all_checks(repo_root: Path = REPO_ROOT) -> list[str]:
     src_root = repo_root / "src" / "garden"
     return [
@@ -1323,6 +1484,7 @@ def run_all_checks(repo_root: Path = REPO_ROOT) -> list[str]:
         *check_worker_version_alignment(repo_root),
         *check_current_doc_version_pins(repo_root),
         *check_pyproject_packages(repo_root),
+        *check_module_direction(src_root),
     ]
 
 
