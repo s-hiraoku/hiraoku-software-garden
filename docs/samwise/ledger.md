@@ -9,7 +9,7 @@
 | id | layer | row | check | status | note |
 | --- | --- | --- | --- | --- | --- |
 | no-runtime-deps | 1 | 実行時の依存パッケージが 0 個のまま | `python3 -c 'import tomllib;exit(tomllib.load(open("pyproject.toml","rb"))["project"]["dependencies"]!=[])'` | pass |  |
-| module-direction | 1 | src/garden のモジュールの依存の向きを決めた規則が CI で動く | `grep -hvE '^ *(#\|(- )?name:\|(- )?(run: *)?echo )' .github/workflows/*.yml \| grep -qE '\b(lint-imports\|import-linter\|tach check)\b' \|\| grep -qE '^ +\*check_(import\|module)_(direction\|boundar)' scripts/check_repo_invariants.py` | fail |  |
+| module-direction | 1 | src/garden のモジュールの依存の向きを決めた規則が CI で動く | `grep -hvE '^ *(#\|(- )?name:\|(- )?(run: *)?echo )' .github/workflows/*.yml \| grep -qE '\b(lint-imports\|import-linter\|tach check)\b' \|\| grep -qE '^ +\*check_(import\|module)_(direction\|boundar)' scripts/check_repo_invariants.py` | pass | ADR-0001 Phase 1 で `check_module_direction` を追加。 |
 | repo-invariants | 2 | リポジトリ固有の静的検査（bool の混入、呼び出しの引数、重複ヘルパーなど）が通り、CI でも動く | `python3 scripts/check_repo_invariants.py && grep -hvE '^ *(#\|(- )?name:\|(- )?(run: *)?echo )' .github/workflows/*.yml \| grep -qE 'run: python3 scripts/check_repo_invariants\.py'` | pass |  |
 | type-check-ci | 2 | Python の型検査が CI で動く | `grep -hvE '^ *(#\|(- )?name:\|(- )?(run: *)?echo )' .github/workflows/*.yml \| grep -qE '\b(mypy\|pyright\|basedpyright\|ty check)\b'` | fail | src/garden には `# type: ignore` があるが、読む道具が動いていない。 |
 | lint-ci | 2 | Python の一般的な lint と未使用コードの検出が CI で動く | `grep -hvE '^ *(#\|(- )?name:\|(- )?(run: *)?echo )' .github/workflows/*.yml \| grep -qE '\b(ruff\|flake8\|pylint)\b'` | fail |  |

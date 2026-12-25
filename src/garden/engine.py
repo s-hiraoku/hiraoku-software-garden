@@ -55,7 +55,7 @@ from garden.harness import (
     flow_real_adapters,
     resolve_flow_skill,
 )
-from garden.hub import resolve_garden_layout
+from garden.layout import resolve_garden_layout
 from garden.issue_criteria import extract_issue_criteria, match_criteria_reports
 from garden.issues import fetch_github_issue
 from garden.planner import PlanValidationError, validate_work_plan
