@@ -479,10 +479,10 @@ def check_single_source_helpers(src_root: Path = SRC_ROOT) -> list[str]:
                     f"{rel_disp}:{lineno}: predictable PID temp file write; "
                     "use garden.fs_utils.atomic_write_private_bytes instead"
                 )
-            if rel_to_src != "issues.py" and _GITHUB_URL_REGEX_RE.search(line):
+            if rel_to_src not in ("issues.py", "repo_identity.py") and _GITHUB_URL_REGEX_RE.search(line):
                 errors.append(
                     f"{rel_disp}:{lineno}: hand-rolled github.com remote regex; "
-                    "use garden.issues.parse_repo_identity or parse_github_owner_repo instead"
+                    "use garden.repo_identity.parse_repo_identity or garden.issues.parse_github_owner_repo instead"
                 )
     return errors
 
@@ -1324,6 +1324,7 @@ MODULE_LAYERS: dict[str, int] = {
     "garden": 0,
     "garden.fs_utils": 0,
     "garden.git_utils": 0,
+    "garden.repo_identity": 0,
     "garden.process_utils": 0,
     "garden.env_sanitize": 0,
     "garden.resources": 0,
@@ -1346,17 +1347,18 @@ MODULE_LAYERS: dict[str, int] = {
     "garden.adapters.fallback": 1,
     "garden.adapters.mock": 1,
     "garden.adapters.providers": 1,
+    "garden.plan_core": 1,
     "garden.engine": 1,
-    "garden.planner": 1,
     "garden.publish": 1,
     "garden.lessons": 1,
     "garden.replay": 1,
-    "garden.release_gate": 1,
     "garden.harness_setup": 1,
     # 2. Execution Adapters: GitHub API, control plane, workers, PR watch, loops, scheduling, intake.
     "garden.catalog": 2,
     "garden.issues": 2,
     "garden.report": 2,
+    "garden.planner": 2,
+    "garden.release_gate": 2,
     "garden.hub": 2,
     "garden.hub_watch": 2,
     "garden.wake": 2,
@@ -1387,16 +1389,8 @@ MODULE_LAYERS: dict[str, int] = {
     "garden.__main__": 3,
 }
 
-# Frozen pre-existing core -> adapter edges tracked for gradual decoupling (ADR-0001).
-# Never add new entries here; remove each entry as soon as the edge is decoupled.
-ALLOWED_LEGACY_CORE_EDGES: dict[tuple[str, str], str] = {
-    ("garden.engine", "garden.issues"): "legacy GitHub issue fetch in engine",
-    ("garden.engine", "garden.report"): "legacy GitHub marker lookup in engine",
-    ("garden.planner", "garden.report"): "legacy GitHub marker formatting in planner",
-    ("garden.publish", "garden.issues"): "legacy GitHub PR creation helper in publish",
-    ("garden.publish", "garden.report"): "legacy GitHub report helper in publish",
-    ("garden.release_gate", "garden.doctor"): "legacy doctor invocation in release_gate",
-}
+# Zero core -> adapter legacy edges remain (ADR-0001).
+ALLOWED_LEGACY_CORE_EDGES: dict[tuple[str, str], str] = {}
 
 
 def _module_name_for_path(path: Path, src_root: Path) -> str:
