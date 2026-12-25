@@ -104,6 +104,7 @@ def run_captured(
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
+        errors="replace",  # a check may print any bytes, or be cut off inside a character
         start_new_session=os.name == "posix",
     )
     try:

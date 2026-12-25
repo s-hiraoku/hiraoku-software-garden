@@ -85,6 +85,29 @@ class ProcessTreeTests(unittest.TestCase):
         self.assertEqual(Path(result.stdout_path).read_text(), "started\n")
         self.assertFalse(_is_running(int(self.pid_file.read_text())))
 
+    def test_output_that_is_not_valid_text_does_not_hide_the_result(self) -> None:
+        write = "import sys, time; sys.stdout.buffer.write(b'ok \\xff'); sys.stdout.flush(); "
+        for ending, expected in (
+            ("time.sleep(60)", ("inconclusive", "timeout")),
+            ("sys.exit(0)", ("passed", "ok")),
+        ):
+            with self.subTest(ending):
+                result = run_check(
+                    CheckConfig(
+                        name="bytes",
+                        kind="check",
+                        command=(sys.executable, "-c", write + ending),
+                        timeout_sec=2,
+                    ),
+                    worktree=self.dir,
+                    run_id="run",
+                    step_id="step",
+                    step_dir=self.dir / "step",
+                    env_override=dict(os.environ),
+                )
+                self.assertEqual((result.status, result.reason), expected)
+                self.assertTrue(Path(result.stdout_path).read_text().startswith("ok "))
+
     def test_children_get_a_chance_to_stop_cleanly(self) -> None:
         with self.assertRaises(subprocess.TimeoutExpired):
             self._run(self._command("clean"))
