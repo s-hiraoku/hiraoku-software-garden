@@ -781,13 +781,23 @@ class _CatalogResolutionVisitor(ast.NodeVisitor):
         self.generic_visit(node)
 
 
-def check_catalog_hub_resolution_source(source: str, filename: str = "src/garden/cli.py") -> list[str]:
+def check_catalog_hub_resolution_source(
+    source: str,
+    filename: str = "src/garden/cli.py",
+    *,
+    parser_source: str | None = None,
+    parser_filename: str | None = None,
+) -> list[str]:
     """Fail when a --catalog/--hub subcommand resolves those options itself or callers diverge.
 
     Every such subcommand must call `_resolve_hub_target` with the raw option values only.
     The policy (catalog filename, conflicting paths, cwd fallback) stays inside that function.
     """
     tree = ast.parse(source, filename=filename)
+    parser_file = parser_filename or filename
+    parser_tree = (
+        ast.parse(parser_source, filename=parser_file) if parser_source is not None else tree
+    )
     errors: list[str] = []
 
     parser_cmd: dict[str, str] = {}
@@ -797,7 +807,7 @@ def check_catalog_hub_resolution_source(source: str, filename: str = "src/garden
     option_line: dict[str, int] = {}
     helpers: dict[str, str] = {}
 
-    for node in ast.walk(tree):
+    for node in ast.walk(parser_tree):
         if isinstance(node, ast.FunctionDef):
             params = {arg.arg for arg in node.args.args}
             for inner in ast.walk(node):
@@ -825,7 +835,7 @@ def check_catalog_hub_resolution_source(source: str, filename: str = "src/garden
                 parser_cmd[target.id] = names[0]
                 parser_subparsers[target.id] = recv
 
-    for node in ast.walk(tree):
+    for node in ast.walk(parser_tree):
         if not isinstance(node, ast.Call):
             continue
         if _call_attr(node) == "add_argument":
@@ -836,7 +846,7 @@ def check_catalog_hub_resolution_source(source: str, filename: str = "src/garden
                 for kw in node.keywords:
                     if kw.arg == "default" and _is_path_cwd(kw.value):
                         errors.append(
-                            f"{filename}:{node.lineno}: subcommand {parser_cmd[recv]} "
+                            f"{parser_file}:{node.lineno}: subcommand {parser_cmd[recv]} "
                             f"defaults {'/'.join(sorted(opts))} to Path.cwd(); "
                             f"resolve --catalog/--hub only in {_RESOLVER_NAME}"
                         )
@@ -881,7 +891,7 @@ def check_catalog_hub_resolution_source(source: str, filename: str = "src/garden
         label = " ".join(cmd for _, cmd in path) or parser_cmd.get(parser_name, parser_name)
         if not any(_stack_covers(stack, path) for _, stack in visitor.calls):
             errors.append(
-                f"{filename}:{option_line[parser_name]}: subcommand {label} declares "
+                f"{parser_file}:{option_line[parser_name]}: subcommand {label} declares "
                 f"--catalog/--hub but does not call {_RESOLVER_NAME}; "
                 f"resolve --catalog/--hub only in {_RESOLVER_NAME}"
             )
@@ -920,9 +930,13 @@ def check_catalog_hub_resolution_source(source: str, filename: str = "src/garden
 
 def check_catalog_hub_resolution(repo_root: Path = REPO_ROOT) -> list[str]:
     path = repo_root / "src" / "garden" / "cli.py"
+    parser_path = repo_root / "src" / "garden" / "cli_parser.py"
+    parser_source = parser_path.read_text(encoding="utf-8") if parser_path.is_file() else None
     return check_catalog_hub_resolution_source(
         path.read_text(encoding="utf-8"),
         filename="src/garden/cli.py",
+        parser_source=parser_source,
+        parser_filename="src/garden/cli_parser.py" if parser_source is not None else None,
     )
 
 
