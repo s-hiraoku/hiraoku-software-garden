@@ -55,6 +55,22 @@ def _slug_token(raw: str, *, max_len: int = 64) -> str:
     return cleaned[:max_len] or "unknown"
 
 
+def _stable_key_token(raw: str, *, max_len: int = 80) -> str:
+    """Return a deterministic ASCII key preserving non-ASCII distinctions via SHA-256."""
+    normalized = _sanitize_text(raw, max_len=MAX_SUMMARY_CHARS).lower()
+    if not normalized:
+        return "unknown"
+    ascii_only = normalized.isascii()
+    slug = re.sub(r"[^a-z0-9._:/-]+", "_", normalized).strip("_")
+    if ascii_only and slug and len(slug) <= max_len:
+        return slug
+    digest = hashlib.sha256(normalized.encode("utf-8")).hexdigest()[:12]
+    if slug:
+        prefix = slug[: max(1, max_len - 13)]
+        return f"{prefix}_{digest}"
+    return f"u_{digest}"
+
+
 def _base_garden_dir(target_root: Path, *, garden_dir: Path | None = None) -> Path:
     if garden_dir is not None:
         return garden_dir.resolve()
@@ -119,7 +135,39 @@ def _write_lesson_file(out_dir: Path, record: dict[str, Any]) -> Path:
     return target
 
 
-def _extract_signals_from_run(run_data: dict[str, Any], repo_id: str) -> list[dict[str, Any]]:
+def _load_step_records(run_dir: Path | None, raw_steps: Any) -> list[dict[str, Any]]:
+    """Resolve `run.json['steps']` (engine list of relative step.json paths, or legacy dict)."""
+    loaded: list[dict[str, Any]] = []
+    if isinstance(raw_steps, list):
+        if run_dir is None:
+            return loaded
+        for entry in raw_steps:
+            if not isinstance(entry, str) or not entry.strip():
+                continue
+            try:
+                step_path = ensure_no_symlink_subpath(run_dir, entry.strip())
+            except ValueError:
+                continue
+            if not step_path.is_file():
+                continue
+            try:
+                step_data = json.loads(step_path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                continue
+            if isinstance(step_data, dict):
+                loaded.append(step_data)
+    elif isinstance(raw_steps, dict):
+        for step_id, step_info in sorted(raw_steps.items()):
+            if isinstance(step_info, dict):
+                item = dict(step_info)
+                item.setdefault("step_id", str(step_id))
+                loaded.append(item)
+    return loaded
+
+
+def _extract_signals_from_run(
+    run_data: dict[str, Any], repo_id: str, *, run_dir: Path | None = None
+) -> list[dict[str, Any]]:
     run_id = _sanitize_text(run_data.get("run_id") or "", max_len=120)
     if not run_id:
         return []
@@ -131,18 +179,35 @@ def _extract_signals_from_run(run_data: dict[str, Any], repo_id: str) -> list[di
     pr_number = issue_info.get("pr_number")
     if not is_strict_int(pr_number):
         pr_number = None
-    eval_changed = bool(run_data.get("evaluation_criteria_changed"))
+    eval_changed = bool(
+        target.get("evaluation_criteria_changed")
+        or run_data.get("evaluation_criteria_changed")
+    )
+    step_records = _load_step_records(run_dir, run_data.get("steps"))
 
     signals: list[dict[str, Any]] = []
 
-    # 1. Post-agent guard violations (high severity -> level 2 static/guard rule).
+    # 1. Post-agent guard violations from step.json artifacts (and legacy top-level fallback).
+    violations: list[str] = []
+    for step in step_records:
+        step_v = step.get("guard_violations")
+        if isinstance(step_v, list):
+            for raw_v in step_v:
+                v_text = _sanitize_text(raw_v, max_len=240)
+                if v_text and v_text not in violations:
+                    violations.append(v_text)
     guard = run_data.get("guard") if isinstance(run_data.get("guard"), dict) else {}
-    violations = guard.get("violations") if isinstance(guard.get("violations"), list) else []
-    for raw_v in violations:
+    top_violations = guard.get("violations") if isinstance(guard.get("violations"), list) else []
+    for raw_v in top_violations:
         v_text = _sanitize_text(raw_v, max_len=240)
-        if not v_text:
-            continue
-        fp = _sanitize_text(f"guard:{_slug_token(v_text, max_len=120)}", max_len=MAX_FINGERPRINT_CHARS)
+        if v_text and v_text not in violations:
+            violations.append(v_text)
+
+    for v_text in violations:
+        fp = _sanitize_text(
+            f"guard:{_stable_key_token(v_text, max_len=120)}",
+            max_len=MAX_FINGERPRINT_CHARS,
+        )
         signals.append(
             {
                 "repo_id": repo_id,
@@ -167,24 +232,34 @@ def _extract_signals_from_run(run_data: dict[str, Any], repo_id: str) -> list[di
 
     # 2. Non-SATISFIED verdicts (UNSATISFIED / INCONCLUSIVE / NEEDS_HUMAN).
     if verdict in ("UNSATISFIED", "INCONCLUSIVE", "NEEDS_HUMAN"):
-        steps = run_data.get("steps") if isinstance(run_data.get("steps"), dict) else {}
         failed_steps: list[str] = []
         failed_cmd: list[str] = []
-        for step_id, step_info in sorted(steps.items()):
-            if not isinstance(step_info, dict):
-                continue
-            st = str(step_info.get("status") or "").lower()
-            if st in ("failed", "inconclusive", "error", "blocked"):
-                failed_steps.append(_slug_token(str(step_id), max_len=40))
-                cmd = step_info.get("command")
+        for step in step_records:
+            st = str(step.get("status") or "").lower()
+            outcome = str(step.get("outcome") or "").lower()
+            if st in ("failed", "inconclusive", "error", "blocked") or outcome in (
+                "failed",
+                "blocked",
+            ):
+                label = str(step.get("check") or step.get("step_id") or "")
+                tok = _slug_token(label, max_len=40)
+                if tok not in failed_steps:
+                    failed_steps.append(tok)
+                cmd = step.get("command")
                 if not failed_cmd and isinstance(cmd, list) and all(isinstance(c, str) for c in cmd):
                     failed_cmd = list(cmd)
         escalation = run_data.get("escalation") if isinstance(run_data.get("escalation"), dict) else {}
         esc_reason = _sanitize_text(escalation.get("reason") or "", max_len=120)
-        detail_key = ",".join(failed_steps[:3]) if failed_steps else _slug_token(esc_reason or flow_name, max_len=64)
+        detail_key = (
+            ",".join(failed_steps[:3])
+            if failed_steps
+            else _stable_key_token(esc_reason or flow_name, max_len=64)
+        )
         fp = _sanitize_text(f"run:{verdict.lower()}:{detail_key}", max_len=MAX_FINGERPRINT_CHARS)
         severity = "high" if eval_changed else "medium"
-        summary_detail = esc_reason or (f"steps={','.join(failed_steps[:3])}" if failed_steps else f"flow={flow_name}")
+        summary_detail = esc_reason or (
+            f"steps={','.join(failed_steps[:3])}" if failed_steps else f"flow={flow_name}"
+        )
         signals.append(
             {
                 "repo_id": repo_id,
@@ -247,7 +322,7 @@ def _extract_signal_from_intervention(record: dict[str, Any], repo_id: str) -> d
     preventive = _sanitize_text(record.get("preventive_check_ref") or "", max_len=120)
     key_basis = preventive or summary
     fp = _sanitize_text(
-        f"intervention:{category}:{_slug_token(key_basis, max_len=80)}",
+        f"intervention:{category}:{_stable_key_token(key_basis, max_len=80)}",
         max_len=MAX_FINGERPRINT_CHARS,
     )
     severity = "high" if category in ("delegation_limit", "harness_bug") else "medium"
@@ -328,7 +403,11 @@ def collect_lessons(
             except (OSError, json.JSONDecodeError):
                 continue
             if isinstance(run_data, dict):
-                signals.extend(_extract_signals_from_run(run_data, resolved_repo_id))
+                signals.extend(
+                    _extract_signals_from_run(
+                        run_data, resolved_repo_id, run_dir=run_file.parent
+                    )
+                )
 
     i_dir = _interventions_dir(target_root, garden_dir=garden_dir)
     if i_dir.is_dir():
