@@ -4,6 +4,8 @@
 
 設計の背景と安全規則は [ワーカーのクラウド実行設計書](../design/cloud-worker.md) にあります。手元の Mac で動かす手順は [ローカル常駐ワーカー運用ガイド](worker-launchd.md) を参照してください。用語は [用語集](../../GLOSSARY.md) に従います。
 
+これから始める場合は、[最短手順の「Claude Code に任せる」](quickstart.md#claude-code-に任せる)の一文で、§2 の準備から最初の PR までを Claude Code に案内させることができます。
+
 最終マージは常に人が行います。クラウドでも `garden worker` / `garden work` / `garden pr-watch` は自動マージをしません。
 
 ---
@@ -50,7 +52,7 @@ require_review = true
 
 ### 2.2 状態ストアの非公開リポジトリを作る
 
-空の非公開リポジトリ（例: `owner/garden-state`）を作ります。ブランチは最初の書き込みでワーカーが作ります。コントロールプレーン自身の承認ブランチは使えません（`garden doctor --cloud-worker` が拒否します）。
+空の非公開リポジトリ（例: `owner/garden-state`）を作ります（`gh repo create owner/garden-state --private`）。ブランチは最初の書き込みでワーカーが作ります。コントロールプレーン自身の承認ブランチは使えません（`garden doctor --cloud-worker` が拒否します）。
 
 ### 2.3 コントロールプレーンの `garden.toml` に `[worker]` を足す
 
@@ -145,6 +147,10 @@ garden hub worker-workflow --hub . --nursery-ref v0.12.1 # 版を明示する
 | 変数 | `GARDEN_WORKER_FALLBACK_AGENTS` | フォールバック先のエージェント順（例: `codex`、空白区切り）。空なら `[worker].fallback_agents` や対象定義の `[workflow].fallback_agents` を使う |
 | 変数 | `GARDEN_WORKER_REPOS` | 定期起動で扱う対象リポジトリ ID（空白区切り）。空なら登録済みの全対象。ランナーに用意できないエージェントを使う対象を外すときに使う |
 | 変数 | `GARDEN_TRUST_PR_CODE` | `true` にすると、OS のサンドボックスが使えないときに使い捨て VM を境界として PR のコードを動かす。GitHub ホストのランナー（実行ごとに作り直す VM）でだけ使う |
+
+#### 2.6.1 対象の依存パッケージを用意する
+
+生成される `worker.yml` は、対象リポジトリの依存パッケージを入れません。依存のある対象では、`lane` ジョブに準備の手順を足します。PR の世話のチェックはネットワークのないサンドボックスで動き、書き込めるのは作業フォルダと一時フォルダだけなので、先に取得した依存からオフラインで復元できるようにします。スクリプトとワークフローの例は、スキル [garden-hub-setup](../../skills/garden-hub-setup/SKILL.md) の 5.2 にあります。`garden hub worker-workflow --force` で作り直すと足した手順は消えるので、もう一度足します。
 
 ### 2.7 Claude Code の認証を選ぶ
 

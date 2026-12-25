@@ -73,7 +73,8 @@ hiraoku-software-garden/
 ├── skills/
 │   ├── garden-flow/
 │   │   └── SKILL.md                # ナーサリー同梱の標準 Flow スキル（自律実装・PR 修正の進め方）
-│   ├── garden-setup/               # 人が Claude Code で使う導入スキル
+│   ├── garden-setup/               # 人が Claude Code で使う導入スキル（手元で動かす場合）
+│   ├── garden-hub-setup/           # 同上（コントロールプレーンを作り、クラウドのワーカーで最初の PR を出すまで）
 │   └── garden-doctor/              # 人が Claude Code で使う点検スキル（`garden doctor --all` の説明と修正）
 ├── templates/                      # 育て方のテンプレート（版ごとに不変ディレクトリ）
 │   ├── cli/
