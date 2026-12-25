@@ -7,59 +7,69 @@ from pathlib import Path
 import signal
 import subprocess
 import time
+from typing import Callable, NamedTuple
 
 _GRACE_SEC = 2.0
 _POLL_SEC = 0.05
 
 
-def _list_processes() -> dict[int, tuple[int, int]]:
-    """Map each live pid to its (parent pid, process group); empty if ``ps`` is unavailable."""
+class _Process(NamedTuple):
+    ppid: int
+    pgid: int
+    started: str
+
+
+_Table = dict[int, _Process]
+
+
+def _list_processes() -> _Table | None:
+    """Map each live pid to its process, or return None if ``ps`` could not list them."""
     try:
         proc = subprocess.run(
-            ["ps", "-A", "-o", "pid=,ppid=,pgid=,stat="],
+            ["ps", "-A", "-o", "pid=,ppid=,pgid=,stat=,lstart="],
             capture_output=True,
             text=True,
             timeout=5,
             check=False,
         )
     except (OSError, subprocess.TimeoutExpired):
-        return {}
-    table: dict[int, tuple[int, int]] = {}
+        return None
+    table: _Table = {}
     for line in proc.stdout.splitlines():
-        fields = line.split()
-        if len(fields) == 4 and not fields[3].startswith("Z"):
-            table[int(fields[0])] = (int(fields[1]), int(fields[2]))
-    return table
+        fields = line.split(None, 4)
+        if len(fields) == 5 and not fields[3].startswith("Z"):
+            table[int(fields[0])] = _Process(int(fields[1]), int(fields[2]), fields[4])
+    # `ps` always lists at least itself, so an empty table is a failure too.
+    return table if proc.returncode == 0 and table else None
 
 
-def _family(
-    table: dict[int, tuple[int, int]], root: int, known: dict[int, int]
-) -> dict[int, int]:
-    """Return {pid: pgid} for the root's group, still-live known pids and all their descendants."""
+def _is_same(process: _Process, known: _Process | None) -> bool:
+    """Tell a process seen before from an unrelated one that was given the same pid.
+
+    A process may move to another group, so its start time also identifies it.
+    """
+    return known is not None and (
+        process.pgid == known.pgid or process.started == known.started
+    )
+
+
+def _family(table: _Table, root: int, known: _Table) -> _Table:
+    """Return the root's group, the known processes still alive, and all their descendants."""
     found = {
-        pid: pgid
-        for pid, (_, pgid) in table.items()
-        # A pid that now has another group was reused by an unrelated process.
-        if pid == root or pgid == root or known.get(pid) == pgid
+        pid: process
+        for pid, process in table.items()
+        if process.pgid == root or _is_same(process, known.get(pid))
     }
     grew = True
     while grew:
         children = {
-            pid: pgid
-            for pid, (ppid, pgid) in table.items()
-            if ppid in found and pid not in found
+            pid: process
+            for pid, process in table.items()
+            if process.ppid in found and pid not in found
         }
         found.update(children)
         grew = bool(children)
     return found
-
-
-def _signal_all(pids: dict[int, int], sig: signal.Signals) -> None:
-    for pid in pids:
-        try:
-            os.kill(pid, sig)
-        except OSError:
-            pass
 
 
 def terminate_process_tree(proc: subprocess.Popen[str]) -> None:
@@ -70,19 +80,23 @@ def terminate_process_tree(proc: subprocess.Popen[str]) -> None:
     """
     if os.name == "posix":
         root = proc.pid
-        family = _family(_list_processes(), root, {})
+        family = _family(_list_processes() or {}, root, {})
         for sig in (signal.SIGTERM, signal.SIGKILL):
-            # The group signal also covers a system without `ps`.
-            try:
-                os.killpg(root, sig)
-            except OSError:
-                pass
-            _signal_all(family, sig)
+            # The group signal also covers a system without `ps`. Until `proc` is reaped
+            # (at the end), its pid and group id cannot be given to another process.
+            if proc.returncode is None:
+                _send(os.killpg, root, sig)
+            for pid in family:
+                _send(os.kill, pid, sig)
             deadline = time.monotonic() + _GRACE_SEC
             while True:
-                proc.poll()
-                family = _family(_list_processes(), root, family)
-                if not family or time.monotonic() >= deadline:
+                table = _list_processes()
+                if table is not None:
+                    family = _family(table, root, family)
+                    if not family:
+                        break
+                # Without a list, keep what is known and allow the whole grace period.
+                if time.monotonic() >= deadline:
                     break
                 time.sleep(_POLL_SEC)
     elif proc.poll() is None:
@@ -90,6 +104,13 @@ def terminate_process_tree(proc: subprocess.Popen[str]) -> None:
     try:
         proc.wait(timeout=_GRACE_SEC)
     except subprocess.TimeoutExpired:
+        pass
+
+
+def _send(kill: Callable[[int, int], None], target: int, sig: signal.Signals) -> None:
+    try:
+        kill(target, sig)
+    except OSError:
         pass
 
 

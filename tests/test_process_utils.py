@@ -14,17 +14,23 @@ from unittest import mock
 
 from garden.checks import run_check
 from garden.definition import CheckConfig
+from garden import process_utils
 from garden.process_utils import run_captured
 
-# Writes its pid to argv[1], then keeps running. With argv[2] == "ignore" it survives SIGTERM;
-# otherwise it records a clean stop next to the pid file.
+# Writes its pid to argv[1], then keeps running. With argv[2] == "ignore" it survives SIGTERM; with
+# "move" it also moves to a session of its own on SIGTERM; otherwise it records a clean stop
+# next to the pid file.
 _SERVER = """
 import os, pathlib, signal, sys, time
 pid_file = pathlib.Path(sys.argv[1])
 def stop(*_):
     pid_file.with_suffix(".stopped").write_text("clean")
     sys.exit(0)
-signal.signal(signal.SIGTERM, signal.SIG_IGN if sys.argv[2] == "ignore" else stop)
+def move(*_):
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    os.setsid()
+handlers = {"ignore": signal.SIG_IGN, "move": move}
+signal.signal(signal.SIGTERM, handlers.get(sys.argv[2], stop))
 partial = pid_file.with_suffix(".partial")
 partial.write_text(str(os.getpid()))
 partial.rename(pid_file)
@@ -34,7 +40,10 @@ time.sleep(60)
 # Starts the server in a session of its own, as Playwright does with browsers and web servers.
 _PARENT = """
 import subprocess, sys, time
-subprocess.Popen([sys.executable, "-c", sys.argv[1], *sys.argv[2:]], start_new_session=True)
+subprocess.Popen(
+    [sys.executable, "-c", sys.argv[1], *sys.argv[2:]],
+    start_new_session=sys.argv[3] != "move",
+)
 print("started", flush=True)
 time.sleep(60)
 """
@@ -113,6 +122,43 @@ class ProcessTreeTests(unittest.TestCase):
             self._run(self._command("clean"))
         self.assertEqual(self.pid_file.with_suffix(".stopped").read_text(), "clean")
         self.assertFalse(_is_running(int(self.pid_file.read_text())))
+
+    def test_a_child_that_changes_its_group_is_still_stopped(self) -> None:
+        with self.assertRaises(subprocess.TimeoutExpired):
+            self._run(self._command("move"))
+        self.assertFalse(_is_running(int(self.pid_file.read_text())))
+
+    def test_known_children_are_stopped_when_listing_fails_later(self) -> None:
+        first = [True]
+        real = process_utils._list_processes
+
+        def only_once():
+            return real() if first and first.pop() else None
+
+        with mock.patch.object(process_utils, "_list_processes", only_once):
+            with self.assertRaises(subprocess.TimeoutExpired):
+                self._run(self._command("ignore"))
+        self.assertFalse(_is_running(int(self.pid_file.read_text())))
+
+    def test_command_can_stop_cleanly_without_ps(self) -> None:
+        # Slower than an immediate SIGKILL would allow.
+        server = _SERVER.replace("def stop(*_):", "def stop(*_):\n    time.sleep(0.5)")
+        with mock.patch.object(process_utils, "_list_processes", return_value=None):
+            with self.assertRaises(subprocess.TimeoutExpired):
+                self._run([sys.executable, "-c", server, str(self.pid_file), "clean"])
+        self.assertEqual(self.pid_file.with_suffix(".stopped").read_text(), "clean")
+
+    def test_a_reused_pid_is_not_taken_for_the_command(self) -> None:
+        process = process_utils._Process
+        old = {20: process(10, 20, "09:00:00")}
+        table = {
+            10: process(1, 5, "09:00:09"),  # the root's pid, now in an unrelated group
+            20: process(1, 6, "09:00:09"),  # a known child's pid, now something else
+            30: process(1, 10, "09:00:00"),  # still in the root's group
+        }
+        self.assertEqual(set(process_utils._family(table, 10, old)), {30})
+        moved = {20: process(1, 21, "09:00:00")}  # the known child, in a new group
+        self.assertEqual(set(process_utils._family(moved, 10, old)), {20})
 
     def test_unrelated_processes_keep_running(self) -> None:
         other = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
