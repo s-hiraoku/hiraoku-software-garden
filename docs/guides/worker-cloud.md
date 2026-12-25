@@ -79,6 +79,14 @@ branch = "garden-state"
 
 承認ブランチへマージしてから使います。ワーカーは承認ブランチ上の設定だけを信頼します。
 
+これから作るコントロールプレーンなら、`[worker]`、`[worker.state]`、運用ループ（§3.4 の `pr-care` と `implement`）、`worker.yml` を一度に作れます。
+
+```sh
+garden hub init --target . --hub-id personal-hub --with-worker-workflow --state-repository owner/garden-state
+```
+
+`--state-repository` を省くと `[loops]` は書きません。運用ループは、動いた記録を状態ストアに残すためです。
+
 ### 2.4 外部エージェント連携を使う場合（任意）
 
 提案ストアは手元のディレクトリにあるため、使い捨てのランナーでは消えます。クラウドのワーカーで提案由来の Issue を扱うには、提案ストアを状態ストアへ移します。
@@ -207,6 +215,14 @@ garden hub wake-workflow --target . --repository owner/control-plane --ci-workfl
 garden hub wake-workflow --target . --repository-from-variable --ci-workflow "CI"   # コントロールプレーン名をファイルに書かない
 ```
 
+これからガーデンを導入するリポジトリなら、`garden init` で一緒に作れます。コントロールプレーンの clone を `--hub` で渡します。その `[loops]` に合った通知になります。
+
+```sh
+garden init --target . --with-wake-workflow --hub ../control-plane   # 公開リポジトリでは --repository-from-variable も付ける
+```
+
+通知を受けてワーカーが動くのは、対象リポジトリをコントロールプレーンに登録し、下の秘密を登録した後です。導入の後で CI のワークフローを足したら、`garden hub wake-workflow --force` で作り直します。
+
 - **起こす条件はイベントの値だけで決まる**: AI や、Issue と PR の本文は判断に使いません。
 - **Issue で起こす条件**: 開いている Issue に `garden:ready` が付いたとき。ほかのラベルでは送りません。付けた人の権限は、起きたワーカーが着手の前に確かめます。
 - **PR で起こす条件**: 次のどれかで、PR の head ブランチが `garden/` で始まり、同じリポジトリのもの（フォークではない）のとき。
@@ -285,6 +301,8 @@ garden hub wake-workflow --target . --repository-from-variable --ci-workflow "CI
 `[loops]`（v0.10.0 以降）を使うと、PR の世話と Issue の実装が別々に動きます。実装のレーンが動いている間も、PR の世話は待ちません。設計は [運用ループ設計書](../design/operation-loops.md) にあります。
 
 **トークンの使い方**: PR の世話を起こす主役は、対象リポジトリからの起床通知（PR が開いた、レビューが付いた、CI が終わった、マージされた）です。定期起動は、届かなかった通知を拾う保険です。見回りは GitHub の状態をプログラムで読むだけで、CI の失敗、レビュー指摘、コンフリクトのどれかがあるときだけエージェントを起動します。Issue の分析もしません。非公開のコントロールプレーンでは、見回りの回数だけ GitHub Actions の実行時間を使います。
+
+`garden hub init --with-worker-workflow --state-repository` で作ったコントロールプレーンは、手順 1 と 2 が済んでいます。Mac からも起こすときだけ、`pr-care` の `schedulers` に `"launchd"` を足します。
 
 次の順に進めます。先に受け側を直すのは、新しい種類の通知を受け取れるようにするためです。
 

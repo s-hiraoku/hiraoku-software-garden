@@ -1413,6 +1413,25 @@ def _render_hub_worker_workflow(
     return text.replace("@HUB_ID@", hub_id).replace("@NURSERY_REF@", nursery_ref)
 
 
+# Two loops, so that a long implementation never holds up PR care. `launchd` is left out:
+# it needs a Mac, and the file must be true for every new Control Plane.
+_DEFAULT_LOOPS_TOML = """
+# Operation loops: PR care and Issue implementation run side by side. The targets' wake-ups
+# start them; `every` is the safety net for wake-ups that never arrived.
+[loops.pr-care]
+run = "pr_care"
+every = "15m"
+schedulers = ["github_actions"]
+runs_on = "github_actions"
+
+[loops.implement]
+run = "implement"
+every = "30m"
+schedulers = ["github_actions"]
+runs_on = "github_actions"
+"""
+
+
 def init_hub(
     target: Path,
     *,
@@ -1420,8 +1439,12 @@ def init_hub(
     nursery_ref: str = f"v{__version__}",
     force: bool = False,
     with_worker_workflow: bool = False,
+    state_repository: str | None = None,
 ) -> dict[str, Any]:
-    """Initialize a user-created Control Plane repository (MVP-9 §3.2)."""
+    """Initialize a user-created Control Plane repository (MVP-9 §3.2).
+
+    `[loops]` is written only together with `state_repository`: loops record their runs there.
+    """
     root = target.resolve()
     if not root.is_dir():
         raise ValueError(f"target directory does not exist: {root}")
@@ -1439,6 +1462,30 @@ def init_hub(
     _validate_nursery_ref(safe_ref)
     if with_worker_workflow:
         _require_worker_capable_ref(safe_ref)
+    elif state_repository is not None:
+        raise ValueError("--state-repository needs --with-worker-workflow")
+
+    if state_repository is None:
+        state_toml_block = (
+            "# Configure a private state store before enabling daily_cost_usd / daily_max_runs in cloud mode:\n"
+            "# [worker.state]\n"
+            '# backend = "git_branch"\n'
+            '# repository = "owner/private-garden-state"\n'
+            '# branch = "garden-state"\n'
+            "# Then add [loops] to run PR care on its own (docs/guides/worker-cloud.md §3.4).\n"
+        )
+    else:
+        state = _parse_worker_state_config(
+            {"backend": "git_branch", "repository": state_repository, "branch": "garden-state"},
+            source=root / "garden.toml",
+        )
+        state_toml_block = (
+            "[worker.state]\n"
+            f"backend = {json.dumps(state.backend)}\n"
+            f"repository = {json.dumps(state.repository)}\n"
+            f"branch = {json.dumps(state.branch)}\n"
+            f"{_DEFAULT_LOOPS_TOML}"
+        )
 
     worker_toml_block = (
         "\n[worker]\n"
@@ -1452,11 +1499,7 @@ def init_hub(
         "daily_max_runs = 20\n"
         "trusted_reviewers = []\n"
         "trusted_bots = []\n\n"
-        "# Configure a private state store before enabling daily_cost_usd / daily_max_runs in cloud mode:\n"
-        "# [worker.state]\n"
-        '# backend = "git_branch"\n'
-        '# repository = "owner/private-garden-state"\n'
-        '# branch = "garden-state"\n'
+        f"{state_toml_block}"
         if with_worker_workflow
         else ""
     )
@@ -1482,15 +1525,9 @@ def init_hub(
             safe_ref
         ),
     }
-    if with_worker_workflow:
-        files_to_create[root / ".github" / "workflows" / "worker.yml"] = (
-            _render_hub_worker_workflow(
-                hub_id=resolved_hub_id,
-                nursery_ref=safe_ref,
-            )
-        )
-
-    existing = [p for p in files_to_create if p.exists()]
+    worker_path = root / ".github" / "workflows" / "worker.yml"
+    planned = [*files_to_create, *([worker_path] if with_worker_workflow else [])]
+    existing = [p for p in planned if p.exists()]
     if existing and not force:
         rels = ", ".join(p.relative_to(root).as_posix() for p in existing)
         raise ValueError(
@@ -1502,6 +1539,9 @@ def init_hub(
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(content, encoding="utf-8")
         written.append(path.relative_to(root).as_posix())
+    if with_worker_workflow:
+        # Rendered from the garden.toml just written, so that both name the same loops.
+        written += write_worker_workflow(root, nursery_ref=safe_ref, force=force)["created_files"]
 
     return {
         "hub_root": str(root),

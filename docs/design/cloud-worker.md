@@ -417,7 +417,7 @@ max_cost_usd = 1.5
 | コマンド | 変更 |
 | --- | --- |
 | `garden worker` | `--runner-id` を足す。`[worker]` 設定を読む。クラウドでの実行（`--runner-id` か `GARDEN_RUNNER_ID` がある）では `hub_id` を必須にし、着手マーカーに `runner`・`expires`・失敗保留を書く。各サイクルの最初に「PR の世話」（`pr-watch --once`）を行い、着手は `garden work --no-watch` で行う |
-| `garden hub init` | `--with-worker-workflow` で、CI ランナー型の雛形 `worker.yml`（定期起動・手動起動・`hub_id` ごとの同時実行グループ・秘密の注入・実行記録の保存）を生成する |
+| `garden hub init` | `--with-worker-workflow` で、CI ランナー型の雛形 `worker.yml`（定期起動・手動起動・`hub_id` ごとの同時実行グループ・秘密の注入・実行記録の保存）を生成する。`--state-repository` も付けると、`[worker.state]` と `[loops]` を書く |
 | `garden doctor` | クラウドでの実行の前提（機械用の身元の権限、エージェントの認証、サンドボックス、状態ストアの読み書き、公開・非公開の組み合わせ）を確かめる |
 | `garden status` | コントロールプレーンごとの最後の実行（`runner_id`・時刻・結果）を表示する |
 | `garden hub worker-workflow` | 既存のコントロールプレーンに `worker.yml` だけを足す（`garden.toml` は変えない） |
