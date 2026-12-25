@@ -90,6 +90,13 @@ from garden.planner import (
 )
 from garden.pr_watch import DEFAULT_TRUSTED_REVIEW_BOTS, watch_pr
 from garden.publish import reflect_run
+from garden.replay import (
+    DEFAULT_INCONCLUSIVE_EXIT_CODES,
+    DEFAULT_TIMEOUT_SEC,
+    ReplayCase,
+    load_replay_spec,
+    run_replay,
+)
 from garden.release_gate import run_template_release_gate
 from garden.report import (
     clear_github_running,
@@ -903,6 +910,30 @@ def build_parser() -> argparse.ArgumentParser:
     lesson_prom.add_argument("--target-layer", choices=VALID_TARGET_LAYERS, default="garden")
     lesson_prom.add_argument("--target-ladder", type=int, choices=(1, 2, 3, 4), default=None)
     lesson_prom.add_argument("--json", action="store_true", dest="as_json")
+
+    # Retrospective replay verification gate (MVP-13 Phase 4)
+    replay_cmd = commands.add_parser(
+        "replay",
+        help="verify a proposed check against past failure and normal cases in isolation",
+    )
+    replay_cmd.add_argument("--target", type=Path, default=Path.cwd())
+    replay_cmd.add_argument("--spec", type=Path, default=None, help="replay spec JSON file")
+    replay_cmd.add_argument("--fail-ref", action="append", default=[], help="git ref that must fail")
+    replay_cmd.add_argument("--pass-ref", action="append", default=[], help="git ref that must pass")
+    replay_cmd.add_argument("--fail-dir", action="append", default=[], help="fixture dir that must fail")
+    replay_cmd.add_argument("--pass-dir", action="append", default=[], help="fixture dir that must pass")
+    replay_cmd.add_argument(
+        "--overlay",
+        action="append",
+        default=[],
+        help="relative file/dir from --target copied into each isolated case",
+    )
+    replay_cmd.add_argument("--timeout", type=int, default=None)
+    replay_cmd.add_argument("--inconclusive-exit-code", type=int, action="append", default=None)
+    replay_cmd.add_argument("--env-allow", action="append", default=[])
+    replay_cmd.add_argument("--evidence-out", type=Path, default=None)
+    replay_cmd.add_argument("--json", action="store_true", dest="as_json")
+    replay_cmd.add_argument("check_command", nargs=argparse.REMAINDER)
 
     # Phase-7 intervention feedback
     fb_cmd = commands.add_parser("feedback", help="record or summarize human interventions")
@@ -1825,6 +1856,59 @@ def main(argv: list[str] | None = None) -> int:
         except RuntimeError as error:
             print(f"error: {error}", file=sys.stderr)
             return 1
+
+    if args.action == "replay":
+        try:
+            spec_data = load_replay_spec(args.spec) if args.spec is not None else {}
+            cli_cmd = list(args.check_command or [])
+            if cli_cmd and cli_cmd[0] == "--":
+                cli_cmd = cli_cmd[1:]
+            check_cmd = cli_cmd or list(spec_data.get("check_command") or [])
+            fail_cases = list(spec_data.get("fail_cases") or [])
+            fail_cases.extend(ReplayCase(kind="git_ref", ref=r) for r in args.fail_ref)
+            fail_cases.extend(ReplayCase(kind="directory", ref=d) for d in args.fail_dir)
+            pass_cases = list(spec_data.get("pass_cases") or [])
+            pass_cases.extend(ReplayCase(kind="git_ref", ref=r) for r in args.pass_ref)
+            pass_cases.extend(ReplayCase(kind="directory", ref=d) for d in args.pass_dir)
+            overlays = list(spec_data.get("overlay_paths") or []) + list(args.overlay or [])
+            env_allow = list(spec_data.get("env_allow") or []) + list(args.env_allow or [])
+            inc_codes = (
+                list(args.inconclusive_exit_code)
+                if args.inconclusive_exit_code is not None
+                else list(
+                    spec_data.get("inconclusive_exit_codes", DEFAULT_INCONCLUSIVE_EXIT_CODES)
+                )
+            )
+            timeout_sec = (
+                args.timeout
+                if args.timeout is not None
+                else int(spec_data.get("timeout_sec", DEFAULT_TIMEOUT_SEC))
+            )
+            res = run_replay(
+                args.target,
+                check_command=check_cmd,
+                fail_cases=fail_cases,
+                pass_cases=pass_cases,
+                overlay_paths=overlays,
+                inconclusive_exit_codes=inc_codes,
+                timeout_sec=timeout_sec,
+                env_allow=env_allow,
+                evidence_out=args.evidence_out,
+            )
+        except (ValueError, OSError, json.JSONDecodeError) as error:
+            print(f"error: {error}", file=sys.stderr)
+            return 2
+        if args.as_json:
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+        else:
+            s = res["summary"]
+            print(
+                f"verdict={res['verdict']} reason={res['reason']} "
+                f"fail_detected={s['fail_detected']}/{s['fail_total']} "
+                f"pass_passed={s['pass_passed']}/{s['pass_total']} "
+                f"inconclusive={s['inconclusive_total']}"
+            )
+        return int(res["exit_code"])
 
     if args.action == "lesson":
         try:
