@@ -35,6 +35,7 @@ kind = "check"
 command = ["node", ".garden/harness/ui-smoke.mjs"]
 timeout_sec = 600
 covers = ["AC-001", "INV-001"]
+verifies = ["ui"]
 required_evidence = ["ui-smoke-result.json"]
 inconclusive_exit_codes = [75]
 status = "active"

@@ -147,4 +147,34 @@ jobs:
 
 ---
 
+## 6. 足りない検証を見つけて足す
+
+`garden doctor` は、ガーデンにまだない種類の検証を `verification_coverage` で警告します。合否の判定は変えません。各チェックが何を確かめるかは、`verifies` で宣言します。一つのチェックに複数を書けます。
+
+```toml
+[checks.frontend_verify]
+command = ["npm", "run", "verify"]
+verifies = ["types", "lint", "tests"]
+
+[verification]
+has_ui = true                    # 画面がある対象。省略時は web-frontend だけ true
+not_applicable = ["formal"]      # この対象では使わない検証。理由をコメントに残す
+```
+
+| `verifies` | 確かめること | JavaScript / TypeScript の例 | Python の例 |
+| --- | --- | --- | --- |
+| `types` | 型の食い違い | `tsc --noEmit` | Pyright、mypy |
+| `lint` | 誤りやすい書き方、未使用コード | ESLint | Ruff |
+| `tests` | 期待どおりの挙動 | Vitest、`node --test` | unittest、pytest |
+| `ui` | 実際のブラウザでの操作と表示 | Playwright（[使い方](usage.md#画面のある対象を-playwright-で確かめる)） | 同左 |
+| `mutation` | コードを壊したときにテストが気づくか | [StrykerJS](https://stryker-mutator.io/docs/stryker-js/vitest-runner/) | mutmut |
+| `formal` | 状態の組み合わせや順序が変わっても、不変条件が守られるか | `create-formal-verification-skill`（pstack）でハーネスを作る | 同左 |
+
+- `kind = "formal_check"` のチェックは、`verifies` を書かなくても `formal` を確かめるものとして数えます。
+- `status = "proposed"` のチェックは数えません。
+- 宣言が正しいかは `garden doctor` では確かめません。レビューで、コマンドの中身と合っているかを見ます。
+- 変異テストは時間がかかります。変わったファイルや重要なモジュールに絞ると、`timeout_sec` に収めやすくなります。
+
+---
+
 [ナーサリーとガーデンの使い方](usage.md) · [詳細設計書 §7.2](../design/detailed-design.md#72-共通の開発ハーネスpstackマニフェストharnessespstacktoml) · [現在の MVP 設計](../evolution/current-mvp.md) · [MVP 成長プラン](../evolution/roadmap.md)

@@ -15,7 +15,14 @@ from typing import Any
 from garden.adapters import resolve_agent_candidates
 from garden.catalog import read_catalog
 from garden.resources import nursery_root as _resolve_nursery_root
-from garden.definition import AgentConfig, GARDEN_DEF_REL_PATH, DefinitionError, load_definition
+from garden.definition import (
+    AgentConfig,
+    GARDEN_DEF_REL_PATH,
+    DefinitionError,
+    GardenDefinition,
+    VERIFICATION_KINDS,
+    load_definition,
+)
 from garden.env_sanitize import DEFAULT_ADAPTER_ALLOWED_ENV_KEYS
 from garden.git_utils import GitError, list_remotes, repo_root
 from garden.hub import (
@@ -133,6 +140,35 @@ def _check_branch_protection(
         id="branch_protection",
         status="warn",
         detail=f"branch protection not confirmed on {owner}/{repo}:{branch}",
+    )
+
+
+def _verification_coverage_item(definition: GardenDefinition) -> DiagnosticItem:
+    """Report which kinds of verification no active check declares. Advisory: verdicts never read it."""
+    config = definition.verification
+    expected = [
+        kind
+        for kind in VERIFICATION_KINDS
+        if kind not in config.not_applicable and (kind != "ui" or config.has_ui)
+    ]
+    declared = {
+        kind
+        for check in definition.checks.values()
+        if check.status == "active"
+        for kind in check.verifies
+    }
+    missing = [kind for kind in expected if kind not in declared]
+    if missing:
+        return DiagnosticItem(
+            id="verification_coverage",
+            status="warn",
+            detail=(
+                f"no active check declares: {', '.join(missing)}. Add a check, or declare what an existing one "
+                "covers with `verifies` (docs/guides/harness-setup.md section 6). Verdicts are not affected."
+            ),
+        )
+    return DiagnosticItem(
+        id="verification_coverage", status="ok", detail=f"declared: {', '.join(expected) or 'none expected'}"
     )
 
 
@@ -303,6 +339,8 @@ def run_doctor(
                 detail=f"all {len(definition.checks)} check executable(s) resolvable",
             )
         )
+
+    items.append(_verification_coverage_item(definition))
 
     # 5. Common harness manifest(s) & environment check
     declared_harnesses = definition.all_common_harnesses

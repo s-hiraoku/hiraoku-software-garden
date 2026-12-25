@@ -84,6 +84,10 @@ class DelegationConfig:
     require_checks: tuple[str, ...] = ()
 
 
+# What a check verifies, declared as `[checks.<name>].verifies`. Used for reporting gaps, never for verdicts.
+VERIFICATION_KINDS = ("types", "lint", "tests", "ui", "mutation", "formal")
+
+
 @dataclass(frozen=True)
 class CheckConfig:
     name: str
@@ -99,6 +103,13 @@ class CheckConfig:
     model_path: str | None = None
     invariants: tuple[str, ...] = ()
     env_allow: tuple[str, ...] = ()
+    verifies: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class VerificationConfig:
+    has_ui: bool = False
+    not_applicable: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -185,12 +196,39 @@ class GardenDefinition:
     common_harnesses: tuple[CommonHarnessConfig, ...] = ()
     workflow: WorkflowConfig = WorkflowConfig()
     pr_watch: PrWatchConfig = PrWatchConfig()
+    verification: VerificationConfig = VerificationConfig()
     flows_synthesized: bool = False
     triggers_synthesized: bool = False
 
     @property
     def all_common_harnesses(self) -> tuple[CommonHarnessConfig, ...]:
         return self.common_harnesses or (self.common_harness,)
+
+
+def _parse_verification_kinds(value: Any, ctx: str) -> tuple[str, ...]:
+    kinds = _dedupe_preserve(_validate_str_list(value, ctx))
+    unknown = [k for k in kinds if k not in VERIFICATION_KINDS]
+    if unknown:
+        raise DefinitionError(
+            f"{ctx}: unknown kind(s) {', '.join(unknown)} (expected {', '.join(VERIFICATION_KINDS)})"
+        )
+    return kinds
+
+
+def _parse_verification(data: dict[str, Any], template_name: str) -> VerificationConfig:
+    table = _require_table(data, "verification") if "verification" in data else {}
+    unknown_keys = sorted(set(table) - {"has_ui", "not_applicable"})
+    if unknown_keys:
+        raise DefinitionError(f"verification: unknown key(s): {', '.join(unknown_keys)}")
+    has_ui = table.get("has_ui", template_name == "web-frontend")
+    if not isinstance(has_ui, bool):
+        raise DefinitionError("verification.has_ui: expected boolean")
+    return VerificationConfig(
+        has_ui=has_ui,
+        not_applicable=_parse_verification_kinds(
+            table.get("not_applicable", []), "verification.not_applicable"
+        ),
+    )
 
 
 def _is_int(value: Any) -> bool:
@@ -984,6 +1022,10 @@ def load_definition_bytes(raw: bytes, source: str = GARDEN_DEF_REL_PATH) -> Gard
             else ()
         )
 
+        verifies = _parse_verification_kinds(entry.get("verifies", []), f"{ctx}.verifies")
+        if kind == "formal_check":
+            verifies = _dedupe_preserve((*verifies, "formal"))
+
         checks[check_name] = CheckConfig(
             name=check_name,
             kind=kind,
@@ -998,6 +1040,7 @@ def load_definition_bytes(raw: bytes, source: str = GARDEN_DEF_REL_PATH) -> Gard
             model_path=model_path,
             invariants=invariants,
             env_allow=env_allow,
+            verifies=verifies,
         )
 
     valid_check_names = set(checks.keys())
@@ -1164,6 +1207,7 @@ def load_definition_bytes(raw: bytes, source: str = GARDEN_DEF_REL_PATH) -> Gard
         common_harnesses=common_harnesses,
         workflow=workflow,
         pr_watch=pr_watch,
+        verification=_parse_verification(data, template.name),
         flows_synthesized=flows_synthesized,
         triggers_synthesized=triggers_synthesized,
     )
