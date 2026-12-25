@@ -240,8 +240,8 @@ def build_parser() -> argparse.ArgumentParser:
     init_cmd.add_argument("--version", type=int, default=None)
     init_cmd.add_argument(
         "--nursery-ref",
-        default="main",
-        help="Nursery Git ref (branch, tag, or commit SHA) to pin in generated workflow",
+        default=f"v{__version__}",
+        help="Nursery Git ref (branch, tag, or commit SHA) to pin in generated workflow (defaults to v<__version__>)",
     )
     init_cmd.add_argument(
         "--with-standard-harness",

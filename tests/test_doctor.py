@@ -1,5 +1,6 @@
 import json
 from pathlib import Path
+import re
 import tempfile
 import unittest
 
@@ -153,3 +154,30 @@ check = "c1"
             by_id = {item["id"]: item for item in items}
             self.assertEqual(by_id["approval_branch_alignment"]["status"], "warn")
             self.assertIn("for 'main'", by_id["branch_protection"]["detail"])
+
+    def test_quickstart_definition_works_and_doctor_warns_without_claude_permissions(self):
+        guide = Path(__file__).resolve().parents[1] / "docs" / "guides" / "quickstart.md"
+        block = re.search(r"```toml\n(.*?)```", guide.read_text(encoding="utf-8"), re.S)
+        self.assertIsNotNone(block)
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = init_target_repo(Path(tmp) / "repo")
+            init_proc = run_cli("init", "--target", str(repo), "--type", "cli")
+            self.assertEqual(init_proc.returncode, 0, init_proc.stderr)
+            def_path = repo / ".garden" / "garden.toml"
+            generated = def_path.read_text(encoding="utf-8")
+            head = generated[: generated.index("[delegation]")]
+
+            def doctor_items() -> dict[str, dict[str, str]]:
+                proc = run_cli("doctor", "--target", str(repo), "--skip-network", "--json")
+                return {item["id"]: item for item in json.loads(proc.stdout)["items"]}
+
+            def_path.write_text(head + block.group(1), encoding="utf-8")
+            items = doctor_items()
+            self.assertIn("implement", items["garden_definition"]["detail"])
+            self.assertNotIn("agent_permissions", items)
+
+            stripped = re.sub(r'^  "--(permission-mode|allowedTools)".*\n', "", block.group(1), flags=re.M)
+            def_path.write_text(head + stripped, encoding="utf-8")
+            items = doctor_items()
+            self.assertEqual(items["agent_permissions"]["status"], "warn")
+            self.assertIn("claude", items["agent_permissions"]["detail"])

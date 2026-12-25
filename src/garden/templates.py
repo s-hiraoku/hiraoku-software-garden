@@ -9,6 +9,7 @@ import re
 import tomllib
 from typing import Any
 
+from garden import __version__
 from garden.resources import nursery_root as _resolve_nursery_root
 from garden.definition import GARDEN_DEF_REL_PATH, load_definition
 from garden.git_utils import is_valid_git_ref_name
@@ -179,7 +180,7 @@ def init_garden(
     template_type: str | None = None,
     version: int | None = None,
     force: bool = False,
-    nursery_ref: str = "main",
+    nursery_ref: str = f"v{__version__}",
     with_standard_harness: bool = False,
     nursery_root: Path | None = None,
 ) -> dict[str, Any]:
