@@ -17,7 +17,7 @@ from garden.adapters import resolve_agent_candidates
 from garden.catalog import read_catalog
 from garden.resources import nursery_root as _resolve_nursery_root
 from garden.definition import AgentConfig, GARDEN_DEF_REL_PATH, DefinitionError, load_definition
-from garden.env_sanitize import DEFAULT_ADAPTER_ALLOWED_ENV_KEYS
+from garden.env_sanitize import DEFAULT_ADAPTER_ALLOWED_ENV_KEYS, build_allowed_env
 from garden.git_utils import GitError, list_remotes, repo_root
 from garden.hub import (
     RUNNER_ID_RE,
@@ -733,6 +733,32 @@ def _has_gemini_oauth_credentials() -> bool:
     )
 
 
+def _has_antigravity_login(executable: str, agent_cfg: AgentConfig) -> bool:
+    """Return True when `<executable> login --status` exits with 0.
+
+    The probe gets the same sanitized environment as a real agent run. Only the exit code
+    is read, so output is discarded: no pipes to wait on and nothing to decode.
+    """
+    try:
+        proc = subprocess.run(
+            [executable, "login", "--status"],
+            env=build_allowed_env(
+                kind="agent",
+                adapter=agent_cfg.adapter,
+                env_allow=agent_cfg.env_allow,
+                env_allow_declared=agent_cfg.env_allow_declared,
+            ),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=10,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return proc.returncode == 0
+
+
 def required_auth_keys(agent_cfg: AgentConfig) -> tuple[str, ...]:
     """Environment keys of which the agent needs any one to sign in. Empty when none is known."""
     required_any = _REQUIRED_ADAPTER_AUTH_ENV_ANY.get(agent_cfg.adapter, ())
@@ -751,26 +777,46 @@ def _check_single_agent_availability(
     issues: list[str] = []
     if agent_cfg.adapter == "mock":
         return issues
-    if agent_cfg.command and shutil.which(agent_cfg.command[0]) is None:
+    cli_path = shutil.which(agent_cfg.command[0]) if agent_cfg.command else None
+    if agent_cfg.command and cli_path is None:
         issues.append(f"{repo_id}.{agent_cfg.name} CLI not found: {agent_cfg.command[0]}")
     required_candidates = required_auth_keys(agent_cfg)
     allow_gemini_oauth_file = agent_cfg.adapter == "gemini" and (
         not agent_cfg.env_allow_declared or not required_candidates
     )
+    # `agy login` works whatever env_allow declares, so it covers any unset key.
+    allow_antigravity_login = agent_cfg.adapter == "antigravity"
 
     has_env_auth = bool(required_candidates) and any(
         (os.environ.get(k) or "").strip() for k in required_candidates
     )
     has_oauth_file = allow_gemini_oauth_file and _has_gemini_oauth_credentials()
-    if (required_candidates or allow_gemini_oauth_file) and not (
-        has_env_auth or has_oauth_file
-    ):
+    has_agy_login = (
+        allow_antigravity_login
+        and not has_env_auth
+        and cli_path is not None
+        and _has_antigravity_login(cli_path, agent_cfg)
+    )
+    if (
+        required_candidates or allow_gemini_oauth_file or allow_antigravity_login
+    ) and not (has_env_auth or has_oauth_file or has_agy_login):
         if allow_gemini_oauth_file:
             opts = [*required_candidates, "~/.gemini/oauth_creds.json"]
             issues.append(
                 f"{repo_id}.{agent_cfg.name} missing required auth "
                 f"(any of: {', '.join(opts)})"
             )
+        elif allow_antigravity_login:
+            if required_candidates:
+                issues.append(
+                    f"{repo_id}.{agent_cfg.name} missing required auth "
+                    f"(any of: {', '.join(required_candidates)}, or run `agy login`)"
+                )
+            else:
+                issues.append(
+                    f"{repo_id}.{agent_cfg.name} missing required auth "
+                    "(run `agy login`)"
+                )
         else:
             issues.append(
                 f"{repo_id}.{agent_cfg.name} missing required auth env "
