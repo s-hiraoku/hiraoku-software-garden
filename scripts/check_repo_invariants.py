@@ -1348,6 +1348,7 @@ MODULE_LAYERS: dict[str, int] = {
     "garden.engine": 1,
     "garden.planner": 1,
     "garden.publish": 1,
+    "garden.lessons": 1,
     "garden.release_gate": 1,
     "garden.harness_setup": 1,
     # 2. Execution Adapters: GitHub API, control plane, workers, PR watch, loops, scheduling, intake.

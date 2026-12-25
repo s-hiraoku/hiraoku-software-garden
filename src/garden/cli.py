@@ -66,6 +66,16 @@ from garden.intake import (
     sync_intake,
 )
 from garden.issues import load_issue_context_file
+from garden.lessons import (
+    DEFAULT_MIN_OCCURRENCES,
+    VALID_LESSON_STATUSES,
+    VALID_TARGET_LAYERS,
+    collect_lessons,
+    find_promotion_candidates,
+    list_lessons,
+    promote_lesson,
+    render_lessons_markdown,
+)
 from garden.loop_schedulers import change_registration, loop_report, open_loop_hub
 from garden.hooks import HookSendError, ping_event, read_hooks, render_hook_markdown, send_hook
 from garden.loops import LOOP_SCHEDULERS, loops_for_target, read_loops, render_loop_markdown
@@ -850,6 +860,49 @@ def build_parser() -> argparse.ArgumentParser:
     schedule_cmd.add_argument("--approval-branch", default="main")
     schedule_cmd.add_argument("--max-issues", type=int, default=None)
     schedule_cmd.add_argument("--json", action="store_true", dest="as_json")
+
+    # Self-improvement Lesson Records (MVP-13 Phase 3)
+    lesson_cmd = commands.add_parser(
+        "lesson", help="collect, list, inspect candidates, and promote lesson records"
+    )
+    lesson_sub = lesson_cmd.add_subparsers(dest="lesson_action", required=True)
+
+    lesson_col = lesson_sub.add_parser(
+        "collect", help="collect garden-lesson/1 records from runs and interventions"
+    )
+    lesson_col.add_argument("--target", type=Path, default=Path.cwd())
+    lesson_col.add_argument(
+        "--garden-dir",
+        type=Path,
+        default=None,
+        help="external Control Plane garden directory",
+    )
+    lesson_col.add_argument("--repo-id", default=None)
+    lesson_col.add_argument("--json", action="store_true", dest="as_json")
+
+    lesson_list = lesson_sub.add_parser("list", help="list recorded lessons")
+    lesson_list.add_argument("--target", type=Path, default=Path.cwd())
+    lesson_list.add_argument("--garden-dir", type=Path, default=None)
+    lesson_list.add_argument("--status", choices=VALID_LESSON_STATUSES, default=None)
+    lesson_list.add_argument("--format", choices=("md", "json"), default="md", dest="fmt")
+    lesson_list.add_argument("--json", action="store_true", dest="as_json")
+
+    lesson_cand = lesson_sub.add_parser(
+        "candidates", help="list lessons meeting promotion threshold (occurrences>=2, high, or promoted)"
+    )
+    lesson_cand.add_argument("--target", type=Path, default=Path.cwd())
+    lesson_cand.add_argument("--garden-dir", type=Path, default=None)
+    lesson_cand.add_argument("--min-occurrences", type=int, default=DEFAULT_MIN_OCCURRENCES)
+    lesson_cand.add_argument("--format", choices=("md", "json"), default="md", dest="fmt")
+    lesson_cand.add_argument("--json", action="store_true", dest="as_json")
+
+    lesson_prom = lesson_sub.add_parser("promote", help="mark a lesson as a promotion candidate")
+    lesson_prom.add_argument("lesson_id")
+    lesson_prom.add_argument("--target", type=Path, default=Path.cwd())
+    lesson_prom.add_argument("--garden-dir", type=Path, default=None)
+    lesson_prom.add_argument("--target-layer", choices=VALID_TARGET_LAYERS, default="garden")
+    lesson_prom.add_argument("--target-ladder", type=int, choices=(1, 2, 3, 4), default=None)
+    lesson_prom.add_argument("--json", action="store_true", dest="as_json")
 
     # Phase-7 intervention feedback
     fb_cmd = commands.add_parser("feedback", help="record or summarize human interventions")
@@ -1772,6 +1825,67 @@ def main(argv: list[str] | None = None) -> int:
         except RuntimeError as error:
             print(f"error: {error}", file=sys.stderr)
             return 1
+
+    if args.action == "lesson":
+        try:
+            if args.lesson_action == "collect":
+                res = collect_lessons(
+                    args.target, garden_dir=args.garden_dir, repo_id=args.repo_id
+                )
+                if args.as_json:
+                    print(json.dumps(res, ensure_ascii=False, indent=2))
+                else:
+                    print(
+                        f"repo={res['repo_id']} scanned={res['signals_scanned']} "
+                        f"created={res['created']} updated={res['updated']} "
+                        f"skipped_seen={res['skipped_seen']} total={res['total_lessons']}"
+                    )
+                return 0
+            if args.lesson_action == "list":
+                records = list_lessons(
+                    args.target, garden_dir=args.garden_dir, status=args.status
+                )
+                if args.as_json or args.fmt == "json":
+                    print(json.dumps(records, ensure_ascii=False, indent=2))
+                else:
+                    print(render_lessons_markdown(records, title="Lesson Records"), end="")
+                return 0
+            if args.lesson_action == "candidates":
+                records = find_promotion_candidates(
+                    args.target,
+                    garden_dir=args.garden_dir,
+                    min_occurrences=args.min_occurrences,
+                )
+                if args.as_json or args.fmt == "json":
+                    print(json.dumps(records, ensure_ascii=False, indent=2))
+                else:
+                    print(render_lessons_markdown(records, title="Promotion Candidates"), end="")
+                return 0
+            if args.lesson_action == "promote":
+                out_path, rec = promote_lesson(
+                    args.target,
+                    args.lesson_id,
+                    target_layer=args.target_layer,
+                    target_ladder_level=args.target_ladder,
+                    garden_dir=args.garden_dir,
+                )
+                if args.as_json:
+                    print(
+                        json.dumps(
+                            {"path": str(out_path), "record": rec},
+                            ensure_ascii=False,
+                            indent=2,
+                        )
+                    )
+                else:
+                    print(
+                        f"promoted {rec['lesson_id']} -> layer={rec['promotion']['target_layer']} "
+                        f"ladder=L{rec['target_ladder_level']}"
+                    )
+                return 0
+        except (ValueError, FileNotFoundError) as error:
+            print(f"error: {error}", file=sys.stderr)
+            return 2
 
     if args.action == "feedback":
         try:
