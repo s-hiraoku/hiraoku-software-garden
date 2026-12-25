@@ -102,6 +102,8 @@ class AgentRequest:
 
 
 MAX_CRITERION_EVIDENCE_CHARS = 1000
+MAX_VERIFICATION_REF_CHARS = 300
+VALID_VERIFICATION_KINDS = ("test", "check", "command", "manual")
 
 
 @dataclass(frozen=True)
@@ -111,13 +113,20 @@ class CriterionReport:
     criterion: str
     confirmed: bool
     evidence: str = ""
+    verification_kind: str = ""
+    verification_ref: str = ""
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "criterion": self.criterion,
             "status": "confirmed" if self.confirmed else "unconfirmed",
             "evidence": self.evidence,
         }
+        if self.verification_kind:
+            payload["verification_kind"] = self.verification_kind
+        if self.verification_ref:
+            payload["verification_ref"] = self.verification_ref
+        return payload
 
 
 def parse_criteria_reports(raw: Any) -> tuple[CriterionReport, ...]:
@@ -129,6 +138,18 @@ def parse_criteria_reports(raw: Any) -> tuple[CriterionReport, ...]:
         if not isinstance(item, dict) or not isinstance(item.get("criterion"), str):
             continue
         evidence = item.get("evidence")
+        raw_kind = item.get("verification_kind")
+        kind = ""
+        if isinstance(raw_kind, str):
+            candidate = raw_kind.strip().lower()
+            if candidate in VALID_VERIFICATION_KINDS:
+                kind = candidate
+        raw_ref = item.get("verification_ref")
+        ref = (
+            raw_ref.strip()[:MAX_VERIFICATION_REF_CHARS]
+            if isinstance(raw_ref, str)
+            else ""
+        )
         reports.append(
             CriterionReport(
                 criterion=item["criterion"],
@@ -136,6 +157,8 @@ def parse_criteria_reports(raw: Any) -> tuple[CriterionReport, ...]:
                 evidence=(
                     evidence[:MAX_CRITERION_EVIDENCE_CHARS] if isinstance(evidence, str) else ""
                 ),
+                verification_kind=kind,
+                verification_ref=ref,
             )
         )
     return tuple(reports)

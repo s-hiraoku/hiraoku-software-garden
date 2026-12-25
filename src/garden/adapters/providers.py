@@ -410,6 +410,7 @@ def build_agent_prompt(request: AgentRequest) -> str:
                 "### Issue Acceptance Criteria (Self-Report)",
                 "Return one `issue_criteria` entry per item below, with `criterion` copied verbatim.",
                 "Use status 'confirmed' only for what you actually verified in this run, and name the command or test in `evidence`. Otherwise use 'unconfirmed' and say why.",
+                "When possible, encode each mechanically verifiable criterion as a deterministic test or check and set `verification_kind` ('test' | 'check' | 'command' | 'manual') and `verification_ref` (test ID, check name, or command).",
                 "Unconfirmed criteria alone are not a reason to return 'blocked' or 'failed'.",
                 *_fence_block(json.dumps(criteria, ensure_ascii=False, indent=2), "json"),
             ]
@@ -458,6 +459,8 @@ def build_agent_prompt(request: AgentRequest) -> str:
                             {
                                 "criterion": "Text copied from the list above",
                                 "status": "confirmed | unconfirmed",
+                                "verification_kind": "test | check | command | manual",
+                                "verification_ref": "Test identifier, check name, or command (optional)",
                                 "evidence": "Command or test that confirmed it, or why it is unconfirmed",
                             }
                         ]
