@@ -144,6 +144,37 @@ class HealthTests(unittest.TestCase):
         self.github.org_secrets = ["GARDEN_TARGET_TOKEN", "GARDEN_STATE_TOKEN", "ANTHROPIC_API_KEY"]
         self.assertEqual([s for s, _ in self._found(self._check(catalog), "secrets")], ["ok"])
 
+    def test_each_agent_step_needs_its_own_login(self) -> None:
+        catalog = self._hub()
+        # `[worker].default_agent` would override the step's own choice.
+        text, count = re.subn(r"(?m)^default_agent = .*\n", "", catalog.read_text(encoding="utf-8"))
+        self.assertEqual(count, 1)
+        catalog.write_text(text, encoding="utf-8")
+        definition = next((catalog.parent / "gardens").glob("*/garden.toml"))
+        with definition.open("a", encoding="utf-8") as handle:
+            handle.write(
+                '\n[agents.codex]\nadapter = "codex"\ncommand = ["codex", "exec"]\n'
+                '\n[workflow]\ndefault_agent = "claude"\n'
+                '\n[flows.implement]\nmax_iterations = 1\n'
+                '[[flows.implement.steps]]\nid = "build"\ntype = "agent"\nagent = "codex"\n'
+            )
+        result = self._check(catalog)
+        self.assertEqual([s for s, _ in self._found(result, "garden_definition")], ["ok"])
+        errors = [detail for severity, detail in self._found(result, "secrets") if severity == "error"]
+        self.assertEqual(len(errors), 1)
+        self.assertIn("OPENAI_API_KEY", errors[0])
+        self.github.secrets.append("OPENAI_API_KEY")
+        self.assertEqual([s for s, _ in self._found(self._check(catalog), "secrets")], ["ok"])
+
+    def test_top_level_hub_id_is_a_control_plane_too(self) -> None:
+        catalog = self._hub()
+        text = catalog.read_text(encoding="utf-8")
+        text = re.sub(r"(?ms)^\[hub\]\n.*?(?=^\[|\Z)", "", text)
+        catalog.write_text('hub_id = "someone-hub"\n' + text, encoding="utf-8")
+        result = self._check(catalog)
+        self.assertEqual(result["kind"], "control_plane")
+        self.assertEqual([s for s, _ in self._found(result, "versions")], ["ok"])
+
     def test_worker_runs(self) -> None:
         catalog = self._hub()
         cases = (
@@ -201,6 +232,8 @@ class HealthTests(unittest.TestCase):
         self.assertEqual(out.getvalue().strip(), f"garden {__version__}")
         with contextlib.redirect_stderr(io.StringIO()):
             self.assertEqual(main(["doctor", "--all", "--cloud-worker"]), 2)
+            conflicting = ["--catalog", str(catalog), "doctor", "--all", "--target", str(self.tmp)]
+            self.assertEqual(main(conflicting), 2)
 
 
 class SetupSkillTests(unittest.TestCase):

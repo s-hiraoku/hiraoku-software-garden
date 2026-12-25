@@ -177,7 +177,7 @@ def _registered_names(slug: str, kind: str) -> set[str]:
 
 
 def _check_secrets_and_variables(
-    slug: str, workflow: str, agent_chains: dict[str, tuple[AgentConfig, ...]]
+    slug: str, workflow: str, agent_chains: dict[str, set[tuple[AgentConfig, ...]]]
 ) -> list[HealthFinding]:
     settings = f"https://github.com/{slug}/settings/secrets/actions"
     findings: list[HealthFinding] = []
@@ -195,11 +195,14 @@ def _check_secrets_and_variables(
             findings.append(
                 HealthFinding("setup", "secrets", "error", f"秘密 `{name}` が未登録", f"{settings} で登録する")
             )
-        for repo_id, chain in agent_chains.items():
-            wanted = [required_auth_keys(agent) for agent in chain]
-            if any(not keys or secrets.intersection(keys) for keys in wanted):
-                continue
-            options = sorted({key for keys in wanted for key in keys})
+        # One usable agent is enough within a chain, but every chain needs one.
+        unusable = {
+            (repo_id, tuple(sorted({key for agent in chain for key in required_auth_keys(agent)})))
+            for repo_id, chains in agent_chains.items()
+            for chain in chains
+            if all((keys := required_auth_keys(agent)) and secrets.isdisjoint(keys) for agent in chain)
+        }
+        for repo_id, options in sorted(unusable):
             missing.append(repo_id)
             findings.append(
                 HealthFinding(
@@ -381,20 +384,24 @@ def _check_versions(pins: dict[str, set[str]]) -> list[HealthFinding]:
     return findings or [HealthFinding("setup", "versions", "ok", f"最新の {latest_tag} を使っている")]
 
 
-def _agent_chain(definition_path: Path, worker_cfg: Any) -> tuple[AgentConfig, ...]:
-    """Agents the worker may start for this garden, or none when it only verifies."""
+def _agent_chains(definition_path: Path, worker_cfg: Any) -> set[tuple[AgentConfig, ...]]:
+    """Agent chains the worker may run for this garden: one per agent step, and one for PR care."""
     definition = load_definition(definition_path)
     if definition.delegation.mode == "observe_only" or not definition.agents:
-        return ()
-    return tuple(
-        agent
-        for agent in resolve_agent_candidates(
+        return set()
+    step_agents = {
+        step.agent for flow in definition.flows.values() for step in flow.steps if step.type == "agent"
+    }
+    chains = {
+        resolve_agent_candidates(
             definition,
+            step_agent=step_agent,
             worker_default_agent=worker_cfg.default_agent,
             fallback_refs=worker_cfg.fallback_agents,
         )
-        if agent.adapter != "mock"
-    )
+        for step_agent in step_agents | {None}
+    }
+    return {chain for chain in chains if all(agent.adapter != "mock" for agent in chain)}
 
 
 def _check_hub(
@@ -412,7 +419,7 @@ def _check_hub(
             )
         )
 
-    chains: dict[str, tuple[AgentConfig, ...]] = {}
+    chains: dict[str, set[tuple[AgentConfig, ...]]] = {}
     worker_cfg = None
     if has_worker:
         _, items = run_cloud_worker_doctor(
@@ -452,7 +459,7 @@ def _check_hub(
         definition_path = (garden_dir or target / ".garden") / "garden.toml"
         if worker_cfg is not None and definition_path.is_file():
             try:
-                chain = _agent_chain(definition_path, worker_cfg)
+                garden_chains = _agent_chains(definition_path, worker_cfg)
             except DefinitionError:
                 continue  # already reported as garden_definition
             except ValueError as error:
@@ -460,8 +467,8 @@ def _check_hub(
                     HealthFinding(repo_id, "agents", "error", str(error), "`[worker]` のエージェント名を直す")
                 )
                 continue
-            if chain:
-                chains[repo_id] = chain
+            if garden_chains:
+                chains[repo_id] = garden_chains
 
     if skip_network:
         return findings
@@ -483,7 +490,7 @@ def _check_hub(
         for path in (workflow_path, workflow_path.with_name("hub-watch.yml"))
     }
     with catalog.open("rb") as handle:
-        nursery_ref = tomllib.load(handle)["hub"].get("nursery_ref")
+        nursery_ref = tomllib.load(handle).get("hub", {}).get("nursery_ref")
     if isinstance(nursery_ref, str):
         pins["`[hub].nursery_ref`"] = {nursery_ref}
     findings.extend(_check_versions(pins))

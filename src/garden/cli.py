@@ -253,7 +253,7 @@ def build_parser() -> argparse.ArgumentParser:
     init_cmd.add_argument("--force", action="store_true")
 
     doc_cmd = commands.add_parser("doctor", help="diagnose a target repository Garden setup")
-    doc_cmd.add_argument("--target", type=Path, default=Path.cwd())
+    doc_cmd.add_argument("--target", type=Path, default=None, help="default: current directory")
     doc_cmd.add_argument("--approval-branch", default="main")
     doc_cmd.add_argument("--json", action="store_true", dest="as_json")
     doc_cmd.add_argument(
@@ -1318,9 +1318,7 @@ def main(argv: list[str] | None = None) -> int:
             print("error: --all takes neither --cloud-worker, --garden-dir nor --repo", file=sys.stderr)
             return 2
         try:
-            root, catalog = _resolve_hub_target(
-                None if explicit_catalog else args.target, explicit_catalog, None
-            )
+            root, catalog = _resolve_hub_target(args.target, explicit_catalog, None)
             health = run_health_check(
                 root,
                 catalog,
@@ -1335,6 +1333,7 @@ def main(argv: list[str] | None = None) -> int:
         return int(health["exit_code"])
 
     if args.action == "doctor":
+        args.target = args.target or Path.cwd()
         if args.cloud_worker:
             code, items = run_cloud_worker_doctor(
                 args.catalog,
