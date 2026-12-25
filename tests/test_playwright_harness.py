@@ -101,6 +101,11 @@ class UiSmokeVerdictTests(unittest.TestCase):
                 (1, "ui_smoke_failed"),
             ),
             (
+                "a test's own error uses the runner's words",
+                {"exit": 1, "report": _report(failures=["Error: No tests found", port])},
+                (1, "ui_smoke_failed"),
+            ),
+            (
                 "browser failed for one test, screen for another",
                 {"exit": 1, "report": _report(failures=[launch, mismatch])},
                 (1, "ui_smoke_failed"),

@@ -10,8 +10,10 @@ const reportPath = join(evidenceDir, "playwright-report.json");
 const cli = join("node_modules", "@playwright", "test", "cli.js");
 
 // 起動できないブラウザと使用中のポートは、画面の不具合ではなく環境の問題として扱う。
-const ENVIRONMENT_ERRORS = [
-  ["browser_unavailable", /^(Error: )?browserType\.launch:/],
+const TEST_ERRORS = [["browser_unavailable", /^(Error: )?browserType\.launch:/]];
+// 次の二つは、テストの外で起きたエラーだけを見る。テスト自身のエラーは、同じ文面でも画面の不一致とする。
+const RUNNER_ERRORS = [
+  ...TEST_ERRORS,
   ["port_in_use", /^(Error: )?\S+ is already used, make sure that nothing is running/],
   ["no_tests", /^(Error: )?No tests found/],
 ];
@@ -35,19 +37,22 @@ function installDependencies() {
   if (spawnSync(command, args, { stdio: "inherit" }).status !== 0) finish(75, "install_failed");
 }
 
-// 失敗ごとに、Playwright が記録したエラーを一つ返す。テスト名や出力は含めない。
-function failureMessages({ errors = [], suites = [] }) {
+// 失敗ごとに、環境の問題ならその理由を、それ以外なら undefined を返す。テスト名や出力は見ない。
+function failureReasons({ errors = [], suites = [] }) {
   const tests = (suite) => [
     ...(suite.specs ?? []).flatMap((spec) => spec.tests),
     ...(suite.suites ?? []).flatMap(tests),
   ];
   const failed = suites.flatMap(tests).filter((test) => test.status === "unexpected");
-  return [...errors, ...failed.map((test) => test.results.at(-1)?.error)].map((error) => error?.message ?? "");
+  return [
+    ...errors.map((error) => environmentReason(error, RUNNER_ERRORS)),
+    ...failed.map((test) => environmentReason(test.results.at(-1)?.error, TEST_ERRORS)),
+  ];
 }
 
-function environmentReason(message) {
-  const plain = stripVTControlCharacters(message);
-  return ENVIRONMENT_ERRORS.find(([, pattern]) => pattern.test(plain))?.[0];
+function environmentReason(error, known) {
+  const message = stripVTControlCharacters(error?.message ?? "");
+  return known.find(([, pattern]) => pattern.test(message))?.[0];
 }
 
 if (!existsSync("node_modules")) installDependencies();
@@ -78,7 +83,7 @@ const counts = {
   flaky: stats.flaky,
 };
 if (run.status !== 0) {
-  const reasons = failureMessages(report).map(environmentReason);
+  const reasons = failureReasons(report);
   // 一つでも環境以外の失敗があれば、画面の不一致として扱う。
   if (reasons.length > 0 && reasons.every(Boolean)) finish(75, reasons[0], { counts });
   finish(1, "ui_smoke_failed", { counts });
