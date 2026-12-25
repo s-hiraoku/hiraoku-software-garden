@@ -807,6 +807,10 @@ class WorkerDoctorAndWiringTests(unittest.TestCase):
                 by_id = {i.id: i for i in items}
                 self.assertEqual(code, 0, [i.to_dict() for i in items])
                 self.assertEqual(by_id["agent_env_allow"].status, "ok")
+                # The claude command here has no permission flags; gemini is not judged by them.
+                self.assertEqual(by_id["agent_permissions"].status, "warn")
+                self.assertIn("app.claude", by_id["agent_permissions"].detail)
+                self.assertNotIn("app.gemini", by_id["agent_permissions"].detail)
 
                 # 1b) Gemini subscription OAuth file (~/.gemini/oauth_creds.json) with NO GEMINI_API_KEY -> ok!
                 oauth_home = tmp_path / "oauth-home"
@@ -1124,6 +1128,56 @@ class AntigravityDoctorAuthTests(unittest.TestCase):
             )
             self.assertEqual(run_mock.call_args.kwargs["timeout"], 10)
             self.assertIs(run_mock.call_args.kwargs["stdin"], subprocess.DEVNULL)
+            # Only the exit code is read: no pipes to wait on, nothing to decode
+            self.assertIs(run_mock.call_args.kwargs["stdout"], subprocess.DEVNULL)
+            self.assertIs(run_mock.call_args.kwargs["stderr"], subprocess.DEVNULL)
+
+            # The probe never receives the worker's own credentials
+            secret_env = {
+                **base_env,
+                "GH_TOKEN": "x",
+                "GARDEN_STATE_TOKEN": "x",
+                "GARDEN_CONTROL_PLANE_TOKEN": "x",
+                "UNRELATED_SECRET": "x",
+            }
+            with (
+                mock.patch.dict(os.environ, secret_env, clear=True),
+                mock.patch("garden.doctor.shutil.which", return_value="/fake/bin/fake-agy"),
+                mock.patch(
+                    "garden.doctor.subprocess.run",
+                    return_value=subprocess.CompletedProcess([], 0),
+                ) as run_mock,
+            ):
+                _check_single_agent_availability("app", cfg)
+            probe_env = run_mock.call_args.kwargs["env"]
+            self.assertIn("PATH", probe_env)
+            for key in secret_env.keys() - base_env.keys():
+                self.assertNotIn(key, probe_env)
+
+            # A declared but unset auth key still falls back to the login check
+            declared_cfg = AgentConfig(
+                name="agy",
+                adapter="antigravity",
+                command=("fake-agy", "-p", "{prompt}"),
+                env_allow=("GEMINI_API_KEY",),
+                env_allow_declared=True,
+            )
+            for returncode in (0, 1):
+                with (
+                    self.subTest(returncode=returncode),
+                    mock.patch.dict(os.environ, base_env, clear=True),
+                    mock.patch("garden.doctor.shutil.which", return_value="/fake/bin/fake-agy"),
+                    mock.patch(
+                        "garden.doctor.subprocess.run",
+                        return_value=subprocess.CompletedProcess([], returncode),
+                    ),
+                ):
+                    issues = _check_single_agent_availability("app", declared_cfg)
+                if returncode == 0:
+                    self.assertEqual(issues, [])
+                else:
+                    self.assertEqual(len(issues), 1)
+                    self.assertIn("GEMINI_API_KEY, or run `agy login`", issues[0])
 
             # TimeoutExpired -> treated as not logged in without raising
             with (

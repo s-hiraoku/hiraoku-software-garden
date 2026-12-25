@@ -74,6 +74,7 @@ _WORKER_ALLOWED_KEYS = frozenset(
         "daily_max_runs",
         "trusted_reviewers",
         "trusted_bots",
+        "care_pr_authors",
         "state",
         "schedule",
     }
@@ -147,6 +148,8 @@ class WorkerConfig:
     daily_max_runs: int | None = None
     trusted_reviewers: tuple[str, ...] = ()
     trusted_bots: tuple[str, ...] = ()
+    # Logins besides the worker's own whose garden PRs PR care also takes (§6.6).
+    care_pr_authors: tuple[str, ...] = ()
     state: WorkerStateConfig | None = None
     schedule: WorkerScheduleConfig = WorkerScheduleConfig()
     declared: bool = False
@@ -539,6 +542,16 @@ def read_worker_config(catalog_path: Path) -> WorkerConfig:
         if worker_tbl.get("trusted_bots") is not None
         else ()
     )
+    care_pr_authors = (
+        _require_string_list(
+            worker_tbl["care_pr_authors"],
+            field="[worker].care_pr_authors",
+            source=resolved,
+            normalize_lower=True,
+        )
+        if worker_tbl.get("care_pr_authors") is not None
+        else ()
+    )
 
     state_cfg: WorkerStateConfig | None = None
     if worker_tbl.get("state") is not None:
@@ -565,6 +578,7 @@ def read_worker_config(catalog_path: Path) -> WorkerConfig:
         daily_max_runs=daily_max_runs,
         trusted_reviewers=trusted_reviewers,
         trusted_bots=trusted_bots,
+        care_pr_authors=care_pr_authors,
         state=state_cfg,
         schedule=schedule_cfg,
         declared=True,

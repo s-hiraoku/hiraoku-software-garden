@@ -4,6 +4,10 @@
 
 このリポジトリに蓄えた育て方のテンプレート、共通 CLI（`garden`）、再利用可能ワークフロー、共通の開発ハーネス（pstack）の設定を対象リポジトリへ適用することで、対象ごとのガーデンを立ち上げて育てます。
 
+## はじめる
+
+自分のリポジトリに導入し、Issue を 1 件実装させて PR にするまでは、[最短手順](docs/guides/quickstart.md)のとおりに進めます。
+
 ## 目指すソフトウェアファクトリー
 
 1. **人が仕様を定める。** 誰のどんな願いをかなえるのか、守るべき不変条件と受け入れ条件を決めます。
@@ -30,7 +34,7 @@ hiraoku-software-garden/
 ├── garden.toml           # 対象リポジトリのカタログ
 ├── templates/            # 種類別テンプレート（cli / web-frontend / http-api / library）
 ├── harnesses/            # 共通の開発ハーネス定義（pstack.toml / mattpocock-skills.toml）
-├── skills/               # 標準 Flow スキル（garden-flow）と外部エージェント向けスキル（garden-proposal）
+├── skills/               # 標準 Flow（garden-flow）、外部エージェント向け（garden-proposal）、導入と点検（garden-setup / garden-doctor）のスキル
 ├── .github/workflows/    # 再利用可能ワークフロー・自リポジトリ CI・自己ドッグフーディング
 ├── tests/                # 単体・結合・ワークフロー検証テスト
 ├── GLOSSARY.md           # 用語集（ユビキタス言語）
@@ -64,3 +68,7 @@ hiraoku-software-garden/
 
 - [ドキュメント案内（読む順番）](docs/README.md) で全文書の配置と読む順番を確認できます。
 - [ソフトウェアファクトリーの参考資料](docs/references/README.md) に外部事例、手法、講演資料、外部参考用語集をまとめています。
+
+## ライセンス
+
+[MIT License](LICENSE) です。ただし、`docs/references/sources/` にある講演の書き起こしなどの外部資料は対象外で、権利は元の権利者にあります。
