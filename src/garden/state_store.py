@@ -36,6 +36,8 @@ PROPOSAL_STORE_STATE_KEY = "proposal_store"
 SCHEDULE_STATE_KEY = "schedule"
 SCHEDULE_STATE_SCHEMA = "garden-schedule/1"
 MAX_ACCURACY_RECORDS = 50
+# When each operation loop last ran (operation-loops design §5.4). It limits nothing.
+LOOPS_STATE_KEY = "loops"
 # Lanes of one run write the store at the same time, so conflicts are expected (§8).
 CAS_ATTEMPTS = 16
 _GH_SLUG_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
@@ -139,6 +141,34 @@ def normalize_schedule_section(raw: Any) -> dict[str, Any]:
     return section
 
 
+def normalize_loops_section(raw: Any) -> dict[str, dict[str, Any]]:
+    """Return one record per operation loop; anything malformed is dropped.
+
+    Losing it never loosens a limit: the next run writes it again.
+    """
+    section: dict[str, dict[str, Any]] = {}
+    for name, entry in raw.items() if isinstance(raw, dict) else ():
+        if not isinstance(name, str) or not isinstance(entry, dict):
+            continue
+        record: dict[str, Any] = {}
+        if is_finite_number(entry.get("started_ts")):
+            record["started_ts"] = float(entry["started_ts"])
+        triggers = entry.get("triggers")
+        record["triggers"] = {
+            k: float(v)
+            for k, v in (triggers.items() if isinstance(triggers, dict) else ())
+            if isinstance(k, str) and is_finite_number(v)
+        }
+        lanes = entry.get("lanes")
+        if isinstance(entry.get("plan_id"), str) and isinstance(lanes, list):
+            record["plan_id"] = entry["plan_id"]
+            record["lanes"] = [lane for lane in lanes if isinstance(lane, str)]
+        if isinstance(entry.get("last_run"), dict):
+            record["last_run"] = dict(entry["last_run"])
+        section[name] = record
+    return section
+
+
 def _normalize_state_payload(raw: Any, *, hub_id: str | None = None) -> dict[str, Any]:
     if not isinstance(raw, dict):
         raise StateStoreError("state store payload must be a JSON object")
@@ -193,6 +223,15 @@ def _normalize_state_payload(raw: Any, *, hub_id: str | None = None) -> dict[str
             "unknown_cost_runs": int(unk),
             "unbounded_unknown_cost": unbounded_unk,
         }
+        loop_runs = rec.get("loop_runs")
+        if loop_runs is not None:
+            if not isinstance(loop_runs, dict) or not all(
+                is_strict_int(count) and count >= 0 for count in loop_runs.values()
+            ):
+                raise StateStoreError(
+                    f"state store ledger[{day!r}].loop_runs invalid: {loop_runs!r}"
+                )
+            ledger[day]["loop_runs"] = dict(loop_runs)
     base["ledger"] = ledger
 
     raw_recorded = raw.get("recorded_executions", {})
@@ -271,6 +310,8 @@ def _normalize_state_payload(raw: Any, *, hub_id: str | None = None) -> dict[str
 
     if raw.get(SCHEDULE_STATE_KEY) is not None:
         base[SCHEDULE_STATE_KEY] = normalize_schedule_section(raw[SCHEDULE_STATE_KEY])
+    if raw.get(LOOPS_STATE_KEY) is not None:
+        base[LOOPS_STATE_KEY] = normalize_loops_section(raw[LOOPS_STATE_KEY])
     return base
 
 
@@ -306,6 +347,12 @@ def get_daily_ledger_entry(
     }
 
 
+def get_loop_runs(state_data: dict[str, Any], loop: str, *, date_str: str | None = None) -> int:
+    """Agent runs that one operation loop reserved on that day."""
+    rec = (state_data.get("ledger") or {}).get(date_str or _utc_date_str()) or {}
+    return int((rec.get("loop_runs") or {}).get(loop, 0))
+
+
 def _active_in_flight_cost(
     state_data: dict[str, Any], *, date_str: str, now_ts: float
 ) -> float:
@@ -330,8 +377,12 @@ def check_daily_budget(
     daily_max_runs: int | None,
     date_str: str | None = None,
     now_ts: float | None = None,
+    loop_share: tuple[str, int] | None = None,
 ) -> tuple[bool, str | None]:
-    """Return `(within_budget, exceeded_reason)` against `daily_cost_usd` and `daily_max_runs`."""
+    """Return `(within_budget, exceeded_reason)` against `daily_cost_usd` and `daily_max_runs`.
+
+    `loop_share` is an operation loop and its own part of `daily_max_runs`.
+    """
     day = date_str or _utc_date_str()
     entry = get_daily_ledger_entry(state_data, date_str=day)
     if daily_cost_usd is not None and entry.get("unbounded_unknown_cost"):
@@ -352,6 +403,11 @@ def check_daily_budget(
             False,
             f"daily_max_runs_reached:{entry['runs']}/{daily_max_runs}",
         )
+    if loop_share is not None:
+        loop, share = loop_share
+        used = get_loop_runs(state_data, loop, date_str=day)
+        if used >= share:
+            return False, f"daily_max_runs_reached:{loop}:{used}/{share}"
     return True, None
 
 
@@ -1002,6 +1058,8 @@ def reserve_state_store_run(
     pending_entries: list[dict[str, Any]] | None = None,
     now_ts: float | None = None,
     max_retries: int = CAS_ATTEMPTS,
+    loop: str | None = None,
+    loop_max_runs: int | None = None,
 ) -> tuple[bool, str | None, StateSnapshot]:
     """Atomically reconcile pending usage and reserve one run slot + in-flight cost via CAS.
 
@@ -1037,6 +1095,11 @@ def reserve_state_store_run(
             daily_max_runs=daily_max_runs if eff_runs_delta > 0 else None,
             date_str=date_str,
             now_ts=eff_now,
+            loop_share=(
+                (loop, loop_max_runs)
+                if loop is not None and loop_max_runs is not None and eff_runs_delta > 0
+                else None
+            ),
         )
         if within and daily_cost_usd is not None and safe_reserved_cost > 0.0:
             cur_entry = get_daily_ledger_entry(snap.data, date_str=date_str)
@@ -1065,6 +1128,9 @@ def reserve_state_store_run(
                 date_str=date_str,
                 exec_id=reservation_id,
             )
+            if loop is not None:
+                loop_runs = snap.data["ledger"][date_str].setdefault("loop_runs", {})
+                loop_runs[loop] = loop_runs.get(loop, 0) + eff_runs_delta
         if safe_reserved_cost > 0.0:
             # Retries can take longer than a short lease, so it starts at this write, not before them.
             lease_start = now_ts if now_ts is not None else datetime.now(timezone.utc).timestamp()
@@ -1089,6 +1155,7 @@ def reconcile_state_store_usage(
     *,
     pr_care_updates: dict[str, float] | None = None,
     last_run: dict[str, Any] | None = None,
+    loop: str | None = None,
     max_retries: int = CAS_ATTEMPTS,
 ) -> StateSnapshot:
     """Idempotently replay usage entries (keyed by `exec_id`), settle reservations, and save metadata via CAS."""
@@ -1112,6 +1179,9 @@ def reconcile_state_store_usage(
                     mutated = True
         if last_run is not None:
             snap.data["last_run"] = dict(last_run)
+            if loop is not None:
+                loops = snap.data.setdefault(LOOPS_STATE_KEY, {})
+                loops.setdefault(loop, {})["last_run"] = dict(last_run)
             mutated = True
         if not mutated:
             return snap
@@ -1135,13 +1205,40 @@ def update_schedule_section(
 
     `change` runs again on the fresh section after a conflict.
     """
+    return _update_section(
+        store, SCHEDULE_STATE_KEY, normalize_schedule_section, change, max_retries=max_retries
+    )
+
+
+def update_loop_record(
+    store: DirectoryStateStore | GitBranchStateStore | CommandStateStore,
+    loop: str,
+    change: Callable[[dict[str, Any]], None],
+) -> StateSnapshot:
+    """Apply `change` to one operation loop's record via CAS."""
+    return _update_section(
+        store,
+        LOOPS_STATE_KEY,
+        normalize_loops_section,
+        lambda section: change(section.setdefault(loop, {"triggers": {}})),
+    )
+
+
+def _update_section(
+    store: DirectoryStateStore | GitBranchStateStore | CommandStateStore,
+    key: str,
+    normalize: Callable[[Any], dict[str, Any]],
+    change: Callable[[dict[str, Any]], None],
+    *,
+    max_retries: int = CAS_ATTEMPTS,
+) -> StateSnapshot:
     last_conflict: StateStoreConflictError | None = None
     for attempt in range(max(max_retries, 1)):
         _wait_before_retry(attempt)
         snap = store.read()
-        section = normalize_schedule_section(snap.data.get(SCHEDULE_STATE_KEY))
+        section = normalize(snap.data.get(key))
         change(section)
-        snap.data[SCHEDULE_STATE_KEY] = section
+        snap.data[key] = section
         try:
             new_ver = store.write(snap.data, expected_version=snap.version)
             return StateSnapshot(data=snap.data, version=new_ver)

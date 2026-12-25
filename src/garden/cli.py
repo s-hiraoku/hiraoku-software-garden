@@ -61,6 +61,8 @@ from garden.intake import (
     sync_intake,
 )
 from garden.issues import load_issue_context_file
+from garden.loop_schedulers import change_registration, loop_report, open_loop_hub
+from garden.loops import LOOP_SCHEDULERS, loops_for_target, read_loops, render_loop_markdown
 from garden.metrics import collect_garden_metrics, collect_hub_proposal_metrics
 from garden.proposal_store_sync import ProposalStoreSyncError, migrate_local_store
 from garden.planner import (
@@ -103,11 +105,14 @@ def _default_nursery_home() -> Path:
 
 def _append_run_summary(result: dict[str, Any]) -> None:
     summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
-    if not summary_path or not result.get("schedule"):
+    if not summary_path or not (result.get("schedule") or result.get("loop")):
         return
     try:
         with open(summary_path, "a", encoding="utf-8") as summary:
-            summary.write(render_schedule_markdown(result))
+            if result.get("loop"):
+                summary.write(render_loop_markdown(result))
+            if result.get("schedule"):
+                summary.write(render_schedule_markdown(result))
     except OSError as error:
         print(f"warning: could not write the run summary: {error}", file=sys.stderr)
 
@@ -118,14 +123,15 @@ def _write_lane_outputs(result: dict[str, Any]) -> None:
     if not output_path:
         return
     lanes = result.get("lanes") or []
+    needs_finish = lanes or result.get("usage_unsaved") or result.get("stale_loops")
     with open(output_path, "a", encoding="utf-8") as output:
         output.write(
             f"lanes={json.dumps(lanes)}\n"
             f"has_lanes={'true' if lanes else 'false'}\n"
             f"plan_id={result.get('plan_id') or ''}\n"
             f"max_parallel={result.get('max_parallel') or 1}\n"
-            # `--finish` also records what the plan used but could not save.
-            f"needs_finish={'true' if lanes or result.get('usage_unsaved') else 'false'}\n"
+            # `--finish` also records what the plan used but could not save, and wakes stopped loops.
+            f"needs_finish={'true' if needs_finish else 'false'}\n"
         )
 
 
@@ -143,6 +149,7 @@ def _finish_worker(args: argparse.Namespace) -> int:
         plan_id=args.plan_id,
         results_dir=args.finish,
         runner_id=resolve_runner_id(args.runner_id, worker_cfg),
+        loop=args.loop,
     )
     _append_run_summary(result)
     if args.as_json:
@@ -200,6 +207,31 @@ def _schedule_lines(result: dict[str, Any]) -> list[str]:
         f"  - error [{item.get('repo')}] {item.get('error')}"
         for item in result.get("repo_errors") or []
     ]
+    return lines
+
+
+def _loop_lines(result: dict[str, Any]) -> list[str]:
+    """Render `garden loop`: a report of the loops, or what a registration changes."""
+    if "results" in result:
+        lines = []
+        for item in result["results"]:
+            outcome = "failed" if not item["ok"] else "applied" if item["applied"] else "preview"
+            lines.append(f"{result['action']} {result['loop']} [{item['scheduler']}] {outcome}")
+            lines += [f"  {line}" for line in item["changes"].splitlines()]
+            if item["detail"]:
+                lines.append(f"  {item['detail']}")
+        return lines
+    lines = [f"loops={len(result['loops'])} verdict={result['verdict']}"]
+    for loop in result["loops"]:
+        lines.append(
+            f"  - {loop['name']} run={loop['run']} every={loop['every_min']}m "
+            f"last_started={loop['last_started'] or '-'}"
+        )
+        lines += [
+            f"      [{item['scheduler']}] {item['state']}"
+            + (f" ({item['detail']})" if item["detail"] else "")
+            for item in loop["schedulers"]
+        ]
     return lines
 
 
@@ -748,6 +780,12 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="with --plan or --lane: leave the outcome and the usage here for --finish",
     )
+    worker_cmd.add_argument(
+        "--loop",
+        default=None,
+        metavar="NAME",
+        help="operation loop to run, from [loops.NAME] (default: the implement loop, if any are defined)",
+    )
     worker_cmd.add_argument("--json", action="store_true", dest="as_json")
 
     schedule_cmd = commands.add_parser(
@@ -1061,6 +1099,9 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Control Plane GitHub owner/repo (defaults to the Control Plane's origin remote)",
     )
+    hub_wake.add_argument(
+        "--loop", default=None, metavar="NAME", help="wake only this operation loop ([loops.NAME])"
+    )
     hub_wake.add_argument("--dry-run", action="store_true")
 
     hub_wwk = hub_sub.add_parser(
@@ -1097,6 +1138,33 @@ def build_parser() -> argparse.ArgumentParser:
         help="CI workflow name whose completion wakes the worker (repeatable; default: every workflow under the target's .github/workflows)",
     )
     hub_wwk.add_argument("--force", action="store_true")
+
+    loop_cmd = commands.add_parser(
+        "loop", help="operation loops: register [loops] with a scheduler and check that they run"
+    )
+    loop_sub = loop_cmd.add_subparsers(dest="loop_action", required=True)
+    for loop_action, loop_help in (
+        ("list", "show every loop, its schedulers and its last run"),
+        ("check", "compare definition, registration and runs; exits 1 when one is missing, 3 when nothing could be verified here"),
+        ("register", "show how a loop would be registered; --apply does it and reads it back"),
+        ("unregister", "show how a loop would be taken out; --apply does it"),
+    ):
+        loop_parser = loop_sub.add_parser(loop_action, help=loop_help)
+        if loop_action != "list":
+            loop_parser.add_argument("name", nargs="?" if loop_action == "check" else None)
+        if loop_action in ("register", "unregister"):
+            loop_parser.add_argument("--apply", action="store_true")
+            loop_parser.add_argument(
+                "--scheduler",
+                choices=LOOP_SCHEDULERS,
+                default=None,
+                help="only this scheduler (default: all that the loop lists)",
+            )
+        loop_parser.add_argument(
+            "--hub", type=Path, default=None, help="Control Plane root directory"
+        )
+        loop_parser.add_argument("--approval-branch", default="main")
+        loop_parser.add_argument("--json", action="store_true", dest="as_json")
 
     # External agent proposal intake (MVP-10)
     prop_cmd = commands.add_parser(
@@ -2109,7 +2177,11 @@ def main(argv: list[str] | None = None) -> int:
                     hub_root, nursery_ref=args.nursery_ref, force=args.force
                 )
             elif args.hub_action == "wake":
-                res = send_wake(hub_root, repository=args.repository, dry_run=args.dry_run)
+                if args.loop is not None and args.loop not in read_loops(hub_catalog):
+                    raise ValueError(f"no loop named {args.loop!r} in {hub_catalog}")
+                res = send_wake(
+                    hub_root, repository=args.repository, dry_run=args.dry_run, loop=args.loop
+                )
             elif args.hub_action == "wake-workflow":
                 if args.repository_from_variable:
                     if args.repository:
@@ -2123,6 +2195,7 @@ def main(argv: list[str] | None = None) -> int:
                     control_plane=control_plane,
                     ci_workflows=args.ci_workflow,
                     force=args.force,
+                    loops=loops_for_target(hub_catalog, args.target),
                 )
             else:
                 parser.error(f"unknown hub action: {args.hub_action}")
@@ -2132,6 +2205,30 @@ def main(argv: list[str] | None = None) -> int:
             return 2
         print(json.dumps(res, ensure_ascii=False, indent=2))
         return 0
+
+    if args.action == "loop":
+        try:
+            hub_root, hub_catalog = _resolve_hub_target(args.hub, explicit_catalog, None)
+            loop_hub = open_loop_hub(hub_root, hub_catalog, approval_branch=args.approval_branch)
+            if args.loop_action in ("list", "check"):
+                res = loop_report(loop_hub, getattr(args, "name", None))
+            else:
+                res = change_registration(
+                    loop_hub,
+                    args.name,
+                    register=args.loop_action == "register",
+                    apply=args.apply,
+                    scheduler=args.scheduler,
+                )
+        except (OSError, ValueError, DefinitionError, GitError, RuntimeError) as error:
+            print(f"error: {error}", file=sys.stderr)
+            return 2
+        if args.as_json:
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+        else:
+            for line in _loop_lines(res):
+                print(line)
+        return 0 if args.loop_action == "list" else int(res["exit_code"])
 
     if args.action == "pr-watch":
         trusted_bots = DEFAULT_TRUSTED_REVIEW_BOTS | frozenset(
@@ -2320,6 +2417,7 @@ def main(argv: list[str] | None = None) -> int:
                 lane=args.lane,
                 plan_id=args.plan_id,
                 result_file=args.result_file,
+                loop=args.loop,
             )
             if args.plan_only:
                 _write_lane_outputs(worker_res)

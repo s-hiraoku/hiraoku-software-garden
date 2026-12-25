@@ -56,6 +56,7 @@ hiraoku-software-garden/
 | 設計 | [外部エージェント連携設計書](docs/design/external-agent.md) | ソフトウェアガーデンの外側にある外部エージェントから仕事の提案を受け付ける受け口 |
 | 設計 | [ワーカーのクラウド実行設計書](docs/design/cloud-worker.md) | `garden worker` を手元の機械に依存しないクラウドの実行基盤で動かすための契約 |
 | 設計 | [ワーカーの実行計画設計書](docs/design/worker-schedule.md) | ワーカーが `garden:ready` の Issue の順番と直列・並列を自分で決めるための設計 |
+| 設計 | [運用ループ設計書](docs/design/operation-loops.md) | PR の世話などの繰り返す仕事を定義し、外部のスケジューラーに登録して、動いているかを確かめるための設計 |
 | 使い方 | [ナーサリーとガーデンの使い方](docs/guides/usage.md) | 対象リポジトリへの導入、実行、GitHub Actions 連携、カタログ管理、ナーサリー開発手順 |
 | 使い方 | [ハーネス導入ガイド](docs/guides/harness-setup.md) | 必須スキル・必須 MCP・共通の開発ハーネスの準備と診断 |
 | 運用 | [ローカル常駐ワーカー運用ガイド](docs/guides/worker-launchd.md)・[クラウドワーカー運用ガイド](docs/guides/worker-cloud.md) | `garden worker` を手元の機械またはクラウドの実行基盤で動かす手順と、実運用の確認チェックリスト |

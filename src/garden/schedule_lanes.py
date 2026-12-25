@@ -17,13 +17,16 @@ from typing import Any
 
 from garden.fs_utils import atomic_write_private_bytes, is_finite_number, is_strict_int
 from garden.hub import RUNNER_ID_RE, WorkerConfig
+from garden.loops import RUN_PR_CARE, implement_loop, is_stale, read_loops
 from garden.schedule import IssueRef, startable_after_run, summarize_lanes
 from garden.schedule_analysis import summarize_accuracy
 from garden.state_store import (
+    LOOPS_STATE_KEY,
     SCHEDULE_STATE_KEY,
     StateStoreError,
     check_daily_budget,
     get_daily_ledger_entry,
+    normalize_loops_section,
     normalize_schedule_section,
     open_state_store,
     reconcile_state_store_usage,
@@ -153,8 +156,17 @@ def finish_worker_run(
     plan_id: str,
     results_dir: Path,
     runner_id: str | None,
+    loop: str | None = None,
 ) -> dict[str, Any]:
-    """Record the lanes' usage and results, and wake the worker when more can start (§7.4)."""
+    """Record the lanes' usage and results, and wake the worker when more can start (§7.4).
+
+    With `[loops]`, also wake every other loop that has not started for its `stale_after`.
+    """
+    loops = read_loops(catalog_path, worker_cfg)
+    if loop is not None and loop not in loops:
+        raise ValueError(f"--loop {loop}: no such loop")
+    loop_cfg = loops[loop] if loop is not None else implement_loop(loops)
+    care_only = loop_cfg is not None and loop_cfg.run == RUN_PR_CARE
     # Without a state store there is no plan and no ledger, only the outcome to report.
     store = (
         open_state_store(worker_cfg.state, hub_id=hub_id, base_dir=catalog_path.resolve().parent)
@@ -162,7 +174,10 @@ def finish_worker_run(
         else None
     )
     # An empty plan ID: the plan could not be saved, and only its usage is left to record.
-    planned = worker_cfg.schedule.mode == "on" and plan_id not in ("", UNPLANNED_LANE)
+    planned = (care_only or worker_cfg.schedule.mode == "on") and plan_id not in (
+        "",
+        UNPLANNED_LANE,
+    )
     lanes, errors = _read_lane_results(results_dir, plan_id if planned else None)
     usage = [
         entry
@@ -178,13 +193,23 @@ def finish_worker_run(
     section = normalize_schedule_section(
         snapshot.data.get(SCHEDULE_STATE_KEY) if snapshot is not None else None
     )
-    plan = section["plan"] if planned else None
+    plan = section["plan"] if planned and not care_only else None
     if plan is not None and plan.get("plan_id") != plan_id:
         errors.append(f"the stored plan is {plan.get('plan_id')}, not {plan_id}")
         plan = None
     wanted = [lane["id"] for lane in plan["lanes"]] if plan is not None else []
     if plan_id == UNPLANNED_LANE:
         wanted = [UNPLANNED_LANE]
+    records = normalize_loops_section(
+        snapshot.data.get(LOOPS_STATE_KEY) if snapshot is not None else None
+    )
+    if care_only and planned:
+        assert loop_cfg is not None
+        record = records.get(loop_cfg.name, {})
+        if record.get("plan_id") == plan_id:
+            wanted = record["lanes"]
+        else:
+            errors.append(f"the stored plan of {loop_cfg.name} is {record.get('plan_id')}, not {plan_id}")
     lost = [lane_id for lane_id in wanted if lane_id not in lanes]
     lane_summaries = []
     for lane_id in wanted:
@@ -215,6 +240,7 @@ def finish_worker_run(
                 "prs_cared": len(merged["pr_care"]["processed"]),
                 "lanes": lane_summaries,
             },
+            loop=loop_cfg.name if loop_cfg is not None else None,
         )
 
     result: dict[str, Any] = {
@@ -240,12 +266,36 @@ def finish_worker_run(
             snapshot.data,
             daily_cost_usd=worker_cfg.daily_cost_usd,
             daily_max_runs=worker_cfg.daily_max_runs,
+            loop_share=(
+                (loop_cfg.name, loop_cfg.daily_max_runs)
+                if loop_cfg is not None and loop_cfg.daily_max_runs is not None
+                else None
+            ),
         )
         result["wake"] = _continue_run(
-            catalog_path, store, plan, merged, blocked if not within else None
+            catalog_path,
+            store,
+            plan,
+            merged,
+            blocked if not within else None,
+            loop=loop_cfg.name if loop_cfg is not None else None,
         )
         if "error" in result["wake"]:
             result["exit_code"] = 1
+    if loop_cfg is not None:
+        now = datetime.now(timezone.utc).timestamp()
+        result["loop"] = loop_cfg.name
+        result["stale_loops"] = [
+            other.name
+            for other in loops.values()
+            if other.name != loop_cfg.name and is_stale(records.get(other.name), other, now=now)
+        ]
+        for name in result["stale_loops"]:
+            try:
+                send_wake(catalog_path.resolve().parent, loop=name)
+            except (RuntimeError, ValueError) as error:
+                errors.append(f"could not wake the loop {name}: {error}")
+                result["exit_code"] = 1
     return result
 
 
@@ -255,6 +305,8 @@ def _continue_run(
     plan: Mapping[str, Any],
     merged: Mapping[str, Any],
     budget_blocked: str | None,
+    *,
+    loop: str | None,
 ) -> dict[str, Any]:
     """Send one more wake when an Issue can still start; never loops without starting one."""
     assigned = {IssueRef(lane["repo"], n) for lane in plan["lanes"] for n in lane["issues"]}
@@ -306,7 +358,7 @@ def _continue_run(
     if budget_blocked is not None:
         return {"sent": False, "reason": budget_blocked}
     try:
-        sent = send_wake(catalog_path.resolve().parent)
+        sent = send_wake(catalog_path.resolve().parent, loop=loop)
     except (RuntimeError, ValueError) as error:
         return {"sent": False, "reason": "wake_failed", "error": str(error)}
     return {

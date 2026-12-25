@@ -20,6 +20,11 @@ from garden.issues import parse_github_owner_repo
 WAKE_EVENT_TYPE = "garden-wake"
 
 
+def wake_event_type(loop: str | None = None) -> str:
+    """The event that starts one operation loop; without a name, the ordinary worker run."""
+    return WAKE_EVENT_TYPE if loop is None else f"{WAKE_EVENT_TYPE}-{loop}"
+
+
 def resolve_wake_repository(hub_root: Path, repository: str | None) -> tuple[str, str]:
     """Return `(owner, repo)` of the Control Plane to wake (explicit slug or its `origin` remote)."""
     if repository:
@@ -40,12 +45,19 @@ def resolve_wake_repository(hub_root: Path, repository: str | None) -> tuple[str
     return parsed
 
 
-def send_wake(hub_root: Path, *, repository: str | None = None, dry_run: bool = False) -> dict[str, Any]:
+def send_wake(
+    hub_root: Path,
+    *,
+    repository: str | None = None,
+    dry_run: bool = False,
+    loop: str | None = None,
+) -> dict[str, Any]:
+    event_type = wake_event_type(loop)
     owner, repo = resolve_wake_repository(hub_root, repository)
     endpoint = f"repos/{owner}/{repo}/dispatches"
     result: dict[str, Any] = {
         "repository": f"{owner}/{repo}",
-        "event_type": WAKE_EVENT_TYPE,
+        "event_type": event_type,
         "dry_run": dry_run,
         "sent": False,
     }
@@ -53,7 +65,7 @@ def send_wake(hub_root: Path, *, repository: str | None = None, dry_run: bool = 
         return result
     try:
         proc = subprocess.run(
-            ["gh", "api", "-X", "POST", endpoint, "-f", f"event_type={WAKE_EVENT_TYPE}"],
+            ["gh", "api", "-X", "POST", endpoint, "-f", f"event_type={event_type}"],
             capture_output=True,
             text=True,
             timeout=30,
@@ -122,7 +134,12 @@ def _yaml_single_quoted(value: str) -> str:
     return "'" + value.replace("'", "''") + "'"
 
 
-def render_wake_sender_workflow(*, control_plane: str | None, ci_workflows: list[str]) -> str:
+def render_wake_sender_workflow(
+    *,
+    control_plane: str | None,
+    ci_workflows: list[str],
+    loops: tuple[str, str] | None = None,
+) -> str:
     """Render the deterministic sender workflow for a target repository.
 
     The decision to wake is made only from GitHub event fields: `garden:ready` was put on
@@ -135,6 +152,10 @@ def render_wake_sender_workflow(*, control_plane: str | None, ci_workflows: list
     `control_plane=None` reads the Control Plane from the repository variable
     `GARDEN_CONTROL_PLANE` instead of writing it into the file (for public targets
     that should not name a private Control Plane); the value is checked as owner/repo.
+
+    `loops` names the operation loops `(implement, PR care)` of this target. A ready Issue then
+    wakes the first, a PR event the second, and a merged or closed PR both: it can free waiting
+    Issues and put other PRs in conflict.
     """
     if control_plane is None:
         cp_env = f"${{{{ vars.{CONTROL_PLANE_VARIABLE} }}}}"
@@ -146,6 +167,25 @@ def render_wake_sender_workflow(*, control_plane: str | None, ci_workflows: list
         cp_env = f"{parsed[0]}/{parsed[1]}"
         cp_label = cp_env
     names = sorted({_validate_workflow_name(n) for n in ci_workflows})
+    if loops is None:
+        group = "garden-wake"
+        event_env: list[str] = []
+        send = [f'          gh api -X POST "repos/$CONTROL_PLANE/dispatches" -f event_type={WAKE_EVENT_TYPE}']
+    else:
+        implement, pr_care = (wake_event_type(name) for name in loops)
+        both = implement if implement == pr_care else f"{implement} {pr_care}"
+        event_types = (
+            f"${{{{ github.event_name == 'issues' && '{implement}'"
+            f" || github.event.action == 'closed' && '{both}' || '{pr_care}' }}}}"
+        )
+        # A wake for one loop must not cancel a wake for the other.
+        group = f"garden-wake-{event_types}"
+        event_env = [f"          EVENT_TYPES: {event_types}"]
+        send = [
+            "          for event_type in $EVENT_TYPES; do",
+            '            gh api -X POST "repos/$CONTROL_PLANE/dispatches" -f "event_type=$event_type"',
+            "          done",
+        ]
     lines = [
         f"name: {WAKE_SENDER_WORKFLOW_NAME}",
         "",
@@ -189,7 +229,7 @@ def render_wake_sender_workflow(*, control_plane: str | None, ci_workflows: list
         "      && github.event.pull_request.head.repo.full_name == github.repository)",
         "    # Job level: a skipped run (other PRs or labels) must not cancel a wake in progress.",
         "    concurrency:",
-        "      group: garden-wake",
+        f"      group: {group}",
         "      cancel-in-progress: true",
         "    runs-on: ubuntu-latest",
         "    timeout-minutes: 5",
@@ -198,6 +238,7 @@ def render_wake_sender_workflow(*, control_plane: str | None, ci_workflows: list
         "        env:",
         f"          GH_TOKEN: ${{{{ secrets.{WAKE_TOKEN_SECRET} }}}}",
         f"          CONTROL_PLANE: {cp_env}",
+        *event_env,
         "        run: |",
         '          if [ -z "$GH_TOKEN" ] || [ -z "$CONTROL_PLANE" ]; then',
         f'            echo "::warning::{WAKE_TOKEN_SECRET} or the Control Plane is not set; the worker will pick this up on its schedule"',
@@ -207,7 +248,7 @@ def render_wake_sender_workflow(*, control_plane: str | None, ci_workflows: list
         '            echo "::error::Control Plane must be owner/repo"',
         "            exit 1",
         "          fi",
-        f'          gh api -X POST "repos/$CONTROL_PLANE/dispatches" -f event_type={WAKE_EVENT_TYPE}',
+        *send,
         "",
     ]
     return "\n".join(lines)
@@ -219,12 +260,16 @@ def write_wake_sender_workflow(
     control_plane: str | None,
     ci_workflows: list[str] | None = None,
     force: bool = False,
+    loops: tuple[str, str] | None = None,
 ) -> dict[str, Any]:
     target_root = target_root.resolve()
     if not target_root.is_dir():
         raise ValueError(f"target directory not found: {target_root}")
     names = list(ci_workflows) if ci_workflows else discover_ci_workflow_names(target_root)
-    content = render_wake_sender_workflow(control_plane=control_plane, ci_workflows=names)
+    content = render_wake_sender_workflow(
+        control_plane=control_plane, ci_workflows=names, loops=loops
+    )
+    wakes = {} if loops is None else {"loops": list(loops)}
     path = target_root / WAKE_SENDER_WORKFLOW_PATH
     if path.exists() and not force:
         if path.read_text(encoding="utf-8") == content:
@@ -234,6 +279,7 @@ def write_wake_sender_workflow(
                 "created_files": [],
                 "unchanged_files": [WAKE_SENDER_WORKFLOW_PATH],
                 "secret": WAKE_TOKEN_SECRET,
+                **wakes,
             }
         raise ValueError(f"{WAKE_SENDER_WORKFLOW_PATH} already exists; pass --force to overwrite")
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -243,4 +289,5 @@ def write_wake_sender_workflow(
         "ci_workflows": sorted({_validate_workflow_name(n) for n in names}),
         "created_files": [WAKE_SENDER_WORKFLOW_PATH],
         "secret": WAKE_TOKEN_SECRET,
+        **wakes,
     }
