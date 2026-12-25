@@ -74,6 +74,9 @@ BASE_ALLOWED_ENV_KEYS: frozenset[str] = frozenset(
     }
 )
 
+# The addresses and keys of `[hooks]` all start with this, so that none can reach an agent.
+HOOK_ENV_PREFIX = "GARDEN_HOOK_"
+
 # Target-write, state-store, and git/ssh credential variables that must NEVER be passed
 # to agent or check subprocesses, even if mistakenly listed in `env_allow`.
 FORBIDDEN_ENV_ALLOW_KEYS: frozenset[str] = frozenset(
@@ -147,7 +150,8 @@ def build_allowed_env(
     - For `kind == "agent"`: adds keys declared in `env_allow`; when `env_allow` was not
       declared on the agent config (backwards compatibility), falls back to
       `DEFAULT_ADAPTER_ALLOWED_ENV_KEYS.get(adapter, ())`.
-    - Keys in `FORBIDDEN_ENV_ALLOW_KEYS` (case-insensitive) are unconditionally excluded.
+    - Keys in `FORBIDDEN_ENV_ALLOW_KEYS` and keys that start with `HOOK_ENV_PREFIX`
+      (case-insensitive) are unconditionally excluded.
     """
     if kind not in ("agent", "check"):
         raise ValueError(f"unsupported env sanitization kind: {kind!r}")
@@ -166,7 +170,7 @@ def build_allowed_env(
     forbidden = FORBIDDEN_CHECK_ENV_ALLOW_KEYS if kind == "check" else FORBIDDEN_ENV_ALLOW_KEYS
     result: dict[str, str] = {}
     for key, val in env_src.items():
-        if key.upper() in forbidden:
+        if key.upper() in forbidden or key.upper().startswith(HOOK_ENV_PREFIX):
             continue
         if key in allowed:
             result[key] = val

@@ -1357,6 +1357,7 @@ MODULE_LAYERS: dict[str, int] = {
     "garden.hub": 2,
     "garden.hub_watch": 2,
     "garden.wake": 2,
+    "garden.hooks": 2,
     "garden.state_store": 2,
     "garden.work": 2,
     "garden.pr_watch": 2,

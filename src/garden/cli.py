@@ -67,6 +67,7 @@ from garden.intake import (
 )
 from garden.issues import load_issue_context_file
 from garden.loop_schedulers import change_registration, loop_report, open_loop_hub
+from garden.hooks import HookSendError, ping_event, read_hooks, render_hook_markdown, send_hook
 from garden.loops import LOOP_SCHEDULERS, loops_for_target, read_loops, render_loop_markdown
 from garden.metrics import collect_garden_metrics, collect_hub_proposal_metrics
 from garden.proposal_store_sync import ProposalStoreSyncError, migrate_local_store
@@ -110,10 +111,13 @@ def _default_nursery_home() -> Path:
 
 def _append_run_summary(result: dict[str, Any]) -> None:
     summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
-    if not summary_path or not (result.get("schedule") or result.get("loop")):
+    if not summary_path or not (
+        result.get("schedule") or result.get("loop") or result.get("hooks")
+    ):
         return
     try:
         with open(summary_path, "a", encoding="utf-8") as summary:
+            summary.write(render_hook_markdown(result.get("hooks") or []))
             if result.get("loop"):
                 summary.write(render_loop_markdown(result))
             if result.get("schedule"):
@@ -168,7 +172,24 @@ def _finish_worker(args: argparse.Namespace) -> int:
         )
         for error in result["finish_errors"]:
             print(f"finish_error: {error}", file=sys.stderr)
+        _print_hook_failures(result)
     return int(result["exit_code"])
+
+
+def _print_hook_failures(result: dict[str, Any]) -> None:
+    for report in result.get("hooks") or []:
+        if not report["sent"]:
+            print(
+                f"warning: hook {report['hook'] or '*'} {report.get('event') or ''} "
+                f"not sent: {report['detail']}",
+                file=sys.stderr,
+            )
+        elif "not_recorded" in report:
+            print(
+                f"warning: hook {report['hook']} {report['event']} sent but not recorded, "
+                f"so it may be sent again: {report['not_recorded']}",
+                file=sys.stderr,
+            )
 
 
 def _schedule_lines(result: dict[str, Any]) -> list[str]:
@@ -1192,6 +1213,17 @@ def build_parser() -> argparse.ArgumentParser:
         )
         loop_parser.add_argument("--approval-branch", default="main")
         loop_parser.add_argument("--json", action="store_true", dest="as_json")
+
+    hook_cmd = commands.add_parser(
+        "hook", help="outbound hooks: tell personal agents what happened ([hooks])"
+    )
+    hook_sub = hook_cmd.add_subparsers(dest="hook_action", required=True)
+    hook_test = hook_sub.add_parser(
+        "test", help="send a ping to one hook; exits 1 when it was not accepted"
+    )
+    hook_test.add_argument("name")
+    hook_test.add_argument("--hub", type=Path, default=None, help="Control Plane root directory")
+    hook_test.add_argument("--json", action="store_true", dest="as_json")
 
     # External agent proposal intake (MVP-10)
     prop_cmd = commands.add_parser(
@@ -2291,6 +2323,29 @@ def main(argv: list[str] | None = None) -> int:
                 print(line)
         return 0 if args.loop_action == "list" else int(res["exit_code"])
 
+    if args.action == "hook":
+        try:
+            hub_root, hub_catalog = _resolve_hub_target(args.hub, explicit_catalog, None)
+            hooks = read_hooks(hub_catalog)
+            if args.name not in hooks:
+                raise ValueError(
+                    f"no such hook: {args.name} (in {hub_catalog}: {', '.join(hooks) or 'none'})"
+                )
+            ping = ping_event(hub_id=read_hub_config(hub_catalog).hub_id, hub_root=hub_root)
+        except (OSError, ValueError) as error:
+            print(f"error: {error}", file=sys.stderr)
+            return 2
+        res = {"hook": args.name, "event": ping.name, "id": ping.body["id"]}
+        try:
+            res |= {"sent": True, "detail": send_hook(hooks[args.name], ping)}
+        except HookSendError as error:
+            res |= {"sent": False, "detail": str(error)}
+        if args.as_json:
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+        else:
+            print(f"{res['hook']}: {'accepted' if res['sent'] else 'not sent'} ({res['detail']})")
+        return 0 if res["sent"] else 1
+
     if args.action == "pr-watch":
         trusted_bots = DEFAULT_TRUSTED_REVIEW_BOTS | frozenset(
             b.strip().lower() for b in (args.trusted_review_bot or []) if b.strip()
@@ -2492,6 +2547,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.as_json:
             print(json.dumps(worker_res, ensure_ascii=False, indent=2))
         else:
+            _print_hook_failures(worker_res)
             processed = worker_res.get("processed") or []
             pr_care = worker_res.get("pr_care") or {}
             pr_care_processed = pr_care.get("processed") or []

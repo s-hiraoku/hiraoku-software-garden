@@ -50,6 +50,7 @@ from garden.definition import DefinitionError, GardenDefinition, ensure_flow_ava
 from garden.fs_utils import atomic_write_private_bytes, is_finite_number, is_strict_int
 from garden.git_utils import GitError, repo_root
 from garden.handoff import parse_proposal_origin_marker
+from garden.hooks import added_label, notify
 from garden.hub import (
     HUB_ID_RE,
     RUNNER_ID_RE,
@@ -2424,6 +2425,7 @@ def _care_for_open_prs(
                     "cost_unknown": bool(wres.get("cost_unknown", False)),
                     "round_marker_warning": wres.get("round_marker_warning"),
                     "label_warning": wres.get("label_warning"),
+                    "pr_label": added_label(wres.get("labels")),
                     "exit_code": int(wres.get("exit_code", 0)),
                     **_pr_ready_removed(pr),
                 }
@@ -3372,6 +3374,8 @@ def poll_worker_once(
                     "pr_url": work_res.get("pr_url"),
                     "pr_number": work_res.get("pr_number"),
                     "watch_status": (work_res.get("watch") or {}).get("status"),
+                    "pr_label": added_label((work_res.get("watch") or {}).get("labels")),
+                    "issue_label": added_label(work_res.get("issue_report")),
                     "ready_label_warning": ready_remove_warn,
                     "reflect_blocked": blocked,
                     "deferred": retry_at is not None,
@@ -4209,6 +4213,7 @@ def run_worker(
                     )
 
             stale_loops: list[str] = []
+            loop_records: dict[str, dict[str, Any]] = {}
             loop_errors: list[dict[str, str]] = []
             if care_only and plan_only:
                 current_plan_id = new_plan_id(time.time())
@@ -4221,6 +4226,7 @@ def run_worker(
                 assert remote_state_store is not None
                 now_ts = time.time()
                 records = normalize_loops_section(state_snapshot.data.get(LOOPS_STATE_KEY))
+                loop_records = records
                 stale_loops = [
                     other.name
                     for other in loops.values()
@@ -4513,6 +4519,18 @@ def run_worker(
                             "exit_code": 1,
                         }
             _leave_lane_result(result)
+            # `--finish` sends the hooks of a run that has lanes.
+            if catalog_path is not None and not is_dry_run and not plan_only and lane is None:
+                reports = notify(
+                    catalog_path,
+                    result,
+                    hub_id=effective_hub_id,
+                    run_key=uuid.uuid4().hex,
+                    store=remote_state_store,
+                    loop_records=loop_records,
+                )
+                if reports:
+                    result = result | {"hooks": reports}
             return result
 
         startup_sec = round(time.monotonic() - started, 6)

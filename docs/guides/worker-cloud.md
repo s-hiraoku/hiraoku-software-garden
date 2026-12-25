@@ -57,7 +57,7 @@ require_review = true
 ```toml
 [hub]
 id = "personal-hub"
-nursery_ref = "v0.10.0"
+nursery_ref = "v0.11.0"
 
 [worker]
 runner_id = "cloud-ci"
@@ -121,10 +121,10 @@ garden proposal migrate-store
 
 ```sh
 garden hub worker-workflow --hub .                       # [hub].nursery_ref の版で固定する
-garden hub worker-workflow --hub . --nursery-ref v0.10.0 # 版を明示する
+garden hub worker-workflow --hub . --nursery-ref v0.11.0 # 版を明示する
 ```
 
-`worker.yml` が使うオプション（`--repo` など）は v0.6.0 で、非公開のコントロールプレーンから承認ブランチを取り直すための `GARDEN_CONTROL_PLANE_TOKEN` は v0.6.1 で、作者情報のない CI ランナーで PR の世話が commit するための代わりの作者は v0.6.2 で、対応したレビュー会話の resolve は v0.6.3 で、PR の世話のサンドボックスで一時フォルダやステップのフォルダから親の git リポジトリを見つけない設定は v0.6.4 で、レビューを待つ `[pr_watch] require_review` は v0.7.0 で、順番を決める `[worker.schedule]` は v0.8.0 で、`garden:pr-ready` の後に付いた指摘を拾う PR の世話は v0.8.1 で、レーンに分ける `--plan`・`--lane`・`--finish` は v0.9.0 で、複数アダプターの `GARDEN_PSTACK_ADAPTER`・レート制限時の自動フォールバックと既定エージェント設定は v0.9.2 で、別のアカウントの PR を世話する `[worker].care_pr_authors` は v0.9.3 で、運用ループを選ぶ `--loop` は v0.10.0 で入ったため、`v0.10.0` より古い版のタグは拒否します。ブランチ名やコミットは確かめずに使います。
+`worker.yml` が使うオプション（`--repo` など）は v0.6.0 で、非公開のコントロールプレーンから承認ブランチを取り直すための `GARDEN_CONTROL_PLANE_TOKEN` は v0.6.1 で、作者情報のない CI ランナーで PR の世話が commit するための代わりの作者は v0.6.2 で、対応したレビュー会話の resolve は v0.6.3 で、PR の世話のサンドボックスで一時フォルダやステップのフォルダから親の git リポジトリを見つけない設定は v0.6.4 で、レビューを待つ `[pr_watch] require_review` は v0.7.0 で、順番を決める `[worker.schedule]` は v0.8.0 で、`garden:pr-ready` の後に付いた指摘を拾う PR の世話は v0.8.1 で、レーンに分ける `--plan`・`--lane`・`--finish` は v0.9.0 で、複数アダプターの `GARDEN_PSTACK_ADAPTER`・レート制限時の自動フォールバックと既定エージェント設定は v0.9.2 で、別のアカウントの PR を世話する `[worker].care_pr_authors` は v0.9.3 で、運用ループを選ぶ `--loop` は v0.10.0 で、出来事を外へ知らせる `[hooks]` は v0.11.0 で入ったため、`v0.11.0` より古い版のタグは拒否します。ブランチ名やコミットは確かめずに使います。
 
 ### 2.6 秘密と変数を登録する
 
@@ -137,6 +137,7 @@ garden hub worker-workflow --hub . --nursery-ref v0.10.0 # 版を明示する
 | 秘密 | `CLAUDE_CODE_OAUTH_TOKEN` または `ANTHROPIC_API_KEY` | Claude Code の認証。どちらか一方を登録する（§2.7） |
 | 秘密 | `GEMINI_API_KEY`（または `GOOGLE_API_KEY`） | Gemini CLI を API キーの従量課金で動かす場合だけ登録する（§2.8） |
 | 秘密 | `OPENAI_API_KEY` | Codex を動かす場合だけ登録する |
+| 秘密 | `GARDEN_HOOK_` で始まる名前 | Hook の宛先と鍵。`[hooks]` を使う場合だけ登録する（§3.5） |
 | 変数 | `GOOGLE_CLOUD_PROJECT` | エージェントが Google Cloud のプロジェクト指定を必要とする場合だけ設定する |
 | 変数 | `GARDEN_AGENT_NPM_PACKAGES` | ランナーに入れるエージェント CLI（例: `@anthropic-ai/claude-code`）。空白区切り |
 | 変数 | `GARDEN_PSTACK_ADAPTER` | 共通の開発ハーネスのスキルを入れる先のエージェント（例: `claude`）。空白区切りで複数指定でき、空なら同期しない |
@@ -349,6 +350,50 @@ garden init --target . --with-wake-workflow --hub ../control-plane   # 公開リ
 
 元に戻すには、`[loops]` を消して `garden hub worker-workflow --force` で `worker.yml` を作り直します。Mac の登録は、`[loops]` を消す前に `garden loop unregister pr-care --scheduler launchd --apply` で外します。
 
+### 3.5 出来事をパーソナルエージェントに知らせる（任意）
+
+`[hooks]`（v0.11.0 以降）を使うと、ガーデンの出来事を Webhook かメールで外のエージェントに知らせられます。知らせを受けて何をするかは、エージェントの側で決めます。設計と製品ごとの受け方は [エージェント Hook 設計書](../design/agent-hooks.md) にあります。
+
+1. コントロールプレーンの `garden.toml` に宛先を書く。書くのは秘密の **名前** だけで、名前は `GARDEN_HOOK_` で始める。
+
+   ```toml
+   # Webhook で受けるエージェント
+   [hooks.grok]
+   events = ["pr_ready", "needs_human", "loop_stale"]
+   url_env = "GARDEN_HOOK_GROK_URL"
+   auth = "bearer"                          # bearer / hmac / none
+   secret_env = "GARDEN_HOOK_GROK_SECRET"   # auth = "none" では書かない
+
+   # メールで受けるエージェント
+   [hooks.muse]
+   via = "mail"
+   events = ["pr_ready", "needs_human", "loop_stale"]
+   to_env = "GARDEN_HOOK_MUSE_TO"
+   from_env = "GARDEN_HOOK_MAIL_FROM"
+   smtp_env = "GARDEN_HOOK_MAIL_SMTP"
+
+   [hooks.dots]
+   via = "mail"
+   events = ["pr_ready", "needs_human", "loop_stale"]
+   to_env = "GARDEN_HOOK_DOTS_TO"
+   from_env = "GARDEN_HOOK_MAIL_FROM"
+   smtp_env = "GARDEN_HOOK_MAIL_SMTP"
+   # repos = ["example-app"]                # 任意。対象のガーデンを絞る
+   ```
+
+2. 同じ名前の秘密を、コントロールプレーンの Settings → Secrets and variables → Actions に登録する。
+
+   | 名前（例） | 内容 |
+   | --- | --- |
+   | `GARDEN_HOOK_MUSE_TO`、`GARDEN_HOOK_DOTS_TO` | エージェントのメールアドレス |
+   | `GARDEN_HOOK_MAIL_FROM` | 送信元のアドレス。**この通知だけに使うメールアカウント** を用意する |
+   | `GARDEN_HOOK_MAIL_SMTP` | `smtps://<利用者名>:<パスワード>@<ホスト>:465`。利用者名の `@` は `%40` と書き、ほかの記号も同じように変換する |
+
+3. `garden hub worker-workflow --hub . --force` で `worker.yml` を作り直す。秘密は、エージェントを動かさない `finish` と `hook_test` のジョブだけに渡る。`worker.yml` に手で加えた変更は消えるので、差分を確かめる。
+4. 変更をコミットし、Actions の「Garden Cloud Worker」を手で起動して、`hook_test` に宛先の名前（例: `muse`）を入れる。ワーカーは動かず、`ping` だけが送られる。手元に秘密があれば `garden hook test muse --hub .` でも送れる。
+
+`accepted` は、相手のサーバーが受け付けたことだけを示します。エージェントが起きたかは、エージェントの側で確かめてください。送れなかった Hook は実行要約に注意として出ますが、ワーカーの結果は失敗になりません。
+
 ---
 
 ## 4. 常駐ホストで動かす（任意）
@@ -379,7 +424,7 @@ CI の実行時間や起動間隔が合わない場合は、同じ契約の上�
 
 - [ ] 機械用の身元が、対象リポジトリと状態ストアの協力者（Write）になっている
 - [ ] 承認ブランチで、機械用の身元の直接 push が拒否される
-- [ ] `garden.toml` の `[hub].nursery_ref` と `worker.yml` の版が、クラウドワーカーを含む版（`v0.10.0` 以降）になっている
+- [ ] `garden.toml` の `[hub].nursery_ref` と `worker.yml` の版が、クラウドワーカーを含む版（`v0.11.0` 以降）になっている
 - [ ] 秘密 `GARDEN_TARGET_TOKEN`・`GARDEN_STATE_TOKEN`・Claude Code の認証（`CLAUDE_CODE_OAUTH_TOKEN` か `ANTHROPIC_API_KEY` の一方）と、変数 `GARDEN_AGENT_NPM_PACKAGES`・`GARDEN_PSTACK_ADAPTER`・`GARDEN_WORKER_REPOS`・`GARDEN_TRUST_PR_CODE` を登録した
 
 ### 5.2 書き込みなしの確認

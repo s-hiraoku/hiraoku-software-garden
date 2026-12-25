@@ -640,6 +640,30 @@ class TestCloudWorkerPrCareAndNoWatchSplit(unittest.TestCase):
         self.assertIn("pr=555", posted_notes[0])
         self.assertIn("hub=inrepo-hub", posted_notes[0])
 
+    def test_work_issue_returns_the_labels_its_report_put_on_the_issue(self) -> None:
+        run = type(
+            "R",
+            (),
+            {
+                "verdict": "NEEDS_HUMAN",
+                "run_id": "20261207T000000Z-12345678",
+                "run_dir": self.repo / ".garden" / "runs" / "r1",
+                "run_data": {"flow": "implement"},
+                "skipped_duplicate": False,
+                "exit_code": 4,
+            },
+        )()
+        report = {"added_labels": ["garden:needs-human"]}
+        with (
+            patch("garden.work.fetch_github_issue", return_value={"number": 55, "title": "t", "body": "b"}),
+            patch("garden.work._resolve_work_flow_name", return_value="implement"),
+            patch("garden.work.mark_github_running"),
+            patch("garden.work.run_flow", return_value=run),
+            patch("garden.work.post_github_report", return_value=report),
+        ):
+            res = work_issue(self.repo, issue_number=55, watch=False)
+        self.assertEqual((res["exit_code"], res["issue_report"]), (4, report))
+
     def test_stateless_pr_watch_once_persists_rounds_and_addressed_findings_across_runs(self) -> None:
         from garden.pr_watch import PrCheckItem, PrReviewFinding, PrSnapshot, watch_pr
 
