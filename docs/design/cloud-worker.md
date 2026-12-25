@@ -415,7 +415,7 @@ max_cost_usd = 1.5
 | `garden doctor` | クラウドでの実行の前提（機械用の身元の権限、エージェントの認証、サンドボックス、状態ストアの読み書き、公開・非公開の組み合わせ）を確かめる |
 | `garden status` | コントロールプレーンごとの最後の実行（`runner_id`・時刻・結果）を表示する |
 | `garden hub worker-workflow` | 既存のコントロールプレーンに `worker.yml` だけを足す（`garden.toml` は変えない） |
-| `garden hub wake` | コントロールプレーンへ起床通知（`repository_dispatch` の `garden-wake`、本文なし）を送る |
+| `garden hub wake` | コントロールプレーンへ起床通知（`repository_dispatch` の `garden-wake`、本文なし）を送る。`--loop` で運用ループを選べる（[運用ループ設計書](operation-loops.md)） |
 | `garden proposal migrate-store` | 手元の提案ストアを状態ストアへ一度だけ送る（状態ストアに別の提案ストアがあれば拒否する） |
 
 ---

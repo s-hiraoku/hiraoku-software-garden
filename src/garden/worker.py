@@ -74,6 +74,13 @@ from garden.issues import (
     fetch_authenticated_gh_login,
     parse_repo_identity,
 )
+from garden.loops import (
+    RUN_PR_CARE,
+    implement_loop,
+    is_stale,
+    pr_care_loop,
+    read_loops,
+)
 from garden.planner import parse_work_marker
 from garden.pr_watch import (
     DEFAULT_TRUSTED_REVIEW_BOTS,
@@ -105,6 +112,7 @@ from garden.schedule_inputs import (
     collect_plan_inputs,
     fetch_pr_files,
     item_ref,
+    new_plan_id,
     plan_worker_run,
     planned_scope,
     recheck_before_launch,
@@ -119,17 +127,21 @@ from garden.schedule_lanes import (
 )
 from garden.spec import verify_trust_anchor
 from garden.state_store import (
+    LOOPS_STATE_KEY,
     SCHEDULE_STATE_KEY,
     StateSnapshot,
     StateStoreError,
     check_daily_budget,
     get_daily_ledger_entry,
+    get_loop_runs,
+    normalize_loops_section,
     open_state_store,
     normalize_schedule_section,
     reconcile_state_store_usage,
     record_ledger_usage,
     reserve_state_store_run,
     save_schedule_plan,
+    update_loop_record,
     update_schedule_section,
 )
 from garden.work import work_issue
@@ -2059,6 +2071,7 @@ def _care_for_open_prs(
     reserve_agent_run: Callable[..., tuple[bool, str | None, bool, str | None]] | None = None,
     cycle_usage_entries: list[dict[str, Any]] | None = None,
     skip_waiting: bool = False,
+    loop_share: tuple[str, int] | None = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]], list[dict[str, str]], bool]:
     """Run one `watch_pr(..., once=True)` pass over this plane's open PRs before Issue pickup (§6.6).
 
@@ -2307,6 +2320,7 @@ def _care_for_open_prs(
                 state_data,
                 daily_cost_usd=daily_cost_usd,
                 daily_max_runs=daily_max_runs,
+                loop_share=loop_share,
                 date_str=today_utc,
             )
             allow_fixes = within_budget
@@ -2335,6 +2349,7 @@ def _care_for_open_prs(
                     state_data,
                     daily_cost_usd=daily_cost_usd,
                     daily_max_runs=daily_max_runs,
+                    loop_share=loop_share,
                     date_str=_day,
                 )
                 return within, b_reason
@@ -2502,6 +2517,9 @@ def poll_worker_once(
     only_issues: Collection[int] | None = None,
     lane_runner_ids: Callable[[str], Collection[str]] | None = None,
     confirm_launch: Callable[[ScheduleItem, int], tuple[str, bool] | None] | None = None,
+    care_only: bool = False,
+    care_repo_ids: Collection[str] | None = None,
+    loop_share: tuple[str, int] | None = None,
 ) -> dict[str, Any]:
     """Execute a single poll cycle across resolved_targets, processing up to max_issues.
 
@@ -2526,6 +2544,10 @@ def poll_worker_once(
     `planning_only` goes with `dry_run`: the lanes do the work later. `only_issues` limits a lane
     to its own Issues. `lane_runner_ids` names a garden's lanes, whose leftover claims do not keep
     an Issue out of a new plan.
+
+    `care_only` (a PR care loop) looks at no Issue at all, so it neither starts nor analyzes one.
+    `care_repo_ids` limits PR care to these gardens; another loop owns the others. `loop_share` is
+    the loop and its part of `daily_max_runs`.
     """
     if runner_id is not None:
         if not isinstance(runner_id, str) or not RUNNER_ID_RE.match(runner_id):
@@ -2572,7 +2594,7 @@ def poll_worker_once(
             pr_care_errors,
             pr_stop_requested,
         ) = _care_for_open_prs(
-            resolved_targets,
+            [t for t in resolved_targets if care_repo_ids is None or t.repo_id in care_repo_ids],
             paused_label=paused_label,
             flow_name=flow_name,
             agent_name=agent_name,
@@ -2602,6 +2624,7 @@ def poll_worker_once(
             reserve_agent_run=reserve_agent_run,
             cycle_usage_entries=cycle_usage_entries,
             skip_waiting=planning_only,
+            loop_share=loop_share,
         )
         repo_errors.extend(pr_care_errors)
         if pr_stop_requested:
@@ -2611,7 +2634,7 @@ def poll_worker_once(
     investigate_only_targets: dict[str, str] = {}
     dependency_waiting: list[ScheduleItem] = []
     unresolved_work_deps: dict[str, set[int]] = {}
-    for target in resolved_targets:
+    for target in () if care_only else resolved_targets:
         readiness = _check_worker_target_flow_ready(
             target,
             flow_name=flow_name,
@@ -2821,6 +2844,7 @@ def poll_worker_once(
             state_data,
             daily_cost_usd=daily_cost_usd,
             daily_max_runs=daily_max_runs,
+            loop_share=loop_share,
             date_str=datetime.fromtimestamp(clock(), tz=timezone.utc).strftime("%Y-%m-%d"),
         )
         if not within_budget:
@@ -2835,6 +2859,9 @@ def poll_worker_once(
             today = datetime.fromtimestamp(clock(), tz=timezone.utc).strftime("%Y-%m-%d")
             used = get_daily_ledger_entry(state_data, date_str=today)["runs"]
             remaining_runs = max(daily_max_runs - used, 0)
+            if loop_share is not None:
+                left = loop_share[1] - get_loop_runs(state_data, loop_share[0], date_str=today)
+                remaining_runs = min(remaining_runs, max(left, 0))
         schedule_result = plan_schedule(
             [
                 *(ScheduleItem(item["target"], item["candidate"]) for item in discovered),
@@ -2924,6 +2951,7 @@ def poll_worker_once(
                 state_data,
                 daily_cost_usd=daily_cost_usd,
                 daily_max_runs=daily_max_runs,
+                loop_share=loop_share,
                 date_str=today_utc,
             )
             if not within_budget:
@@ -3157,6 +3185,7 @@ def poll_worker_once(
                         state_data,
                         daily_cost_usd=daily_cost_usd,
                         daily_max_runs=daily_max_runs,
+                        loop_share=loop_share,
                         date_str=datetime.fromtimestamp(clock(), tz=timezone.utc).strftime("%Y-%m-%d"),
                     )
 
@@ -3191,6 +3220,7 @@ def poll_worker_once(
                         state_data,
                         daily_cost_usd=daily_cost_usd,
                         daily_max_runs=daily_max_runs,
+                        loop_share=loop_share,
                         date_str=datetime.fromtimestamp(clock(), tz=timezone.utc).strftime("%Y-%m-%d"),
                     )
 
@@ -3400,6 +3430,7 @@ def poll_worker_once(
             state_data,
             daily_cost_usd=daily_cost_usd,
             daily_max_runs=daily_max_runs,
+            loop_share=loop_share,
             date_str=datetime.fromtimestamp(clock(), tz=timezone.utc).strftime("%Y-%m-%d"),
         )
         if not within_after:
@@ -3540,6 +3571,7 @@ def run_worker(
     lane: str | None = None,
     plan_id: str | None = None,
     result_file: Path | None = None,
+    loop: str | None = None,
 ) -> dict[str, Any]:
     """Run the Garden label-polling worker once or continuously until SIGINT/SIGTERM.
 
@@ -3550,6 +3582,10 @@ def run_worker(
     `plan_id` under its own runner ID and leaves `result_file` for `finish_worker_run`
     (worker-schedule design §7). When `mode` is not "on" there is no plan to follow, and the lane
     `UNPLANNED_LANE` is an ordinary run.
+
+    `loop` is the operation loop to run (operation-loops design §5.1). A PR care loop only cares
+    for PRs. The implement loop, also the one that runs without a name, leaves the PRs of a
+    garden to the PR care loop that owns it.
     """
     if schedule_preview and not dry_run:
         raise ValueError("schedule_preview requires dry_run")
@@ -3580,7 +3616,29 @@ def run_worker(
     cloud_mode = effective_runner_id is not None
     if (plan_only or lane is not None) and not cloud_mode:
         raise ValueError("--plan and --lane require a runner ID")
-    if plan_only and worker_cfg.schedule.mode != "on":
+    loops = (
+        read_loops(catalog_path, worker_cfg)
+        if cloud_mode and catalog_path is not None and not targets
+        else {}
+    )
+    if loop is not None and loop not in loops:
+        raise ValueError(
+            f"--loop {loop}: no such loop; a cloud run needs [loops.{loop}] in the catalog"
+        )
+    loop_cfg = loops[loop] if loop is not None else implement_loop(loops)
+    care_only = loop_cfg is not None and loop_cfg.run == RUN_PR_CARE
+    if care_only and intake_enabled:
+        raise ValueError("--intake belongs to the implement loop, not to a PR care loop")
+    if loop_cfg is not None and loop_cfg.repos is not None:
+        repo_ids = [r for r in (repo_ids or loop_cfg.repos) if r in loop_cfg.repos]
+        if not repo_ids:
+            raise ValueError(f"loop {loop_cfg.name} covers none of the requested repositories")
+    loop_share = (
+        (loop_cfg.name, loop_cfg.daily_max_runs)
+        if loop_cfg is not None and loop_cfg.daily_max_runs is not None
+        else None
+    )
+    if plan_only and worker_cfg.schedule.mode != "on" and not care_only:
         if not dry_run:
             return {
                 "status": "planned",
@@ -3596,9 +3654,11 @@ def run_worker(
     if planned_lane is not None:
         if plan_id is None:
             raise ValueError("--lane requires --plan-id")
-        if worker_cfg.schedule.mode != "on":
+        if worker_cfg.schedule.mode != "on" and not care_only:
             raise ValueError('--lane requires [worker.schedule] mode = "on"')
         lane_repo, lane_index = split_lane_id(planned_lane)
+        if loop_cfg is not None and not loop_cfg.covers(lane_repo):
+            raise ValueError(f"loop {loop_cfg.name} does not cover {lane_repo}")
         repo_ids = [lane_repo]
 
     def _lane_runner_ids(repo_id: str) -> tuple[str, ...]:
@@ -3947,6 +4007,8 @@ def run_worker(
                             runs_delta=runs_delta,
                             lease_ttl_sec=effective_claim_ttl_sec or DEFAULT_CLAIM_TTL_SEC,
                             pending_entries=cycle_usage_entries,
+                            loop=loop_cfg.name if loop_cfg is not None else None,
+                            loop_max_runs=loop_cfg.daily_max_runs if loop_cfg is not None else None,
                         )
                     except StateStoreError as err:
                         return False, f"state_store_reserve_failed: {err}", True, None
@@ -4139,8 +4201,43 @@ def run_worker(
                         usage_entries=cycle_usage_entries,
                     )
 
+            stale_loops: list[str] = []
+            loop_errors: list[dict[str, str]] = []
+            if care_only and plan_only:
+                current_plan_id = new_plan_id(time.time())
+            if (
+                loop_cfg is not None
+                and lane in (None, UNPLANNED_LANE)
+                and not is_dry_run
+                and state_snapshot is not None
+            ):
+                assert remote_state_store is not None
+                now_ts = time.time()
+                records = normalize_loops_section(state_snapshot.data.get(LOOPS_STATE_KEY))
+                stale_loops = [
+                    other.name
+                    for other in loops.values()
+                    if other.name != loop_cfg.name
+                    and is_stale(records.get(other.name), other, now=now_ts)
+                ]
+                trigger = (os.environ.get("GARDEN_LOOP_TRIGGER") or "").strip() or "manual"
+
+                def _started(record: dict[str, Any]) -> None:
+                    record["started_ts"] = now_ts
+                    record["triggers"][trigger] = now_ts
+                    if care_only and current_plan_id is not None:
+                        record.update(plan_id=current_plan_id, lanes=[])
+
+                try:
+                    update_loop_record(remote_state_store, loop_cfg.name, _started)
+                except StateStoreError as error:
+                    loop_errors.append({"repo": "*", "error": f"loop_start_not_saved: {error}"})
+
             lane_plan: list[dict[str, Any]] = []
-            if planned_lane is not None:
+            if planned_lane is not None and care_only:
+                # Nothing to follow: PR care decides from each PR's current state.
+                current_plan_id = plan_id
+            elif planned_lane is not None:
                 stored_plan = (
                     normalize_schedule_section(state_snapshot.data.get(SCHEDULE_STATE_KEY))["plan"]
                     if state_snapshot is not None
@@ -4212,7 +4309,9 @@ def run_worker(
                     section = normalize_schedule_section(saved.data.get(SCHEDULE_STATE_KEY))
                 return summarize_accuracy(section["accuracy"])
 
-            schedule_enabled = schedule_preview or worker_cfg.schedule.mode != "off"
+            schedule_enabled = not care_only and (
+                schedule_preview or worker_cfg.schedule.mode != "off"
+            )
             result = poll_worker_once(
                 resolved_targets,
                 ready_label=ready_label,
@@ -4267,13 +4366,48 @@ def run_worker(
                 plan_schedule=_plan_schedule if schedule_enabled else None,
                 confirm_launch=(
                     _confirm_launch
-                    if worker_cfg.schedule.mode == "on" and not schedule_preview
+                    if worker_cfg.schedule.mode == "on" and not schedule_preview and not care_only
                     else None
                 ),
+                care_only=care_only,
+                care_repo_ids=(
+                    None
+                    if care_only or not loops
+                    else [t.repo_id for t in resolved_targets if pr_care_loop(loops, t.repo_id) is None]
+                ),
+                loop_share=loop_share,
             )
+            if loop_cfg is not None:
+                result = result | {"loop": loop_cfg.name, "stale_loops": stale_loops}
             if intake_summary is not None:
                 result = result | {"intake": intake_summary}
-            if plan_only:
+            if plan_only and care_only:
+                care_lanes = [
+                    {"id": f"{repo}-1", "repo": repo}
+                    for repo in sorted({pr["repo"] for pr in result["pr_care"]["selected"]})
+                ]
+                if state_read_err is not None or is_dry_run:
+                    care_lanes = []
+                elif care_lanes:
+                    assert remote_state_store is not None and loop_cfg is not None
+                    lane_ids = [entry["id"] for entry in care_lanes]
+                    try:
+                        update_loop_record(
+                            remote_state_store,
+                            loop_cfg.name,
+                            lambda record: record.update(plan_id=current_plan_id, lanes=lane_ids),
+                        )
+                    except StateStoreError as error:
+                        care_lanes = []
+                        loop_errors.append({"repo": "*", "error": f"loop_plan_not_saved: {error}"})
+                result = result | {
+                    "status": "planned",
+                    "dry_run": is_dry_run,
+                    "lanes": care_lanes,
+                    "plan_id": current_plan_id,
+                    "max_parallel": worker_cfg.schedule.max_parallel,
+                }
+            elif plan_only:
                 plan_result = result.get("schedule") or {}
                 plan_ready = "error" not in plan_result
                 result = result | {
@@ -4283,15 +4417,20 @@ def run_worker(
                     "plan_id": current_plan_id,
                     "max_parallel": worker_cfg.schedule.max_parallel,
                 }
-            if worker_cfg.schedule.analysis == "agent" and remote_state_store is not None:
+            if (
+                worker_cfg.schedule.analysis == "agent"
+                and remote_state_store is not None
+                and not care_only
+            ):
                 accuracy = _record_accuracy(result, is_dry_run=is_dry_run)
                 if accuracy is not None:
                     result = result | {"schedule_accuracy": accuracy}
-            if intake_cycle_errors:
+            if intake_cycle_errors or loop_errors:
                 result = result | {
                     "repo_errors": [
                         *(result.get("repo_errors") or []),
                         *intake_cycle_errors,
+                        *loop_errors,
                     ],
                     "exit_code": 1,
                 }
@@ -4343,6 +4482,7 @@ def run_worker(
                             last_run=(
                                 None if lane is not None or result.get("lanes") else last_run_payload
                             ),
+                            loop=loop_cfg.name if loop_cfg is not None else None,
                         )
                     except StateStoreError as error:
                         if cycle_usage_entries:

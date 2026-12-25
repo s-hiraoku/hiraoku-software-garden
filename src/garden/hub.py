@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from contextvars import ContextVar
 from dataclasses import dataclass
 import hashlib
@@ -1087,15 +1088,13 @@ _WORKER_WORKFLOW = """\
 name: Garden Cloud Worker
 
 on:
-  schedule:
-    - cron: '*/30 * * * *'
-  # Wake-up signal (cloud-worker design §6.2): `garden hub wake` or any sender
-  # with dispatch rights only wakes the worker. The event payload is never read;
-  # the worker re-selects work from the targets' current state.
-  repository_dispatch:
-    types: [garden-wake]
+@LOOP_TRIGGERS@
   workflow_dispatch:
     inputs:
+      loop:
+        description: 'Optional operation loop to run (a name under [loops]; empty = the implement loop)'
+        required: false
+        default: ''
       repo:
         description: 'Optional repository ID(s) to process, space-separated (empty = GARDEN_WORKER_REPOS or all targets)'
         required: false
@@ -1117,10 +1116,7 @@ on:
 permissions:
   contents: read
 
-# One run at a time for the whole workflow. Only the lanes of one run work in parallel.
-concurrency:
-  group: garden-worker-@HUB_ID@
-  cancel-in-progress: false
+@LOOP_SELECT@
 
 jobs:
   # Decides which Issues start and splits them into lanes (worker-schedule design §7).
@@ -1163,6 +1159,9 @@ jobs:
           fi
           read -r -a FALLBACKS <<< "$WORKER_FALLBACK_AGENTS"
           for fb in "${FALLBACKS[@]}"; do ARGS+=("--fallback-agent=$fb"); done
+          if [ -n "$GARDEN_LOOP" ]; then
+            ARGS+=("--loop=$GARDEN_LOOP")
+          fi
           if [ "$WORKER_DRY_RUN" = "true" ]; then
             ARGS+=(--dry-run)
           else
@@ -1226,6 +1225,9 @@ jobs:
           fi
           read -r -a FALLBACKS <<< "$WORKER_FALLBACK_AGENTS"
           for fb in "${FALLBACKS[@]}"; do ARGS+=("--fallback-agent=$fb"); done
+          if [ -n "$GARDEN_LOOP" ]; then
+            ARGS+=("--loop=$GARDEN_LOOP")
+          fi
           if [ "$GARDEN_TRUST_PR_CODE" = "true" ]; then
             ARGS+=(--trust-pr-code)
           fi
@@ -1276,8 +1278,11 @@ jobs:
           GARDEN_STATE_TOKEN: ${{ secrets.GARDEN_STATE_TOKEN }}
           PLAN_ID: ${{ needs.plan.outputs.plan_id }}
         run: |
-          python3 .garden/nursery-cli/garden.py --catalog garden.toml worker \\
-            "--finish=$RUNNER_TEMP/lane-results" "--plan-id=$PLAN_ID" --runner-id cloud-ci --json
+          ARGS=(--catalog garden.toml worker "--finish=$RUNNER_TEMP/lane-results" "--plan-id=$PLAN_ID" --runner-id cloud-ci --json)
+          if [ -n "$GARDEN_LOOP" ]; then
+            ARGS+=("--loop=$GARDEN_LOOP")
+          fi
+          python3 .garden/nursery-cli/garden.py "${ARGS[@]}"
 """
 
 _WORKER_WORKFLOW_PARTS = {
@@ -1372,8 +1377,16 @@ _WORKER_WORKFLOW_PARTS = {
 }
 
 
-def _render_hub_worker_workflow(*, hub_id: str, nursery_ref: str) -> str:
-    text = _WORKER_WORKFLOW
+def _render_hub_worker_workflow(
+    *, hub_id: str, nursery_ref: str, loops: Mapping[str, Any] | None = None
+) -> str:
+    # `garden.loops` reads this module's worker settings.
+    from garden.loops import worker_workflow_blocks
+
+    triggers, select = worker_workflow_blocks(hub_id, loops or {})
+    text = _WORKER_WORKFLOW.replace("@LOOP_TRIGGERS@\n", triggers).replace(
+        "@LOOP_SELECT@\n", select
+    )
     parts = _WORKER_WORKFLOW_PARTS
     # A lane checks only its own target; the lane "all" checks the targets of the run.
     lane_preflight = parts["PREFLIGHT"].replace(
@@ -1492,7 +1505,8 @@ def init_hub(
 # there (v0.6.1 approval-branch fetch, v0.6.2 identity-less commits, v0.6.3
 # review-thread resolve, v0.6.4 git ceiling in the PR-care sandbox, v0.7.0 [pr_watch] require_review,
 # which older versions silently ignore, v0.8.0 [worker.schedule],
-# v0.8.1 PR care of garden:pr-ready PRs, v0.9.0 worker --plan / --lane / --finish).
+# v0.8.1 PR care of garden:pr-ready PRs, v0.9.0 worker --plan / --lane / --finish,
+# v0.10.0 worker --loop).
 _SEMVER_TAG_RE = re.compile(r"^v(\d+)\.(\d+)\.(\d+)$")
 
 
@@ -1554,9 +1568,12 @@ def write_worker_workflow(
     path = root / ".github" / "workflows" / "worker.yml"
     if path.exists() and not force:
         raise ValueError(f"{path.relative_to(root).as_posix()} already exists; pass --force to overwrite")
+    from garden.loops import read_loops
+
+    loops = read_loops(catalog)
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(
-        _render_hub_worker_workflow(hub_id=hub_cfg.hub_id, nursery_ref=safe_ref),
+        _render_hub_worker_workflow(hub_id=hub_cfg.hub_id, nursery_ref=safe_ref, loops=loops),
         encoding="utf-8",
     )
     return {

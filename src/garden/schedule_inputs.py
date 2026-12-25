@@ -298,6 +298,11 @@ def _add_estimated_dependencies(
     return used, edges, completed, warnings
 
 
+def new_plan_id(now: float) -> str:
+    created = datetime.fromtimestamp(now, tz=timezone.utc)
+    return f"{created:%Y%m%dT%H%M%SZ}-{uuid.uuid4().hex[:8]}"
+
+
 def plan_worker_run(
     inputs: PlanInputs,
     *,
@@ -334,7 +339,7 @@ def plan_worker_run(
     planned["warnings"] = sorted({*planned["warnings"], *warnings})
     created = datetime.fromtimestamp(now, tz=timezone.utc)
     return {
-        "plan_id": f"{created:%Y%m%dT%H%M%SZ}-{uuid.uuid4().hex[:8]}",
+        "plan_id": new_plan_id(now),
         "created_at": f"{created:%Y-%m-%dT%H:%M:%SZ}",
         "mode": mode,
         **planned,
