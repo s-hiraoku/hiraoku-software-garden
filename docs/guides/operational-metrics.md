@@ -73,3 +73,44 @@ Issue の本文に「受け入れ条件」または「完了条件」の見出�
 ## ワーカーの準備負担を調べる
 
 `worker` の `startup_sec` はプロセス内での初期化から最初の巡回直前までの秒数です。外部の CLI インストール時間は含みません。`poll_counts` は完了した巡回を集計します。`idle` は処理対象なし、`skipped` は候補の見送りや予算などによる停止、`error` は照会失敗などを表します。ロック取得失敗などで巡回前に終了した場合は集計されません。
+
+## クラウドの実行から教訓を集める
+
+クラウドのワーカーの機械は、実行のたびに消えます。残るのは、Actions Artifact に 30 日間保存する `run.json` と `summary.md` だけです。週に 1 回、手元に写してから教訓を集めます。
+
+`HUB` に自分のコントロールプレーンを指定し、次を実行します。ためる場所（`STORE`）は、コントロールプレーンの外に置きます。非公開のガーデンの内容を、誤ってコミットしないためです。
+
+```sh
+HUB=owner/garden-control-plane
+STORE="$HOME/garden-lessons"
+NEW="$(mktemp -d)"
+mkdir -p "$STORE"
+
+gh run list -R "$HUB" -w worker.yml -L 1000 --json databaseId,createdAt \
+  -q '.[] | select((.createdAt | fromdate) > (now - 8 * 86400)) | .databaseId' |
+while read -r id; do
+  # 仕事をしなかった実行には Artifact がないので、失敗しても次へ進む
+  gh run download "$id" -R "$HUB" -p 'garden-cloud-worker-runs-*' -D "$NEW/$id" < /dev/null || true
+done
+
+for runs in "$NEW"/*/*/*/runs; do
+  [ -d "$runs" ] || continue
+  garden="$(basename "$(dirname "$runs")")"
+  mkdir -p "$STORE/$garden/runs"
+  cp -R "$runs"/. "$STORE/$garden/runs/"
+done
+
+for dir in "$STORE"/*/; do
+  python3 garden.py lesson collect --garden-dir "$dir"
+  python3 garden.py lesson candidates --garden-dir "$dir"
+done
+```
+
+同じ実行を何度写しても、二重には数えません。8 日分を取るのは、週 1 回の実行が少し遅れても抜けないようにするためです。ダウンロードに失敗した実行は表示されるので、Artifact がないだけかどうかを確かめてください。
+
+次のものは `run.json` に残らないため、集まりません。大事なものは `garden feedback` で足してください。
+
+- PR の世話の失敗と、レビューの指摘
+- 不合格になったチェックの名前。そのため、違うチェックの不合格が 1 つの教訓にまとまることがあります
+
+利用枠切れによる停止は教訓に混ざるので、候補を見るときに除いてください。
