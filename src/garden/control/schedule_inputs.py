@@ -602,8 +602,14 @@ def parallel_hold(
     if waiting:
         return {"status": "waiting", "reasons": waiting}
     compared = _get(target, f"compare/{quote(head_sha)}...{quote(base_ref)}")
-    moved = [str(entry.get("filename")) for entry in compared.get("files") or ()]
+    entries = compared.get("files") or ()
+    moved = {
+        entry[key]
+        for entry in entries
+        for key in ("filename", "previous_filename")
+        if entry.get(key)
+    }
     shared = _shared(files, moved, ignore)
-    if shared or len(moved) >= _MAX_COMPARE_FILES:
+    if shared or len(entries) >= _MAX_COMPARE_FILES:
         return {"status": "needs_fix", "reasons": [f"base_changed_files:{','.join(shared)}"]}
     return None

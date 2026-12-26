@@ -3127,7 +3127,10 @@ def watch_pr(
 
         classification = classify_pr_snapshot(snapshot, require_review=require_review)
         hold = None
-        if classification["status"] == "merge_ready":
+        # A PR that is only behind may carry the label already, and `behind_base_branch` keeps it.
+        if classification["status"] == "merge_ready" or (
+            classification["reasons"] == ["behind_base_branch"]
+        ):
             hold = _hold_behind_other_prs(snapshot, root, pr_repo_id, overlap_ignore)
         if hold is not None:
             classification = hold

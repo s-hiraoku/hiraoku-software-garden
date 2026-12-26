@@ -206,7 +206,9 @@ class _GitHub:
             payload = {
                 "base_commit": {"sha": "main"},
                 "merge_base_commit": {"sha": "fork"},
-                "files": [{"filename": name} for name in self.moved],
+                "files": [
+                    {"filename": "renamed.py", "previous_filename": name} for name in self.moved
+                ],
             }
         elif path == "pulls":
             payload = [self.prs]
@@ -311,14 +313,14 @@ class HoldTests(unittest.TestCase):
 
 
 class PrReadyGateTests(unittest.TestCase):
-    def _watch(self, hold: dict, *, head: str = "garden/x", **options) -> tuple[dict, mock.Mock]:
+    def _watch(self, hold: dict, *, head: str = "garden/x", state: str = "CLEAN", **options) -> tuple[dict, mock.Mock]:
         snapshot = build_pr_snapshot(
             {
                 "number": 9,
                 "url": "https://github.com/org/app/pull/9",
                 "state": "OPEN",
                 "mergeable": "MERGEABLE",
-                "mergeStateStatus": "CLEAN",
+                "mergeStateStatus": state,
                 "headRefName": head,
             }
         )
@@ -352,11 +354,14 @@ class PrReadyGateTests(unittest.TestCase):
         self.assertEqual(self._watch(hold, head="feature/x")[0]["status"], "merge_ready")
 
     def test_a_ready_pr_is_taken_up_again(self) -> None:
-        for status, reason in (
-            ("waiting", "awaiting_prior_pr:#7:a.py"),
-            ("needs_fix", "base_changed_files:a.py"),
+        for status, reason, state in (
+            ("waiting", "awaiting_prior_pr:#7:a.py", "CLEAN"),
+            ("needs_fix", "base_changed_files:a.py", "CLEAN"),
+            ("needs_fix", "base_changed_files:a.py", "BEHIND"),
         ):
-            result, _ = self._watch({"status": status, "reasons": [reason]}, dry_run=True)
+            result, _ = self._watch(
+                {"status": status, "reasons": [reason]}, state=state, dry_run=True
+            )
             self.assertEqual(result["status"], status)
             self.assertEqual(_stale_pr_ready_reasons(result), [reason])
 
