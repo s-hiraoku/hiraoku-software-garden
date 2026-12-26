@@ -1,7 +1,7 @@
 # hiraoku-software-garden
 
 ソフトウェアを植物として捉え、それぞれの対象リポジトリに育成環境（ガーデン）を整えるための開発拠点（**ナーサリー**）です。  
-**Harnesses as Code** の考え方に立ち、AI エージェントが安全かつ再現性高く開発するための外枠（仕様契約・編集ガード・決定論的チェック・テンプレート・スキル・自己改善ループ）をコードとして管理・進化させ、複数のガーデンへ再利用します。
+**Harness as Code** の考え方に立ち、AI エージェントが安全かつ再現性高く開発するための外枠（仕様契約・編集ガード・決定論的チェック・テンプレート・スキル・自己改善ループ）をコードとして管理・進化させ、複数のガーデンへ再利用します。
 
 このリポジトリに蓄えた育て方のテンプレート、共通 CLI（`garden`）、再利用可能ワークフロー、共通の開発ハーネス（pstack）の設定を対象リポジトリへ適用することで、対象ごとのガーデンを立ち上げて育てます。
 
@@ -31,7 +31,7 @@
 ```text
 hiraoku-software-garden/
 ├── src/garden/           # ナーサリー CLI（garden）本体
-│   ├── core/             # 永続資産: 検証・ガード・状態機械・テンプレート・自己改善ループ（Harnesses as Code 本体）
+│   ├── core/             # 永続資産: 検証・ガード・状態機械・テンプレート・自己改善ループ（Harness as Code 本体）
 │   └── control/          # 差し替え可能な実行配管: GitHub 連携・コントロールプレーン・ワーカー・スケジュール
 ├── garden.py             # ローカル互換エントリポイント（python3 garden.py）
 ├── garden.toml           # 対象リポジトリのカタログ
@@ -51,7 +51,7 @@ hiraoku-software-garden/
 | 分類 | 文書 | 内容 |
 | --- | --- | --- |
 | 思想・用語 | [ソフトウェアガーデンの思想](docs/philosophy.md) | 仕様、形式検証、結実と収穫、知見還元の基本方針 |
-| 思想・用語 | [ADR 一覧](docs/adr/README.md) | ナーサリー＝唯一の恒久資産（Harnesses as Code）と自己改善ループ等の設計判断（[ADR-0001](docs/adr/0001-nursery-as-core-asset-and-self-improvement.md)） |
+| 思想・用語 | [ADR 一覧](docs/adr/README.md) | ナーサリー＝唯一の恒久資産（Harness as Code）と自己改善ループ等の設計判断（[ADR-0001](docs/adr/0001-nursery-as-core-asset-and-self-improvement.md)） |
 | 思想・用語 | [用語集（ユビキタス言語）](GLOSSARY.md) | 人とエージェントで意味をそろえるための用語定義 |
 | 最終形の設計 | [ソフトウェアガーデン概要設計書](docs/design/overview.md) | 最終目的、7 工程の流れ、委譲、結実と収穫、テンプレートと改善の全体設計 |
 | 最終形の設計 | [ソフトウェアガーデン詳細設計書](docs/design/detailed-design.md) | アーキテクチャ、`.garden/garden.toml` スキーマ、Trust Anchor、ステートマシン、エージェント契約、CLI 仕様 |
