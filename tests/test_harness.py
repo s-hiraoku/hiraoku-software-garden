@@ -2353,3 +2353,102 @@ class ClaudePluginSkillDiscoveryTests(unittest.TestCase):
                 Path(found["poteto-mode"]),
                 repo / ".claude" / "skills" / "poteto-mode" / "SKILL.md",
             )
+
+
+class SharedSkillsDirCollisionTests(unittest.TestCase):
+    def _make_git_repo(self, root: Path, skills: dict[str, str], subdir: str = "skills") -> str:
+        import subprocess
+
+        root.mkdir(parents=True, exist_ok=True)
+        for name, body in skills.items():
+            sdir = root / subdir / name
+            sdir.mkdir(parents=True, exist_ok=True)
+            (sdir / "SKILL.md").write_text(body, encoding="utf-8")
+        env = {
+            **os.environ,
+            "GIT_AUTHOR_NAME": "Test",
+            "GIT_AUTHOR_EMAIL": "t@example.com",
+            "GIT_COMMITTER_NAME": "Test",
+            "GIT_COMMITTER_EMAIL": "t@example.com",
+        }
+        subprocess.run(["git", "init", "-q", "-b", "main"], cwd=root, env=env, check=True)
+        subprocess.run(["git", "add", "."], cwd=root, env=env, check=True)
+        subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=root, env=env, check=True)
+        return subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root, text=True).strip()
+
+    def test_sync_resolves_undeclared_shared_skill_collisions_in_both_orders(self):
+        from garden.core.harness_setup import sync_harness
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            nursery = base / "nursery"
+            (nursery / "harnesses").mkdir(parents=True)
+
+            pstack_sha = self._make_git_repo(
+                base / "pstack-upstream",
+                {
+                    "poteto-mode": "# pstack poteto",
+                    "tdd": "# pstack undeclared tdd",
+                    "teach": "# pstack undeclared teach",
+                },
+                subdir="pstack/skills",
+            )
+            mp_sha = self._make_git_repo(
+                base / "mp-upstream",
+                {
+                    "tdd": "# mattpocock declared tdd",
+                    "teach": "# mattpocock undeclared teach",
+                    "grilling": "# mattpocock grilling",
+                },
+                subdir="skills/engineering",
+            )
+
+            (nursery / "harnesses" / "pstack.toml").write_text(
+                f'schema_version = 1\nname = "pstack"\nupstream = "{base / "pstack-upstream"}"\n'
+                f'subpath = "pstack"\npinned_ref = "{pstack_sha}"\n'
+                f'[skills]\ncore = ["poteto-mode"]\noptional = []\n',
+                encoding="utf-8",
+            )
+            (nursery / "harnesses" / "mattpocock-skills.toml").write_text(
+                f'schema_version = 1\nname = "mattpocock-skills"\nupstream = "{base / "mp-upstream"}"\n'
+                f'subpath = "."\npinned_ref = "{mp_sha}"\n'
+                f'[skills]\ncore = ["tdd"]\noptional = ["grilling"]\n'
+                f'[resolution]\nskill_subpaths = ["skills/engineering"]\n',
+                encoding="utf-8",
+            )
+
+            for order_name, order in (
+                ("mp_then_pstack", ("mattpocock-skills", "pstack")),
+                ("pstack_then_mp", ("pstack", "mattpocock-skills")),
+            ):
+                with self.subTest(order=order_name):
+                    dest = base / f"dest-{order_name}"
+                    for hname in order:
+                        res = sync_harness(
+                            hname,
+                            adapter="claude",
+                            dest=dest,
+                            apply=True,
+                            nursery_root=nursery,
+                        )
+                        self.assertTrue(res["applied"])
+                    # mattpocock-skills (which declares tdd) owns tdd in both orders
+                    self.assertIn("mattpocock declared tdd", (dest / "tdd" / "SKILL.md").read_text(encoding="utf-8"))
+                    self.assertTrue((dest / "tdd" / ".garden-harness-mattpocock-skills.ref").is_file())
+                    # pstack core skill is intact
+                    from garden.core.harness_setup import MANAGED_MARKER_FILENAME
+                    self.assertIn("pstack poteto", (dest / "poteto-mode" / "SKILL.md").read_text(encoding="utf-8"))
+                    self.assertTrue((dest / "poteto-mode" / MANAGED_MARKER_FILENAME).is_file())
+
+            # Truly unmanaged user skill is still rejected without --force
+            unmanaged_dest = base / "dest-unmanaged"
+            (unmanaged_dest / "tdd").mkdir(parents=True)
+            (unmanaged_dest / "tdd" / "SKILL.md").write_text("# user custom tdd", encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "refusing to overwrite unmanaged existing skill"):
+                sync_harness(
+                    "mattpocock-skills",
+                    adapter="claude",
+                    dest=unmanaged_dest,
+                    apply=True,
+                    nursery_root=nursery,
+                )

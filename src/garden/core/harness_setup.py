@@ -91,6 +91,37 @@ def _marker_filename_for(harness_name: str) -> str:
     )
 
 
+def _other_managed_owner(existing: Path, marker_name: str) -> str | None:
+    """Return the owning harness name if `existing` is managed by a different harness."""
+    if not existing.is_dir():
+        return None
+    for child in existing.iterdir():
+        if not child.is_file():
+            continue
+        cname = child.name
+        if cname == marker_name:
+            continue
+        if cname == MANAGED_MARKER_FILENAME:
+            return "pstack"
+        if cname.startswith(".garden-harness-") and cname.endswith(".ref"):
+            return cname[len(".garden-harness-") : -len(".ref")]
+    return None
+
+
+def _manifest_declared_skills(manifest: dict[str, Any] | None) -> set[str]:
+    if not isinstance(manifest, dict):
+        return set()
+    skills_tbl = manifest.get("skills")
+    if not isinstance(skills_tbl, dict):
+        return set()
+    declared: set[str] = set()
+    for bucket in ("core", "optional"):
+        raw = skills_tbl.get(bucket)
+        if isinstance(raw, list):
+            declared.update(s.strip() for s in raw if isinstance(s, str) and s.strip())
+    return declared
+
+
 def _adapter_default_dest(adapter: str, harness_name: str) -> tuple[str, str]:
     if adapter == "antigravity":
         return (f"~/.gemini/config/plugins/{harness_name}", "plugin")
@@ -329,6 +360,7 @@ class _PreparedInstall:
     skill_names: list[str]
     marker_name: str = MANAGED_MARKER_FILENAME
     force: bool = False
+    allowed_takeovers: frozenset[str] = frozenset()
     # Runtime transaction state
     moved_to_backup: list[str] = field(default_factory=list)
     moved_into_dest: list[str] = field(default_factory=list)
@@ -347,6 +379,8 @@ def _prepare_install(
     force: bool,
     harness_name: str = "pstack",
     skill_subpaths: tuple[str, ...] = (),
+    declared_skills: set[str] | None = None,
+    nursery_root: Path | None = None,
 ) -> _PreparedInstall:
     marker_name = _marker_filename_for(harness_name)
     if dest_path.is_symlink():
@@ -403,8 +437,11 @@ def _prepare_install(
     if dest_path.exists() and not dest_path.is_dir():
         raise ValueError(f"destination exists and is not a directory: {dest_path}")
     unmanaged_conflicts: list[str] = []
-    if dest_path.is_dir():
-        for name in sorted(skill_dirs.keys()):
+    effective_skill_dirs: dict[str, Path] = {}
+    allowed_takeovers: set[str] = set()
+    other_declared_cache: dict[str, set[str]] = {}
+    for name, sdir in sorted(skill_dirs.items()):
+        if dest_path.is_dir():
             existing = dest_path / name
             if existing.is_symlink():
                 raise ValueError(
@@ -413,7 +450,23 @@ def _prepare_install(
             if existing.exists():
                 marker = existing / marker_name
                 if not marker.is_file() and not force:
-                    unmanaged_conflicts.append(name)
+                    other_owner = _other_managed_owner(existing, marker_name)
+                    if other_owner is not None and declared_skills is not None:
+                        if name not in declared_skills:
+                            # Skip undeclared skill already managed by another harness
+                            continue
+                        if other_owner not in other_declared_cache:
+                            other_declared_cache[other_owner] = _manifest_declared_skills(
+                                load_harness_manifest(other_owner, nursery_root)
+                            )
+                        if name not in other_declared_cache[other_owner]:
+                            # Declared skill cleanly takes over from an undeclared copy
+                            allowed_takeovers.add(name)
+                        else:
+                            unmanaged_conflicts.append(name)
+                    else:
+                        unmanaged_conflicts.append(name)
+        effective_skill_dirs[name] = sdir
     if unmanaged_conflicts:
         raise ValueError(
             f"refusing to overwrite unmanaged existing skill(s) in {dest_path}: "
@@ -424,7 +477,7 @@ def _prepare_install(
     staging = Path(tempfile.mkdtemp(prefix=f".{harness_name}-stage-", dir=str(dest_path)))
     backup = Path(tempfile.mkdtemp(prefix=f".{harness_name}-backup-", dir=str(dest_path)))
     try:
-        for name, sdir in sorted(skill_dirs.items()):
+        for name, sdir in sorted(effective_skill_dirs.items()):
             staged_dir = staging / name
             shutil.copytree(sdir, staged_dir)
             (staged_dir / marker_name).write_text(
@@ -445,10 +498,11 @@ def _prepare_install(
         dest_path=dest_path,
         staging=staging,
         backup=backup,
-        installed_names=sorted(skill_dirs.keys()),
-        skill_names=sorted(skill_dirs.keys()),
+        installed_names=sorted(effective_skill_dirs.keys()),
+        skill_names=sorted(effective_skill_dirs.keys()),
         marker_name=marker_name,
         force=force,
+        allowed_takeovers=frozenset(allowed_takeovers),
     )
 
 
@@ -468,7 +522,11 @@ def _commit_prepared_install(prep: _PreparedInstall) -> None:
                 f"refusing to overwrite symlink skill directory during commit: {existing}"
             )
         if existing.exists():
-            if not prep.force and not (existing / prep.marker_name).is_file():
+            if (
+                not prep.force
+                and name not in prep.allowed_takeovers
+                and not (existing / prep.marker_name).is_file()
+            ):
                 raise ValueError(
                     f"refusing to overwrite unmanaged or foreign-harness skill directory during commit: {existing}"
                 )
@@ -619,6 +677,7 @@ def sync_harness(
     ]
     if not core_skills:
         raise ValueError(f"harnesses/{harness_name}.toml defines empty [skills].core")
+    declared_skills = _manifest_declared_skills(manifest)
 
     target_def: GardenDefinition | None = None
     if target_root is not None and (approval_branch is not None or adapter == "auto"):
@@ -701,6 +760,8 @@ def sync_harness(
                         force=force,
                         harness_name=harness_name,
                         skill_subpaths=skill_subpaths,
+                        declared_skills=declared_skills,
+                        nursery_root=n_root,
                     )
                 )
         except BaseException:
