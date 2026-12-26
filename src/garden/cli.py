@@ -116,7 +116,7 @@ from garden.control.schedule_lanes import finish_worker_run
 from garden.core.spec import SpecError, verify_trust_anchor
 from garden.core.spec_diff import analyze_spec_diff, render_spec_diff_markdown
 from garden.core.templates import apply_upgrade, init_garden, plan_upgrade
-from garden.control.work import work_issue
+from garden.control.work import issue_criteria_problem, work_issue
 from garden.control.worker import (
     DEFAULT_LOCK_FILE,
     DEFAULT_PAUSED_LABEL,
@@ -609,7 +609,26 @@ def main(argv: list[str] | None = None) -> int:
             except (OSError, ValueError) as error:
                 print(f"error: {error}", file=sys.stderr)
                 return 2
+
+        class _UnreadableCriteria(Exception):
+            pass
+
+        def _require_criteria(issue: dict) -> dict:
+            problem = issue_criteria_problem(
+                repo_root(args.target),
+                args.flow,
+                str(issue.get("body") or ""),
+                approval_branch=args.approval_branch,
+                garden_dir=args.garden_dir,
+                trigger=(args.trigger_event, args.trigger_action, args.trigger_label),
+            )
+            if problem is not None:
+                raise _UnreadableCriteria(problem)
+            return issue
+
         try:
+            if issue_context is not None:
+                _require_criteria(issue_context)
             result = run_flow(
                 args.target,
                 args.flow,
@@ -631,9 +650,14 @@ def main(argv: list[str] | None = None) -> int:
                 agent_name=args.agent,
                 fallback_agents=tuple(args.fallback_agents or ()),
                 fallback_agents_strict=bool(args.fallback_agents),
-                issue_fetcher=lambda num, cwd: fetch_github_issue(num, cwd=cwd),
+                issue_fetcher=lambda num, cwd: _require_criteria(
+                    fetch_github_issue(num, cwd=cwd)
+                ),
                 issue_comments_fetcher=lambda num, cwd: fetch_github_issue_comments(num, cwd=cwd),
             )
+        except _UnreadableCriteria as error:
+            print(f"error: Issue の受け入れ条件を読み取れないため着手しません: {error}", file=sys.stderr)
+            return 4
         except (DefinitionError, GitError, ValueError, OSError) as error:
             print(f"error: {error}", file=sys.stderr)
             return 2

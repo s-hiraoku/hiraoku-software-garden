@@ -75,6 +75,7 @@ from garden.core.harness import (
     evaluate_harness_requirements,
     resolve_flow_skill,
 )
+from garden.core.issue_criteria import count_pending_criteria
 from garden.control.hub import HUB_ID_RE, GardenLayout, resolve_garden_layout
 from garden.control.issues import (
     _is_bot_author,
@@ -86,6 +87,7 @@ from garden.control.report import (
     _fetch_issue_comments_graphql,
     _resolve_github_target,
     comments_need_author_type_enrichment,
+    fetch_github_issue_comments,
     filter_trusted_claim_comments,
     parse_garden_markers,
 )
@@ -134,6 +136,7 @@ _PASSING_CHECK_CONCLUSIONS = frozenset({"SUCCESS", "NEUTRAL", "SKIPPED"})
 _MERGE_READY_STATES = frozenset({"CLEAN", "HAS_HOOKS"})
 AWAITING_REVIEW_REASON = "awaiting_review"
 _CANCELLED_CHECKS_REASON_PREFIX = "cancelled_checks:"
+PENDING_CRITERIA_REASON_PREFIX = "unconfirmed_issue_criteria:"
 _PR_URL_NUM_RE = re.compile(r"/pull/(\d+)(?:[/?#].*)?$")
 _PR_WATCH_ROUND_COMMIT_RE = re.compile(
     r"^fix\(garden\): address PR #(\d+) CI/review feedback \(round (\d+)\)"
@@ -234,9 +237,11 @@ class PrSnapshot:
     reviewed: bool = False
     review_threads_complete: bool = True
     review_threads_error: str | None = None
+    pending_criteria: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return {
+            "pending_criteria": self.pending_criteria,
             "number": self.number,
             "url": self.url,
             "state": self.state,
@@ -432,13 +437,15 @@ def _set_pr_managed_label(
 def _remove_stale_pr_ready_label(
     pr_number: int, reasons: list[str], *, cwd: Path, gh_repo: str | None
 ) -> dict[str, Any]:
-    """Drop `garden:pr-ready` when the PR now waits on a cancelled check or a review.
+    """Drop `garden:pr-ready` when the PR now waits on a cancelled check, a review, or
+    unconfirmed Issue criteria.
 
     Other waits (running checks, unknown mergeability) pass by themselves and keep it.
     """
     result: dict[str, Any] = {"added_labels": [], "removed_labels": [], "label_warning": None}
     if not any(
-        r == AWAITING_REVIEW_REASON or r.startswith(_CANCELLED_CHECKS_REASON_PREFIX)
+        r == AWAITING_REVIEW_REASON
+        or r.startswith((_CANCELLED_CHECKS_REASON_PREFIX, PENDING_CRITERIA_REASON_PREFIX))
         for r in reasons
     ):
         return result
@@ -1289,6 +1296,7 @@ def build_pr_snapshot(
         ),
         review_threads_complete=review_threads_complete,
         review_threads_error=review_threads_error,
+        pending_criteria=count_pending_criteria(str(pr_view_data.get("body") or "")),
     )
 
 
@@ -1313,7 +1321,7 @@ def fetch_pr_snapshot(
             str(pr_number),
             "--json",
             "number,url,author,state,isDraft,isCrossRepository,mergeable,mergeStateStatus,"
-            "reviewDecision,headRefName,baseRefName,headRefOid,statusCheckRollup,reviews,comments",
+            "reviewDecision,headRefName,baseRefName,headRefOid,statusCheckRollup,reviews,comments,body",
         ],
         cwd=cwd,
         gh_repo=gh_repo,
@@ -1446,6 +1454,8 @@ def classify_pr_snapshot(
                  or cancelled checks or a missing review (`require_review`) are the
                  only things left
       - needs_fix: failed checks, merge conflict, behind base, or unresolved actionable reviews
+      - criteria_pending: otherwise ready, but the PR body still lists required Issue
+                 criteria as unchecked
       - merge_ready: MERGEABLE, mergeStateStatus CLEAN/HAS_HOOKS (or UNSTABLE explained
                      by ignored checks), all checks green, complete review thread
                      inspection with 0 unresolved findings
@@ -1534,6 +1544,12 @@ def classify_pr_snapshot(
             "reasons": [
                 f"unmergeable_state:{snapshot.mergeable}:{snapshot.merge_state_status}"
             ],
+        }
+
+    if snapshot.pending_criteria:
+        return {
+            "status": "criteria_pending",
+            "reasons": [f"{PENDING_CRITERIA_REASON_PREFIX}{snapshot.pending_criteria}"],
         }
 
     return {"status": "merge_ready", "reasons": []}
@@ -3169,6 +3185,39 @@ def watch_pr(
                 "labels": label_res,
                 "label_warning": label_res.get("label_warning"),
                 "exit_code": 0,
+            }
+
+        if status == "criteria_pending":
+            # Waiting changes nothing here, and `garden:needs-human` would stop PR care.
+            label_res = _remove_stale_pr_ready_label(
+                pr_number, classification["reasons"], cwd=root, gh_repo=gh_repo
+            )
+            marker = (
+                f"<!-- garden:v1 kind=pr_watch_criteria_pending pr={pr_number}{hub_marker_attr} -->"
+            )
+            comments = fetch_github_issue_comments(pr_number, cwd=root, gh_repo=gh_repo)
+            if not any(marker in comment for comment in comments):
+                _post_pr_comment(
+                    pr_number,
+                    f"{marker}\n"
+                    f"### [Garden] Issue の必須条件が {snapshot.pending_criteria} 件未確認です"
+                    f"（PR #{pr_number}）\n\n"
+                    "- `garden:pr-ready` は付けていません。\n"
+                    "- PR 本文の未確認の条件を確かめ（必要なら修正を push し）、解消した項目にチェックを入れてください。\n"
+                    "- 次の PR の監視で、通常の Ready 判定に戻ります。\n",
+                    cwd=root,
+                    gh_repo=gh_repo,
+                )
+            return {
+                "pr_number": pr_number,
+                "pr_url": snapshot.url,
+                "status": status,
+                "reasons": classification["reasons"],
+                "rounds_used": rounds_used,
+                "rounds": round_history,
+                "labels": label_res,
+                "label_warning": label_res["label_warning"],
+                "exit_code": VERDICT_EXIT_CODES["NEEDS_HUMAN"],
             }
 
         if status == "needs_human":

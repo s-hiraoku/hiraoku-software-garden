@@ -11,7 +11,7 @@ from unittest.mock import patch
 from garden.core.adapters.base import CriterionReport, load_agent_response
 from garden.core.adapters.providers import parse_provider_stdout
 from garden.core.issue_criteria import extract_issue_criteria, match_criteria_reports
-from garden.core.publish import reflect_run
+from garden.core.publish import _issue_criteria_section, reflect_run
 from tests.helpers import commit_all, git, run_cli
 from tests.test_engine import _build_fixture_repo
 
@@ -246,10 +246,9 @@ class PullRequestBodyTests(unittest.TestCase):
         )
         self.assertIn("未確認 0 件、確認した 1 件", body)
 
-    def test_issue_without_the_heading(self):
-        run, body = self._pr_body("## やること\n- 直す\n", None)
-        self.assertIsNone(run["issue"]["criteria"])
-        self.assertIn("Issue に受け入れ条件の記載なし", body)
+    def test_record_without_the_heading(self):
+        # New runs stop before the agent; records written earlier can still be published.
+        self.assertIn("Issue に受け入れ条件の記載なし", _issue_criteria_section(None))
 
     def test_verification_kind_and_ref_are_parsed_rendered_and_non_authoritative(self):
         # 1. Parsing normalizes valid verification_kind and drops invalid kinds safely.

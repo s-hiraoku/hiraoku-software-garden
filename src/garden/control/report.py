@@ -850,6 +850,28 @@ def mark_github_running(
     }
 
 
+def apply_needs_human_label(
+    issue_number: int, *, cwd: Path | None = None, gh_repo: str | None = None
+) -> dict[str, Any]:
+    """Attach `garden:needs-human` to an Issue that cannot be started."""
+    lbl = "garden:needs-human"
+    _ensure_managed_label(lbl, cwd=cwd, gh_repo=gh_repo)
+    proc = subprocess.run(
+        _with_repo(["gh", "issue", "edit", str(issue_number), "--add-label", lbl], gh_repo),
+        cwd=cwd,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode == 0:
+        return {"issue": issue_number, "added_labels": [lbl], "label_warning": None}
+    return {
+        "issue": issue_number,
+        "added_labels": [],
+        "label_warning": proc.stderr.strip() or "add-label failed",
+    }
+
+
 def clear_github_running(
     issue_number: int, *, cwd: Path | None = None, gh_repo: str | None = None
 ) -> dict[str, Any]:

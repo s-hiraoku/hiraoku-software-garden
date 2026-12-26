@@ -625,7 +625,7 @@ class PrWatchAndWorkIntegrationTests(unittest.TestCase):
                     {
                         "number": 91,
                         "title": "Make app READY",
-                        "body": "Update src/app.txt to READY.",
+                        "body": "## 完了条件\n- （人が確認）Update src/app.txt to READY.",
                         "url": "https://github.com/example/app/issues/91",
                     }
                 ),

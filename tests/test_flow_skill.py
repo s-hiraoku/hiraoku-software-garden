@@ -157,7 +157,7 @@ class FlowSkillResolutionAndTrustAnchorTests(unittest.TestCase):
             ok_res = run_flow(
                 repo,
                 "implement",
-                issue_context={"number": 10, "title": "Write ok marker", "body": "Set src/out.txt to ok."},
+                issue_context={"number": 10, "title": "Write ok marker", "body": "## 完了条件\n- Set src/out.txt to ok."},
             )
             self.assertEqual(ok_res.verdict, "SATISFIED", ok_res.run_data)
             self.assertEqual(ok_res.exit_code, 0)
@@ -169,7 +169,7 @@ class FlowSkillResolutionAndTrustAnchorTests(unittest.TestCase):
             amb_res = run_flow(
                 repo,
                 "implement",
-                issue_context={"number": 11, "title": "AMBIGUOUS output format", "body": "Make it better."},
+                issue_context={"number": 11, "title": "AMBIGUOUS output format", "body": "## 完了条件\n- Make it better."},
             )
             self.assertEqual(amb_res.verdict, "NEEDS_HUMAN", amb_res.run_data)
             self.assertEqual(amb_res.exit_code, 4)
