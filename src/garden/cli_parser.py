@@ -662,6 +662,19 @@ def build_parser() -> argparse.ArgumentParser:
     lesson_prom.add_argument("--target-ladder", type=int, choices=(1, 2, 3, 4), default=None)
     lesson_prom.add_argument("--json", action="store_true", dest="as_json")
 
+    lesson_iss = lesson_sub.add_parser(
+        "issues", help="draft or create improvement Issues from promotion candidates"
+    )
+    lesson_iss.add_argument("--repo", required=True, help="destination GitHub owner/repo")
+    lesson_iss.add_argument("--target", type=Path, default=Path.cwd())
+    lesson_iss.add_argument("--garden-dir", type=Path, default=None)
+    lesson_iss.add_argument("--target-layer", choices=VALID_TARGET_LAYERS, default="garden")
+    lesson_iss.add_argument("--min-occurrences", type=int, default=DEFAULT_MIN_OCCURRENCES)
+    lesson_iss.add_argument(
+        "--create", action="store_true", help="create the Issues (default: preview only)"
+    )
+    lesson_iss.add_argument("--json", action="store_true", dest="as_json")
+
     # Retrospective replay verification gate (MVP-13 Phase 4)
     replay_cmd = commands.add_parser(
         "replay",
