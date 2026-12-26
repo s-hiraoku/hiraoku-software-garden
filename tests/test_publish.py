@@ -315,7 +315,7 @@ check = "verify_ready"
                     {
                         "number": 77,
                         "title": "Set app state to READY",
-                        "body": "Update src/app.txt to READY.",
+                        "body": "## 完了条件\n- Update src/app.txt to READY.",
                         "url": "https://github.com/example/issue-app/issues/77",
                         "labels": [{"name": "garden:ready"}],
                         "comments": [
@@ -393,7 +393,7 @@ check = "verify_ready"
                     {
                         "number": 77,
                         "title": "Set app state to READY",
-                        "body": "Update src/app.txt to READY (revised scope).",
+                        "body": "## 完了条件\n- Update src/app.txt to READY (revised scope).",
                         "url": "https://github.com/example/issue-app/issues/77",
                         "comments": [
                             {
@@ -437,7 +437,7 @@ check = "verify_ready"
                     {
                         "number": 78,
                         "title": "Another issue",
-                        "body": "Different task",
+                        "body": "## 完了条件\n- Different task",
                     }
                 ),
                 encoding="utf-8",

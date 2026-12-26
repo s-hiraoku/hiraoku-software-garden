@@ -54,6 +54,7 @@ raise SystemExit(0 if fixed else 1)
                     {
                         "number": 7,
                         "title": "Fix app",
+                        "body": "## 完了条件\n- a\n",
                         "url": "https://github.com/example/app/issues/7",
                     }
                 )

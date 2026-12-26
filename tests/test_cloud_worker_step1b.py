@@ -620,7 +620,7 @@ class TestCloudWorkerPrCareAndNoWatchSplit(unittest.TestCase):
         )()
 
         with (
-            patch("garden.control.work.fetch_github_issue", return_value={"number": 55, "title": "t", "body": "b"}),
+            patch("garden.control.work.fetch_github_issue", return_value={"number": 55, "title": "t", "body": "## 完了条件\n- b"}),
             patch("garden.control.work._resolve_work_flow_name", return_value="implement"),
             patch("garden.control.work.mark_github_running"),
             patch("garden.control.work.clear_github_running", return_value={"label_warning": None}),
@@ -666,7 +666,7 @@ class TestCloudWorkerPrCareAndNoWatchSplit(unittest.TestCase):
         )()
         report = {"added_labels": ["garden:needs-human"]}
         with (
-            patch("garden.control.work.fetch_github_issue", return_value={"number": 55, "title": "t", "body": "b"}),
+            patch("garden.control.work.fetch_github_issue", return_value={"number": 55, "title": "t", "body": "## 完了条件\n- b"}),
             patch("garden.control.work._resolve_work_flow_name", return_value="implement"),
             patch("garden.control.work.mark_github_running"),
             patch("garden.control.work.run_flow", return_value=run),
@@ -1014,7 +1014,7 @@ class TestCloudWorkerPrCareAndNoWatchSplit(unittest.TestCase):
             },
         )()
         with (
-            patch("garden.control.work.fetch_github_issue", return_value={"number": 60, "title": "t", "body": "b"}),
+            patch("garden.control.work.fetch_github_issue", return_value={"number": 60, "title": "t", "body": "## 完了条件\n- b"}),
             patch("garden.control.work._resolve_work_flow_name", return_value="implement"),
             patch("garden.control.work.mark_github_running"),
             patch("garden.control.work.clear_github_running", return_value={"label_warning": None}),
@@ -1039,7 +1039,7 @@ class TestCloudWorkerPrCareAndNoWatchSplit(unittest.TestCase):
         # On resume of existing PR #600 with missing marker, work_issue repairs the marker!
         repaired_notes: list[str] = []
         with (
-            patch("garden.control.work.fetch_github_issue", return_value={"number": 60, "title": "t", "body": "b"}),
+            patch("garden.control.work.fetch_github_issue", return_value={"number": 60, "title": "t", "body": "## 完了条件\n- b"}),
             patch("garden.control.work._resolve_work_flow_name", return_value="implement"),
             patch("garden.control.work.mark_github_running"),
             patch("garden.control.work.clear_github_running", return_value={"label_warning": None}),

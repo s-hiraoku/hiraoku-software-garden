@@ -3,7 +3,8 @@
 Connects:
   1. Validate all watch options upfront BEFORE mutating GitHub or running agents
   2. Fetch GitHub Issue (or load offline --issue-file)
-  3. Mark Issue `garden:running`
+  3. Stop with `garden:needs-human` if an implementation flow gets an Issue without
+     readable acceptance criteria; otherwise mark Issue `garden:running`
   4. Run isolated `garden run` (implement + verify + post-agent guard)
   5. On SATISFIED: resume an existing open PR for (head, base) if present,
      otherwise push verified branch and open linked PR via `garden reflect --execute`
@@ -14,6 +15,7 @@ Connects:
 
 from __future__ import annotations
 
+import hashlib
 import json
 from pathlib import Path
 import shutil
@@ -23,10 +25,15 @@ from typing import Any
 
 from garden.core.adapters import USAGE_LIMIT_REASON
 from garden.core.artifacts import _extract_explicit_hub_id
-from garden.core.definition import DefinitionError, ensure_flow_available
-from garden.core.engine import VERDICT_EXIT_CODES, run_flow
+from garden.core.definition import DefinitionError, GardenDefinition, ensure_flow_available
+from garden.core.engine import VERDICT_EXIT_CODES, resolve_flow_for_trigger, run_flow
 from garden.core.fs_utils import is_strict_int
 from garden.core.git_utils import repo_root
+from garden.core.issue_criteria import (
+    criteria_problem,
+    flow_implements,
+    render_pending_checklist,
+)
 from garden.control.hub import HUB_ID_RE, resolve_garden_layout
 from garden.control.issues import fetch_github_issue, load_issue_context_file
 from garden.control.pr_watch import (
@@ -39,6 +46,7 @@ from garden.control.pr_watch import (
 from garden.core.partial_work import PartialWorkStore
 from garden.core.publish import reflect_run
 from garden.control.report import (
+    apply_needs_human_label,
     clear_github_running,
     fetch_github_issue_comments,
     mark_github_running,
@@ -155,13 +163,106 @@ def _find_existing_open_pr(
     return None
 
 
-def _resolve_work_flow_name(
+def _request_issue_criteria(
+    issue_number: int, body: str, problem: str, *, cwd: Path, gh_repo: str | None
+) -> tuple[dict[str, Any], str | None]:
+    """Label the Issue `garden:needs-human` and say how to fix it, once per Issue body."""
+    report = apply_needs_human_label(issue_number, cwd=cwd, gh_repo=gh_repo)
+    digest = hashlib.sha256(body.encode("utf-8")).hexdigest()[:12]
+    marker = f"<!-- garden:v1 kind=issue_criteria_missing body={digest} -->"
+    comments = fetch_github_issue_comments(issue_number, cwd=cwd, gh_repo=gh_repo)
+    if any(marker in comment for comment in comments):
+        return report, None
+    warning = _post_issue_note(
+        issue_number,
+        f"{marker}\n"
+        "### [Garden] 受け入れ条件を読み取れないため、着手していません\n\n"
+        f"- 理由: {problem}\n\n"
+        "本文に「## 受け入れ条件」または「## 完了条件」の見出しを置き、その下に箇条書きを書いてください。\n\n"
+        "```markdown\n## 受け入れ条件\n\n- [ ] `python3 -m unittest` が成功する\n"
+        "- [ ] （人が確認）実機で表示を確かめる\n```\n\n"
+        "直したら `garden:needs-human` を外してください（`garden:ready` がなければ付けます）。\n",
+        cwd=cwd,
+        gh_repo=gh_repo,
+    )
+    return report, warning
+
+
+def _append_pending_checklist(
+    pr_number: int, run_data: dict[str, Any], *, cwd: Path, gh_repo: str | None
+) -> str | None:
+    """Add the checkboxes a person resolves to the PR body. Returns a warning on failure.
+
+    A failure leaves the gate closed: `pr-watch` then reads the self-report instead.
+    """
+    issue = run_data.get("issue")
+    checklist = render_pending_checklist((issue or {}).get("criteria") or [])
+    if not checklist:
+        return None
+    repo_args = ["-R", gh_repo] if gh_repo else []
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        body_path = Path(tmp_dir) / "pr-body.md"
+        try:
+            view = subprocess.run(
+                ["gh", "pr", "view", str(pr_number), "--json", "body", *repo_args],
+                cwd=str(cwd),
+                capture_output=True,
+                text=True,
+                timeout=20,
+                check=False,
+            )
+            if view.returncode != 0:
+                return view.stderr.strip() or "gh pr view failed"
+            body = str(json.loads(view.stdout).get("body") or "")
+            body_path.write_text(f"{body}\n\n{checklist}", encoding="utf-8")
+            edit = subprocess.run(
+                ["gh", "pr", "edit", str(pr_number), "--body-file", str(body_path), *repo_args],
+                cwd=str(cwd),
+                capture_output=True,
+                text=True,
+                timeout=20,
+                check=False,
+            )
+        except (subprocess.TimeoutExpired, OSError, json.JSONDecodeError) as error:
+            return f"PR body update failed: {error}"
+    return None if edit.returncode == 0 else edit.stderr.strip() or "gh pr edit failed"
+
+
+def issue_criteria_problem(
     root: Path,
-    flow_name: str | None,
+    flow_name: str,
+    body: str,
     *,
-    approval_branch: str,
+    approval_branch: str = "main",
     garden_dir: Path | None = None,
-) -> str:
+    trigger: tuple[str, str | None, str | None] = ("manual", None, None),
+) -> str | None:
+    """Why `flow_name` must not start on this Issue body, or None when it may.
+
+    `trigger` is `(event, action, label)` and resolves the flow name `auto`.
+    """
+    problem = criteria_problem(body)
+    if problem is None:
+        return None
+    definition = _load_work_definition(
+        root, approval_branch=approval_branch, garden_dir=garden_dir
+    )
+    if flow_name == "auto":
+        event, action, label = trigger
+        resolved = resolve_flow_for_trigger(definition, event=event, action=action, label=label)
+        if resolved is None:  # `run_flow` reports the missing trigger
+            return None
+        flow_name = resolved[1]
+    flow = definition.flows.get(flow_name)
+    if flow is None or not flow_implements(flow, (flow.delegation or definition.delegation).mode):
+        return None
+    return problem
+
+
+def _load_work_definition(
+    root: Path, *, approval_branch: str, garden_dir: Path | None
+) -> GardenDefinition:
+    """The garden definition as approved on the approval branch."""
     if garden_dir is not None:
         layout = resolve_garden_layout(root, garden_dir=garden_dir)
         anchor = verify_trust_anchor(
@@ -172,7 +273,19 @@ def _resolve_work_flow_name(
         )
     else:
         anchor = verify_trust_anchor(root, approval_branch=approval_branch)
-    definition = anchor.active_definition
+    return anchor.active_definition
+
+
+def _resolve_work_flow_name(
+    root: Path,
+    flow_name: str | None,
+    *,
+    approval_branch: str,
+    garden_dir: Path | None = None,
+) -> str:
+    definition = _load_work_definition(
+        root, approval_branch=approval_branch, garden_dir=garden_dir
+    )
     if flow_name:
         ensure_flow_available(definition, flow_name)
         return flow_name
@@ -306,6 +419,45 @@ def work_issue(
         and effective_issue_num is not None
         and repo_verified_for_issue_updates
     )
+
+    body = str(issue_ctx.get("body") or "")
+    problem = (
+        None
+        if require_observe_only
+        else issue_criteria_problem(
+            root, resolved_flow, body, approval_branch=approval_branch, garden_dir=garden_dir
+        )
+    )
+    if problem is not None:
+        report: dict[str, Any] | None = None
+        warning: str | None = None
+        if should_touch_github_issue:
+            assert effective_issue_num is not None
+            report, warning = _request_issue_criteria(
+                effective_issue_num, body, problem, cwd=root, gh_repo=gh_repo
+            )
+        failed = bool(warning or (report or {}).get("label_warning"))
+        return {
+            "target": str(root),
+            "issue_number": effective_issue_num,
+            "flow": resolved_flow,
+            "run_id": None,
+            "run_dir": None,
+            "verdict": "NEEDS_HUMAN",
+            "reason": "issue_criteria_missing",
+            "detail": problem,
+            "dry_run": dry_run,
+            "reflect": None,
+            "pr_url": None,
+            "pr_number": None,
+            "issue_note_warning": warning,
+            "issue_report": report,
+            "agent_steps_executed": 0,
+            "watch": None,
+            "usage_limited": False,
+            # A failed label or comment is retried by the worker.
+            "exit_code": 1 if failed else VERDICT_EXIT_CODES["NEEDS_HUMAN"],
+        }
 
     marked_running = False
     if should_touch_github_issue:
@@ -455,6 +607,12 @@ def work_issue(
             pr_url = str(ref_res.get("pr_url") or "")
             pr_num = parse_pr_number_from_url(pr_url)
             summary["pr_number"] = pr_num
+            if pr_num is not None:
+                warning = _append_pending_checklist(
+                    pr_num, run_res.run_data, cwd=root, gh_repo=gh_repo
+                )
+                if warning:
+                    summary["checklist_warning"] = warning
 
             if should_touch_github_issue:
                 assert effective_issue_num is not None

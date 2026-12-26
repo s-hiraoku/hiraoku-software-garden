@@ -896,7 +896,7 @@ class WorkerDoctorAndWiringTests(unittest.TestCase):
                     {
                         "number": 9,
                         "title": "Test fallback via work_issue",
-                        "body": "Update VALUE",
+                        "body": "## 完了条件\n- Update VALUE",
                         "url": "https://github.com/org/repo/issues/9",
                         "labels": ["garden:ready"],
                         "comments": [],

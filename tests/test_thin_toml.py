@@ -304,7 +304,7 @@ class ThinTomlEndToEndTests(unittest.TestCase):
             impl_res = run_flow(
                 repo,
                 "implement",
-                issue_context={"number": 5, "title": "Update app", "body": "Ensure OK"},
+                issue_context={"number": 5, "title": "Update app", "body": "## 完了条件\n- Ensure OK"},
             )
             self.assertEqual(impl_res.verdict, "SATISFIED", impl_res.run_data)
             self.assertEqual(impl_res.run_data["retries_used"], 1)
@@ -313,7 +313,7 @@ class ThinTomlEndToEndTests(unittest.TestCase):
             # 4. garden work offline dry-run automatically selects synthesized implement
             issue_file = tmp_path / "issue.json"
             issue_file.write_text(
-                json.dumps({"number": 6, "title": "Thin work issue", "body": "Do work"}),
+                json.dumps({"number": 6, "title": "Thin work issue", "body": "## 完了条件\n- Do work"}),
                 encoding="utf-8",
             )
             work_res = work_issue(

@@ -463,6 +463,11 @@ def render_work_issue_body(
         lines.append(
             f"- **依存キー**: {', '.join(f'`{k}`' for k in item.depends_on)}"
         )
+    lines += ["", "## 受け入れ条件", ""]
+    lines += [
+        f"- [ ] 承認済み仕様 `{safe_spec_id}` の `{sanitize_markdown_inline(c)}` を満たす"
+        for c in item.criteria
+    ]
     return "\n".join(lines) + "\n"
 
 
