@@ -40,7 +40,7 @@ class CancelledCheckTests(unittest.TestCase):
             "mergeable": "MERGEABLE",
             "mergeStateStatus": merge_state,
             "reviewDecision": "",
-            "headRefName": "garden/x",
+            "headRefName": "feature/x",
             "baseRefName": "main",
             "headRefOid": "a" * 40,
             "statusCheckRollup": rollup,
