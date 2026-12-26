@@ -2338,8 +2338,15 @@ def _run_pr_fix_round(
                         "agent_invoked": agent_invoked,
                     }
 
-                # One second at least: a fallback agent may start just as the time runs out.
-                remaining_sec = max(1.0, eff_delegation.max_duration_sec - agent_sec_used)
+                remaining_sec = eff_delegation.max_duration_sec - agent_sec_used
+                if remaining_sec <= 0:
+                    return {
+                        "outcome": "needs_human",
+                        "reason": "duration_limit_exceeded",
+                        "detail": f"agents used up max_duration_sec ({eff_delegation.max_duration_sec}s)",
+                        "pushed": False,
+                        "agent_invoked": agent_invoked,
+                    }
                 try:
                     flow_skill_res = resolve_flow_skill(
                         layout.config_repo_root if layout.mode == "external" else wt_path,

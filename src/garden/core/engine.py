@@ -877,6 +877,7 @@ def run_flow(
         "input_tokens": 0,
         "output_tokens": 0,
         "cost_usd": 0.0,
+        "cost_known_usd": 0.0,
     }
 
     # Preflight gate: unapproved spec -> NEEDS_HUMAN
@@ -1272,12 +1273,13 @@ def run_flow(
 
             usage_totals["input_tokens"] += response.usage.input_tokens
             usage_totals["output_tokens"] += response.usage.output_tokens
+            usage_totals["cost_known_usd"] = round(
+                usage_totals["cost_known_usd"] + (response.usage.cost_usd or 0.0), 6
+            )
             if response.usage.cost_usd is None:
                 usage_totals["cost_usd"] = None
             elif usage_totals["cost_usd"] is not None:
-                usage_totals["cost_usd"] = round(
-                    usage_totals["cost_usd"] + response.usage.cost_usd, 6
-                )
+                usage_totals["cost_usd"] = usage_totals["cost_known_usd"]
 
             if fallback_reason is not None:
                 fallback_attempts.append(

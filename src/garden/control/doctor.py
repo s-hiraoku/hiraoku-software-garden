@@ -796,6 +796,8 @@ def required_auth_keys(agent_cfg: AgentConfig) -> tuple[str, ...]:
         return required_any
     declared_keys = tuple(k for k in agent_cfg.env_allow if k.upper() not in PAY_PER_USE_ENV_KEYS)
     overlap_auth = tuple(k for k in required_any if k in declared_keys)
+    if not declared_keys and agent_cfg.env_allow:
+        return required_any  # only pay-per-use keys were declared, and those are never passed
     return overlap_auth or tuple(
         k for k in declared_keys if not k.upper().endswith(_OPTIONAL_ENV_ALLOW_SUFFIXES)
     )

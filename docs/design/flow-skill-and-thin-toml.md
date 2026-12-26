@@ -201,7 +201,6 @@ inconclusive_exit_codes = [75]
 [agents.antigravity]
 adapter = "antigravity"
 command = ["agy", "--sandbox", "--dangerously-skip-permissions", "--new-project", "--output-format", "text", "-p", "{prompt}"]
-timeout_sec = 240
 
 # 任意: 複数エージェント定義時の既定選択と Flow スキル上書き
 [workflow]

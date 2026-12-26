@@ -722,6 +722,22 @@ class EngineAndPrWatchFallbackTests(unittest.TestCase):
         self.assertEqual(limits[0], 120)
         self.assertGreater(limits[1], 100)
 
+    def test_pr_watch_starts_no_fallback_after_the_time_ran_out(self) -> None:
+        real, real_run, clock_offset = time.monotonic, pr_watch.run_command_adapter, [0.0]
+
+        def slow_agent(*args, **kwargs):
+            clock_offset[0] += 200
+            return real_run(*args, **kwargs)
+
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            mock.patch.object(pr_watch, "run_command_adapter", side_effect=slow_agent) as run,
+            mock.patch.object(pr_watch.time, "monotonic", side_effect=lambda: real() + clock_offset[0]),
+        ):
+            _, _, res = self._pr_fix_round_after_rate_limit(Path(tmp), fallback_agents=("gemini",))
+        self.assertEqual((res["outcome"], res["reason"]), ("needs_human", "duration_limit_exceeded"))
+        self.assertEqual(run.call_count, 1)
+
     def test_pr_watch_fix_round_waits_when_no_agent_has_usage_left(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             _, _, round_res = self._pr_fix_round_after_rate_limit(Path(tmp), fallback_agents=())
