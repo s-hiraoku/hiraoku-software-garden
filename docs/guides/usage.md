@@ -256,7 +256,7 @@ garden --catalog garden.toml hub watch --flow verify --post-commit-status --json
 **`garden:ready` を付けてよい条件。** すべて満たすときだけ付けます。
 
 - 仕様の判断が残っていない。
-- 変更が、ガーデン定義（`garden.toml`）の `allowed_paths` に収まり、`forbidden_paths` に触れない。変更に合わせて `forbidden_paths` の中も更新しないとチェックが通らないファイル（ナーサリーなら形式検証が監視する `src/garden/engine.py` など）も渡さない。
+- 変更が、ガーデン定義（`garden.toml`）の `allowed_paths` に収まり、`forbidden_paths` に触れない。変更に合わせて `forbidden_paths` の中も更新しないとチェックが通らないファイル（ナーサリーなら形式検証が監視する `src/garden/core/engine.py` など）も渡さない。
 - 一つの PR で終わる大きさである。
 - 完了条件の確認コマンドを、エージェントが許可なしで実行できる。ガーデン定義の `[agents.*].command` に書いた起動引数と、エージェント側の権限設定で確かめる（Claude Code なら `--allowedTools` など）。
 

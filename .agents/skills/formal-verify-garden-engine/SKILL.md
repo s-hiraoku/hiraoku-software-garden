@@ -21,7 +21,7 @@ This skill runs a bounded exhaustive verifier directly against the real Python p
 
 `scripts/verify_invariants.py` stores a sha256 fingerprint of each covered file. The hash is taken after converting CRLF to LF, so a checkout that rewrites line endings does not fail the gate when the text is unchanged. CI runs that script with no arguments. When a fingerprint does not match the file on disk, the script exits `1` before exploring states and tells you to revisit the invariants, then refresh the fingerprints with `--update-fingerprint`. There is no sync-commit SHA to copy forward.
 
-Fingerprints cover only those five modules. The verifier also imports types from `garden.harness`, `garden.spec`, `garden.checks`, and `garden.adapters`. Those modules are outside the fingerprint. A signature change there fails at import or at runtime.
+Fingerprints cover only those five modules. The verifier also imports types from `garden.core.harness`, `garden.core.spec`, `garden.core.checks`, and `garden.core.adapters`. Those modules are outside the fingerprint. A signature change there fails at import or at runtime.
 
 ## Invariants checked (plain English)
 
