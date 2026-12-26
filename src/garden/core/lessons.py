@@ -448,8 +448,20 @@ def collect_lessons(
         existing = by_key.get(key)
         if existing is not None:
             seen_refs = list(existing.get("seen_refs") or [])
+            provenance_changed = False
+            if sig["source"] == "intervention":
+                run_ids = existing.setdefault("intervention_run_ids", {})
+                if source_ref not in run_ids:
+                    run_ids[source_ref] = sig["run_id"]
+                    provenance_changed = True
             if source_ref in seen_refs:
-                skipped_seen += 1
+                if provenance_changed:
+                    existing["updated_at"] = now_iso
+                    _write_lesson_file(out_dir, existing)
+                    updated += 1
+                    touched_ids.append(str(existing["lesson_id"]))
+                else:
+                    skipped_seen += 1
                 continue
             seen_refs.append(source_ref)
             recent_refs = list(existing.get("recent_refs") or [])
@@ -497,6 +509,8 @@ def collect_lessons(
                     "pr_url": None,
                 },
             }
+            if sig["source"] == "intervention":
+                record["intervention_run_ids"] = {source_ref: sig["run_id"]}
             _write_lesson_file(out_dir, record)
             by_key[key] = record
             created += 1
@@ -594,6 +608,13 @@ def lesson_target_layer(record: dict[str, Any]) -> str:
 
 
 def lesson_run_ids(record: dict[str, Any]) -> frozenset[str]:
+    if record.get("source") == "intervention":
+        provenance = record.get("intervention_run_ids") or {}
+        run_ids = [provenance.get(ref) for ref in record.get("seen_refs") or []]
+        # Partial provenance cannot establish that two lessons came from the same runs.
+        if not all(isinstance(run_id, str) and run_id for run_id in run_ids):
+            return frozenset()
+        return frozenset(run_ids)
     return frozenset(
         ref.split(":", 2)[1]
         for ref in record.get("seen_refs") or []
@@ -623,6 +644,32 @@ def _quoted_text(raw: Any, *, max_len: int = MAX_SUMMARY_CHARS) -> str:
     return _sanitize_text(raw, max_len=max_len).replace("`", "'").replace("<!--", "<! --")
 
 
+def _lesson_evidence_lines(rec: dict[str, Any]) -> list[str]:
+    """Render one lesson's sanitized evidence in a fenced block."""
+    repro = rec.get("reproduction") if isinstance(rec.get("reproduction"), dict) else {}
+    command = [_quoted_text(t, max_len=200) for t in repro.get("check_command") or []]
+    refs = [_quoted_text(r, max_len=160) for r in rec.get("recent_refs") or []]
+    occurrences = rec.get("occurrences") if is_strict_int(rec.get("occurrences")) else 1
+    return [
+        "```text",
+        f"lesson: {_quoted_text(rec.get('lesson_id'))}",
+        f"fingerprint: {_quoted_text(rec.get('signal_fingerprint'))}",
+        f"severity: {_quoted_text(rec.get('severity'))} / occurrences: {occurrences}",
+        f"summary: {_quoted_text(rec.get('summary'))}",
+        f"sources: {', '.join(refs)}",
+        f"bad_ref: {_quoted_text(repro.get('bad_ref')) or '(未記録)'}",
+        f"good_ref: {_quoted_text(repro.get('good_ref')) or '(未記録)'}",
+        f"check_command: {json.dumps(command, ensure_ascii=False) if command else '(未記録)'}",
+        "```",
+        "",
+    ]
+
+
+def render_lesson_issue_addendum(record: dict[str, Any]) -> str:
+    marker = f"<!-- garden:lesson v1 key={lesson_issue_key(record)} -->"
+    return "\n".join([marker, "", "## 追加の教訓と根拠", "", *_lesson_evidence_lines(record)])
+
+
 def render_lesson_issue(records: list[dict[str, Any]]) -> tuple[str, str]:
     """Return `(title, body)` of the improvement Issue for one group of related lessons."""
     head = records[0]
@@ -638,23 +685,7 @@ def render_lesson_issue(records: list[dict[str, Any]]) -> tuple[str, str]:
         "",
     ]
     for rec in records:
-        repro = rec.get("reproduction") if isinstance(rec.get("reproduction"), dict) else {}
-        command = [_quoted_text(t, max_len=200) for t in repro.get("check_command") or []]
-        refs = [_quoted_text(r, max_len=160) for r in rec.get("recent_refs") or []]
-        occurrences = rec.get("occurrences") if is_strict_int(rec.get("occurrences")) else 1
-        lines += [
-            "```text",
-            f"lesson: {_quoted_text(rec.get('lesson_id'))}",
-            f"fingerprint: {_quoted_text(rec.get('signal_fingerprint'))}",
-            f"severity: {_quoted_text(rec.get('severity'))} / occurrences: {occurrences}",
-            f"summary: {_quoted_text(rec.get('summary'))}",
-            f"sources: {', '.join(refs)}",
-            f"bad_ref: {_quoted_text(repro.get('bad_ref')) or '(未記録)'}",
-            f"good_ref: {_quoted_text(repro.get('good_ref')) or '(未記録)'}",
-            f"check_command: {json.dumps(command, ensure_ascii=False) if command else '(未記録)'}",
-            "```",
-            "",
-        ]
+        lines.extend(_lesson_evidence_lines(rec))
     lines += [
         "## 受け入れ条件",
         "",
@@ -673,6 +704,7 @@ def record_lesson_issue(
     lesson_id: str,
     issue_url: str,
     *,
+    owner_repo: str,
     garden_dir: Path | None = None,
 ) -> None:
     if not _LESSON_ID_RE.match(lesson_id):
@@ -683,7 +715,9 @@ def record_lesson_issue(
         raise FileNotFoundError(f"lesson not found: {lesson_id}")
     promo = record.get("promotion") if isinstance(record.get("promotion"), dict) else {}
     promo.setdefault("target_layer", "garden")
-    promo["issue_url"] = issue_url
+    # Retain the original link as a fallback for records written before per-repository links.
+    promo.setdefault("issue_url", issue_url)
+    promo.setdefault("issue_urls", {})[owner_repo.casefold()] = issue_url
     record["promotion"] = promo
     record["updated_at"] = _format_utc(_now_utc())
     _write_lesson_file(out_dir, record)

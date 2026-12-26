@@ -21,6 +21,7 @@ from garden.core.lessons import (
     parse_lesson_issue_keys,
     record_lesson_issue,
     render_lesson_issue,
+    render_lesson_issue_addendum,
 )
 from garden.core.repo_identity import parse_repo_identity
 from garden.control.report import parse_garden_markers
@@ -319,6 +320,7 @@ def _list_lesson_issues(
     *,
     cwd: Path,
     gh_runner: Callable[..., subprocess.CompletedProcess[str]] | None,
+    require_identity: bool,
 ) -> tuple[dict[str, str], dict[str, str]]:
     """Return `(marker key -> url, url -> state)` over all open and closed Issues.
 
@@ -328,6 +330,8 @@ def _list_lesson_issues(
         [
             "api",
             "--paginate",
+            "--hostname",
+            "github.com",
             f"repos/{owner_repo}/issues?state=all&per_page=100",
             "--jq",
             ".[] | select(.pull_request == null) | "
@@ -336,7 +340,9 @@ def _list_lesson_issues(
         cwd=cwd,
         gh_runner=gh_runner,
     )
-    login, _ = fetch_authenticated_gh_login(cwd, gh_runner=gh_runner)
+    login, error = fetch_authenticated_gh_login(cwd, hostname="github.com", gh_runner=gh_runner)
+    if require_identity and login is None:
+        raise RuntimeError(f"could not identify the authenticated GitHub user or app: {error}")
     by_key: dict[str, str] = {}
     states: dict[str, str] = {}
     for line in out.splitlines():
@@ -356,16 +362,17 @@ def _list_lesson_issues(
     return by_key, states
 
 
-def _persist_lesson_issue_key(
+def _persist_lesson_issue_evidence(
     owner_repo: str,
     issue_number: str,
-    key: str,
+    record: dict[str, Any],
     *,
     cwd: Path,
     gh_runner: Callable[..., subprocess.CompletedProcess[str]] | None,
 ) -> None:
     endpoint = f"repos/{owner_repo}/issues/{issue_number}"
-    out = _run_gh(["api", "--method", "GET", endpoint], cwd=cwd, gh_runner=gh_runner)
+    api = ["api", "--hostname", "github.com"]
+    out = _run_gh([*api, "--method", "GET", endpoint], cwd=cwd, gh_runner=gh_runner)
     try:
         data = json.loads(out)
     except json.JSONDecodeError as error:
@@ -380,11 +387,12 @@ def _persist_lesson_issue_key(
         body = ""
     if not isinstance(body, str):
         raise RuntimeError(f"gh api returned a non-text Issue body for {endpoint}")
-    if key in parse_lesson_issue_keys(body):
+    if lesson_issue_key(record) in parse_lesson_issue_keys(body):
         return
-    marker = f"<!-- garden:lesson v1 key={key} -->"
+    addendum = render_lesson_issue_addendum(record)
+    updated_body = f"{body}\n\n{addendum}" if body else addendum
     _run_gh(
-        ["api", "--method", "PATCH", endpoint, "-f", f"body={marker}\n\n{body}"],
+        [*api, "--method", "PATCH", endpoint, "-f", f"body={updated_body}"],
         cwd=cwd,
         gh_runner=gh_runner,
     )
@@ -417,7 +425,9 @@ def sync_lesson_issues(
         )
         if lesson_target_layer(rec) == target_layer
     ]
-    by_key, states = _list_lesson_issues(owner_repo, cwd=target_root, gh_runner=gh_runner)
+    by_key, states = _list_lesson_issues(
+        owner_repo, cwd=target_root, gh_runner=gh_runner, require_identity=create
+    )
 
     issue_url_pattern = re.compile(
         rf"https://github\.com/{re.escape(owner_repo)}/issues/([1-9][0-9]*)", re.IGNORECASE
@@ -425,8 +435,12 @@ def sync_lesson_issues(
 
     def recorded_url(rec: dict[str, Any]) -> str:
         promo = rec.get("promotion") if isinstance(rec.get("promotion"), dict) else {}
-        url = str(promo.get("issue_url") or "")
-        return url if issue_url_pattern.fullmatch(url) else ""
+        urls = promo.get("issue_urls")
+        scoped = urls.get(owner_repo.casefold()) if isinstance(urls, dict) else None
+        for value in (scoped, promo.get("issue_url")):
+            if isinstance(value, str) and issue_url_pattern.fullmatch(value):
+                return value
+        return ""
 
     def known_url(rec: dict[str, Any]) -> str:
         return by_key.get(lesson_issue_key(rec)) or recorded_url(rec)
@@ -460,11 +474,13 @@ def sync_lesson_issues(
                 match = issue_url_pattern.fullmatch(url)
                 if match is None:
                     raise RuntimeError(f"invalid Issue URL for {owner_repo}: {url!r}")
-                _persist_lesson_issue_key(
-                    owner_repo, match[1], key, cwd=target_root, gh_runner=gh_runner
+                _persist_lesson_issue_evidence(
+                    owner_repo, match[1], rec, cwd=target_root, gh_runner=gh_runner
                 )
             if recorded_url(rec) != url:
-                record_lesson_issue(target_root, lesson_id, url, garden_dir=garden_dir)
+                record_lesson_issue(
+                    target_root, lesson_id, url, owner_repo=owner_repo, garden_dir=garden_dir
+                )
 
     issues: list[dict[str, Any]] = []
     for group in group_related_lessons(pending):
@@ -473,12 +489,14 @@ def sync_lesson_issues(
         url = None
         if create:
             url = _run_gh(
-                ["issue", "create", "-R", owner_repo, f"--title={title}", f"--body={body}"],
+                ["issue", "create", "-R", f"github.com/{owner_repo}", f"--title={title}", f"--body={body}"],
                 cwd=target_root,
                 gh_runner=gh_runner,
             ).strip()
             for lesson_id in lesson_ids:
-                record_lesson_issue(target_root, lesson_id, url, garden_dir=garden_dir)
+                record_lesson_issue(
+                    target_root, lesson_id, url, owner_repo=owner_repo, garden_dir=garden_dir
+                )
         issues.append({"lesson_ids": lesson_ids, "title": title, "body": body, "url": url})
 
     return {"repo": owner_repo, "created": create, "issues": issues, "existing": existing}
