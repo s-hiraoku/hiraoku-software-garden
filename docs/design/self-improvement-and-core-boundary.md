@@ -3,7 +3,7 @@
 この文書は、[ADR-0001: ナーサリーを唯一の恒久資産とし、確率論から決定論への自己改善ループを中核に据える](../adr/0001-nursery-as-core-asset-and-self-improvement.md) を実装可能な粒度へ落とし込んだ技術設計書です。用語は [用語集（ユビキタス言語）](../../GLOSSARY.md) に従います。
 
 > **文書の状態（Phase 1〜4 実装済み）**
-> §3.1 の表は、`src/garden/core/`（第 0・1 層）と `src/garden/control/`（第 2 層）へ分けた後の現在のモジュール名です。§3.2 と §7 は設計時の記録なので、分割前の名前（`src/garden/hub.py` など）のまま残しています。実行アダプタ（ワーカー・PR 監視・並列レーン・外部受付箱）の新規機能増築は、本設計の中核が 1 周通るまで凍結します。
+> §5.2 の収集ソースのうち、PR のレビュー指摘と人手の修正コミットの収集は未実装です。§3.1 の表は、`src/garden/core/`（第 0・1 層）と `src/garden/control/`（第 2 層）へ分けた後の現在のモジュール名です。§3.2 と §7 は設計時の記録なので、分割前の名前（`src/garden/hub.py` など）のまま残しています。実行アダプタ（ワーカー・PR 監視・並列レーン・外部受付箱）の新規機能増築は、本設計の中核が 1 周通るまで凍結します。
 
 ---
 
@@ -156,7 +156,7 @@ flowchart TD
   - External モード（コントロールプレーン）: `gardens/<repo-id>/lessons/<lesson-id>.json`（または状態ストアの `lessons` 区画）
 - **収集ソース（決定論的抽出）**:
   1. `run.json` の非合格終了（`UNSATISFIED` / `INCONCLUSIVE` / `NEEDS_HUMAN`）、事後ガード違反（`guard.violations`）、`retries_used > 0` からの自動抽出。
-  2. `garden pr-watch` が処理した PR のレビュー指摘（信頼レビュアー・CodeRabbit・Codex）および、ワーカー PR に対して**人が手で追加した修正コミット**（ボット以外の author によるコミット）の差分要約。
+  2. （未実装）`garden pr-watch` が処理した PR のレビュー指摘（信頼レビュアー・CodeRabbit・Codex）および、ワーカー PR に対して**人が手で追加した修正コミット**（ボット以外の author によるコミット）の差分要約。
   3. 既存の介入レコード（`.garden/interventions/*.json`）。
 - **最小スキーマ（`schema: "garden-lesson/1"`）**:
 
