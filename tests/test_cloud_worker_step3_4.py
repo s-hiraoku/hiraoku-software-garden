@@ -119,16 +119,16 @@ class ProposalStoreMirrorTests(unittest.TestCase):
         listed = list_proposals(self.catalog)
         self.assertEqual([p["proposal_id"] for p in listed["proposals"]], [pid])
 
-        # A write keeps other state store keys (ledger) and releases the lease.
+        # A write keeps other state store keys (last_run) and releases the lease.
         store = DirectoryStateStore(self.state_dir, hub_id=HUB_ID)
         snap = store.read()
         data = dict(snap.data)
-        data["ledger"] = {"2026-12-11": {"cost_usd": 1.0, "runs": 1}}
+        data["last_run"] = {"status": "idle"}
         store.write(data, expected_version=snap.version)
         reject_proposal(self.catalog, pid, "noise")
         self.assertEqual(list_proposals(self.catalog)["proposals"][0]["state"], "rejected")
         after = store.read().data
-        self.assertEqual(after["ledger"]["2026-12-11"]["runs"], 1)
+        self.assertEqual(after["last_run"], {"status": "idle"})
         self.assertNotIn("lease", after[PROPOSAL_STORE_STATE_KEY])
 
     def test_show_records_previewed_event(self) -> None:

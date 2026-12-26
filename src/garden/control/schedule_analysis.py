@@ -30,6 +30,7 @@ from garden.control.schedule import paths_overlap
 ANALYSIS_SCHEMA = "garden-schedule-analysis/1"
 # Part of the cache key: raise it when the instructions change.
 PROMPT_VERSION = 1
+ANALYSIS_TIMEOUT_SEC = 600
 
 MAX_PATHS = 50
 MAX_PATH_CHARS = 200
@@ -228,7 +229,6 @@ def run_analysis(
     if agent.adapter == "codex" and "exec" in argv and "--skip-git-repo-check" not in argv:
         # `codex exec` refuses a directory outside Git, which the copy is on purpose.
         argv.insert(argv.index("exec") + 1, "--skip-git-repo-check")
-    unknown = AgentUsage(cost_usd=None)
     with tempfile.TemporaryDirectory(prefix="garden-analysis-") as tmp:
         tree = Path(tmp).resolve() / "tree"
         tree.mkdir()
@@ -246,17 +246,17 @@ def run_analysis(
                 capture_output=True,
                 text=True,
                 errors="replace",
-                timeout=agent.timeout_sec,
+                timeout=ANALYSIS_TIMEOUT_SEC,
                 check=False,
             )
         except subprocess.TimeoutExpired:
-            return AnalysisRun(None, unknown, f"timed out after {agent.timeout_sec}s")
+            return AnalysisRun(None, AgentUsage(), f"timed out after {ANALYSIS_TIMEOUT_SEC}s")
         except OSError as error:
             return AnalysisRun(None, AgentUsage(), f"agent command unavailable: {error}")
     text, usage, usage_error = extract_provider_text_and_usage(agent.adapter, proc.stdout)
     if usage_error is not None:
-        return AnalysisRun(None, unknown, usage_error)
-    usage = usage or unknown
+        return AnalysisRun(None, AgentUsage(), usage_error)
+    usage = usage or AgentUsage()
     if proc.returncode != 0:
         return AnalysisRun(None, usage, f"agent exited with code {proc.returncode}")
     found = parse_analysis(text, {issue.number for issue in issues})

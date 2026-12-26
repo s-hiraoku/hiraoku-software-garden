@@ -19,11 +19,8 @@ from garden.control.hub import _render_hub_worker_workflow, read_worker_config, 
 from garden.control.loops import LoopConfig, loop_crons, loops_for_target, read_loops, scheduled_loops
 from garden.control.schedule_lanes import finish_worker_run
 from garden.control.state_store import (
-    get_daily_ledger_entry,
-    get_loop_runs,
     normalize_loops_section,
     normalize_schedule_section,
-    reserve_state_store_run,
     update_loop_record,
 )
 from garden.control.wake import render_wake_sender_workflow
@@ -72,17 +69,13 @@ class _LoopsFixture(_LanesFixture):
             None,
         )
 
-    def _watch(self, _root, number, *, dry_run, can_run_agent_fix=None, **_kwargs):
+    def _watch(self, _root, number, *, dry_run, **_kwargs):
         """Like `watch_pr`: an agent is asked for only when there is something to fix."""
         status = self.pr_states.get(number, "waiting")
         if status == "needs_fix" and not dry_run:
-            allowed = can_run_agent_fix(0.5) if can_run_agent_fix is not None else (False, "deferred")
-            if allowed[0]:
-                self.fixes.append(number)
-                status = "fix_pushed"
-            else:
-                status = "waiting"
-        return {"status": status, "reasons": ["x"], "exit_code": 0, "cost_usd": 0.0}
+            self.fixes.append(number)
+            status = "fix_pushed"
+        return {"status": status, "reasons": ["x"], "exit_code": 0}
 
     @contextlib.contextmanager
     def github(self):
@@ -150,8 +143,6 @@ class ConfigTests(_Case):
             (CARE.replace("15m", "1m") + IMPLEMENT, "at least 5m"),
             (CARE.replace("15m", "often") + IMPLEMENT, "must look like"),
             (CARE + 'stale_after = "10m"\n' + IMPLEMENT, "longer than every"),
-            (CARE + "daily_max_runs = 13\n" + IMPLEMENT, "must not exceed"),
-            (CARE + "daily_max_runs = true\n" + IMPLEMENT, "positive integer"),
             (CARE.replace('"launchd"', '"cron"') + IMPLEMENT, "got cron"),
             (CARE.replace('"pr_care"', '"prompt"') + IMPLEMENT, "run must be one of"),
             (CARE.replace('runs_on = "github_actions"', 'runs_on = "local"') + IMPLEMENT, "runs_on"),
@@ -161,6 +152,11 @@ class ConfigTests(_Case):
                 self.fx.set_loops(text)
                 with self.assertRaisesRegex(ValueError, message):
                     read_loops(self.fx.catalog)
+
+    def test_a_daily_share_in_an_older_catalog_has_no_effect(self) -> None:
+        expected = read_loops(self.fx.catalog)
+        self.fx.set_loops(CARE + "daily_max_runs = 13\n" + IMPLEMENT)
+        self.assertEqual(read_loops(self.fx.catalog), expected)
 
     def test_care_may_be_split_between_gardens(self) -> None:
         self.fx.set_loops(
@@ -187,16 +183,13 @@ class PrCareLoopTests(_Case):
         self.fx.issues = [_issue(1), _issue(2)]
         self.fx.agent_says({1: ["src/a.py"], 2: ["src/b.py"]})
 
-    def _runs(self) -> int:
-        return get_daily_ledger_entry(self.fx.store().read().data)["runs"]
-
     def test_a_patrol_with_nothing_to_fix_starts_no_agent_and_no_lane(self) -> None:
         self.fx.open_prs = {"app": [70], "lib": [71]}  # both wait for CI
         for _ in range(3):
             result = self.fx.run_loop("pr-care")
             self.assertEqual((result["lanes"], result["exit_code"]), ([], 0))
         self.assertEqual(self.fx.agent_calls(), [])
-        self.assertEqual((self.fx.fixes, self.fx.started(), self._runs()), ([], [], 0))
+        self.assertEqual((self.fx.fixes, self.fx.started()), ([], []))
 
     def test_care_fixes_the_pr_and_touches_no_issue_or_stored_plan(self) -> None:
         implement_plan = self.fx.run_loop("implement")
@@ -278,50 +271,13 @@ class PrCareLoopTests(_Case):
         self.assertNotIn("loops", self.fx.store().read().data)
 
 
-class LimitTests(_Case):
-    def test_all_loops_count_toward_the_total_and_a_share_stops_one_loop(self) -> None:
-        store = self.fx.store()
-
-        def reserve(loop: str, share: int | None) -> tuple[bool, str | None]:
-            return reserve_state_store_run(
-                store,
-                daily_cost_usd=None,
-                daily_max_runs=4,
-                date_str="2026-12-25",
-                reservation_id=f"r-{time.monotonic_ns()}",
-                loop=loop,
-                loop_max_runs=share,
-            )[:2]
-
-        self.assertEqual([reserve("implement", 2)[0] for _ in range(3)], [True, True, False])
-        self.assertIn("implement:2/2", reserve("implement", 2)[1])
-        self.assertEqual([reserve("pr-care", None)[0] for _ in range(3)], [True, True, False])
-        data = store.read().data
-        self.assertEqual(get_daily_ledger_entry(data, date_str="2026-12-25")["runs"], 4)
-        self.assertEqual(get_loop_runs(data, "pr-care", date_str="2026-12-25"), 2)
-
-    def test_a_used_up_share_keeps_care_from_starting_an_agent(self) -> None:
-        self.fx.set_loops(CARE + "daily_max_runs = 1\n" + IMPLEMENT)
-        self.fx.open_prs = {"app": [70, 72]}
-        self.fx.pr_states = {70: "needs_fix", 72: "needs_fix"}
-        plan = self.fx.run_loop("pr-care")
-        self.fx.care_lane("app-1", plan["plan_id"])
-        self.assertEqual(len(self.fx.fixes), 1)
-
-    def test_a_used_up_share_leaves_issues_waiting(self) -> None:
-        self.fx.set_loops(CARE + IMPLEMENT + "daily_max_runs = 1\n")
-        self.fx.issues, self.fx.lib_issues = [_issue(1)], [_issue(3)]
-        plan = self.fx.run_loop("implement")
-        self.assertEqual(len(plan["lanes"]), 1)
-
-
 class StaleLoopTests(_Case):
     def _started(self, loop: str, minutes_ago: float) -> None:
         at = time.time() - minutes_ago * 60
         update_loop_record(self.fx.store(), loop, lambda record: record.update(started_ts=at))
 
     def test_a_loop_that_stopped_is_woken_by_the_other(self) -> None:
-        self._started("implement", 91)
+        self._started("implement", 241)
         result = self.fx.run_loop("pr-care")
         self.assertEqual(result["stale_loops"], ["implement"])
         done = self.fx.finish_loop("pr-care", result["plan_id"])
@@ -329,7 +285,7 @@ class StaleLoopTests(_Case):
         self.assertEqual(self.fx.wake.call_args.kwargs, {"loop": "implement"})
 
     def test_a_loop_that_runs_is_left_alone(self) -> None:
-        self._started("implement", 89)
+        self._started("implement", 239)
         result = self.fx.run_loop("pr-care")
         self.assertEqual(result["stale_loops"], [])
         self.fx.finish_loop("pr-care", result["plan_id"])

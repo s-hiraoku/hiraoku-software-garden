@@ -80,7 +80,6 @@ class DelegationConfig:
     forbidden_paths: tuple[str, ...]
     max_retries: int
     max_duration_sec: int
-    max_cost_usd: float
     require_checks: tuple[str, ...] = ()
 
 
@@ -117,9 +116,6 @@ class AgentConfig:
     name: str
     adapter: str
     command: tuple[str, ...]
-    timeout_sec: int = 600
-    max_cost_usd: float | None = None
-    allow_unknown_cost: bool = False
     env_allow: tuple[str, ...] = ()
     env_allow_declared: bool = False
 
@@ -277,13 +273,6 @@ def _require_nonneg_int(table: dict[str, Any], key: str, ctx: str) -> int:
     return value
 
 
-def _require_nonneg_number(table: dict[str, Any], key: str, ctx: str) -> float:
-    value = table.get(key)
-    if not _is_number(value) or value < 0:
-        raise DefinitionError(f"{ctx}.{key}: must be a number >= 0")
-    return float(value)
-
-
 def _validate_str_list(
     value: Any, ctx: str, *, allow_empty: bool = True
 ) -> tuple[str, ...]:
@@ -361,7 +350,6 @@ def _parse_delegation(
 
     max_retries = _require_nonneg_int(table, "max_retries", ctx)
     max_duration_sec = _require_pos_int(table, "max_duration_sec", ctx)
-    max_cost_usd = _require_nonneg_number(table, "max_cost_usd", ctx)
 
     require_checks_raw = table.get("require_checks", [])
     require_checks = _dedupe_preserve(
@@ -379,7 +367,6 @@ def _parse_delegation(
         forbidden_paths=forbidden_paths,
         max_retries=max_retries,
         max_duration_sec=max_duration_sec,
-        max_cost_usd=max_cost_usd,
         require_checks=require_checks,
     )
 
@@ -449,15 +436,6 @@ def _merge_strict_delegation(
     else:
         max_duration_sec = base.max_duration_sec
 
-    if "max_cost_usd" in override:
-        max_cost_usd = _require_nonneg_number(override, "max_cost_usd", ctx)
-        if max_cost_usd > base.max_cost_usd:
-            raise DefinitionError(
-                f"{ctx}.max_cost_usd: cannot exceed default max_cost_usd ({base.max_cost_usd})"
-            )
-    else:
-        max_cost_usd = base.max_cost_usd
-
     if "require_checks" in override:
         override_checks = _dedupe_preserve(
             _validate_str_list(override["require_checks"], f"{ctx}.require_checks")
@@ -482,7 +460,6 @@ def _merge_strict_delegation(
         forbidden_paths=forbidden_paths,
         max_retries=max_retries,
         max_duration_sec=max_duration_sec,
-        max_cost_usd=max_cost_usd,
         require_checks=require_checks,
     )
 
@@ -509,7 +486,6 @@ def _synthesize_default_flows(
             "mode": "observe_only",
             "allowed_paths": [],
             "max_retries": 0,
-            "max_cost_usd": 0.0,
             "require_checks": list(
                 _dedupe_preserve((*default_delegation.require_checks, *active_checks))
             ),
@@ -1060,23 +1036,6 @@ def load_definition_bytes(raw: bytes, source: str = GARDEN_DEF_REL_PATH) -> Gard
             command = _validate_str_list(
                 entry.get("command"), f"{ctx}.command", allow_empty=False
             )
-            timeout_sec = (
-                _require_pos_int(entry, "timeout_sec", ctx)
-                if "timeout_sec" in entry
-                else 600
-            )
-            max_cost_usd = (
-                _require_nonneg_number(entry, "max_cost_usd", ctx)
-                if "max_cost_usd" in entry
-                else None
-            )
-            allow_unknown_cost_raw = entry.get("allow_unknown_cost", False)
-            if not isinstance(allow_unknown_cost_raw, bool):
-                raise DefinitionError(f"{ctx}.allow_unknown_cost: expected boolean")
-            if allow_unknown_cost_raw and max_cost_usd is not None:
-                raise DefinitionError(
-                    f"{ctx}: allow_unknown_cost = true cannot be combined with max_cost_usd"
-                )
             env_allow_declared = "env_allow" in entry
             agent_env_allow = (
                 _validate_env_allow(entry["env_allow"], f"{ctx}.env_allow", kind="agent")
@@ -1087,9 +1046,6 @@ def load_definition_bytes(raw: bytes, source: str = GARDEN_DEF_REL_PATH) -> Gard
                 name=agent_name,
                 adapter=adapter,
                 command=command,
-                timeout_sec=timeout_sec,
-                max_cost_usd=max_cost_usd,
-                allow_unknown_cost=allow_unknown_cost_raw,
                 env_allow=agent_env_allow,
                 env_allow_declared=env_allow_declared,
             )

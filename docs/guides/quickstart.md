@@ -76,7 +76,6 @@ allowed_paths = ["src/**", "tests/**"]                # ★ 変えてよい場�
 forbidden_paths = [".garden/**", "docs/specs/**", ".github/workflows/**"]
 max_retries = 1
 max_duration_sec = 1200
-max_cost_usd = 3.0
 require_checks = ["tests"]
 
 [checks.tests]
@@ -92,10 +91,7 @@ command = [
   "claude", "-p", "--output-format", "json",
   "--permission-mode", "acceptEdits",
   "--allowedTools", "Read,Edit,Write,Glob,Grep,Bash(python3 -m unittest:*),Bash(git diff:*),Bash(git status:*)",   # ★ テストのコマンド
-  "--max-turns", "40",
 ]
-timeout_sec = 900
-max_cost_usd = 1.5
 
 [workflow]
 default_agent = "claude"
@@ -161,7 +157,7 @@ Claude Code で `/garden-doctor` と入力すると、結果の説明と、確�
 
 次の点を、会社の管理者や規程で確かめます。
 
-- **Claude の契約**: 個人の契約は使わず、会社の契約か API キーを使います。
+- **Claude の契約**: 個人の契約は使わず、会社の契約を使います。
 - **GitHub Actions**: `garden init` が作る CI は、`s-hiraoku/hiraoku-software-garden` の再利用ワークフローを呼びます。使える Actions を絞っている組織では、[許可の追加](https://docs.github.com/en/organizations/managing-organization-settings/disabling-or-limiting-github-actions-for-your-organization)が必要です。
 - **コードの扱い**: 会社のコードを AI に渡してよいか、社外のツールを動かしてよいか。
 

@@ -96,7 +96,6 @@ mode = "propose_pr"
 allowed_paths = ["src/**"]
 max_retries = 1
 max_duration_sec = 120
-max_cost_usd = 1.0
 """
         agents_block = """
 [agents.coder]
@@ -128,7 +127,6 @@ run_on_demand = true
 mode = "observe_only"
 max_retries = 0
 max_duration_sec = 60
-max_cost_usd = 0.0
 """
         agents_block = ""
         flow_block = """
@@ -197,7 +195,6 @@ paths = ["docs/specs/app.md"]
 mode = "observe_only"
 max_retries = 0
 max_duration_sec = 60
-max_cost_usd = 0.0
 [checks.c1]
 command = ["python3", "-c", "pass"]
 covers = ["AC-001", "AC-002", "INV-001"]
@@ -1706,7 +1703,6 @@ mode = "propose_pr"
 allowed_paths = ["src/**"]
 max_retries = 1
 max_duration_sec = 60
-max_cost_usd = 1.0
 [checks.c1]
 command = ["python3", "-c", "pass"]
 covers = ["AC-001", "AC-002", "INV-001"]
@@ -2040,7 +2036,6 @@ allowed_paths = []
 forbidden_paths = []
 max_retries = 0
 max_duration_sec = 60
-max_cost_usd = 1.0
 [checks.smoke]
 kind = "check"
 command = ["true"]
@@ -2142,7 +2137,6 @@ allowed_paths = []
 forbidden_paths = []
 max_retries = 0
 max_duration_sec = 60
-max_cost_usd = 1.0
 [checks.smoke]
 kind = "check"
 command = ["true"]

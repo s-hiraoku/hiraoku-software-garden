@@ -29,7 +29,6 @@ allowed_paths = ["src/**", "tests/**"]
 forbidden_paths = [".github/workflows/**"]
 max_retries = 2
 max_duration_sec = 600
-max_cost_usd = 5.0
 require_checks = ["unit"]
 
 [checks.unit]
@@ -48,7 +47,6 @@ invariants = ["INV-001"]
 [agents.default]
 adapter = "mock"
 command = ["python3", "mock_agent.py"]
-max_cost_usd = 2.0
 
 [flows.main_flow]
 scope = "all_specs"
@@ -199,16 +197,17 @@ check = "unit"
             with self.assertRaisesRegex(DefinitionError, "must be non-empty"):
                 load_definition_bytes(bad_flow.encode("utf-8"))
 
-    def test_rejects_allow_unknown_cost_combined_with_agent_max_cost_usd(self):
-        bad = BASE_TOML + """
-[agents.gemini_bad]
-adapter = "gemini"
-command = ["gemini", "-p", "Follow stdin.", "-o", "json"]
-max_cost_usd = 1.0
-allow_unknown_cost = true
+    def test_removed_cost_settings_in_an_older_definition_have_no_effect(self):
+        agent = """
+[agents.old]
+adapter = "claude"
+command = ["claude", "-p"]
 """
-        with self.assertRaisesRegex(DefinitionError, "allow_unknown_cost"):
-            load_definition_bytes(bad.encode("utf-8"))
+        expected = load_definition_bytes((BASE_TOML + agent).encode("utf-8"))
+        old = load_definition_bytes(
+            (BASE_TOML + agent + "timeout_sec = 5\nmax_cost_usd = 0.1\nallow_unknown_cost = true\n").encode("utf-8")
+        )
+        self.assertEqual(old.agents, expected.agents)
 
     def test_agent_step_supports_skill_and_skills_deduplicated_in_order(self):
         toml_text = BASE_TOML + """

@@ -9,6 +9,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest import mock
 
@@ -23,6 +24,7 @@ from garden.core.definition import AgentConfig, DefinitionError, load_definition
 from garden.control.doctor import _check_single_agent_availability, run_cloud_worker_doctor
 from garden.core.engine import run_flow
 from garden.control.hub import _render_hub_worker_workflow, init_hub, read_worker_config
+from garden.control import pr_watch
 from garden.control.pr_watch import PrCheckItem, PrSnapshot, _run_pr_fix_round
 from garden.control.work import work_issue
 from garden.control.worker import run_worker
@@ -118,7 +120,6 @@ def _init_repo_with_claude_and_gemini(
         'forbidden_paths = [".garden/**", "docs/specs/**"]\n'
         "max_retries = 1\n"
         "max_duration_sec = 120\n"
-        "max_cost_usd = 2.0\n\n"
         "[checks.verify_app]\n"
         'kind = "check"\n'
         f"command = {json.dumps([sys.executable, 'check_app.py'])}\n"
@@ -127,13 +128,9 @@ def _init_repo_with_claude_and_gemini(
         "[agents.claude]\n"
         'adapter = "claude"\n'
         f"command = {json.dumps(claude_cmd)}\n"
-        "timeout_sec = 30\n"
-        "max_cost_usd = 1.5\n\n"
         "[agents.gemini]\n"
         'adapter = "gemini"\n'
         f"command = {json.dumps(gemini_cmd)}\n"
-        "timeout_sec = 30\n"
-        "allow_unknown_cost = true\n\n"
         "[workflow]\n"
         f"default_agent = {json.dumps(default_agent)}\n"
         f"fallback_agents = {json.dumps(fb_list)}\n",
@@ -384,10 +381,10 @@ class ConfigAndCandidateResolutionTests(unittest.TestCase):
             '[target_harness]\nname = "h"\nversion = 1\n'
             '[spec]\npaths = ["docs/specs/app.md"]\napproval_branch = "main"\n'
             '[delegation]\nmode = "propose_pr"\nallowed_paths = ["src/**"]\n'
-            "forbidden_paths = []\nmax_retries = 1\nmax_duration_sec = 60\nmax_cost_usd = 2.0\n"
+            "forbidden_paths = []\nmax_retries = 1\nmax_duration_sec = 60\n"
             '[checks.c1]\nkind = "check"\ncommand = ["true"]\ncovers = ["AC-001"]\n'
             '[agents.claude_cli]\nadapter = "claude"\ncommand = ["claude", "-p", "{prompt}"]\n'
-            '[agents.gemini_cli]\nadapter = "gemini"\ncommand = ["gemini", "-p", "go"]\nallow_unknown_cost = true\n'
+            '[agents.gemini_cli]\nadapter = "gemini"\ncommand = ["gemini", "-p", "go"]\n'
             f"{extra_workflow}\n"
         )
         return load_definition_bytes(raw.encode("utf-8"))
@@ -450,7 +447,6 @@ class ConfigAndCandidateResolutionTests(unittest.TestCase):
             # Personal Google login ended for Gemini CLI, so the runner never restores it.
             self.assertNotIn("OAUTH_CREDS", wf)
             self.assertIn("GOOGLE_CLOUD_PROJECT: ${{ vars.GOOGLE_CLOUD_PROJECT }}", wf)
-            self.assertIn("GOOGLE_API_KEY: ${{ secrets.GOOGLE_API_KEY }}", wf)
             self.assertIn("WORKER_AGENT: ${{ inputs.agent || vars.GARDEN_WORKER_AGENT }}", wf)
             self.assertIn("WORKER_FALLBACK_AGENTS: ${{ vars.GARDEN_WORKER_FALLBACK_AGENTS }}", wf)
 
@@ -527,9 +523,8 @@ class EngineAndPrWatchFallbackTests(unittest.TestCase):
             self.assertEqual(step_json["agent"], "claude")
             self.assertEqual(step_json["primary_agent"], "gemini")
             self.assertEqual(step_json["fallback_attempts"][0]["fallback_reason"], "rate_limit")
-            # Zero-token failed gemini attempt must not poison claude's known cost
-            self.assertAlmostEqual(res.run_data["usage"]["cost_usd"], 0.12)
-            self.assertFalse(res.run_data["usage"]["cost_unknown"])
+            # The failed gemini attempt reported no cost, so the total is unknown
+            self.assertIsNone(res.run_data["usage"]["cost_usd"])
 
     def test_engine_falls_back_when_claude_cli_missing(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -632,94 +627,127 @@ class EngineAndPrWatchFallbackTests(unittest.TestCase):
                 tmp_path / "repo2", claude_script=claude_stub, gemini_script=gemini_stub
             )
             res = run_flow(repo, "implement", force=True)
-            self.assertEqual(res.verdict, "NEEDS_HUMAN")
+            self.assertEqual(res.verdict, "INCONCLUSIVE")
             self.assertFalse(gemini_marker.exists())
 
-        # 3) Budget gate blocks -> must NOT fall back
+
+    def _pr_fix_round_after_rate_limit(
+        self, tmp_path: Path, *, fallback_agents: tuple[str, ...]
+    ) -> tuple[Path, Path, dict]:
+        claude_stub = tmp_path / "claude_rl.py"
+        gemini_stub = tmp_path / "gemini_ok.py"
+        _write_claude_rate_limit_stub(claude_stub)
+        # Keep the stub's writes strictly inside the PR worktree so it works under
+        # Linux bwrap (--ro-bind / /) as well as macOS sandbox-exec.
+        _write_gemini_success_stub(gemini_stub)
+
+        origin = tmp_path / "origin.git"
+        _git(tmp_path, "init", "--bare", str(origin))
+
+        repo = _init_repo_with_claude_and_gemini(
+            tmp_path / "repo",
+            claude_script=claude_stub,
+            gemini_script=gemini_stub,
+            fallback_agents=list(fallback_agents),
+        )
+        _git(repo, "remote", "add", "origin", str(origin))
+        _git(repo, "push", "-u", "origin", "main")
+        _git(repo, "checkout", "-b", "garden/pr-fix-test")
+        (repo / "src" / "app.py").write_text("VALUE = 'broken'\n", encoding="utf-8")
+        _git(repo, "add", "src/app.py")
+        _git(repo, "commit", "-m", "pr commit")
+        pr_head = _git(repo, "rev-parse", "HEAD")
+        _git(repo, "push", "-u", "origin", "garden/pr-fix-test")
+        _git(repo, "checkout", "main")
+
+        snapshot = PrSnapshot(
+            number=7,
+            url="https://github.com/org/repo/pull/7",
+            state="OPEN",
+            is_draft=False,
+            is_cross_repository=False,
+            head_ref_name="garden/pr-fix-test",
+            head_ref_oid=pr_head,
+            base_ref_name="main",
+            mergeable="MERGEABLE",
+            merge_state_status="CLEAN",
+            review_decision="",
+            checks=(
+                PrCheckItem(
+                    name="ci-test",
+                    status="failed",
+                    conclusion="FAILURE",
+                    details_url="",
+                    log_excerpt="AssertionError: expected after",
+                ),
+            ),
+            findings=(),
+            review_pending=False,
+            review_threads_complete=True,
+        )
+        round_res = _run_pr_fix_round(
+            repo,
+            snapshot,
+            round_num=1,
+            flow_name="implement",
+            agent_name=None,
+            approval_branch="main",
+            unaddressed_findings=[],
+            trust_pr_code=True,
+            worker_default_agent="claude",
+            fallback_agents=fallback_agents,
+        )
+        return repo, origin, round_res
+
+    def test_pr_watch_time_limit_counts_only_the_agent(self) -> None:
+        real, clock_offset = time.monotonic, [0.0]
+        limits: list[float] = []
+
+        def slow_harness(*args, **kwargs):
+            clock_offset[0] += 100  # preparation, not agent time
+            return _real_resolve(*args, **kwargs)
+
+        def run_agent(*args, **kwargs):
+            limits.append(kwargs["timeout_sec"])
+            return _real_run(*args, **kwargs)
+
+        _real_resolve, _real_run = pr_watch.resolve_flow_skill, pr_watch.run_command_adapter
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            mock.patch.object(pr_watch, "resolve_flow_skill", side_effect=slow_harness),
+            mock.patch.object(pr_watch, "run_command_adapter", side_effect=run_agent),
+            mock.patch.object(pr_watch.time, "monotonic", side_effect=lambda: real() + clock_offset[0]),
+        ):
+            self._pr_fix_round_after_rate_limit(Path(tmp), fallback_agents=("gemini",))
+        self.assertEqual(limits[0], 120)
+        self.assertGreater(limits[1], 100)
+
+    def test_pr_watch_starts_no_fallback_after_the_time_ran_out(self) -> None:
+        real, real_run, clock_offset = time.monotonic, pr_watch.run_command_adapter, [0.0]
+
+        def slow_agent(*args, **kwargs):
+            clock_offset[0] += 200
+            return real_run(*args, **kwargs)
+
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            mock.patch.object(pr_watch, "run_command_adapter", side_effect=slow_agent) as run,
+            mock.patch.object(pr_watch.time, "monotonic", side_effect=lambda: real() + clock_offset[0]),
+        ):
+            _, _, res = self._pr_fix_round_after_rate_limit(Path(tmp), fallback_agents=("gemini",))
+        self.assertEqual((res["outcome"], res["reason"]), ("needs_human", "duration_limit_exceeded"))
+        self.assertEqual(run.call_count, 1)
+
+    def test_pr_watch_fix_round_waits_when_no_agent_has_usage_left(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            tmp_path = Path(tmp)
-            claude_stub = tmp_path / "claude_ok.py"
-            gemini_stub = tmp_path / "gemini_ok.py"
-            gemini_marker = tmp_path / "gemini.ran"
-            _write_claude_success_stub(claude_stub)
-            _write_gemini_success_stub(gemini_stub, marker_file=gemini_marker)
-            repo = _init_repo_with_claude_and_gemini(
-                tmp_path / "repo3", claude_script=claude_stub, gemini_script=gemini_stub
-            )
-            res = run_flow(
-                repo,
-                "implement",
-                force=True,
-                before_agent_step=lambda _info: (False, "daily_cost_exceeded"),
-            )
-            self.assertEqual(res.verdict, "NEEDS_HUMAN")
-            self.assertFalse(gemini_marker.exists())
+            _, _, round_res = self._pr_fix_round_after_rate_limit(Path(tmp), fallback_agents=())
+            self.assertEqual((round_res["outcome"], round_res["reason"]), ("waiting", "usage_limit"))
+            self.assertFalse(round_res["pushed"])
 
     def test_pr_watch_fix_round_falls_back_from_claude_rate_limit_to_gemini(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            tmp_path = Path(tmp)
-            claude_stub = tmp_path / "claude_rl.py"
-            gemini_stub = tmp_path / "gemini_ok.py"
-            _write_claude_rate_limit_stub(claude_stub)
-            # Keep the stub's writes strictly inside the PR worktree so it works under
-            # Linux bwrap (--ro-bind / /) as well as macOS sandbox-exec.
-            _write_gemini_success_stub(gemini_stub)
-
-            origin = tmp_path / "origin.git"
-            _git(tmp_path, "init", "--bare", str(origin))
-
-            repo = _init_repo_with_claude_and_gemini(
-                tmp_path / "repo",
-                claude_script=claude_stub,
-                gemini_script=gemini_stub,
-            )
-            _git(repo, "remote", "add", "origin", str(origin))
-            _git(repo, "push", "-u", "origin", "main")
-            _git(repo, "checkout", "-b", "garden/pr-fix-test")
-            (repo / "src" / "app.py").write_text("VALUE = 'broken'\n", encoding="utf-8")
-            _git(repo, "add", "src/app.py")
-            _git(repo, "commit", "-m", "pr commit")
-            pr_head = _git(repo, "rev-parse", "HEAD")
-            _git(repo, "push", "-u", "origin", "garden/pr-fix-test")
-            _git(repo, "checkout", "main")
-
-            snapshot = PrSnapshot(
-                number=7,
-                url="https://github.com/org/repo/pull/7",
-                state="OPEN",
-                is_draft=False,
-                is_cross_repository=False,
-                head_ref_name="garden/pr-fix-test",
-                head_ref_oid=pr_head,
-                base_ref_name="main",
-                mergeable="MERGEABLE",
-                merge_state_status="CLEAN",
-                review_decision="",
-                checks=(
-                    PrCheckItem(
-                        name="ci-test",
-                        status="failed",
-                        conclusion="FAILURE",
-                        details_url="",
-                        log_excerpt="AssertionError: expected after",
-                    ),
-                ),
-                findings=(),
-                review_pending=False,
-                review_threads_complete=True,
-            )
-            round_res = _run_pr_fix_round(
-                repo,
-                snapshot,
-                round_num=1,
-                flow_name="implement",
-                agent_name=None,
-                approval_branch="main",
-                cumulative_cost_known=0.0,
-                unaddressed_findings=[],
-                trust_pr_code=True,
-                worker_default_agent="claude",
-                fallback_agents=("gemini",),
+            repo, origin, round_res = self._pr_fix_round_after_rate_limit(
+                Path(tmp), fallback_agents=("gemini",)
             )
             self.assertEqual(round_res["outcome"], "pushed", round_res)
             self.assertEqual(
@@ -759,10 +787,10 @@ class WorkerDoctorAndWiringTests(unittest.TestCase):
                 '[target_harness]\nname = "h"\nversion = 1\n'
                 '[spec]\npaths = ["specs/app.md"]\napproval_branch = "main"\n'
                 '[delegation]\nmode = "propose_pr"\nallowed_paths = ["src/**"]\n'
-                "forbidden_paths = []\nmax_retries = 1\nmax_duration_sec = 60\nmax_cost_usd = 2.0\n"
+                "forbidden_paths = []\nmax_retries = 1\nmax_duration_sec = 60\n"
                 '[checks.c1]\nkind = "check"\ncommand = ["true"]\ncovers = ["AC-001"]\n'
                 f'[agents.claude]\nadapter = "claude"\ncommand = [{json.dumps(python_bin)}, "-c", "pass"]\n'
-                f'[agents.gemini]\nadapter = "gemini"\ncommand = [{json.dumps(python_bin)}, "-c", "pass"]\nallow_unknown_cost = true\n'
+                f'[agents.gemini]\nadapter = "gemini"\ncommand = [{json.dumps(python_bin)}, "-c", "pass"]\n'
                 '[workflow]\ndefault_agent = "claude"\nfallback_agents = ["gemini"]\n',
                 encoding="utf-8",
             )
@@ -798,21 +826,6 @@ class WorkerDoctorAndWiringTests(unittest.TestCase):
                 mock.patch("garden.control.doctor._check_cloud_machine_identity", return_value=("bot", None)),
             ):
                 # 1) Both Claude and Gemini auth present -> ok
-                with mock.patch.dict(
-                    os.environ,
-                    {**base_env, "CLAUDE_CODE_OAUTH_TOKEN": "tok", "GEMINI_API_KEY": "gkey"},
-                    clear=True,
-                ):
-                    code, items = run_cloud_worker_doctor(catalog, skip_network=False)
-                by_id = {i.id: i for i in items}
-                self.assertEqual(code, 0, [i.to_dict() for i in items])
-                self.assertEqual(by_id["agent_env_allow"].status, "ok")
-                # The claude command here has no permission flags; gemini is not judged by them.
-                self.assertEqual(by_id["agent_permissions"].status, "warn")
-                self.assertIn("app.claude", by_id["agent_permissions"].detail)
-                self.assertNotIn("app.gemini", by_id["agent_permissions"].detail)
-
-                # 1b) Gemini subscription OAuth file (~/.gemini/oauth_creds.json) with NO GEMINI_API_KEY -> ok!
                 oauth_home = tmp_path / "oauth-home"
                 (oauth_home / ".gemini").mkdir(parents=True)
                 (oauth_home / ".gemini" / "oauth_creds.json").write_text(
@@ -827,23 +840,15 @@ class WorkerDoctorAndWiringTests(unittest.TestCase):
                 by_id = {i.id: i for i in items}
                 self.assertEqual(code, 0, [i.to_dict() for i in items])
                 self.assertEqual(by_id["agent_env_allow"].status, "ok")
-
-                # 1c) Only Gemini subscription OAuth (no Claude auth, no GEMINI_API_KEY) -> warn, exit 0
-                with mock.patch.dict(
-                    os.environ,
-                    {**base_env, "HOME": str(oauth_home)},
-                    clear=True,
-                ):
-                    code, items = run_cloud_worker_doctor(catalog, skip_network=False)
-                by_id = {i.id: i for i in items}
-                self.assertEqual(code, 0, [i.to_dict() for i in items])
-                self.assertEqual(by_id["agent_env_allow"].status, "warn")
-                self.assertIn("fallback/alternate agent ready: gemini", by_id["agent_env_allow"].detail)
+                # The claude command here has no permission flags; gemini is not judged by them.
+                self.assertEqual(by_id["agent_permissions"].status, "warn")
+                self.assertIn("app.claude", by_id["agent_permissions"].detail)
+                self.assertNotIn("app.gemini", by_id["agent_permissions"].detail)
 
                 # 2) Only Gemini auth present (Claude missing) -> warn, exit 0
                 with mock.patch.dict(
                     os.environ,
-                    {**base_env, "GEMINI_API_KEY": "gkey"},
+                    {**base_env, "HOME": str(oauth_home)},
                     clear=True,
                 ):
                     code, items = run_cloud_worker_doctor(catalog, skip_network=False)
@@ -1028,10 +1033,10 @@ class AntigravityDoctorAuthTests(unittest.TestCase):
             '[target_harness]\nname = "h"\nversion = 1\n'
             '[spec]\npaths = ["specs/app.md"]\napproval_branch = "main"\n'
             '[delegation]\nmode = "propose_pr"\nallowed_paths = ["src/**"]\n'
-            "forbidden_paths = []\nmax_retries = 1\nmax_duration_sec = 60\nmax_cost_usd = 2.0\n"
+            "forbidden_paths = []\nmax_retries = 1\nmax_duration_sec = 60\n"
             '[checks.c1]\nkind = "check"\ncommand = ["true"]\ncovers = ["AC-001"]\n'
             '[agents.agy]\nadapter = "antigravity"\n'
-            f"command = {json.dumps(agy_cmd)}\nallow_unknown_cost = true\n"
+            f"command = {json.dumps(agy_cmd)}\n"
             '[workflow]\ndefault_agent = "agy"\n',
             encoding="utf-8",
         )
@@ -1154,31 +1159,6 @@ class AntigravityDoctorAuthTests(unittest.TestCase):
             for key in secret_env.keys() - base_env.keys():
                 self.assertNotIn(key, probe_env)
 
-            # A declared but unset auth key still falls back to the login check
-            declared_cfg = AgentConfig(
-                name="agy",
-                adapter="antigravity",
-                command=("fake-agy", "-p", "{prompt}"),
-                env_allow=("GEMINI_API_KEY",),
-                env_allow_declared=True,
-            )
-            for returncode in (0, 1):
-                with (
-                    self.subTest(returncode=returncode),
-                    mock.patch.dict(os.environ, base_env, clear=True),
-                    mock.patch("garden.control.doctor.shutil.which", return_value="/fake/bin/fake-agy"),
-                    mock.patch(
-                        "garden.control.doctor.subprocess.run",
-                        return_value=subprocess.CompletedProcess([], returncode),
-                    ),
-                ):
-                    issues = _check_single_agent_availability("app", declared_cfg)
-                if returncode == 0:
-                    self.assertEqual(issues, [])
-                else:
-                    self.assertEqual(len(issues), 1)
-                    self.assertIn("GEMINI_API_KEY, or run `agy login`", issues[0])
-
             # TimeoutExpired -> treated as not logged in without raising
             with (
                 mock.patch.dict(os.environ, base_env, clear=True),
@@ -1208,18 +1188,6 @@ class AntigravityDoctorAuthTests(unittest.TestCase):
             self.assertEqual(len(issues), 1)
             self.assertIn("missing required auth", issues[0])
             self.assertIn("agy login", issues[0])
-
-            # When GEMINI_API_KEY is present, login --status is not called
-            with (
-                mock.patch.dict(
-                    os.environ, {**base_env, "GEMINI_API_KEY": "gkey"}, clear=True
-                ),
-                mock.patch("garden.control.doctor.shutil.which", return_value="/fake/bin/fake-agy"),
-                mock.patch("garden.control.doctor.subprocess.run") as run_mock,
-            ):
-                issues = _check_single_agent_availability("app", cfg)
-            self.assertEqual(issues, [])
-            run_mock.assert_not_called()
 
             # Explicit empty env_allow still checks login --status and hints `agy login`
             empty_allow_cfg = AgentConfig(
@@ -1262,22 +1230,18 @@ class AntigravityDoctorAuthTests(unittest.TestCase):
                 issues,
             )
 
-    def test_claude_codex_gemini_auth_checks_do_not_invoke_login_status(self) -> None:
+    def test_claude_and_gemini_auth_checks_do_not_invoke_login_status(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             base_env = self._clean_env(Path(tmp))
             python_bin = Path(sys.executable).name
             cases = [
                 (
                     AgentConfig(name="claude", adapter="claude", command=(python_bin,)),
-                    "missing required auth env (any of: ANTHROPIC_API_KEY, CLAUDE_CODE_OAUTH_TOKEN)",
-                ),
-                (
-                    AgentConfig(name="codex", adapter="codex", command=(python_bin,)),
-                    "missing required auth env (any of: OPENAI_API_KEY)",
+                    "missing required auth env (any of: CLAUDE_CODE_OAUTH_TOKEN)",
                 ),
                 (
                     AgentConfig(name="gemini", adapter="gemini", command=(python_bin,)),
-                    "missing required auth (any of: GEMINI_API_KEY, GOOGLE_API_KEY, ~/.gemini/oauth_creds.json)",
+                    "missing required auth (any of: ~/.gemini/oauth_creds.json)",
                 ),
             ]
             for cfg, expected_detail in cases:

@@ -13,12 +13,11 @@ from unittest.mock import patch
 import garden.control.worker as worker
 from garden.core.definition import DefinitionError
 from garden.control.hub import (
-    DEFAULT_CLAIM_TTL_MARGIN_SEC,
-    DEFAULT_WORKER_CLAIM_TTL_SEC,
     init_hub,
     read_worker_config,
 )
 from garden.control.report import (
+    DEFAULT_CLAIM_TTL_SEC,
     filter_trusted_claim_comments,
     find_earlier_foreign_active_claim,
     find_foreign_active_claim,
@@ -51,12 +50,6 @@ id = "personal-hub"
 
 [worker]
 runner_id = "cloud-ci"
-max_runtime_sec = 3600
-claim_ttl_sec = 4500
-max_issues_per_run = 2
-max_prs_per_run = 5
-daily_cost_usd = 10.5
-daily_max_runs = 20
 trusted_reviewers = ["Alice", "alice", "Bob"]
 trusted_bots = ["Other-Hub-Bot[bot]"]
 care_pr_authors = ["Alice"]
@@ -71,13 +64,6 @@ branch = "garden-state"
             cfg = read_worker_config(cat)
             self.assertTrue(cfg.declared)
             self.assertEqual(cfg.runner_id, "cloud-ci")
-            self.assertEqual(cfg.max_runtime_sec, 3600)
-            self.assertEqual(cfg.claim_ttl_sec, 4500)
-            self.assertEqual(cfg.effective_claim_ttl_sec, 4500)
-            self.assertEqual(cfg.max_issues_per_run, 2)
-            self.assertEqual(cfg.max_prs_per_run, 5)
-            self.assertEqual(cfg.daily_cost_usd, 10.5)
-            self.assertEqual(cfg.daily_max_runs, 20)
             self.assertEqual(cfg.trusted_reviewers, ("alice", "bob"))
             self.assertEqual(cfg.care_pr_authors, ("alice",))
             self.assertEqual(cfg.trusted_bots, ("other-hub-bot[bot]",))
@@ -86,15 +72,20 @@ branch = "garden-state"
             self.assertEqual(cfg.state.repository, "owner/private-garden-state")
             self.assertEqual(cfg.state.branch, "garden-state")
 
-            # Omitting claim_ttl_sec derives max_runtime_sec + margin; omitting both uses 7200
-            cat.write_text("[worker]\nmax_runtime_sec = 1800\n", encoding="utf-8")
-            cfg2 = read_worker_config(cat)
-            self.assertEqual(cfg2.effective_claim_ttl_sec, 1800 + DEFAULT_CLAIM_TTL_MARGIN_SEC)
-
             cat.write_text("[repositories]\n", encoding="utf-8")
-            cfg3 = read_worker_config(cat)
-            self.assertFalse(cfg3.declared)
-            self.assertEqual(cfg3.effective_claim_ttl_sec, DEFAULT_WORKER_CLAIM_TTL_SEC)
+            self.assertFalse(read_worker_config(cat).declared)
+
+    def test_removed_limits_in_an_older_catalog_have_no_effect(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cat = Path(tmp) / "garden.toml"
+            cat.write_text('[worker]\nrunner_id = "cloud-ci"\n', encoding="utf-8")
+            expected = read_worker_config(cat)
+            with cat.open("a", encoding="utf-8") as fh:
+                fh.write(
+                    "max_runtime_sec = 3600\nclaim_ttl_sec = 1800\nmax_issues_per_run = 2\n"
+                    "max_prs_per_run = 5\ndaily_cost_usd = 10.5\ndaily_max_runs = 20\n"
+                )
+            self.assertEqual(read_worker_config(cat), expected)
 
     def test_read_worker_config_state_directory_and_command_backends(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -123,12 +114,6 @@ branch = "garden-state"
             '[worker]\nunknown_key = 1\n',
             '[worker]\nrunner_id = "BAD RUNNER!"\n',
             '[worker]\nhub_id = "BAD HUB!"\n',
-            '[worker]\nmax_runtime_sec = 3600\nclaim_ttl_sec = 1800\n',
-            '[worker]\nmax_issues_per_run = 0\n',
-            '[worker]\nmax_prs_per_run = true\n',
-            '[worker]\ndaily_cost_usd = -1.0\n',
-            '[worker]\ndaily_cost_usd = 0\n',
-            '[worker]\ndaily_max_runs = 0\n',
             '[worker]\ntrusted_reviewers = "alice"\n',
             '[worker.state]\nbackend = "s3"\n',
             '[worker.state]\nbackend = "git_branch"\nrepository = "o/r"\n',
@@ -469,17 +454,16 @@ class TestStatelessFailureBackoffAndRelabel(unittest.TestCase):
                     failure_retry_sec=900,
                     clock=lambda: now[0],
                     runner_id="cloud-ci",
-                    claim_ttl_sec=4500,
                     claim_trusted_bots=frozenset({"garden-runner[bot]"}),
                 )
 
-        # 1. First failure at t=1000 -> writes failures=1, retry_after=1900, active had expires=5500
+        # 1. First failure at t=1000 -> writes failures=1, retry_after=1900
         res1 = run_ephemeral_cycle()
         self.assertEqual(executed, [10])
         self.assertEqual(res1["exit_code"], 1)
         active_parsed = parse_claim_markers(comments[0]["body"])[0]
         self.assertEqual(active_parsed["runner"], "cloud-ci")
-        self.assertEqual(active_parsed["expires"], "5500")
+        self.assertEqual(active_parsed["expires"], str(1000 + DEFAULT_CLAIM_TTL_SEC))
         rel1 = parse_claim_markers(comments[1]["body"])[0]
         self.assertEqual(rel1["outcome"], "failed")
         self.assertEqual(rel1["failures"], "1")
@@ -618,8 +602,6 @@ class TestCloudIdentityAndTrustRules(unittest.TestCase):
 [worker]
 hub_id = "inrepo-hub"
 runner_id = "cloud-ci"
-max_runtime_sec = 1800
-max_issues_per_run = 2
 trusted_reviewers = ["approved-reviewer"]
 trusted_bots = ["peer-hub-bot[bot]"]
 
@@ -667,12 +649,8 @@ check = ["python3", "-c", "pass"]
             # In-repo target receives explicit hub_id from [worker].hub_id
             self.assertEqual(captured_poll_kwargs["targets"][0].hub_id, "inrepo-hub")
             self.assertIsNone(captured_poll_kwargs["targets"][0].garden_dir)
-            # max_issues picked up from [worker].max_issues_per_run
-            self.assertEqual(captured_poll_kwargs["max_issues"], 2)
-            # claim_ttl_sec derived from max_runtime_sec + margin
-            self.assertEqual(
-                captured_poll_kwargs["claim_ttl_sec"], 1800 + DEFAULT_CLAIM_TTL_MARGIN_SEC
-            )
+            # Without a schedule, a run takes one Issue
+            self.assertEqual(captured_poll_kwargs["max_issues"], 1)
             # CLI widening rejected in cloud mode
             self.assertEqual(
                 captured_poll_kwargs["trusted_reviewers"], frozenset({"approved-reviewer"})

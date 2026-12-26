@@ -7,7 +7,6 @@ from contextvars import ContextVar
 from dataclasses import dataclass
 import hashlib
 import json
-import math
 from pathlib import Path, PurePosixPath
 import re
 import subprocess
@@ -56,8 +55,6 @@ DEFAULT_INTAKE_BOX = ".garden/intake"
 DEFAULT_INTAKE_STORE = ".garden/proposals"
 DEFAULT_MAX_PROPOSALS_PER_DAY = 20
 MAX_PROPOSALS_PER_DAY_CAP = 500
-DEFAULT_WORKER_CLAIM_TTL_SEC = 7200
-DEFAULT_CLAIM_TTL_MARGIN_SEC = 900
 
 _INTAKE_ALLOWED_KEYS = frozenset(
     {"box", "box_tracked", "store", "store_backend", "senders", "handoff"}
@@ -73,17 +70,22 @@ _WORKER_ALLOWED_KEYS = frozenset(
         "runner_id",
         "default_agent",
         "fallback_agents",
+        "trusted_reviewers",
+        "trusted_bots",
+        "care_pr_authors",
+        "state",
+        "schedule",
+    }
+)
+# Limits that no longer exist: old settings may keep them, without effect.
+_WORKER_REMOVED_KEYS = frozenset(
+    {
         "max_runtime_sec",
         "claim_ttl_sec",
         "max_issues_per_run",
         "max_prs_per_run",
         "daily_cost_usd",
         "daily_max_runs",
-        "trusted_reviewers",
-        "trusted_bots",
-        "care_pr_authors",
-        "state",
-        "schedule",
     }
 )
 _WORKER_SCHEDULE_ALLOWED_KEYS = frozenset(
@@ -147,12 +149,6 @@ class WorkerConfig:
     runner_id: str | None = None
     default_agent: str | None = None
     fallback_agents: tuple[str, ...] = ()
-    max_runtime_sec: int | None = None
-    claim_ttl_sec: int | None = None
-    max_issues_per_run: int | None = None
-    max_prs_per_run: int | None = None
-    daily_cost_usd: float | None = None
-    daily_max_runs: int | None = None
     trusted_reviewers: tuple[str, ...] = ()
     trusted_bots: tuple[str, ...] = ()
     # Logins besides the worker's own whose garden PRs PR care also takes (§6.6).
@@ -160,14 +156,6 @@ class WorkerConfig:
     state: WorkerStateConfig | None = None
     schedule: WorkerScheduleConfig = WorkerScheduleConfig()
     declared: bool = False
-
-    @property
-    def effective_claim_ttl_sec(self) -> int:
-        if self.claim_ttl_sec is not None:
-            return self.claim_ttl_sec
-        if self.max_runtime_sec is not None:
-            return self.max_runtime_sec + DEFAULT_CLAIM_TTL_MARGIN_SEC
-        return DEFAULT_WORKER_CLAIM_TTL_SEC
 
 
 @dataclass(frozen=True)
@@ -402,7 +390,7 @@ def read_worker_config(catalog_path: Path) -> WorkerConfig:
         return WorkerConfig()
     if not isinstance(worker_tbl, dict):
         raise ValueError(f"{resolved}: [worker] must be a table")
-    unknown = sorted(set(worker_tbl.keys()) - _WORKER_ALLOWED_KEYS)
+    unknown = sorted(set(worker_tbl) - _WORKER_ALLOWED_KEYS - _WORKER_REMOVED_KEYS)
     if unknown:
         raise ValueError(f"{resolved}: unknown [worker] key(s): {', '.join(unknown)}")
 
@@ -443,55 +431,6 @@ def read_worker_config(catalog_path: Path) -> WorkerConfig:
         if worker_tbl.get("fallback_agents") is not None
         else ()
     )
-
-    max_runtime_sec = (
-        _require_positive_int(worker_tbl["max_runtime_sec"], field="[worker].max_runtime_sec", source=resolved)
-        if worker_tbl.get("max_runtime_sec") is not None
-        else None
-    )
-    claim_ttl_sec = (
-        _require_positive_int(worker_tbl["claim_ttl_sec"], field="[worker].claim_ttl_sec", source=resolved)
-        if worker_tbl.get("claim_ttl_sec") is not None
-        else None
-    )
-    if (
-        max_runtime_sec is not None
-        and claim_ttl_sec is not None
-        and claim_ttl_sec < max_runtime_sec
-    ):
-        raise ValueError(
-            f"{resolved}: [worker].claim_ttl_sec ({claim_ttl_sec}) must be >= [worker].max_runtime_sec ({max_runtime_sec})"
-        )
-
-    max_issues_per_run = (
-        _require_positive_int(worker_tbl["max_issues_per_run"], field="[worker].max_issues_per_run", source=resolved)
-        if worker_tbl.get("max_issues_per_run") is not None
-        else None
-    )
-    max_prs_per_run = (
-        _require_positive_int(worker_tbl["max_prs_per_run"], field="[worker].max_prs_per_run", source=resolved)
-        if worker_tbl.get("max_prs_per_run") is not None
-        else None
-    )
-    daily_max_runs = (
-        _require_positive_int(worker_tbl["daily_max_runs"], field="[worker].daily_max_runs", source=resolved)
-        if worker_tbl.get("daily_max_runs") is not None
-        else None
-    )
-
-    daily_cost_usd: float | None = None
-    if worker_tbl.get("daily_cost_usd") is not None:
-        raw_cost = worker_tbl["daily_cost_usd"]
-        if (
-            isinstance(raw_cost, bool)
-            or not isinstance(raw_cost, (int, float))
-            or not math.isfinite(float(raw_cost))
-            or float(raw_cost) <= 0
-        ):
-            raise ValueError(
-                f"{resolved}: [worker].daily_cost_usd must be a positive finite number, got {raw_cost!r}"
-            )
-        daily_cost_usd = float(raw_cost)
 
     trusted_reviewers = (
         _require_string_list(
@@ -541,12 +480,6 @@ def read_worker_config(catalog_path: Path) -> WorkerConfig:
         runner_id=runner_id,
         default_agent=default_agent,
         fallback_agents=fallback_agents,
-        max_runtime_sec=max_runtime_sec,
-        claim_ttl_sec=claim_ttl_sec,
-        max_issues_per_run=max_issues_per_run,
-        max_prs_per_run=max_prs_per_run,
-        daily_cost_usd=daily_cost_usd,
-        daily_max_runs=daily_max_runs,
         trusted_reviewers=trusted_reviewers,
         trusted_bots=trusted_bots,
         care_pr_authors=care_pr_authors,
@@ -1029,7 +962,7 @@ jobs:
   plan:
 @HOOK_SKIP@
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 90
     outputs:
       lanes: ${{ steps.plan.outputs.lanes }}
       has_lanes: ${{ steps.plan.outputs.has_lanes }}
@@ -1091,7 +1024,7 @@ jobs:
     if: ${{ !cancelled() && needs.plan.outputs.has_lanes == 'true' }}
     name: lane (${{ matrix.lane.id }})
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 180
     strategy:
       fail-fast: false
       max-parallel: ${{ fromJSON(needs.plan.outputs.max_parallel) }}
@@ -1304,11 +1237,7 @@ _WORKER_WORKFLOW_PARTS = {
           GH_TOKEN: ${{ secrets.GARDEN_TARGET_TOKEN }}
           GARDEN_STATE_TOKEN: ${{ secrets.GARDEN_STATE_TOKEN }}
           GARDEN_RUNNER_ID: cloud-ci
-          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
           CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
-          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
-          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
-          GOOGLE_API_KEY: ${{ secrets.GOOGLE_API_KEY }}
           GOOGLE_CLOUD_PROJECT: ${{ vars.GOOGLE_CLOUD_PROJECT }}
 """,
 }
@@ -1399,7 +1328,7 @@ def init_hub(
 
     if state_repository is None:
         state_toml_block = (
-            "# Configure a private state store before enabling daily_cost_usd / daily_max_runs in cloud mode:\n"
+            "# Configure a private state store to keep plans and PR care between cloud runs:\n"
             "# [worker.state]\n"
             '# backend = "git_branch"\n'
             '# repository = "owner/private-garden-state"\n'
@@ -1423,12 +1352,6 @@ def init_hub(
         "\n[worker]\n"
         'runner_id = "cloud-ci"\n'
         'default_agent = "claude"\n'
-        "max_runtime_sec = 3600\n"
-        "claim_ttl_sec = 4500\n"
-        "max_issues_per_run = 1\n"
-        "max_prs_per_run = 5\n"
-        "daily_cost_usd = 10.0\n"
-        "daily_max_runs = 20\n"
         "trusted_reviewers = []\n"
         "trusted_bots = []\n\n"
         f"{state_toml_block}"
@@ -1602,8 +1525,7 @@ def _render_external_garden_toml(
         "allowed_paths = []\n"
         'forbidden_paths = [".garden/**", ".github/workflows/**"]\n'
         "max_retries = 0\n"
-        "max_duration_sec = 600\n"
-        "max_cost_usd = 0.0\n\n"
+        "max_duration_sec = 600\n\n"
         "[checks.smoke]\n"
         'kind = "check"\n'
         f"command = [{cmd_json}]\n"

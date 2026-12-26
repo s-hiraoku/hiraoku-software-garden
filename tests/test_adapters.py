@@ -21,7 +21,6 @@ class ProviderAdapterTests(unittest.TestCase):
                 "mode": "propose_pr",
                 "allowed_paths": ["src/**"],
                 "forbidden_paths": [".garden/**", "docs/specs/app.md"],
-                "max_cost_usd": 1.0,
             },
             context={"failed_step_id": "s_unit", "failed_check": "unit"},
         )
@@ -46,12 +45,10 @@ class ProviderAdapterTests(unittest.TestCase):
                 name="codex_cli",
                 adapter="codex",
                 command=(sys.executable, str(stub)),
-                timeout_sec=30,
-                max_cost_usd=1.0,
             )
             step_dir = tmp_path / "step"
             resp, code = run_command_adapter(
-                cfg, self._sample_request(wt), worktree=wt, step_dir=step_dir
+                cfg, self._sample_request(wt), worktree=wt, step_dir=step_dir, timeout_sec=30
             )
             self.assertEqual(code, 0)
             self.assertEqual(resp.outcome, "completed")
@@ -88,12 +85,10 @@ class ProviderAdapterTests(unittest.TestCase):
                 name="claude_cli",
                 adapter="claude",
                 command=(sys.executable, str(stub)),
-                timeout_sec=30,
-                max_cost_usd=1.0,
             )
             step_dir = tmp_path / "step"
             resp, code = run_command_adapter(
-                cfg, self._sample_request(wt), worktree=wt, step_dir=step_dir
+                cfg, self._sample_request(wt), worktree=wt, step_dir=step_dir, timeout_sec=30
             )
             self.assertEqual(code, 0)
             self.assertEqual(resp.outcome, "needs_spec_decision")
@@ -117,11 +112,10 @@ class ProviderAdapterTests(unittest.TestCase):
                 name="agy_cli",
                 adapter="antigravity",
                 command=(sys.executable, str(stub), "{prompt}"),
-                timeout_sec=30,
             )
             step_dir = tmp_path / "step"
             resp, code = run_command_adapter(
-                cfg, self._sample_request(wt), worktree=wt, step_dir=step_dir
+                cfg, self._sample_request(wt), worktree=wt, step_dir=step_dir, timeout_sec=30
             )
             self.assertEqual(code, 0)
             self.assertEqual(resp.outcome, "failed")
@@ -166,7 +160,6 @@ class ProviderAdapterTests(unittest.TestCase):
                     "mode": "propose_pr",
                     "allowed_paths": ["src/**"],
                     "forbidden_paths": [".garden/**", "docs/specs/app.md"],
-                    "max_cost_usd": 1.0,
                 },
                 context={
                     "issue": {
@@ -189,12 +182,10 @@ class ProviderAdapterTests(unittest.TestCase):
                 name="gemini_cli",
                 adapter="gemini",
                 command=(sys.executable, str(stub)),
-                timeout_sec=30,
-                allow_unknown_cost=True,
             )
             step_dir = tmp_path / "step"
             resp, code = run_command_adapter(
-                cfg, req, worktree=wt, step_dir=step_dir
+                cfg, req, worktree=wt, step_dir=step_dir, timeout_sec=30
             )
             self.assertEqual(code, 0)
             self.assertEqual(resp.outcome, "completed")
@@ -203,7 +194,6 @@ class ProviderAdapterTests(unittest.TestCase):
             self.assertEqual(resp.usage.input_tokens, 420)
             self.assertEqual(resp.usage.output_tokens, 85)
             self.assertIsNone(resp.usage.cost_usd)
-            self.assertTrue(resp.usage.cost_unknown)
             prompt_text = (step_dir / "prompt.md").read_text(encoding="utf-8")
             self.assertIn("````markdown", prompt_text)
             self.assertIn("### Approved Issue Comments", prompt_text)
@@ -228,11 +218,9 @@ class ProviderAdapterTests(unittest.TestCase):
                 name="gemini_cli",
                 adapter="gemini",
                 command=(sys.executable, str(stub)),
-                timeout_sec=30,
-                allow_unknown_cost=True,
             )
             resp, code = run_command_adapter(
-                cfg, self._sample_request(wt), worktree=wt, step_dir=tmp_path / "step"
+                cfg, self._sample_request(wt), worktree=wt, step_dir=tmp_path / "step", timeout_sec=30
             )
             self.assertEqual(code, 0)
             self.assertEqual(resp.outcome, "failed")
@@ -265,12 +253,10 @@ class ProviderAdapterTests(unittest.TestCase):
                 name="gemini_cli",
                 adapter="gemini",
                 command=(sys.executable, str(stub)),
-                timeout_sec=30,
-                allow_unknown_cost=True,
             )
             step_dir = tmp_path / "step"
             resp, code = run_command_adapter(
-                cfg, self._sample_request(wt), worktree=wt, step_dir=step_dir
+                cfg, self._sample_request(wt), worktree=wt, step_dir=step_dir, timeout_sec=30
             )
             self.assertEqual(code, 0)
             self.assertEqual(resp.outcome, "completed")
@@ -280,5 +266,4 @@ class ProviderAdapterTests(unittest.TestCase):
             self.assertIsNone(resp.usage.cost_usd)
             saved = json.loads((step_dir / "response.json").read_text(encoding="utf-8"))
             self.assertEqual(saved["usage"]["input_tokens"], 900)
-            self.assertTrue(saved["usage"]["cost_unknown"])
             self.assertIsNone(saved["usage"]["cost_usd"])

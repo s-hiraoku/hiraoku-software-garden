@@ -235,8 +235,6 @@ class P0SecurityAndPackagingTests(unittest.TestCase):
                     name="claude_test",
                     adapter="claude",
                     command=("python3", "-c", agent_script),
-                    timeout_sec=30,
-                    max_cost_usd=0.0,
                 )
                 req = AgentRequest(
                     run_id="r1",
@@ -248,7 +246,9 @@ class P0SecurityAndPackagingTests(unittest.TestCase):
                     delegation={"mode": "propose_pr", "allowed_paths": ["src/**"]},
                     context={},
                 )
-                resp, exit_code = run_command_adapter(agent, req, worktree=wt, step_dir=step_dir)
+                resp, exit_code = run_command_adapter(
+                    agent, req, worktree=wt, step_dir=step_dir, timeout_sec=30
+                )
                 self.assertEqual(exit_code, 0)
                 self.assertEqual(resp.outcome, "failed")
                 self.assertIn("symlink", resp.summary.lower())
@@ -313,12 +313,10 @@ allowed_paths = ["src/**"]
 forbidden_paths = [".garden/**", "docs/specs/app.md"]
 max_retries = 0
 max_duration_sec = 120
-max_cost_usd = 1.0
 [agents.planner]
 adapter = "custom"
 command = ["python3", "-c", {json.dumps(plan_agent_cmd)}]
 timeout_sec = 30
-max_cost_usd = 1.0
 [checks.c1]
 command = ["python3", "-c", "pass"]
 covers = ["AC-001"]
@@ -418,7 +416,6 @@ allowed_paths = ["src/**"]
 forbidden_paths = [".garden/**", "docs/specs/app.md"]
 max_retries = 1
 max_duration_sec = 120
-max_cost_usd = 1.0
 [checks.c1]
 command = ["python3", "-c", "pass"]
 covers = ["AC-001"]
@@ -776,7 +773,6 @@ allowed_paths = []
 forbidden_paths = [".garden/**", "docs/specs/app.md"]
 max_retries = 1
 max_duration_sec = 120
-max_cost_usd = 0.0
 [checks.c_tamper]
 command = ["python3", "-c", {json.dumps(evil_chk_cmd)}]
 covers = ["AC-001"]

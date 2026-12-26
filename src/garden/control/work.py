@@ -14,7 +14,6 @@ Connects:
 
 from __future__ import annotations
 
-from collections.abc import Callable
 import json
 from pathlib import Path
 import shutil
@@ -22,6 +21,7 @@ import subprocess
 import tempfile
 from typing import Any
 
+from garden.core.adapters import USAGE_LIMIT_REASON
 from garden.core.artifacts import _extract_explicit_hub_id
 from garden.core.definition import DefinitionError, ensure_flow_available
 from garden.core.engine import VERDICT_EXIT_CODES, run_flow
@@ -245,11 +245,6 @@ def work_issue(
     trust_pr_code: bool = False,
     garden_dir: Path | None = None,
     hub_id: str | None = None,
-    before_agent_step: Callable[[dict[str, Any]], bool | tuple[bool, str | None]] | None = None,
-    on_usage: Callable[[dict[str, Any]], None] | None = None,
-    on_pr_watch_round: Callable[[dict[str, Any]], None] | None = None,
-    on_pr_watch_agent_usage: Callable[[dict[str, Any]], None] | None = None,
-    can_run_pr_agent_fix: Callable[..., bool | tuple[bool, str | None]] | None = None,
     require_observe_only: bool = False,
     partial_work: PartialWorkStore | None = None,
 ) -> dict[str, Any]:
@@ -319,12 +314,9 @@ def work_issue(
         marked_running = True
 
     try:
-        reported_via_engine = False
         run_flow_extra: dict[str, Any] = {}
         if partial_work is not None:
             run_flow_extra["partial_work"] = partial_work
-        if before_agent_step is not None:
-            run_flow_extra["before_agent_step"] = before_agent_step
         if agent_name is not None:
             run_flow_extra["agent_name"] = agent_name
         if worker_default_agent is not None:
@@ -335,13 +327,6 @@ def work_issue(
             run_flow_extra["agent_override_strict"] = False
         if fallback_agents_strict:
             run_flow_extra["fallback_agents_strict"] = True
-        if on_usage is not None:
-            def _engine_usage_cb(step_info: dict[str, Any]) -> None:
-                nonlocal reported_via_engine
-                reported_via_engine = True
-                on_usage(step_info)
-
-            run_flow_extra["on_agent_usage"] = _engine_usage_cb
 
         run_res = run_flow(
             root,
@@ -363,18 +348,8 @@ def work_issue(
             run_res.run_dir, run_res.run_data.get("steps")
         )
         usage_payload = run_res.run_data.get("usage")
-        max_cost_usd = (run_res.run_data.get("effective_delegation") or {}).get(
-            "max_cost_usd"
-        )
-        if on_usage is not None and not reported_via_engine:
-            on_usage(
-                {
-                    "usage": usage_payload,
-                    "max_cost_usd": max_cost_usd,
-                    "agent_steps_executed": agent_steps_executed,
-                    "skipped_duplicate": run_res.skipped_duplicate,
-                }
-            )
+        escalation = run_res.run_data.get("escalation") or {}
+        usage_limited = escalation.get("reason") == USAGE_LIMIT_REASON
         summary: dict[str, Any] = {
             "target": str(root),
             "issue_number": effective_issue_num,
@@ -391,14 +366,15 @@ def work_issue(
             "issue_note_warning": None,
             "issue_report": None,
             "usage": usage_payload,
-            "max_cost_usd": max_cost_usd,
             "agent_steps_executed": agent_steps_executed,
             "watch": None,
+            "usage_limited": usage_limited,
             "exit_code": run_res.exit_code,
         }
 
         if run_res.verdict != "SATISFIED" or run_res.run_dir is None:
-            if should_touch_github_issue and run_res.run_dir is not None:
+            # A used-up plan limit asks nothing of a person, so the Issue stays as it was.
+            if should_touch_github_issue and run_res.run_dir is not None and not usage_limited:
                 assert effective_issue_num is not None
                 summary["issue_report"] = post_github_report(
                     run_res.run_dir, effective_issue_num, cwd=root, gh_repo=gh_repo
@@ -527,12 +503,6 @@ def work_issue(
             watch_extra["agent_override_strict"] = False
         if fallback_agents_strict:
             watch_extra["fallback_agents_strict"] = True
-        if on_pr_watch_round is not None:
-            watch_extra["on_round_complete"] = on_pr_watch_round
-        if on_pr_watch_agent_usage is not None:
-            watch_extra["on_agent_usage"] = on_pr_watch_agent_usage
-        if can_run_pr_agent_fix is not None:
-            watch_extra["can_run_agent_fix"] = can_run_pr_agent_fix
         watch_res = watch_pr(
             root,
             int(summary["pr_number"]),

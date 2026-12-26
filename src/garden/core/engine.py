@@ -15,6 +15,7 @@ from garden import __version__ as CLI_VERSION
 from garden.core.adapters import (
     AgentRequest,
     AgentResponse,
+    USAGE_LIMIT_REASON,
     classify_agent_fallback_reason,
     resolve_agent_candidates,
     run_command_adapter,
@@ -525,8 +526,6 @@ def run_flow(
     issue_context: dict[str, Any] | None = None,
     fetch_issue: bool = False,
     garden_dir: Path | None = None,
-    before_agent_step: Callable[[dict[str, Any]], bool | tuple[bool, str | None]] | None = None,
-    on_agent_usage: Callable[[dict[str, Any]], None] | None = None,
     require_observe_only: bool = False,
     agent_name: str | None = None,
     worker_default_agent: str | None = None,
@@ -812,7 +811,6 @@ def run_flow(
                 "mode": eff_delegation.mode,
                 "max_retries": eff_delegation.max_retries,
                 "max_duration_sec": eff_delegation.max_duration_sec,
-                "max_cost_usd": eff_delegation.max_cost_usd,
             },
             "worktree_branch": worktree_branch,
             "verified_commit": verified_commit,
@@ -874,12 +872,12 @@ def run_flow(
 
     validated_plan: dict[str, Any] | None = None
     criteria_reports: tuple[CriterionReport, ...] = ()
+    agent_sec_used = 0.0
     usage_totals: dict[str, Any] = {
         "input_tokens": 0,
         "output_tokens": 0,
         "cost_usd": 0.0,
         "cost_known_usd": 0.0,
-        "cost_unknown": False,
     }
 
     # Preflight gate: unapproved spec -> NEEDS_HUMAN
@@ -951,7 +949,7 @@ def run_flow(
     requested_report_kind = "auto"
 
     resumed_work: PartialWork | None = None
-    # A stop that says nothing about the changes: the agent was unavailable, out of budget, or asked.
+    # A stop that says nothing about the changes: the agent was unavailable or asked.
     stopped_without_fault = False
     partial_work_result: dict[str, Any] = {}
 
@@ -1084,7 +1082,7 @@ def run_flow(
         agent_step: StepConfig, context: dict[str, Any]
     ) -> tuple[AgentResponse, bool]:
         nonlocal needs_human, inconclusive_occurred, escalation, validated_plan, criteria_reports
-        nonlocal stopped_without_fault
+        nonlocal agent_sec_used, stopped_without_fault
         assert agent_step.agent is not None
         candidates = _step_agent_candidates(agent_step)
         assert candidates
@@ -1176,14 +1174,16 @@ def run_flow(
                 }
                 return AgentResponse(outcome="failed", summary=str(error)), False
 
-            remaining_budget = max(
-                0.0, eff_delegation.max_cost_usd - usage_totals["cost_known_usd"]
-            )
-            effective_step_cost_cap = (
-                min(agent_cfg.max_cost_usd, remaining_budget)
-                if agent_cfg.max_cost_usd is not None
-                else remaining_budget
-            )
+            remaining_sec = eff_delegation.max_duration_sec - agent_sec_used
+            if remaining_sec <= 0:
+                needs_human = True
+                detail = f"agents used up max_duration_sec ({eff_delegation.max_duration_sec}s)"
+                escalation = {
+                    "kind": "escalation",
+                    "reason": "duration_limit_exceeded",
+                    "detail": detail,
+                }
+                return AgentResponse(outcome="failed", summary=detail), False
 
             resolved_step_skills, toolbox_skills = build_step_skill_context(
                 worktree_path,
@@ -1207,38 +1207,9 @@ def run_flow(
                     "mode": eff_delegation.mode,
                     "allowed_paths": list(eff_delegation.allowed_paths),
                     "forbidden_paths": list(eff_delegation.forbidden_paths),
-                    "max_cost_usd": effective_step_cost_cap,
                 },
                 context=enriched_context,
             )
-
-            if before_agent_step is not None:
-                gate = before_agent_step(
-                    {
-                        "step_id": agent_step.id,
-                        "agent": agent_cfg.name,
-                        "max_cost_usd": effective_step_cost_cap,
-                    }
-                )
-                if isinstance(gate, tuple):
-                    gate_ok, gate_reason = bool(gate[0]), gate[1]
-                else:
-                    gate_ok, gate_reason = bool(gate), None
-                if not gate_ok:
-                    needs_human = True
-                    stopped_without_fault = True
-                    escalation = {
-                        "kind": "escalation",
-                        "reason": str(gate_reason or "daily_budget_exceeded"),
-                        "detail": f"agent step '{agent_step.id}' blocked by budget/reservation gate",
-                    }
-                    return (
-                        AgentResponse(
-                            outcome="failed",
-                            summary=str(gate_reason or "daily_budget_exceeded"),
-                        ),
-                        False,
-                    )
 
             def hash_worktree() -> dict[str, str]:
                 return hash_changes_since(
@@ -1248,44 +1219,35 @@ def run_flow(
                     ignore_prefixes=guard_ignore_prefixes,
                 )
 
+            attempt_started = time.monotonic()
             files_before = hash_worktree() if criteria_reports else {}
             if agent_cfg.adapter == "mock":
                 response, exit_code = run_mock_adapter(
-                    agent_cfg, request, worktree=worktree_path, step_dir=attempt_dir
+                    agent_cfg,
+                    request,
+                    worktree=worktree_path,
+                    step_dir=attempt_dir,
+                    timeout_sec=remaining_sec,
                 )
             else:
                 response, exit_code = run_command_adapter(
-                    agent_cfg, request, worktree=worktree_path, step_dir=attempt_dir
+                    agent_cfg,
+                    request,
+                    worktree=worktree_path,
+                    step_dir=attempt_dir,
+                    timeout_sec=remaining_sec,
                 )
 
             if criteria_reports and hash_worktree() != files_before:
                 # The earlier claims were made about other file contents.
                 criteria_reports = ()
 
-            step_cost_usd = response.usage.cost_usd
-            if (
-                response.outcome == "timeout"
-                and step_cost_usd == 0.0
-                and response.usage.input_tokens == 0
-                and response.usage.output_tokens == 0
-            ):
-                step_cost_usd = None
+            agent_sec_used += time.monotonic() - attempt_started
 
-            elapsed = time.monotonic() - started_mono
-            projected_cost_known = (
-                round(usage_totals["cost_known_usd"] + step_cost_usd, 6)
-                if step_cost_usd is not None
-                else usage_totals["cost_known_usd"]
-            )
             guard_res = verify_post_agent_guard(
                 worktree_path,
                 target_commit,
                 eff_delegation,
-                step_cost_usd=step_cost_usd,
-                agent_max_cost_usd=agent_cfg.max_cost_usd,
-                cumulative_cost_usd=projected_cost_known,
-                allow_unknown_cost=agent_cfg.allow_unknown_cost,
-                elapsed_sec=elapsed,
                 baseline_untracked=baseline_untracked,
                 ignore_prefixes=guard_ignore_prefixes,
             )
@@ -1296,73 +1258,28 @@ def run_flow(
                 for rel, prev_hash in pre_changed_hashes.items()
             )
             attempt_mutated_worktree = bool(newly_changed or mutated_existing)
-            only_zero_token_cost_unverifiable = (
-                not guard_res.ok
-                and bool(guard_res.violations)
-                and all("cost_unverifiable" in v for v in guard_res.violations)
-                and response.usage.input_tokens == 0
-                and response.usage.output_tokens == 0
-                and not attempt_mutated_worktree
-            )
-
-            provider_failure = None
-            if response.outcome == "failed" and not attempt_mutated_worktree:
-                provider_failure = classify_agent_fallback_reason(
+            # Why the agent could not work at all, such as a used-up plan limit.
+            unavailable_reason: str | None = None
+            if response.outcome == "failed" and guard_res.ok:
+                unavailable_reason = classify_agent_fallback_reason(
                     adapter=agent_cfg.adapter,
                     response=response,
                     exit_code=exit_code,
                     step_dir=attempt_dir,
                 )
             fallback_reason = (
-                provider_failure
-                if not is_last_candidate
-                and (guard_res.ok or only_zero_token_cost_unverifiable)
-                and elapsed <= eff_delegation.max_duration_sec
-                else None
+                None if is_last_candidate or attempt_mutated_worktree else unavailable_reason
             )
-
-            recorded_step_cost = step_cost_usd
-            if (
-                fallback_reason is not None
-                and recorded_step_cost is None
-                and response.usage.input_tokens == 0
-                and response.usage.output_tokens == 0
-            ):
-                recorded_step_cost = 0.0
 
             usage_totals["input_tokens"] += response.usage.input_tokens
             usage_totals["output_tokens"] += response.usage.output_tokens
-            if recorded_step_cost is None:
-                usage_totals["cost_unknown"] = True
+            usage_totals["cost_known_usd"] = round(
+                usage_totals["cost_known_usd"] + (response.usage.cost_usd or 0.0), 6
+            )
+            if response.usage.cost_usd is None:
                 usage_totals["cost_usd"] = None
-            else:
-                usage_totals["cost_known_usd"] = round(
-                    usage_totals["cost_known_usd"] + recorded_step_cost, 6
-                )
-                if not usage_totals["cost_unknown"]:
-                    usage_totals["cost_usd"] = usage_totals["cost_known_usd"]
-
-            if on_agent_usage is not None:
-                step_max_cost = (
-                    agent_cfg.max_cost_usd
-                    if agent_cfg.max_cost_usd is not None
-                    else eff_delegation.max_cost_usd
-                )
-                on_agent_usage(
-                    {
-                        "step_id": agent_step.id,
-                        "agent": agent_cfg.name,
-                        "usage": {
-                            "input_tokens": response.usage.input_tokens,
-                            "output_tokens": response.usage.output_tokens,
-                            "cost_usd": recorded_step_cost,
-                            "cost_unknown": recorded_step_cost is None,
-                        },
-                        "max_cost_usd": step_max_cost,
-                        "agent_steps_executed": 1,
-                        "skipped_duplicate": False,
-                    }
-                )
+            elif usage_totals["cost_usd"] is not None:
+                usage_totals["cost_usd"] = usage_totals["cost_known_usd"]
 
             if fallback_reason is not None:
                 fallback_attempts.append(
@@ -1414,9 +1331,8 @@ def run_flow(
                 # Invalidate cached check results whenever files changed
                 check_cache.clear()
 
-            # An unavailable provider did not exercise the resumed patch,
-            # including when its response had no cost for the guard to verify.
-            stopped_without_fault = provider_failure not in (None, "timeout")
+            # An unavailable provider did not exercise the resumed patch.
+            stopped_without_fault = unavailable_reason not in (None, "timeout")
             if not guard_res.ok:
                 needs_human = True
                 escalation = {
@@ -1434,6 +1350,16 @@ def run_flow(
                     "reason": "needs_spec_decision",
                     "detail": response.summary,
                     "question": response.question,
+                }
+                return response, False
+
+            if unavailable_reason == "rate_limit":
+                # Not a question for a person: the same work can run once the limit resets.
+                inconclusive_occurred = True
+                escalation = {
+                    "kind": "escalation",
+                    "reason": USAGE_LIMIT_REASON,
+                    "detail": response.summary,
                 }
                 return response, False
 
@@ -1619,15 +1545,6 @@ def run_flow(
         for step in flow.steps:
             if step.run_on_demand:
                 continue
-
-            if time.monotonic() - started_mono > eff_delegation.max_duration_sec:
-                needs_human = True
-                escalation = {
-                    "kind": "escalation",
-                    "reason": "duration_limit_exceeded",
-                    "detail": f"flow exceeded max_duration_sec ({eff_delegation.max_duration_sec}s)",
-                }
-                break
 
             if step.type == "check":
                 assert step.check is not None

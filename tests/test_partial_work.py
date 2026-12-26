@@ -42,13 +42,13 @@ HALF_DONE = (
 HANG = "time.sleep(60)\n"
 
 
-def _answer(cost: float = 0.1, outcome: str = "completed") -> str:
+def _answer(outcome: str = "completed") -> str:
     return (
         "inner = '```json\\n' + json.dumps({'schema_version': 1, "
         f"'outcome': {outcome!r}, 'summary': 's', 'changed_files': [], "
         "'question': {'prompt': 'which?'}}) + '\\n```'\n"
         "print(json.dumps({'type': 'result', 'result': inner, 'model': 'm', "
-        f"'total_cost_usd': {cost}, 'usage': {{'input_tokens': 5, 'output_tokens': 5}}}}))\n"
+        "'total_cost_usd': 0.1, 'usage': {'input_tokens': 5, 'output_tokens': 5}}))\n"
     )
 
 
@@ -109,16 +109,16 @@ class ResumePartialWorkTests(unittest.TestCase):
             fallback_agents=fallback_agents,
         )
 
-    def _use_short_agent_timeout(self) -> None:
+    def _use_short_time_limit(self) -> None:
         repo = self.repo
         toml = repo / ".garden" / "garden.toml"
         toml.write_text(
             toml.read_text(encoding="utf-8").replace(
-                "timeout_sec = 30\nmax_cost_usd", "timeout_sec = 2\nmax_cost_usd"
+                "max_duration_sec = 120", "max_duration_sec = 2"
             ),
             encoding="utf-8",
         )
-        _git(repo, "commit", "-qam", "short agent timeout")
+        _git(repo, "commit", "-qam", "short time limit")
 
     def _run(self, script: str | None, repo: Path | None = None) -> EngineRunResult:
         if script is not None:
@@ -139,7 +139,7 @@ class ResumePartialWorkTests(unittest.TestCase):
         self.assertIsNotNone(self.store.work)
 
     def test_timeout_keeps_the_changes_and_the_next_run_finishes_them(self) -> None:
-        self._use_short_agent_timeout()
+        self._use_short_time_limit()
         stopped = self._run(HALF_DONE + HANG)
         self.assertEqual(stopped.verdict, "NEEDS_HUMAN")
         self.assertIn("timed out", stopped.run_data["escalation"]["detail"])
@@ -155,16 +155,20 @@ class ResumePartialWorkTests(unittest.TestCase):
         commit = done.run_data["verified_commit"]
         self.assertEqual(_git(self.repo, "show", f"{commit}:src/new.py"), "X = 1")
 
-    def test_cost_overrun_and_question_keep_the_changes(self) -> None:
-        for script, reason in (
-            (HALF_DONE + _answer(cost=1.9), "delegation_violation"),
-            (HALF_DONE + _answer(outcome="needs_spec_decision"), "needs_spec_decision"),
-        ):
-            with self.subTest(reason):
-                self.store.clear()
-                self._run(script)
-                assert self.store.work is not None
-                self.assertEqual(self.store.work.stop_reason, reason)
+    def test_the_time_limit_covers_every_attempt_together(self) -> None:
+        self._use_short_time_limit()
+        started = time.monotonic()
+        res = self._run(PRELUDE + "time.sleep(1.2)\n" + _answer())
+        self.assertIn("timed out", res.run_data["escalation"]["detail"])
+        # One attempt fits into the 2 seconds; the retry only gets what is left of them.
+        self.assertLess(time.monotonic() - started, 10)
+        self.assertEqual(res.run_data["retries_used"], 1)
+        self.assertIsNone(res.run_data["usage"]["cost_usd"])
+
+    def test_question_keeps_the_changes(self) -> None:
+        self._run(HALF_DONE + _answer(outcome="needs_spec_decision"))
+        assert self.store.work is not None
+        self.assertEqual(self.store.work.stop_reason, "needs_spec_decision")
 
     def test_resumed_changes_still_have_to_pass_the_checks(self) -> None:
         self._stop_half_done()
@@ -186,24 +190,11 @@ class ResumePartialWorkTests(unittest.TestCase):
         patch = self.store.work.patch
         _write_claude_rate_limit_stub(self.claude)
         for _ in range(3):
-            self.assertEqual(self._run(None).verdict, "NEEDS_HUMAN")
+            result = self._run(None)
+            self.assertEqual(result.verdict, "INCONCLUSIVE")
+            self.assertEqual(result.run_data["escalation"]["reason"], "usage_limit")
             assert self.store.work is not None
             self.assertEqual((self.store.work.patch, self.store.work.resumed_failures), (patch, 0))
-
-    def test_provider_limit_without_cost_does_not_discard_resumed_work(self) -> None:
-        self._stop_half_done()
-        original = self.store.work
-        self.assertIsNotNone(original)
-        _write_claude_rate_limit_stub(self.claude)
-        stub = self.claude.read_text().replace("  'total_cost_usd': 0.0,\n", "")
-        self.claude.write_text(stub)
-        for _ in range(2):
-            result = self._run(None)
-            self.assertEqual(result.run_data["escalation"]["reason"], "delegation_violation")
-            self.assertIn("cost_unverifiable", result.run_data["escalation"]["detail"])
-            self.assertIsNotNone(self.store.work)
-            self.assertEqual(self.store.work.patch, original.patch)
-            self.assertEqual(self.store.work.resumed_failures, 0)
 
     def test_resumed_changes_do_not_block_the_fallback_agent(self) -> None:
         repo = self._repo("with-fallback", fallback_agents=["gemini"])
@@ -257,7 +248,7 @@ class ResumePartialWorkTests(unittest.TestCase):
         self.assertEqual(done.verdict, "SATISFIED", done.run_data)
 
     def test_nothing_the_agent_started_writes_after_the_timeout(self) -> None:
-        self._use_short_agent_timeout()
+        self._use_short_time_limit()
         late = self.tmp / "late"
         child = f"import time; time.sleep(4); open({str(late)!r}, 'w')"
         self._run(
@@ -268,7 +259,7 @@ class ResumePartialWorkTests(unittest.TestCase):
 
 
 class CapturePartialPatchTests(unittest.TestCase):
-    DELEGATION = DelegationConfig("propose_pr", ("**",), (), 0, 60, 1.0)
+    DELEGATION = DelegationConfig("propose_pr", ("**",), (), 0, 60)
     SECRET = b"local-test-value-2813"
 
     def setUp(self) -> None:

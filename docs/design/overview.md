@@ -185,7 +185,6 @@ allowed_paths = []
 forbidden_paths = [".garden/**", "docs/specs/**", ".github/workflows/**"]
 max_retries = 0
 max_duration_sec = 600
-max_cost_usd = 0.0
 
 [checks.restore_draft]
 kind = "check"

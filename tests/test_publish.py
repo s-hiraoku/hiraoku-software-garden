@@ -262,19 +262,12 @@ mode = "propose_pr"
 allowed_paths = ["src/**"]
 max_retries = 1
 max_duration_sec = 120
-max_cost_usd = 2.0
 [checks.verify_ready]
 command = ["python3", "-c", "assert open('src/app.txt').read().strip() == 'READY'"]
 covers = ["AC-001", "AC-002", "INV-001"]
 [agents.gemini_coder]
 adapter = "gemini"
 command = [{json.dumps(sys.executable)}, {json.dumps(str(gemini_stub))}]
-timeout_sec = 30
-allow_unknown_cost = true
-[agents.gemini_strict]
-adapter = "gemini"
-command = [{json.dumps(sys.executable)}, {json.dumps(str(gemini_stub))}]
-timeout_sec = 30
 [flows.implement_issue]
 scope = "all_specs"
 [[flows.implement_issue.steps]]
@@ -283,17 +276,6 @@ type = "agent"
 agent = "gemini_coder"
 purpose = "implement"
 [[flows.implement_issue.steps]]
-id = "verify"
-type = "check"
-check = "verify_ready"
-[flows.implement_issue_strict_cost]
-scope = "all_specs"
-[[flows.implement_issue_strict_cost.steps]]
-id = "impl"
-type = "agent"
-agent = "gemini_strict"
-purpose = "implement"
-[[flows.implement_issue_strict_cost.steps]]
 id = "verify"
 type = "check"
 check = "verify_ready"
@@ -385,27 +367,7 @@ check = "verify_ready"
                 self.assertIn("#77", str(ctx.exception))
                 self.assertIn("timed out", str(ctx.exception))
 
-            # Without allow_unknown_cost = true, unknown Gemini cost fails closed in guard -> NEEDS_HUMAN
-            strict_proc = run_cli(
-                "run",
-                "implement_issue_strict_cost",
-                "--target",
-                str(repo),
-                "--issue-file",
-                str(issue_file),
-                "--json",
-            )
-            self.assertEqual(strict_proc.returncode, 4, strict_proc.stderr + strict_proc.stdout)
-            strict_payload = json.loads(strict_proc.stdout)
-            self.assertEqual(strict_payload["verdict"], "NEEDS_HUMAN")
-            self.assertTrue(strict_payload["run"]["usage"]["cost_unknown"])
-            self.assertIsNone(strict_payload["run"]["usage"]["cost_usd"])
-            self.assertIn(
-                "flow_cost_unverifiable",
-                json.dumps(strict_payload["run"]["escalation"]),
-            )
-
-            # With allow_unknown_cost = true, run succeeds while recording cost as unknown
+            # The CLI reports no cost: the run succeeds and records it as unknown
             run_proc = run_cli(
                 "run",
                 "implement_issue",
@@ -420,7 +382,6 @@ check = "verify_ready"
             self.assertEqual(payload["verdict"], "SATISFIED")
             self.assertEqual(payload["run"]["issue"]["number"], 77)
             self.assertEqual(payload["run"]["issue"]["title"], "Set app state to READY")
-            self.assertTrue(payload["run"]["usage"]["cost_unknown"])
             self.assertIsNone(payload["run"]["usage"]["cost_usd"])
             summary_path = Path(payload["run_dir"]) / "summary.md"
             self.assertIn("費用 不明", summary_path.read_text(encoding="utf-8"))

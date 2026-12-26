@@ -47,13 +47,13 @@ _FINGERPRINT_BEGIN = "# BEGIN SOURCE_FINGERPRINTS"
 _FINGERPRINT_END = "# END SOURCE_FINGERPRINTS"
 # BEGIN SOURCE_FINGERPRINTS
 SOURCE_FINGERPRINTS: dict[str, str] = {
-    "src/garden/core/engine.py": "eb463d0db81c82f05f1044316b265acb7175661e16daf0b7e523eb6e7fc08daf",
+    "src/garden/core/engine.py": "697b1d48dbf650a24608aadc41a63a165defb1e2d86ada8f695c35a5df3f2082",
     "src/garden/core/artifacts.py": "ffb39cd61aa34439cde5370f6e39e7ee47e39f4475da91529333782587969616",
-    "src/garden/core/definition.py": "927f1171e363070f6abfddeb7ec6a833a65f8450310f01470a12b2e8123c3c19",
-    "src/garden/core/guard.py": "40664f184604b62d7d15a0975b6006bc99151cb6d313bc201e79815e236d6872",
+    "src/garden/core/definition.py": "45e85ca7bd2992f4d367da88756d4b7e3ced6e029300d7323814fe4393605b08",
+    "src/garden/core/guard.py": "cd799d34de0b086201e0026fb2768d3cb14ea4a1e2ff245f886017c509db8ff9",
     "src/garden/core/publish.py": "36aa6893e10d6f30a9b1df3b1109a50ce3613a46be035241b84fe47ef086192d",
     "src/garden/control/intake.py": "32c5007cb8c79e37f9dab5d30026e97683d6e2384e9d4113ce882767645edb5b",
-    "src/garden/control/worker.py": "5af9a1bc6dfcffa8405e491a1b37c11563046854fc8bf7a447198d6a5f1533f0",
+    "src/garden/control/worker.py": "a4ba811f4559e4623c169d291f58eafa3cd346089ad2ee1e54d7a0b63ba5aa0c",
     "src/garden/control/handoff/__init__.py": "c98d79199f0b3bdc2e353664a85a7c464ee812bfff44826449ef95901adea8cb",
 }
 # END SOURCE_FINGERPRINTS
@@ -271,10 +271,10 @@ def _make_definition(
         '[spec]\npaths = ["docs/specs/app.md"]\napproval_branch = "main"\n'
         f'[delegation]\nmode = "{default_mode}"\nallowed_paths = {allowed}\n'
         f"forbidden_paths = []\nmax_retries = {delegation_max_retries}\n"
-        "max_duration_sec = 60\nmax_cost_usd = 5.0\n"
+        "max_duration_sec = 60\n"
         '[checks.c1]\nkind = "check"\ncommand = ["true"]\ncovers = ["AC-001"]\n'
         '[checks.c2]\nkind = "check"\ncommand = ["true"]\ncovers = ["AC-002", "INV-001"]\n'
-        '[agents.default]\nadapter = "mock"\ncommand = ["true"]\nmax_cost_usd = 2.0\n'
+        '[agents.default]\nadapter = "mock"\ncommand = ["true"]\n'
         f'[flows.target]\nscope = "{scope}"\n'
         + "\n".join(steps_parts)
     )
@@ -369,7 +369,7 @@ class _ScenarioHarness:
             evidence_dir=str(step_dir / "evidence"),
         )
 
-    def fake_mock_adapter(self, agent_cfg, request, *, worktree, step_dir):
+    def fake_mock_adapter(self, agent_cfg, request, *, worktree, step_dir, timeout_sec):
         outcome, _guard_ok, mutates = self.agent_plan[min(self.ag_idx, len(self.agent_plan) - 1)]
         self.ag_idx += 1
         if mutates:
@@ -662,7 +662,7 @@ def check_delegation_monotonicity() -> dict[str, Any]:
     modes = ("observe_only", "propose_pr", "auto_merge")
     allowed_sets = ((), ("src/**",), ("src/**", "tests/**"))
     retries_vals = (0, 1, 2)
-    cost_vals = (0.0, 2.0, 5.0)
+    duration_vals = (60, 120, 3600)
     req_check_sets = ((), ("c1",), ("c1", "c2"))
     valid_checks = {"c1", "c2"}
 
@@ -673,8 +673,8 @@ def check_delegation_monotonicity() -> dict[str, Any]:
         flow_allowed,
         base_ret,
         flow_ret,
-        base_cost,
-        flow_cost,
+        base_dur,
+        flow_dur,
         base_req,
         flow_req,
     ) in itertools.product(
@@ -684,8 +684,8 @@ def check_delegation_monotonicity() -> dict[str, Any]:
         allowed_sets,
         retries_vals,
         retries_vals,
-        cost_vals,
-        cost_vals,
+        duration_vals,
+        duration_vals,
         req_check_sets,
         req_check_sets,
     ):
@@ -699,8 +699,7 @@ def check_delegation_monotonicity() -> dict[str, Any]:
             allowed_paths=base_allowed,
             forbidden_paths=(".garden/**", "docs/specs/app.md"),
             max_retries=base_ret,
-            max_duration_sec=60,
-            max_cost_usd=base_cost,
+            max_duration_sec=base_dur,
             require_checks=base_req,
         )
         override = {
@@ -708,8 +707,7 @@ def check_delegation_monotonicity() -> dict[str, Any]:
             "allowed_paths": list(flow_allowed),
             "forbidden_paths": [],
             "max_retries": flow_ret,
-            "max_duration_sec": 60,
-            "max_cost_usd": flow_cost,
+            "max_duration_sec": flow_dur,
             "require_checks": list(flow_req),
         }
         should_reject = (
@@ -718,7 +716,7 @@ def check_delegation_monotonicity() -> dict[str, Any]:
             or (flow_mode != "observe_only" and not flow_allowed)
             or (not set(flow_allowed).issubset(set(base_allowed)))
             or flow_ret > base_ret
-            or flow_cost > base_cost
+            or flow_dur > base_dur
             or (not set(base_req).issubset(set(flow_req)))
         )
         try:
@@ -729,8 +727,8 @@ def check_delegation_monotonicity() -> dict[str, Any]:
                     {
                         "description": "valid stricter delegation was unexpectedly rejected",
                         "meta": {
-                            "base": (base_mode, base_allowed, base_ret, base_cost, base_req),
-                            "flow": (flow_mode, flow_allowed, flow_ret, flow_cost, flow_req),
+                            "base": (base_mode, base_allowed, base_ret, base_dur, base_req),
+                            "flow": (flow_mode, flow_allowed, flow_ret, flow_dur, flow_req),
                         },
                     }
                 )
@@ -741,8 +739,8 @@ def check_delegation_monotonicity() -> dict[str, Any]:
                 {
                     "description": "relaxed delegation was accepted by validator",
                     "meta": {
-                        "base": (base_mode, base_allowed, base_ret, base_cost, base_req),
-                        "flow": (flow_mode, flow_allowed, flow_ret, flow_cost, flow_req),
+                        "base": (base_mode, base_allowed, base_ret, base_dur, base_req),
+                        "flow": (flow_mode, flow_allowed, flow_ret, flow_dur, flow_req),
                     },
                 }
             )
@@ -896,14 +894,12 @@ def _make_thin_definition(
             "[agents.a1]\n"
             'adapter = "mock"\n'
             'command = ["true"]\n'
-            "max_cost_usd = 2.0\n"
         )
     if agent_count >= 2:
         agents_block += (
             "[agents.a2]\n"
             'adapter = "mock"\n'
             'command = ["true"]\n'
-            "max_cost_usd = 2.0\n"
         )
     wf_block = f'[workflow]\ndefault_agent = "{default_agent}"\n' if default_agent else ""
     proposed_block = (
@@ -919,7 +915,7 @@ def _make_thin_definition(
         '[spec]\npaths = ["docs/specs/app.md"]\napproval_branch = "main"\n'
         f'[delegation]\nmode = "{default_mode}"\nallowed_paths = {allowed}\n'
         f"forbidden_paths = []\nmax_retries = {delegation_max_retries}\n"
-        "max_duration_sec = 60\nmax_cost_usd = 5.0\n"
+        "max_duration_sec = 60\n"
         '[checks.c1]\nkind = "check"\ncommand = ["true"]\ncovers = ["AC-001"]\n'
         '[checks.c2]\nkind = "check"\ncommand = ["true"]\ncovers = ["AC-002", "INV-001"]\n'
         f"{proposed_block}"
@@ -1143,7 +1139,7 @@ def check_synthesized_flow_invariants() -> dict[str, Any]:
                         detail=st,
                     )
 
-                def fake_mock_adapter(agent_cfg, request, *, worktree, step_dir):
+                def fake_mock_adapter(agent_cfg, request, *, worktree, step_dir, timeout_sec):
                     state["agent_calls"] += 1
                     if ag_mutates and guard_ok:
                         state["gen"] += 1
@@ -1770,7 +1766,7 @@ def check_intake_no_direct_work_invariants() -> dict[str, Any]:
             '[spec]\npaths = ["specs/notifications.md"]\napproval_branch = "main"\n'
             '[delegation]\nmode = "propose_pr"\nallowed_paths = ["src/**"]\n'
             'forbidden_paths = [".garden/**", "specs/notifications.md"]\n'
-            'max_retries = 1\nmax_duration_sec = 120\nmax_cost_usd = 1.0\nrequire_checks = ["noop"]\n'
+            'max_retries = 1\nmax_duration_sec = 120\nrequire_checks = ["noop"]\n'
             '[checks.noop]\nkind = "check"\ncommand = ["true"]\ntimeout_sec = 30\n'
             '[flows.implement]\nscope = "flow_checks"\n'
             '[[flows.implement.steps]]\nid = "c1"\ntype = "check"\ncheck = "noop"\n'

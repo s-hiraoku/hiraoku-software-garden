@@ -8,7 +8,7 @@ import os
 from pathlib import Path
 import subprocess
 
-from garden.core.adapters.base import AgentRequest, AgentResponse, AgentUsage, load_agent_response
+from garden.core.adapters.base import AgentRequest, AgentResponse, load_agent_response
 from garden.core.adapters.providers import (
     build_agent_prompt,
     extract_provider_usage,
@@ -41,6 +41,7 @@ def run_command_adapter(
     *,
     worktree: Path,
     step_dir: Path,
+    timeout_sec: float,
     env_override: dict[str, str] | None = None,
     command_prefix: tuple[str, ...] = (),
 ) -> tuple[AgentResponse, int | None]:
@@ -66,7 +67,6 @@ def run_command_adapter(
             AgentResponse(
                 outcome="failed",
                 summary=f"refusing tampered agent step input artifact: {init_err}",
-                usage=AgentUsage(cost_usd=None),
             ),
             None,
         )
@@ -99,7 +99,7 @@ def run_command_adapter(
             cwd=worktree,
             env=env,
             input=stdin_text,
-            timeout=agent.timeout_sec,
+            timeout=timeout_sec,
             cleanup_on_success=True,
         )
     except subprocess.TimeoutExpired as error:
@@ -118,7 +118,7 @@ def run_command_adapter(
         return (
             AgentResponse(
                 outcome="failed",
-                summary=f"agent command timed out after {agent.timeout_sec}s",
+                summary=f"agent command timed out after {timeout_sec:.0f}s",
             ),
             None,
         )
@@ -150,7 +150,6 @@ def run_command_adapter(
             AgentResponse(
                 outcome="failed",
                 summary=f"refusing symlinked agent step artifact: {tamper_err}",
-                usage=AgentUsage(cost_usd=None),
             ),
             proc.returncode,
         )
@@ -162,7 +161,6 @@ def run_command_adapter(
             AgentResponse(
                 outcome="failed",
                 summary=f"refusing symlinked agent response file: {err}",
-                usage=AgentUsage(cost_usd=None),
             ),
             proc.returncode,
         )
@@ -175,7 +173,6 @@ def run_command_adapter(
                 response = AgentResponse(
                     outcome="failed",
                     summary=f"{agent.adapter} adapter emitted malformed usage statistics: {usage_err}",
-                    usage=AgentUsage(cost_usd=None),
                 )
             elif cli_usage is not None:
                 response = replace(
@@ -193,7 +190,6 @@ def run_command_adapter(
                         AgentResponse(
                             outcome="failed",
                             summary=f"refusing tampered agent response file: {write_err}",
-                            usage=AgentUsage(cost_usd=None),
                         ),
                         proc.returncode,
                     )
@@ -202,7 +198,6 @@ def run_command_adapter(
             AgentResponse(
                 outcome="failed",
                 summary=f"refusing non-regular agent response file: {res_path.name}",
-                usage=AgentUsage(cost_usd=None),
             ),
             proc.returncode,
         )
@@ -218,7 +213,6 @@ def run_command_adapter(
                 AgentResponse(
                     outcome="failed",
                     summary=f"refusing tampered agent response file: {write_err}",
-                    usage=AgentUsage(cost_usd=None),
                 ),
                 proc.returncode,
             )

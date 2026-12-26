@@ -109,7 +109,6 @@ def _write_external_spec_and_def(
             'mode = "observe_only"\n'
             "max_retries = 0\n"
             "max_duration_sec = 60\n"
-            "max_cost_usd = 0.0\n\n"
             "[checks.ext_check]\n"
             'command = ["python3", "-c", "import os, pathlib; assert os.environ.get(\'GARDEN_DIR\'); assert pathlib.Path(\'README.md\').is_file()"]\n'
             'covers = ["AC-001"]\n'
@@ -339,7 +338,6 @@ class TestExternalFeedbackMetricsAndStatus(unittest.TestCase):
                     'mode = "observe_only"\n'
                     "max_retries = 0\n"
                     "max_duration_sec = 60\n"
-                    "max_cost_usd = 0.0\n\n"
                     "[checks.target_script]\n"
                     'command = ["./scripts/verify.sh"]\n'
                     'covers = ["AC-001"]\n'
@@ -551,12 +549,10 @@ class TestExternalPrWatchAndCommitStatus(unittest.TestCase):
                     'allowed_paths = ["app.txt"]\n'
                     "max_retries = 1\n"
                     "max_duration_sec = 60\n"
-                    "max_cost_usd = 5.0\n\n"
                     "[agents.mock_fixer]\n"
                     'adapter = "mock"\n'
                     'command = ["python3", "-c", "import json, os, pathlib; p = pathlib.Path(\'app.txt\'); p.write_text(p.read_text() + \'fixed-by-external-pr-watch\\\\n\'); pathlib.Path(os.environ[\'GARDEN_AGENT_RESPONSE\']).write_text(json.dumps({\'schema_version\': 1, \'outcome\': \'completed\', \'summary\': \'fixed app.txt\', \'changed_files\': [\'app.txt\'], \'usage\': {\'cost_usd\': 0.01}}))"]\n'
                     "timeout_sec = 30\n"
-                    "max_cost_usd = 1.0\n\n"
                     "[checks.ext_check]\n"
                     'command = ["python3", "-c", "import os, pathlib; assert os.environ.get(\'GARDEN_DIR\'); assert \'fixed\' in pathlib.Path(\'app.txt\').read_text()"]\n'
                     'covers = ["AC-001"]\n'
@@ -604,7 +600,6 @@ class TestExternalPrWatchAndCommitStatus(unittest.TestCase):
                 flow_name="implement",
                 agent_name="mock_fixer",
                 approval_branch="main",
-                cumulative_cost_known=0.0,
                 unaddressed_findings=[],
                 trust_pr_code=True,
                 garden_dir=gdir,
@@ -669,7 +664,6 @@ class TestExternalPrWatchAndCommitStatus(unittest.TestCase):
                     flow_name="implement",
                     agent_name="mock_fixer",
                     approval_branch="main",
-                    cumulative_cost_known=0.0,
                     unaddressed_findings=[],
                     trust_pr_code=True,
                     garden_dir=gdir,

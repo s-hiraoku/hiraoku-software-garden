@@ -35,7 +35,6 @@ paths = ["docs/specs/app.md"]
 mode = "observe_only"
 max_retries = 0
 max_duration_sec = 60
-max_cost_usd = 0.0
 [checks.c1]
 command = ["python3", "-c", "pass"]
 covers = ["AC-001"]
@@ -86,7 +85,6 @@ paths = ["docs/specs/app.md"]
 mode = "observe_only"
 max_retries = 0
 max_duration_sec = 60
-max_cost_usd = 0.0
 [checks.c1]
 command = ["definitely-missing-cmd-xyz"]
 covers = ["AC-001"]
@@ -134,7 +132,6 @@ approval_branch = "other-branch"
 mode = "observe_only"
 max_retries = 0
 max_duration_sec = 60
-max_cost_usd = 0.0
 [checks.c1]
 command = ["python3", "-c", "pass"]
 covers = ["AC-001"]

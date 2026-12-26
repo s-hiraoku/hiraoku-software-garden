@@ -1,7 +1,7 @@
 """Deterministic worker execution plan (docs/design/worker-schedule.md §5).
 
-Pure functions only: the caller collects candidates, dependency states, open PRs
-and budgets. The same input, in any order, yields the same plan. A plan never
+Pure functions only: the caller collects candidates, dependency states and
+open PRs. The same input, in any order, yields the same plan. A plan never
 authorizes work; launch checks stay with the worker.
 """
 
@@ -130,7 +130,6 @@ def build_schedule(
     *,
     completed_dependencies: Mapping[IssueRef, bool] | None = None,
     open_prs: Sequence[OpenPullRequest] = (),
-    remaining_runs: int | None = None,
     settings: ScheduleSettings = ScheduleSettings(),
     pr_care_repos: Collection[str] = (),
     allowed_paths: Mapping[str, Sequence[str]] | None = None,
@@ -141,7 +140,6 @@ def build_schedule(
 
     `completed_dependencies[ref]` is True only when that dependency is closed as
     completed; a missing entry means its state is unreadable, so it is waited for.
-    `remaining_runs` is what is left of the daily run limit (None: no limit).
     `deferred` are Issues the previous run passed over; they are ordered last.
     `unreadable_dependencies` are candidates whose dependency list could not be read; they wait.
     """
@@ -234,8 +232,6 @@ def build_schedule(
         if not reasons:
             if len(selected) >= settings.max_issues_per_run:
                 reasons.append("run_limit")
-            if remaining_runs is not None and len(selected) >= remaining_runs:
-                reasons.append("daily_limit")
 
         if reasons:
             waiting.append(WaitingIssue(ref, tuple(reasons)))

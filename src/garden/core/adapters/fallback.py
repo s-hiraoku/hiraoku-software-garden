@@ -14,6 +14,8 @@ from garden.core.fs_utils import read_regular_file_bytes
 
 
 MAX_PROVIDER_ERROR_EXCERPT_CHARS = 400
+# The stop reason of a run whose subscription ran out. The next start simply tries again.
+USAGE_LIMIT_REASON = "usage_limit"
 _MAX_LOG_READ_BYTES = 65536
 
 _NON_FALLBACK_SUMMARY_SUBSTRINGS = (

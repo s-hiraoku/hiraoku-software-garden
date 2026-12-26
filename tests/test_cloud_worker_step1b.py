@@ -14,7 +14,7 @@ from unittest.mock import patch
 import garden.control.worker as worker
 from garden.core.definition import DefinitionError, load_definition_bytes
 from garden.core.engine import run_flow
-from garden.core.env_sanitize import build_allowed_env
+from garden.core.env_sanitize import PAY_PER_USE_ENV_KEYS, build_allowed_env
 from garden.control.work import work_issue
 from tests.helpers import commit_all, init_target_repo
 
@@ -43,7 +43,6 @@ allowed_paths = ["src/**"]
 forbidden_paths = [".garden/**"]
 max_retries = 1
 max_duration_sec = 60
-max_cost_usd = 1.0
 """
 
 
@@ -107,6 +106,7 @@ default_agent = "claude"
             "GARDEN_STATE_TOKEN": "state_secret",
             "AWS_SECRET_ACCESS_KEY": "aws_secret",
             "ANTHROPIC_API_KEY": "sk-ant",
+            "CLAUDE_CODE_OAUTH_TOKEN": "subscription",
             "CLAUDE_CODE_USE_BEDROCK": "1",
             "OPENAI_API_KEY": "sk-openai",
             "UNLISTED_VAR": "nope",
@@ -124,14 +124,11 @@ default_agent = "claude"
         ag_explicit = build_allowed_env(
             kind="agent",
             adapter="claude",
-            env_allow=("ANTHROPIC_API_KEY",),
+            env_allow=("CHECK_OPT",),
             env_allow_declared=True,
             source_env=fake_env,
         )
-        self.assertEqual(
-            ag_explicit,
-            {"PATH": "/usr/bin", "HOME": "/home/runner", "ANTHROPIC_API_KEY": "sk-ant"},
-        )
+        self.assertEqual(ag_explicit, {"PATH": "/usr/bin", "HOME": "/home/runner", "CHECK_OPT": "yes"})
 
         # 3. Agent with explicit empty env_allow = [] gets ZERO provider keys
         ag_empty = build_allowed_env(
@@ -146,15 +143,29 @@ default_agent = "claude"
         # 4. Agent omitting env_allow falls back to its own adapter defaults only
         ag_default = build_allowed_env(
             kind="agent",
-            adapter="codex",
+            adapter="claude",
             env_allow=(),
             env_allow_declared=False,
             source_env=fake_env,
         )
         self.assertEqual(
             ag_default,
-            {"PATH": "/usr/bin", "HOME": "/home/runner", "OPENAI_API_KEY": "sk-openai"},
+            {"PATH": "/usr/bin", "HOME": "/home/runner", "CLAUDE_CODE_OAUTH_TOKEN": "subscription"},
         )
+
+    def test_pay_per_use_keys_never_reach_a_subprocess_even_when_listed(self) -> None:
+        source = {key: "x" for key in PAY_PER_USE_ENV_KEYS} | {"PATH": "/usr/bin"}
+        for adapter in ("claude", "codex", "gemini", "antigravity", "custom", "mock"):
+            for declared in (True, False):
+                with self.subTest(adapter=adapter, declared=declared):
+                    env = build_allowed_env(
+                        kind="agent",
+                        adapter=adapter,
+                        env_allow=tuple(PAY_PER_USE_ENV_KEYS) if declared else (),
+                        env_allow_declared=declared,
+                        source_env=source,
+                    )
+                    self.assertEqual(env, {"PATH": "/usr/bin"})
 
 
 class TestRealSubprocessEnvIsolationInWorkAndRun(unittest.TestCase):
@@ -735,9 +746,29 @@ class TestCloudWorkerPrCareAndNoWatchSplit(unittest.TestCase):
             return {
                 "outcome": "pushed",
                 "pushed": True,
-                "cost_usd": 0.25,
                 "delivered_finding_versions": [finding.version_key],
             }
+
+        # Run 0: no agent has usage left -> waits, without a round, a comment or a label
+        with (
+            patch("garden.control.pr_watch.fetch_pr_snapshot", return_value=snap_needs_fix),
+            patch("garden.control.pr_watch._run_gh", side_effect=fake_run_gh),
+            patch(
+                "garden.control.pr_watch._run_pr_fix_round",
+                return_value={"outcome": "waiting", "reason": "usage_limit", "pushed": False},
+            ),
+            patch("garden.control.pr_watch._post_pr_comment", side_effect=fake_post_comment),
+            patch("garden.control.pr_watch._set_pr_managed_label") as set_label,
+        ):
+            r0 = watch_pr(
+                self.repo,
+                77,
+                claim_trusted_bots=frozenset({"garden-runner[bot]"}),
+                hub_id="personal-hub",
+            )
+        self.assertEqual((r0["status"], r0["reasons"], r0["exit_code"]), ("waiting", ["usage_limit"], 0))
+        self.assertEqual(pr_comments, [])
+        set_label.assert_not_called()
 
         # Run 1 (once=True, max_rounds=1): executes round 1 and posts pr_watch_round marker
         with (
@@ -757,7 +788,6 @@ class TestCloudWorkerPrCareAndNoWatchSplit(unittest.TestCase):
             )
         self.assertEqual(r1["status"], "fix_pushed")
         self.assertEqual(r1["rounds_used"], 1)
-        self.assertEqual(r1["cost_usd"], 0.25)
         self.assertEqual(len(pr_comments), 1)
         self.assertIn("kind=pr_watch_round", pr_comments[0]["body"])
         self.assertIn("round=1", pr_comments[0]["body"])

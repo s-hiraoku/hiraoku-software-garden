@@ -154,14 +154,14 @@ def _write_lane_outputs(result: dict[str, Any]) -> None:
     if not output_path:
         return
     lanes = result.get("lanes") or []
-    needs_finish = lanes or result.get("usage_unsaved") or result.get("stale_loops")
+    needs_finish = lanes or result.get("stale_loops")
     with open(output_path, "a", encoding="utf-8") as output:
         output.write(
             f"lanes={json.dumps(lanes)}\n"
             f"has_lanes={'true' if lanes else 'false'}\n"
             f"plan_id={result.get('plan_id') or ''}\n"
             f"max_parallel={result.get('max_parallel') or 1}\n"
-            # `--finish` also records what the plan used but could not save, and wakes stopped loops.
+            # `--finish` also wakes stopped loops.
             f"needs_finish={'true' if needs_finish else 'false'}\n"
         )
 

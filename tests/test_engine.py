@@ -78,7 +78,6 @@ allowed_paths = ["src/**"]
 forbidden_paths = [".github/workflows/**"]
 max_retries = 2
 max_duration_sec = 120
-max_cost_usd = 2.0
 require_checks = ["unit"]
 
 [checks.unit]
@@ -110,7 +109,6 @@ invariants = ["INV-001"]
 adapter = "mock"
 command = [{py}, "scripts/agent.py"]
 timeout_sec = 30
-max_cost_usd = 1.0
 
 [flows.full_verify]
 scope = "all_specs"

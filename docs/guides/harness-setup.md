@@ -95,15 +95,11 @@ garden harness sync-pstack --adapter antigravity --apply
 - 実エージェントを使うフローでは、そのフローで選択したアダプター（例: `codex` / `gemini`）に適用される MCP 設定だけを参照します。
 - `garden doctor --probe-mcp` を指定すると、stdio サーバーには MCP `initialize`（JSON-RPC 2.0）を送信し、HTTP/SSE サーバーには `initialize` POST（400 / 404 / 405 時は旧 HTTP+SSE の `endpoint` イベント経由で `initialize`）を送信して、`protocolVersion`・`capabilities`・`serverInfo.name` を含む応答を検証します。Codex の `bearer_token_env_var` / `http_headers` / `env_http_headers` も反映し、別オリジンや HTTP ダウングレードへのリダイレクト時は認証ヘッダーを転送・復元しません。
 
-### Gemini CLI の認証経路・非対話実行・コスト上限の扱い
+### Gemini CLI の認証経路・非対話実行
 
-- **利用可能な認証経路**: 個人向け Google AI Pro / Ultra の `Login with Google` 経由による Gemini CLI 利用は 2026 年 6 月 18 日に終了しています（[Google の提供終了告知](https://developers.google.com/gemini-code-assist/docs/deprecations/code-assist-individuals)）。現在は次のいずれかの認証経路を使用してください。
-  1. **Gemini Developer API キー**: 環境変数 `GEMINI_API_KEY` を設定する。
-  2. **Vertex AI**: `GOOGLE_GENAI_USE_VERTEXAI=true`・`GOOGLE_CLOUD_PROJECT`・`GOOGLE_CLOUD_LOCATION` と ADC 認証を設定する。
-  3. **法人向け Google Workspace / Code Assist 管理アカウント**（組織契約が有効な場合）。
+- **利用可能な認証経路**: 個人向け Google AI Pro / Ultra の `Login with Google` 経由による Gemini CLI 利用は 2026 年 6 月 18 日に終了しています（[Google の提供終了告知](https://developers.google.com/gemini-code-assist/docs/deprecations/code-assist-individuals)）。従量課金の API キーと Vertex AI には対応しません（環境にあっても渡しません）。残る経路は、組織契約の Google Workspace / Code Assist 管理アカウントだけです。
   - 個人アカウントで Google 製モデルをローカル CLI から使いたい場合は、Antigravity CLI（`adapter = "antigravity"`）も選択できます。
 - **非対話実行の例**: `.garden/garden.toml` の `[agents.<name>]` では標準入力からプロンプトを受け取り JSON エンベロープを返す形（例: `command = ["gemini", "-p", "Follow the task instructions from stdin.", "-o", "json", "--approval-mode", "auto_edit"]`）で定義します（`command` の各要素は空文字不可）。
-- **費用不明時のコスト上限検証**: Gemini CLI の `-o json` 出力には `total_cost_usd` が含まれないため、Garden は利用量を `0.0` に丸めず「不明（`cost_usd: null` / `cost_unknown: true`）」として記録します。既定では費用上限を検証できないため事後ガードが `NEEDS_HUMAN` で停止します。コスト上限を厳格に検証したい場合は費用を算出・返却するラッパー（または `total_cost_usd` を返す Claude Code 等）を使い、定額・外部上限付きの環境で再試行回数と時間上限（`max_retries` / `max_duration_sec`）により制御する場合のみ `[agents.<name>]` に `allow_unknown_cost = true` を明示してください（`max_cost_usd` との併用は設定エラーになります）。
 
 ### 書き込みモード（`propose_pr` / `auto_merge`）の `allowed_paths` 必須化への移行手順
 

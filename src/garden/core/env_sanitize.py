@@ -101,37 +101,42 @@ FORBIDDEN_ENV_ALLOW_KEYS: frozenset[str] = frozenset(
     }
 )
 
+# Keys and switches that bill per use. Agents run on a subscription only, so none of these ever
+# reaches a subprocess, even when it is still set in the environment or listed in `env_allow`.
+PAY_PER_USE_ENV_KEYS: frozenset[str] = frozenset(
+    {
+        "ANTHROPIC_API_KEY",
+        "ANTHROPIC_AUTH_TOKEN",
+        "CLAUDE_CODE_USE_BEDROCK",
+        "CLAUDE_CODE_USE_FOUNDRY",
+        "CLAUDE_CODE_USE_VERTEX",
+        "CODEX_API_KEY",
+        "GEMINI_API_KEY",
+        "GOOGLE_API_KEY",
+        "GOOGLE_GENAI_USE_VERTEXAI",
+        "OPENAI_API_KEY",
+    }
+)
+
 # Backwards-compatible default agent provider auth keys used ONLY when an `[agents.<name>]`
 # definition omits `env_allow` completely. Never applied to `[checks.*]`.
 DEFAULT_ADAPTER_ALLOWED_ENV_KEYS: dict[str, tuple[str, ...]] = {
     "claude": (
-        "ANTHROPIC_API_KEY",
         # Long-lived subscription token from `claude setup-token` (Pro/Max plans).
         "CLAUDE_CODE_OAUTH_TOKEN",
-        "CLAUDE_CODE_USE_BEDROCK",
-        "CLAUDE_CODE_USE_VERTEX",
     ),
-    "gemini": (
-        "GEMINI_API_KEY",
-        "GOOGLE_API_KEY",
-        "GOOGLE_GENAI_USE_VERTEXAI",
-        "GOOGLE_CLOUD_PROJECT",
-        "GOOGLE_CLOUD_LOCATION",
-    ),
-    "codex": (
-        "OPENAI_API_KEY",
-        "OPENAI_BASE_URL",
-    ),
+    "gemini": ("GOOGLE_CLOUD_PROJECT",),
+    "codex": (),
     "antigravity": (),
     "custom": (),
     "mock": (),
 }
 
 # Agent provider auth/endpoint keys must NEVER be granted to untrusted `[checks.*]` subprocesses (§9.1).
-FORBIDDEN_CHECK_ENV_ALLOW_KEYS: frozenset[str] = FORBIDDEN_ENV_ALLOW_KEYS | frozenset(
-    key.upper()
-    for keys in DEFAULT_ADAPTER_ALLOWED_ENV_KEYS.values()
-    for key in keys
+FORBIDDEN_CHECK_ENV_ALLOW_KEYS: frozenset[str] = (
+    FORBIDDEN_ENV_ALLOW_KEYS
+    | PAY_PER_USE_ENV_KEYS
+    | {key.upper() for keys in DEFAULT_ADAPTER_ALLOWED_ENV_KEYS.values() for key in keys}
 )
 
 
@@ -150,8 +155,8 @@ def build_allowed_env(
     - For `kind == "agent"`: adds keys declared in `env_allow`; when `env_allow` was not
       declared on the agent config (backwards compatibility), falls back to
       `DEFAULT_ADAPTER_ALLOWED_ENV_KEYS.get(adapter, ())`.
-    - Keys in `FORBIDDEN_ENV_ALLOW_KEYS` and keys that start with `HOOK_ENV_PREFIX`
-      (case-insensitive) are unconditionally excluded.
+    - Keys in `FORBIDDEN_ENV_ALLOW_KEYS` and `PAY_PER_USE_ENV_KEYS`, and keys that start with
+      `HOOK_ENV_PREFIX` (case-insensitive) are unconditionally excluded.
     """
     if kind not in ("agent", "check"):
         raise ValueError(f"unsupported env sanitization kind: {kind!r}")
@@ -167,7 +172,11 @@ def build_allowed_env(
     else:
         allowed.update(explicit)
 
-    forbidden = FORBIDDEN_CHECK_ENV_ALLOW_KEYS if kind == "check" else FORBIDDEN_ENV_ALLOW_KEYS
+    forbidden = (
+        FORBIDDEN_CHECK_ENV_ALLOW_KEYS
+        if kind == "check"
+        else FORBIDDEN_ENV_ALLOW_KEYS | PAY_PER_USE_ENV_KEYS
+    )
     result: dict[str, str] = {}
     for key, val in env_src.items():
         if key.upper() in forbidden or key.upper().startswith(HOOK_ENV_PREFIX):

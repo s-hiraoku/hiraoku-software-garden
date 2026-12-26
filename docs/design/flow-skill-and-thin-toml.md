@@ -53,7 +53,7 @@ flowchart LR
 | 層 | 置き場所 | 性質 | 担う責務 |
 | --- | --- | --- | --- |
 | **進め方・判断・例外処理** | **Flow スキル（`SKILL.md`）** ＋ **道具箱（`harnesses/*.toml` のスキル群）** | **確率論的・柔軟** | Issue の解釈、規模に応じた工程の濃淡調整、設計・実装・テスト・セルフレビューの進め方、どのスキルをいつ読むかの選択、仕様曖昧・再現不能などの例外時の引き渡し判断 |
-| **境界・権限・最終採点** | **極薄 `.garden/garden.toml`** ＋ **`garden` CLI** | **決定論的・強制** | 承認済み仕様（`docs/specs/*.md`）の原本固定、必須チェックコマンドと `covers` の紐づけ、`allowed_paths` / `forbidden_paths`・時間/費用/回数上限の機械検査、隔離 worktree 管理、認証トークン分離下での push・PR 作成・CI 監視 |
+| **境界・権限・最終採点** | **極薄 `.garden/garden.toml`** ＋ **`garden` CLI** | **決定論的・強制** | 承認済み仕様（`docs/specs/*.md`）の原本固定、必須チェックコマンドと `covers` の紐づけ、`allowed_paths` / `forbidden_paths`・時間/回数上限の機械検査、隔離 worktree 管理、認証トークン分離下での push・PR 作成・CI 監視 |
 
 ### 2.2 なぜ TOML を完全には無くさないのか
 
@@ -184,7 +184,6 @@ allowed_paths = ["src/**", "test/**"]
 forbidden_paths = [".garden/**", "docs/specs/**", ".github/workflows/**", "scripts/**"]
 max_retries = 2
 max_duration_sec = 600
-max_cost_usd = 2.0
 
 [checks.toolchain]
 kind = "check"
@@ -202,8 +201,6 @@ inconclusive_exit_codes = [75]
 [agents.antigravity]
 adapter = "antigravity"
 command = ["agy", "--sandbox", "--dangerously-skip-permissions", "--new-project", "--output-format", "text", "-p", "{prompt}"]
-timeout_sec = 240
-max_cost_usd = 1.5
 
 # 任意: 複数エージェント定義時の既定選択と Flow スキル上書き
 [workflow]

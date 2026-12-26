@@ -48,7 +48,6 @@ allowed_paths = []
 forbidden_paths = [".garden/**", "docs/specs/**", ".github/workflows/**"]
 max_retries = 0
 max_duration_sec = 60
-max_cost_usd = 0.0
 require_checks = ["smoke"]
 
 [checks.smoke]

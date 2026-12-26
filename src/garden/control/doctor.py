@@ -24,7 +24,7 @@ from garden.core.definition import (
     VERIFICATION_KINDS,
     load_definition,
 )
-from garden.core.env_sanitize import DEFAULT_ADAPTER_ALLOWED_ENV_KEYS, build_allowed_env
+from garden.core.env_sanitize import PAY_PER_USE_ENV_KEYS, build_allowed_env
 from garden.core.git_utils import GitError, list_remotes, repo_root
 from garden.control.hub import (
     RUNNER_ID_RE,
@@ -59,10 +59,7 @@ from garden.control.state_store import (
 _GH_VERSION_RE = re.compile(r"gh version (\d+)\.(\d+)\.(\d+)")
 MIN_GH_VERSION = (2, 48, 0)
 _REQUIRED_ADAPTER_AUTH_ENV_ANY: dict[str, tuple[str, ...]] = {
-    "claude": ("ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN"),
-    "codex": ("OPENAI_API_KEY",),
-    "gemini": ("GEMINI_API_KEY", "GOOGLE_API_KEY"),
-    "antigravity": ("GEMINI_API_KEY", "GOOGLE_API_KEY"),
+    "claude": ("CLAUDE_CODE_OAUTH_TOKEN",),
 }
 _OPTIONAL_ENV_ALLOW_SUFFIXES: tuple[str, ...] = (
     "_BASE_URL",
@@ -746,11 +743,6 @@ def _check_parallel_schedule(catalog_dir: Path, worker_cfg: WorkerConfig) -> str
             "worker.yml has no plan / lane / finish jobs, so Issues run one after another; "
             "see docs/guides/worker-cloud.md §3.2"
         )
-    if (worker_cfg.max_issues_per_run or 1) < 2:
-        return (
-            f"max_parallel = {schedule.max_parallel} has no effect on Issues while "
-            "max_issues_per_run is below 2"
-        )
     return None
 
 
@@ -802,8 +794,10 @@ def required_auth_keys(agent_cfg: AgentConfig) -> tuple[str, ...]:
     required_any = _REQUIRED_ADAPTER_AUTH_ENV_ANY.get(agent_cfg.adapter, ())
     if not agent_cfg.env_allow_declared:
         return required_any
-    declared_keys = tuple(agent_cfg.env_allow)
+    declared_keys = tuple(k for k in agent_cfg.env_allow if k.upper() not in PAY_PER_USE_ENV_KEYS)
     overlap_auth = tuple(k for k in required_any if k in declared_keys)
+    if not declared_keys and agent_cfg.env_allow:
+        return required_any  # only pay-per-use keys were declared, and those are never passed
     return overlap_auth or tuple(
         k for k in declared_keys if not k.upper().endswith(_OPTIONAL_ENV_ALLOW_SUFFIXES)
     )
@@ -948,13 +942,6 @@ def run_cloud_worker_doctor(
         cfg_errors.append(
             f"invalid runner_id {effective_runner_id!r}: must match {RUNNER_ID_RE.pattern}"
         )
-    needs_state_for_budget = (
-        worker_cfg.daily_cost_usd is not None or worker_cfg.daily_max_runs is not None
-    )
-    if needs_state_for_budget and worker_cfg.state is None:
-        cfg_errors.append(
-            "daily_cost_usd / daily_max_runs require [worker.state] in cloud mode"
-        )
     if cfg_errors:
         items.append(
             DiagnosticItem(
@@ -970,7 +957,7 @@ def run_cloud_worker_doctor(
                 status="ok",
                 detail=(
                     f"hub_id={effective_hub_id}, runner_id={effective_runner_id}, "
-                    f"targets={len(repositories)}, claim_ttl={worker_cfg.effective_claim_ttl_sec}s"
+                    f"targets={len(repositories)}"
                 ),
             )
         )
@@ -986,12 +973,8 @@ def run_cloud_worker_doctor(
         items.append(
             DiagnosticItem(
                 id="state_store",
-                status="error" if needs_state_for_budget else "warn",
-                detail=(
-                    "[worker.state] is required when daily_cost_usd or daily_max_runs is set"
-                    if needs_state_for_budget
-                    else "[worker.state] not configured; daily ledger and remote state disabled"
-                ),
+                status="warn",
+                detail="[worker.state] not configured; remote state disabled",
             )
         )
     else:

@@ -16,7 +16,7 @@ import re
 from typing import Any
 import uuid
 
-from garden.core.fs_utils import atomic_write_private_bytes, is_finite_number, is_strict_int
+from garden.core.fs_utils import atomic_write_private_bytes, is_strict_int
 from garden.control.hooks import notify
 from garden.control.hub import RUNNER_ID_RE, WorkerConfig
 from garden.control.loops import RUN_PR_CARE, implement_loop, is_stale, read_loops
@@ -26,12 +26,10 @@ from garden.control.state_store import (
     LOOPS_STATE_KEY,
     SCHEDULE_STATE_KEY,
     StateStoreError,
-    check_daily_budget,
-    get_daily_ledger_entry,
     normalize_loops_section,
     normalize_schedule_section,
     open_state_store,
-    reconcile_state_store_usage,
+    save_run_state,
     update_schedule_section,
 )
 from garden.control.wake import send_wake
@@ -73,13 +71,8 @@ def write_lane_result(
     lane_id: str,
     plan_id: str | None,
     result: Mapping[str, Any],
-    usage_entries: list[dict[str, Any]],
 ) -> None:
-    """Leave the lane's outcome and every usage entry for `--finish`.
-
-    Entries already in the ledger are included: they are matched by `exec_id`, so replaying
-    them changes nothing, and none is lost when the lane could not write the store.
-    """
+    """Leave the lane's outcome for `--finish`."""
     payload = {
         "schema": LANE_RESULT_SCHEMA,
         "lane": lane_id,
@@ -95,10 +88,8 @@ def write_lane_result(
                 "skipped_issues",
                 "repo_errors",
                 "pr_care",
-                "budget_exhausted",
             )
         },
-        "usage_entries": usage_entries,
     }
     path.parent.mkdir(parents=True, exist_ok=True)
     atomic_write_private_bytes(
@@ -108,21 +99,6 @@ def write_lane_result(
 
 def _dicts(value: Any) -> list[dict[str, Any]]:
     return [item for item in value if isinstance(item, dict)] if isinstance(value, list) else []
-
-
-def _usable_usage(entry: dict[str, Any]) -> bool:
-    """The file comes from a job that ran an agent, so its numbers are checked before use."""
-    return (
-        isinstance(entry.get("exec_id"), str)
-        and isinstance(entry.get("date"), str)
-        and re.match(r"^\d{4}-\d{2}-\d{2}$", entry["date"]) is not None
-        and is_strict_int(entry.get("runs_delta"))
-        and entry["runs_delta"] >= 0
-        and all(
-            entry.get(key) is None or (is_finite_number(entry[key]) and entry[key] >= 0)
-            for key in ("cost_usd", "fallback_max_cost_usd")
-        )
-    )
 
 
 def _read_lane_results(
@@ -144,7 +120,7 @@ def _read_lane_results(
         ):
             errors.append(f"{path.name}: not a lane result")
         elif raw["lane"] == PLAN_RESULT:
-            results[PLAN_RESULT] = raw  # usage counts whether or not its plan was saved
+            results[PLAN_RESULT] = raw
         elif raw.get("plan_id") != plan_id:
             errors.append(f"{path.name}: belongs to plan {raw.get('plan_id')}")
         else:
@@ -162,7 +138,7 @@ def finish_worker_run(
     runner_id: str | None,
     loop: str | None = None,
 ) -> dict[str, Any]:
-    """Record the lanes' usage and results, and wake the worker when more can start (§7.4).
+    """Record the lanes' results, and wake the worker when more can start (§7.4).
 
     With `[loops]`, also wake every other loop that has not started for its `stale_after`.
     With `[hooks]`, tell the personal agents what the lanes changed.
@@ -172,25 +148,18 @@ def finish_worker_run(
         raise ValueError(f"--loop {loop}: no such loop")
     loop_cfg = loops[loop] if loop is not None else implement_loop(loops)
     care_only = loop_cfg is not None and loop_cfg.run == RUN_PR_CARE
-    # Without a state store there is no plan and no ledger, only the outcome to report.
+    # Without a state store there is no plan, only the outcome to report.
     store = (
         open_state_store(worker_cfg.state, hub_id=hub_id, base_dir=catalog_path.resolve().parent)
         if worker_cfg.state is not None
         else None
     )
-    # An empty plan ID: the plan could not be saved, and only its usage is left to record.
+    # An empty plan ID: the plan could not be saved.
     planned = (care_only or worker_cfg.schedule.mode == "on") and plan_id not in (
         "",
         UNPLANNED_LANE,
     )
     lanes, errors = _read_lane_results(results_dir, plan_id if planned else None)
-    usage = [
-        entry
-        for lane in lanes.values()
-        for entry in _dicts(lane.get("usage_entries"))
-        if _usable_usage(entry)
-    ]
-
     lanes.pop(PLAN_RESULT, None)
     run_id = plan_id if planned else lanes.get(UNPLANNED_LANE, {}).get("run_id")
     merged = summarize_lanes([lane["result"] for lane in lanes.values()])
@@ -234,9 +203,8 @@ def finish_worker_run(
     )
     worked = bool(merged["processed"] or merged["pr_care"]["processed"])
     if store is not None:
-        snapshot = reconcile_state_store_usage(
+        snapshot = save_run_state(
             store,
-            usage,
             last_run={
                 "runner_id": runner_id,
                 "finished_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
@@ -257,7 +225,6 @@ def finish_worker_run(
             {"lane": lane_id, "repo": lane_id.rpartition("-")[0] or "*"} for lane_id in lost
         ],
         "finish_errors": errors,
-        "daily_ledger": get_daily_ledger_entry(snapshot.data) if snapshot is not None else None,
         "wake": {"sent": False, "reason": "no_plan"},
         "exit_code": exit_code,
     }
@@ -268,22 +235,11 @@ def finish_worker_run(
         )
         if accuracy is not None:
             result["schedule_accuracy"] = accuracy
-        within, blocked = check_daily_budget(
-            snapshot.data,
-            daily_cost_usd=worker_cfg.daily_cost_usd,
-            daily_max_runs=worker_cfg.daily_max_runs,
-            loop_share=(
-                (loop_cfg.name, loop_cfg.daily_max_runs)
-                if loop_cfg is not None and loop_cfg.daily_max_runs is not None
-                else None
-            ),
-        )
         result["wake"] = _continue_run(
             catalog_path,
             store,
             plan,
             merged,
-            blocked if not within else None,
             loop=loop_cfg.name if loop_cfg is not None else None,
         )
         if "error" in result["wake"]:
@@ -320,7 +276,6 @@ def _continue_run(
     store: Any,
     plan: Mapping[str, Any],
     merged: Mapping[str, Any],
-    budget_blocked: str | None,
     *,
     loop: str | None,
 ) -> dict[str, Any]:
@@ -331,14 +286,14 @@ def _continue_run(
         for p in merged["processed"]
         if isinstance(p.get("repo"), str) and is_strict_int(p.get("issue_number"))
     }
-    # A stop or a used-up budget is not a reason to try another plan now.
+    # A stop is not a reason to try another plan now.
     passed_over = {
         ref
         for s in merged["skipped_issues"]
         for ref in [IssueRef(str(s.get("repo")), s.get("number") or 0)]
         if ref in assigned
         and ref not in launched
-        and not str(s.get("reason")).startswith(("stop_requested", "daily_", "state_store_"))
+        and not str(s.get("reason")).startswith("stop_requested")
     }
     startable = startable_after_run(plan, launched=launched, passed_over=passed_over)
 
@@ -361,8 +316,6 @@ def _continue_run(
 
     if not launched and not passed_over:
         return {"sent": False, "reason": "nothing_started"}
-    if not launched and budget_blocked is not None:
-        return {"sent": False, "reason": budget_blocked}
     try:
         update_schedule_section(store, _record)
     except StateStoreError as error:
@@ -371,8 +324,6 @@ def _continue_run(
         return {"sent": False, "reason": refused[0]}
     if not startable:
         return {"sent": False, "reason": "nothing_startable"}
-    if budget_blocked is not None:
-        return {"sent": False, "reason": budget_blocked}
     try:
         sent = send_wake(catalog_path.resolve().parent, loop=loop)
     except (RuntimeError, ValueError) as error:

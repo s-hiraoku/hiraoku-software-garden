@@ -15,7 +15,6 @@ from garden.control.hub import read_hub_config, read_worker_config, resolve_gard
 from garden.control.metrics import collect_garden_metrics
 from garden.control.state_store import (
     StateStoreError,
-    get_daily_ledger_entry,
     open_state_store,
     resolve_git_branch_local_path,
 )
@@ -365,7 +364,7 @@ def collect_fleet_status(
 def _collect_worker_status(
     catalog_path: Path, *, skip_network: bool = True
 ) -> dict[str, Any] | None:
-    """Read cloud worker last_run and daily_ledger when `[worker]` is configured in catalog."""
+    """Read cloud worker last_run when `[worker]` is configured in catalog."""
     resolved = catalog_path.expanduser().resolve()
     if not resolved.is_file():
         return None
@@ -386,7 +385,6 @@ def _collect_worker_status(
             "runner_id": None,
             "state_backend": None,
             "last_run": None,
-            "daily_ledger": None,
             "state_error": str(error),
         }
 
@@ -396,7 +394,6 @@ def _collect_worker_status(
         "runner_id": worker_cfg.runner_id,
         "state_backend": worker_cfg.state.backend if worker_cfg.state else None,
         "last_run": None,
-        "daily_ledger": None,
         "state_error": None,
     }
     if worker_cfg.state is None:
@@ -423,7 +420,6 @@ def _collect_worker_status(
         )
         snap = store.read()
         info["last_run"] = snap.data.get("last_run")
-        info["daily_ledger"] = get_daily_ledger_entry(snap.data)
     except (StateStoreError, ValueError) as error:
         info["state_error"] = str(error)
     return info

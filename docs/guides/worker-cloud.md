@@ -16,8 +16,8 @@
 | --- | --- | --- |
 | `worker.yml` | コントロールプレーンの `.github/workflows/` | 30 分ごとの定期起動、手動起動、起床通知で `garden worker --once` を一回動かす |
 | 機械用の身元 | 運用担当者とは別の GitHub アカウント（またはアプリ） | 対象リポジトリの Issue・ラベル・着手マーカー・ブランチ・PR を書く |
-| 状態ストア | 非公開リポジトリの専用ブランチ（`git_branch`） | 一日の費用・回数の台帳、PR の世話の記録、外部エージェント連携の提案ストア |
-| エージェントの認証 | Actions の秘密（`CLAUDE_CODE_OAUTH_TOKEN` か `ANTHROPIC_API_KEY` など） | エージェント CLI がモデルを呼ぶ |
+| 状態ストア | 非公開リポジトリの専用ブランチ（`git_branch`） | 実行計画、PR の世話と最後の実行の記録、途中で止まった変更、外部エージェント連携の提案ストア |
+| エージェントの認証 | Actions の秘密（`CLAUDE_CODE_OAUTH_TOKEN` など） | エージェント CLI がモデルを呼ぶ |
 
 一回の実行は「PR の世話（作成済み PR への `pr-watch --once`）→ 候補の選定 → 着手 → PR 作成（`--no-watch`）」です。CI やレビューを待つ間はランナーを使いません。次の実行が PR の世話で続きを拾います。レビュー指摘を直して push したときは、そのラウンドで対応した会話に返信して resolve します。違っていれば、レビュアーが会話を再開できます。
 
@@ -59,17 +59,12 @@ require_review = true
 ```toml
 [hub]
 id = "personal-hub"
-nursery_ref = "v0.12.3"
+nursery_ref = "v0.13.0"
 
 [worker]
 runner_id = "cloud-ci"
 default_agent = "claude"        # 既定エージェント
 # fallback_agents = ["codex"]   # 任意。レート制限・利用上限・認証エラー・CLI 不在時のフォールバック順
-max_runtime_sec = 3600          # worker.yml の timeout-minutes と合わせる
-max_issues_per_run = 1
-max_prs_per_run = 5
-daily_cost_usd = 10.0           # 一日の費用上限（費用不明の実行は max_cost_usd で数える）
-daily_max_runs = 20             # 一日にエージェントを動かす回数の上限
 trusted_reviewers = []          # クラウドでは引数ではなくここから読む
 # care_pr_authors = ["alice"]   # 任意。手元のワーカーなど、別のアカウントで作ったガーデンの PR も世話する（v0.9.3 以降）
 
@@ -78,6 +73,8 @@ backend = "git_branch"
 repository = "owner/garden-state"
 branch = "garden-state"
 ```
+
+以前の版の `max_runtime_sec`・`claim_ttl_sec`・`max_issues_per_run`・`max_prs_per_run`・`daily_cost_usd`・`daily_max_runs` は、残っていてもエラーになりませんが、効きません。ガーデン定義のエージェントの `timeout_sec`・`max_cost_usd`・`allow_unknown_cost` も同じです。
 
 承認ブランチへマージしてから使います。ワーカーは承認ブランチ上の設定だけを信頼します。
 
@@ -123,10 +120,10 @@ garden proposal migrate-store
 
 ```sh
 garden hub worker-workflow --hub .                       # [hub].nursery_ref の版で固定する
-garden hub worker-workflow --hub . --nursery-ref v0.12.3 # 版を明示する
+garden hub worker-workflow --hub . --nursery-ref v0.13.0 # 版を明示する
 ```
 
-`worker.yml` が使うオプション（`--repo` など）は v0.6.0 で、非公開のコントロールプレーンから承認ブランチを取り直すための `GARDEN_CONTROL_PLANE_TOKEN` は v0.6.1 で、作者情報のない CI ランナーで PR の世話が commit するための代わりの作者は v0.6.2 で、対応したレビュー会話の resolve は v0.6.3 で、PR の世話のサンドボックスで一時フォルダやステップのフォルダから親の git リポジトリを見つけない設定は v0.6.4 で、レビューを待つ `[pr_watch] require_review` は v0.7.0 で、順番を決める `[worker.schedule]` は v0.8.0 で、`garden:pr-ready` の後に付いた指摘を拾う PR の世話は v0.8.1 で、レーンに分ける `--plan`・`--lane`・`--finish` は v0.9.0 で、複数アダプターの `GARDEN_PSTACK_ADAPTER`・レート制限時の自動フォールバックと既定エージェント設定は v0.9.2 で、別のアカウントの PR を世話する `[worker].care_pr_authors` は v0.9.3 で、運用ループを選ぶ `--loop` は v0.10.0 で、出来事を外へ知らせる `[hooks]` は v0.11.0 で入りました。`worker.yml` はナーサリーの今の版に合わせて作るため、`v0.12.3` より古い版のタグは拒否します。ブランチ名やコミットは確かめずに使います。
+`worker.yml` が使うオプション（`--repo` など）は v0.6.0 で、非公開のコントロールプレーンから承認ブランチを取り直すための `GARDEN_CONTROL_PLANE_TOKEN` は v0.6.1 で、作者情報のない CI ランナーで PR の世話が commit するための代わりの作者は v0.6.2 で、対応したレビュー会話の resolve は v0.6.3 で、PR の世話のサンドボックスで一時フォルダやステップのフォルダから親の git リポジトリを見つけない設定は v0.6.4 で、レビューを待つ `[pr_watch] require_review` は v0.7.0 で、順番を決める `[worker.schedule]` は v0.8.0 で、`garden:pr-ready` の後に付いた指摘を拾う PR の世話は v0.8.1 で、レーンに分ける `--plan`・`--lane`・`--finish` は v0.9.0 で、複数アダプターの `GARDEN_PSTACK_ADAPTER`・レート制限時の自動フォールバックと既定エージェント設定は v0.9.2 で、別のアカウントの PR を世話する `[worker].care_pr_authors` は v0.9.3 で、運用ループを選ぶ `--loop` は v0.10.0 で、出来事を外へ知らせる `[hooks]` は v0.11.0 で入りました。`worker.yml` はナーサリーの今の版に合わせて作るため、`v0.13.0` より古い版のタグは拒否します。ブランチ名やコミットは確かめずに使います。
 
 ### 2.6 秘密と変数を登録する
 
@@ -136,9 +133,7 @@ garden hub worker-workflow --hub . --nursery-ref v0.12.3 # 版を明示する
 | --- | --- | --- |
 | 秘密 | `GARDEN_TARGET_TOKEN` | 機械用の身元のトークン（§2.1） |
 | 秘密 | `GARDEN_STATE_TOKEN` | 状態ストアへ push できるトークン。`github.token` には切り替わりません |
-| 秘密 | `CLAUDE_CODE_OAUTH_TOKEN` または `ANTHROPIC_API_KEY` | Claude Code の認証。どちらか一方を登録する（§2.7） |
-| 秘密 | `GEMINI_API_KEY`（または `GOOGLE_API_KEY`） | Gemini CLI を API キーの従量課金で動かす場合だけ登録する（§2.8） |
-| 秘密 | `OPENAI_API_KEY` | Codex を動かす場合だけ登録する |
+| 秘密 | `CLAUDE_CODE_OAUTH_TOKEN` | Claude Code の認証（§2.7） |
 | 秘密 | `GARDEN_HOOK_` で始まる名前 | Hook の宛先と鍵。`[hooks]` を使う場合だけ登録する（§3.5） |
 | 変数 | `GOOGLE_CLOUD_PROJECT` | エージェントが Google Cloud のプロジェクト指定を必要とする場合だけ設定する |
 | 変数 | `GARDEN_AGENT_NPM_PACKAGES` | ランナーに入れるエージェント CLI（例: `@anthropic-ai/claude-code`）。空白区切り |
@@ -152,30 +147,23 @@ garden hub worker-workflow --hub . --nursery-ref v0.12.3 # 版を明示する
 
 生成される `worker.yml` は、対象リポジトリの依存パッケージを入れません。依存のある対象では、`lane` ジョブに準備の手順を足します。PR の世話のチェックはネットワークのないサンドボックスで動き、書き込めるのは作業フォルダと一時フォルダだけなので、先に取得した依存からオフラインで復元できるようにします。スクリプトとワークフローの例は、スキル [garden-hub-setup](../../skills/garden-hub-setup/SKILL.md) の 5.2 にあります。`garden hub worker-workflow --force` で作り直すと足した手順は消えるので、もう一度足します。
 
-### 2.7 Claude Code の認証を選ぶ
+### 2.7 Claude Code の認証
 
-| 方式 | 作り方 | 費用 |
-| --- | --- | --- |
-| 契約の枠（`CLAUDE_CODE_OAUTH_TOKEN`） | Pro / Max の契約でログインした手元で `claude setup-token` を実行し、表示された長期トークンを秘密に登録する | 契約の利用枠から使う。追加の利用を有効にしていなければ追加の請求はなく、枠を使い切るとその間は実行が失敗する。手元の Claude Code と枠を分け合う |
-| API キー（`ANTHROPIC_API_KEY`） | Claude Console で発行する | 使った分だけ従量課金。`daily_cost_usd` で上限を設ける |
+ワーカーは契約の利用枠だけで動きます。Pro / Max の契約でログインした手元で `claude setup-token` を実行し、表示された長期トークンを秘密 `CLAUDE_CODE_OAUTH_TOKEN` に登録します。手元の Claude Code と枠を分け合います。
 
-両方を登録すると、Claude Code は `ANTHROPIC_API_KEY` を優先し、従量課金になります。使わない方は登録しないでください。
+従量課金の API キー（`ANTHROPIC_API_KEY`・`OPENAI_API_KEY`・`GEMINI_API_KEY` など）には対応しません。環境に残っていても、`env_allow` に書いてあっても、エージェントには渡しません。エージェント CLI 自身に保存した鍵（`codex login --with-api-key` や、Claude Code の設定の `apiKeyHelper` など）までは外せないので、使わないでください。
 
-契約の枠を使うときの注意は次のとおりです。
+- **上限**: 費用や回数の上限はありません。枠を使い切ると実行が止まり、`garden:needs-human` を付けずに、枠が戻った後の実行でやり直します。止まらない実行は、ガーデン定義の `[delegation].max_duration_sec`（Issue 一件あたりのエージェントの作業時間。雛形は 60 分）で止めます。
+- **超過分の請求**: 契約側で追加の利用（usage credits）を有効にしていると、枠を超えた分が請求され、枠を使い切っても実行が止まりません。無効にしておきます。
+- **使い方の範囲**: 契約の利用枠は、本人の通常の個人利用を前提にしています。自分の対象リポジトリで、改変していない Claude Code を自分の契約で動かす範囲にとどめ、ほかの人の依頼を自分の契約で処理する使い方はしません。最新の条件は提供元の利用規約と案内で確かめてください。
 
-- **超過分の請求**: 契約側で追加の利用（usage credits）を有効にしていると、枠を超えた分が請求され、枠を使い切っても実行が止まりません。止めたい場合は追加の利用を無効にするか、契約側で上限額を設けます。
-- **回数を抑える**: エージェントは費用を返さないことがあり、`daily_cost_usd` が効かない場合があります。`daily_max_runs` で一日の回数を抑えます。
-- **使い方の範囲**: 契約の利用枠は、本人の通常の個人利用を前提にしています。自分の対象リポジトリで、改変していない Claude Code を自分の契約で動かす範囲にとどめ、ほかの人の依頼を自分の契約で処理する使い方はしません。利用が多い場合や業務で使う場合は API キーを使います。最新の条件は提供元の利用規約と案内で確かめてください。
+### 2.8 Gemini CLI
 
-### 2.8 Gemini CLI を使う場合の認証
-
-個人向け Google AI Pro / Ultra の契約枠では、クラウドワーカーから Gemini CLI を動かせません。`Login with Google` は 2026 年 6 月 18 日に終了しています（[Google の提供終了告知](https://developers.google.com/gemini-code-assist/docs/deprecations/code-assist-individuals)）。`worker.yml` は手元のログイン情報を復元しません。
-
-動かす場合は、従量課金の `GEMINI_API_KEY` を秘密に登録します。Gemini CLI の `-o json` は費用（`total_cost_usd`）を返さないため、`[agents.gemini]` に `allow_unknown_cost = true` を設定し、一日の上限は `[worker].daily_max_runs` で抑えます。ほかの認証経路は [ハーネス導入ガイド](harness-setup.md#gemini-cli-の認証経路非対話実行コスト上限の扱い) を参照してください。
+クラウドワーカーから Gemini CLI は動かせません。個人の契約の `Login with Google` は 2026 年 6 月 18 日に終了し（[Google の提供終了告知](https://developers.google.com/gemini-code-assist/docs/deprecations/code-assist-individuals)）、従量課金の API キーには対応しないためです。
 
 ### 2.9 既定エージェントと自動フォールバック
 
-対象のガーデン定義（`.garden/garden.toml` または `gardens/<repo>/garden.toml`）に複数のエージェントを定義しておくと、ワーカーは既定のエージェントで実行し、レート制限（429）・利用枠上限・過負荷（503/529）・認証エラー（トークン失効を含む）・CLI 不在で動作できなかった場合に、ワークツリーに変更が残っていないことを確認したうえでフォールバック先へ自動で切り替えます（Issue 実行と PR の世話の双方で有効）。仕様判断（`needs_spec_decision`）・`blocked`・事後ガード違反・日次上限到達ではフォールバックしません。
+対象のガーデン定義（`.garden/garden.toml` または `gardens/<repo>/garden.toml`）に複数のエージェントを定義しておくと、ワーカーは既定のエージェントで実行し、レート制限（429）・利用枠上限・過負荷（503/529）・認証エラー（トークン失効を含む）・CLI 不在で動作できなかった場合に、ワークツリーに変更が残っていないことを確認したうえでフォールバック先へ自動で切り替えます（Issue 実行と PR の世話の双方で有効）。仕様判断（`needs_spec_decision`）・`blocked`・事後ガード違反ではフォールバックしません。
 
 ```toml
 [agents.claude]
@@ -185,14 +173,10 @@ command = [
   "--permission-mode", "acceptEdits",
   "--allowedTools", "Read,Edit,Write,Glob,Grep,Bash(python3 -m unittest:*),Bash(git diff:*),Bash(git status:*)",  # テストのコマンドは対象に合わせる
 ]
-timeout_sec = 900
-max_cost_usd = 1.5
 
 [agents.codex]
 adapter = "codex"
 command = ["codex", "exec", "--sandbox", "workspace-write", "--ephemeral", "--color", "never", "-"]
-timeout_sec = 900
-max_cost_usd = 1.5
 
 [workflow]
 default_agent = "claude"
@@ -209,7 +193,7 @@ fallback_agents = ["codex"]     # 任意。使える認証があるエージェ�
 - **手動起動**: Actions → Garden Cloud Worker → Run workflow。`repo` に対象リポジトリ ID、`agent` に一時的な優先エージェント（例: `claude`）、`dry_run` で書き込みなしの確認ができます。
 - **起床通知**: `garden hub wake`（コントロールプレーンの `origin` へ `repository_dispatch` の `garden-wake` を送る）で一回早く起こします。中身は運ばないので、偽の起床通知が届いても余分に一回動くだけです。届かなかった分は定期起動が拾います。送る側には、コントロールプレーンへのワークフロー起動権限（Contents の書き込み）が要ります。
 - **Issue と PR の変化で起こす（任意）**: 対象リポジトリに送信用のワークフローを置くと、Issue に `garden:ready` が付いたときと、ワーカーの PR が変化したとき（開かれた、CI が終わった、レビューが付いた、マージされた、閉じられた）に起床通知を送ります。次の定期起動を待たずに、着手と「PR の世話」が動きます。詳しくは §3.1。
-- **止める**: Actions の画面で `worker.yml` を Disable にします。実行中の一回は最後まで進みます。着手マーカーは期限（`max_runtime_sec` ＋余裕）で切れます。
+- **止める**: Actions の画面で `worker.yml` を Disable にします。実行中の一回は最後まで進みます。着手マーカーは 3 時間 20 分の期限で切れます。
 
 同じコントロールプレーンの実行は `garden-worker-<hub_id>` の同時実行グループで一本になります（`[loops]` を使うときは運用ループごとに一本）。手元のワーカーと同じ対象・同じ受付ラベルを定常的に両方で動かす構成は採りません。手元から移すときは、クラウドを `dry_run` で動かして候補が手元と一致することを確かめ、手元の定期起動を止めてから、クラウドの書き込みを有効にします。
 
@@ -275,10 +259,9 @@ garden init --target . --with-wake-workflow --hub ../control-plane   # 公開リ
 
 `on` の動きは次のとおりです。
 
-- 計画が選んだ Issue だけに着手します。着手の直前に、計画が最新か、依存先、ワーカーの PR、残り時間を確かめ直します。どれかを満たさなければ見送り、次の実行で計画を作り直します。
+- 計画が選んだ Issue だけに着手します。着手の直前に、計画が最新か、依存先、ワーカーの PR を確かめ直します。どれかを満たさなければ見送り、次の実行で計画を作り直します。
 - 計画を作れないか、状態ストアに保存できなければ、着手しません。
 - 既定では Issue が変えるファイルが着手前に分からないため、**一つのガーデンで開くワーカーの PR は一つだけ**です。次の Issue は、その PR がマージされるか閉じるまで待ちます。別のガーデンの Issue は待ちません。ファイルを見積もらせる設定は §3.3 にあります。
-- `max_runtime_sec` の残りが、ガーデン定義の `max_duration_sec` 以下なら、次の Issue を始めません。`max_issues_per_run` を 2 以上にするときは、`worker.yml` の準備の時間を見込んで、`max_runtime_sec` を `timeout-minutes` より短くします。
 
 ### 3.3 Issue を並列に動かす
 
@@ -288,7 +271,7 @@ garden init --target . --with-wake-workflow --hub ../control-plane   # 公開リ
 | --- | --- |
 | `plan` | 着手する Issue を決め、ガーデンごとのレーンに分ける |
 | `lane` | 一つのレーンを、専用のランナーで処理する。複数が同時に動く |
-| `finish` | 結果と費用を記録し、続けて着手できる Issue があればもう一度起動する |
+| `finish` | 結果を記録し、続けて着手できる Issue があればもう一度起動する |
 
 次の順に進めます。
 
@@ -296,21 +279,18 @@ garden init --target . --with-wake-workflow --hub ../control-plane   # 公開リ
 2. **別のガーデンどうしを並列にします。** 次の設定を承認ブランチへマージします。
 
    ```toml
-   [worker]
-   max_issues_per_run = 4        # 全レーンの合計。1 のままだと並列にならない
-
    [worker.schedule]
    mode = "on"
    analysis = "agent"            # 変えるファイルをエージェントに見積もらせる
-   max_parallel = 2              # 同時に動かすレーンの数
+   max_parallel = 2              # 同時に動かすレーンの数。一回の実行で選ぶ Issue の数にもなる
    ```
 
 3. **見積もりの一致率を見ます。** ワーカーの PR ができるたびに、見込みと実際の変更ファイルを比べます。結果は実行の要約と `garden schedule` の `accuracy` に出ます。
-4. **同じガーデンの中も並列にします。** 一致率に納得できたら `max_parallel_per_garden = 2` を足します。見込みが重ならない Issue だけを、二つまで同時に進めます。PR の競合が増えなければ、5 まで上げられます。そのときは `max_issues_per_run` と `max_parallel` も、動かしたいレーンの数以上にします。
+4. **同じガーデンの中も並列にします。** 一致率に納得できたら `max_parallel_per_garden = 2` を足します。見込みが重ならない Issue だけを、二つまで同時に進めます。PR の競合が増えなければ、5 まで上げられます。そのときは `max_parallel` も、動かしたいレーンの数以上にします。
 
 知っておくこと:
 
-- **一日の上限は増えません。** `daily_max_runs` と `daily_cost_usd` は、全ガーデンの実装、PR の世話、見積もりの合計です。見積もりは、新しい Issue か本文の変わった Issue があるときに、ガーデンごとに 1 回分を使います。並列にすると上限に早く届くので、`daily_max_runs` を見直してください。
+- **利用枠は早く減ります。** 契約の利用枠は、全ガーデンの実装、PR の世話、見積もりで分け合います。見積もりは、新しい Issue か本文の変わった Issue があるときに、ガーデンごとに 1 回動きます。枠切れが続くときは `max_parallel` を下げます。
 - **CI の実行時間は増えます。** レーンごとに準備の手順が動きます。GitHub Actions では、非公開リポジトリの無料枠と、アカウント全体で同時に動かせるジョブの数（プランで決まる。[制限の一覧](https://docs.github.com/en/actions/reference/limits)）にも注意してください。ジョブの数を超えたレーンは、空きを待って動きます。着手も PR の世話もない起動では、`plan` だけが動きます。
 - **見積もれなかった Issue は、今までどおり 1 件ずつ進みます。** 見積もりの失敗で実行が止まることはありません。
 - **元に戻すとき**は `mode` を `off` にします。`worker.yml` はそのままで、一本のレーンが今までと同じように動きます。
@@ -363,9 +343,7 @@ garden init --target . --with-wake-workflow --hub ../control-plane   # 公開リ
    garden loop check
    ```
 
-`check` は、登録がない、定義と違う、動いた記録がないのどれかがあれば 1 で終わります。その機械から何も確かめられなければ 3 です。`git` が状態ストアを読めない機械では、`GARDEN_STATE_TOKEN="$(gh auth token)" garden loop check` のように、その一回だけトークンを渡します。運用ループは互いの最後の実行も見ており、`stale_after`（既定は間隔の 3 倍）を過ぎた相手に起床通知を送ります。
-
-`daily_max_runs` を運用ループに書くと、`[worker]` の一日の上限のうち、その運用ループが使える分を決められます。上限の合計は変わりません。
+`check` は、登録がない、定義と違う、動いた記録がないのどれかがあれば 1 で終わります。その機械から何も確かめられなければ 3 です。`git` が状態ストアを読めない機械では、`GARDEN_STATE_TOKEN="$(gh auth token)" garden loop check` のように、その一回だけトークンを渡します。運用ループは互いの最後の実行も見ており、`stale_after`（既定は間隔の 3 倍。`implement` は 4 時間以上）を過ぎた相手に起床通知を送ります。
 
 元に戻すには、`[loops]` を消して `garden hub worker-workflow --force` で `worker.yml` を作り直します。Mac の登録は、`[loops]` を消す前に `garden loop unregister pr-care --scheduler launchd --apply` で外します。
 
@@ -443,8 +421,8 @@ CI の実行時間や起動間隔が合わない場合は、同じ契約の上�
 
 - [ ] 機械用の身元が、対象リポジトリと状態ストアの協力者（Write）になっている
 - [ ] 承認ブランチで、機械用の身元の直接 push が拒否される
-- [ ] `garden.toml` の `[hub].nursery_ref` と `worker.yml` の版が、クラウドワーカーを含む版（`v0.12.3` 以降）になっている
-- [ ] 秘密 `GARDEN_TARGET_TOKEN`・`GARDEN_STATE_TOKEN`・Claude Code の認証（`CLAUDE_CODE_OAUTH_TOKEN` か `ANTHROPIC_API_KEY` の一方）と、変数 `GARDEN_AGENT_NPM_PACKAGES`・`GARDEN_PSTACK_ADAPTER`・`GARDEN_WORKER_REPOS`・`GARDEN_TRUST_PR_CODE` を登録した
+- [ ] `garden.toml` の `[hub].nursery_ref` と `worker.yml` の版が、クラウドワーカーを含む版（`v0.13.0` 以降）になっている
+- [ ] 秘密 `GARDEN_TARGET_TOKEN`・`GARDEN_STATE_TOKEN`・Claude Code の認証（`CLAUDE_CODE_OAUTH_TOKEN`）と、変数 `GARDEN_AGENT_NPM_PACKAGES`・`GARDEN_PSTACK_ADAPTER`・`GARDEN_WORKER_REPOS`・`GARDEN_TRUST_PR_CODE` を登録した
 
 ### 5.2 書き込みなしの確認
 
@@ -457,7 +435,7 @@ CI の実行時間や起動間隔が合わない場合は、同じ契約の上�
 - [ ] Run workflow（`dry_run` = false）で、Issue に `runner=cloud-ci` 付きの着手マーカーが付き、機械用の身元が作った修正 PR ができる
 - [ ] 次の実行（定期起動または Run workflow）の「PR の世話」で、PR に `garden:pr-ready` が付く（CI 失敗やレビュー指摘があれば一回分直して push する）
 - [ ] `garden:pr-ready` の付いた PR に後からレビュー指摘が付くと、次の「PR の世話」で `garden:pr-ready` が外れ、指摘に対応する（JSON 出力の `pr_care.processed[].pr_ready_removed` に理由が残る）
-- [ ] 状態ストアのブランチに `state.json` ができ、その日の `runs` と費用が増えている
+- [ ] 状態ストアのブランチに `state.json` ができ、`last_run` が今回の実行になっている
 - [ ] PR は自動でマージされず、人がマージする
 
 ### 5.4 安全側に止まることの確認
@@ -465,9 +443,8 @@ CI の実行時間や起動間隔が合わない場合は、同じ契約の上�
 - [ ] 機械用の身元で `garden:ready` を付けた Issue には着手しない
 - [ ] 手元のワーカー（`runner` が違う）が同じ Issue に有効な着手マーカーを付けている間、クラウドは手を引く
 - [ ] 失敗した Issue は、解放マーカーの `retry_after` まで次の実行で選ばれない。`garden:ready` を付け直すと保留が解ける
-- [ ] `daily_max_runs` を 1 にすると、その日の 2 回目の着手をしない
 - [ ] `garden hub wake` で Garden Cloud Worker が一回起動し、定期起動と同じ規則で候補を選ぶ
-- [ ] §3.1 の送信ワークフローを置いた対象で、`garden:ready` を付けてから 10 分以内に着手する（ほかの実行がなく、一日の上限に達していないとき）
+- [ ] §3.1 の送信ワークフローを置いた対象で、`garden:ready` を付けてから 10 分以内に着手する（ほかの実行がなく、利用枠が残っているとき）
 
 ### 5.5 全体を点検する
 

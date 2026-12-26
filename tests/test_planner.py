@@ -162,7 +162,7 @@ def _init_plan_repo(
         '[agents.planner]\n'
         'adapter = "custom"\n'
         'command = ["python3", "mock_planner.py"]\n'
-        'allow_unknown_cost = true\n'
+        ''
         if mock_script is not None
         else '[agents.planner]\nadapter = "mock"\ncommand = ["true"]\n'
     )
@@ -176,7 +176,7 @@ def _init_plan_repo(
         f'[spec]\npaths = [{spec_paths}]\napproval_branch = "main"\n\n'
         f'[delegation]\nmode = "{mode}"\nallowed_paths = {allowed}\n'
         'forbidden_paths = [".garden/**"]\nmax_retries = 0\n'
-        "max_duration_sec = 300\nmax_cost_usd = 5.0\n\n"
+        "max_duration_sec = 300\n\n"
         '[checks.unit]\nkind = "check"\ncommand = ["python3", "-c", "print(1)"]\n'
         'covers = ["AC-001", "AC-002", "INV-001"]\n\n'
         f"{agent_block}\n"

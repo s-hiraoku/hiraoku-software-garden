@@ -14,7 +14,6 @@ import tomllib
 from typing import Any
 
 from garden.control.catalog import read_catalog
-from garden.core.fs_utils import is_strict_int
 from garden.core.git_utils import GitError, list_remotes, repo_root
 from garden.control.hub import WorkerConfig, _require_string_list, read_worker_config
 from garden.control.issues import parse_repo_identity
@@ -29,7 +28,9 @@ SCHEDULER_LAUNCHD = "launchd"
 LOOP_SCHEDULERS = (SCHEDULER_GITHUB, SCHEDULER_LAUNCHD)
 LOOP_RUNS_ON = ("github_actions",)
 DEFAULT_STALE_INTERVALS = 3
+IMPLEMENT_STALE_MIN = 240  # longer than the jobs of one implementation run
 MIN_INTERVAL_MIN = 5  # GitHub's shortest schedule
+# `daily_max_runs` no longer has an effect; old settings may keep it.
 _LOOP_ALLOWED_KEYS = frozenset(
     {"run", "every", "schedulers", "runs_on", "repos", "daily_max_runs", "stale_after"}
 )
@@ -45,7 +46,6 @@ class LoopConfig:
     stale_after_min: int
     runs_on: str = "github_actions"
     repos: tuple[str, ...] | None = None  # None: every registered garden
-    daily_max_runs: int | None = None
 
     def covers(self, repo_id: str) -> bool:
         return self.repos is None or repo_id in self.repos
@@ -94,7 +94,7 @@ def _parse_loop(name: str, raw: Any, *, gardens: Collection[str], source: Path) 
     stale_after = (
         _parse_interval(raw["stale_after"], field=f"{where}.stale_after", source=source)
         if raw.get("stale_after") is not None
-        else every * DEFAULT_STALE_INTERVALS
+        else max(every * DEFAULT_STALE_INTERVALS, IMPLEMENT_STALE_MIN if run == RUN_IMPLEMENT else 0)
     )
     if stale_after <= every:
         raise ValueError(f"{source}: {where}.stale_after must be longer than every")
@@ -107,10 +107,7 @@ def _parse_loop(name: str, raw: Any, *, gardens: Collection[str], source: Path) 
                 f"{source}: {where}.repos must name registered gardens"
                 + (f"; unknown: {', '.join(missing)}" if missing else "")
             )
-    share = raw.get("daily_max_runs")
-    if share is not None and (not is_strict_int(share) or share < 1):
-        raise ValueError(f"{source}: {where}.daily_max_runs must be a positive integer, got {share!r}")
-    return LoopConfig(name, run, every, schedulers, stale_after, runs_on, repos, share)
+    return LoopConfig(name, run, every, schedulers, stale_after, runs_on, repos)
 
 
 def read_loops(
@@ -152,13 +149,6 @@ def read_loops(
     worker = worker_cfg if worker_cfg is not None else read_worker_config(source)
     if worker.state is None:
         raise ValueError(f"{source}: [loops] requires [worker.state] to record what ran")
-    for loop in loops.values():
-        if loop.daily_max_runs is not None and (
-            worker.daily_max_runs is None or loop.daily_max_runs > worker.daily_max_runs
-        ):
-            raise ValueError(
-                f"{source}: [loops.{loop.name}].daily_max_runs must not exceed [worker].daily_max_runs"
-            )
     loop_crons(loops)
     return loops
 

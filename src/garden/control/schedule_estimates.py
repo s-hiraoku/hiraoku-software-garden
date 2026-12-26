@@ -1,6 +1,6 @@
 """Keep the agent's scope estimates up to date for one plan (worker-schedule design §4.2, §4.3).
 
-Decides which gardens to ask about, within the daily limits, and turns stored and new answers
+Decides which gardens to ask about and turns stored and new answers
 into the scopes the plan uses. Every failure leaves an unknown scope, which runs serially.
 """
 
@@ -10,7 +10,6 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from typing import Any
 
-from garden.core.adapters.base import AgentUsage
 from garden.core.definition import AgentConfig, DefinitionError, GardenDefinition
 from garden.core.git_utils import GitError
 from garden.control.schedule import IssueRef
@@ -42,10 +41,6 @@ class Estimates:
     allowed_paths: dict[str, tuple[str, ...]] = field(default_factory=dict)
     runs: list[dict[str, Any]] = field(default_factory=list)  # one entry per agent run or refusal
 
-    @property
-    def runs_used(self) -> int:
-        return sum(bool(run["ran"]) for run in self.runs)
-
 
 def select_analysis_agent(definition: GardenDefinition, agent_name: str | None) -> AgentConfig:
     name = agent_name or definition.workflow.default_agent
@@ -68,15 +63,12 @@ def estimate_scopes(
     base_branch: str,
     agent_name: str | None,
     max_issues: int,
-    remaining_runs: int | None,
     now: float,
-    reserve: Callable[[float], tuple[bool, str | None]] | None,
-    record: Callable[[AgentUsage, float], None],
+    stop: Callable[[], bool] | None,
 ) -> Estimates:
     """Return scopes for the candidates, asking an agent about new or outdated ones.
 
-    `reserve` takes a run and its cost limit from today's budget right before the agent starts.
-    None means stored answers only (`garden schedule`).
+    `stop` is asked right before an agent starts. None means stored answers only (`garden schedule`).
     """
     result = Estimates(analysis=dict(section["analysis"]), retry=dict(section["analysis_retry"]))
     gardens: dict[str, list[ScheduleItem]] = {}
@@ -115,16 +107,14 @@ def estimate_scopes(
         ]
         outdated.sort(key=lambda i: (i.candidate.priority_rank, i.candidate.created_at, item_ref(i)))
         asked = outdated[:max_issues]
-        if asked and reserve is not None and (len(items) > 1 or prs):
-            left = None if remaining_runs is None else remaining_runs - result.runs_used
+        if asked and stop is not None and (len(items) > 1 or prs):
             retry_at = (result.retry.get(repo) or {}).get("retry_at", 0.0)
             if retry_at > now:
                 result.runs.append({"repo": repo, "ran": False, "error": "retry_later"})
-            elif left is not None and left < 2:
-                # The last run of the day goes to an implementation, not to an estimate.
-                result.runs.append({"repo": repo, "ran": False, "error": "daily_limit"})
+            elif stop():
+                result.runs.append({"repo": repo, "ran": False, "error": "stop_requested"})
             else:
-                _ask(result, target, definition, agent_name, base_sha, asked, now, reserve, record)
+                _ask(result, target, definition, agent_name, base_sha, asked, now)
 
         for item in items:
             entry = result.analysis.get(analysis_key(repo, item.candidate.number))
@@ -147,8 +137,6 @@ def _ask(
     base_sha: str,
     asked: list[ScheduleItem],
     now: float,
-    reserve: Callable[[float], tuple[bool, str | None]],
-    record: Callable[[AgentUsage, float], None],
 ) -> None:
     repo = target.repo_id
     report: dict[str, Any] = {
@@ -162,17 +150,9 @@ def _ask(
     except DefinitionError as error:
         report["error"] = str(error)
         return
-    max_cost = definition.delegation.max_cost_usd
-    if agent.max_cost_usd is not None:
-        max_cost = min(max_cost, agent.max_cost_usd)
-    reserved, reason = reserve(max_cost)
-    if not reserved:
-        report["error"] = reason or "not_reserved"
-        return
     report["ran"] = True
     texts = [_text(item) for item in asked]
     run = run_analysis(target.root, base_sha, agent, texts)
-    record(run.usage, max_cost)
     report["cost_usd"] = run.usage.cost_usd
     if run.found is None:
         report["error"] = run.error

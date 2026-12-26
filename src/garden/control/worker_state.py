@@ -140,29 +140,3 @@ def _save_pr_care_state(path: Path, state: dict[str, float]) -> None:
         indent=2,
     )
     atomic_write_private_bytes(path, (payload + "\n").encode("utf-8"))
-
-
-def _pending_usage_path(lock_path: Path) -> Path:
-    resolved = lock_path.expanduser()
-    return resolved.with_name(resolved.name + ".pending_usage.json")
-
-
-def _load_pending_usage(path: Path) -> list[dict[str, Any]]:
-    if path.is_symlink():
-        raise ValueError(f"refusing to use symlink worker state file: {path}")
-    if not path.exists():
-        return []
-    raw = json.loads(path.read_text(encoding="utf-8"))
-    if not isinstance(raw, dict) or not isinstance(raw.get("entries"), list):
-        raise ValueError(f"corrupt pending usage file: {path}")
-    return [e for e in raw["entries"] if isinstance(e, dict) and isinstance(e.get("exec_id"), str)]
-
-
-def _save_pending_usage(path: Path, entries: list[dict[str, Any]]) -> None:
-    if path.is_symlink():
-        raise ValueError(f"refusing to use symlink worker state file: {path}")
-    if not entries:
-        path.unlink(missing_ok=True)
-        return
-    payload = (json.dumps({"schema_version": 1, "entries": entries}, indent=2) + "\n").encode("utf-8")
-    atomic_write_private_bytes(path, payload)

@@ -54,11 +54,7 @@ class AgentUsage:
     model: str | None = None
     input_tokens: int = 0
     output_tokens: int = 0
-    cost_usd: float | None = 0.0
-
-    @property
-    def cost_unknown(self) -> bool:
-        return self.cost_usd is None
+    cost_usd: float | None = None  # None: the CLI did not report it
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -66,7 +62,6 @@ class AgentUsage:
             "input_tokens": self.input_tokens,
             "output_tokens": self.output_tokens,
             "cost_usd": self.cost_usd,
-            "cost_unknown": self.cost_usd is None,
         }
 
 
@@ -237,10 +232,7 @@ def load_agent_response(path: Path) -> AgentResponse:
     out_tok, out_err = parse_nonneg_int_field(usage_raw.get("output_tokens"), "usage.output_tokens")
     if out_err is not None:
         return AgentResponse(outcome="failed", summary=f"adapter response {out_err}")
-    cost_default = 0.0 if usage_raw.get("cost_unknown") is not True else None
-    cost_usd, cost_err = parse_nonneg_float_field(
-        usage_raw.get("cost_usd"), "usage.cost_usd", default=cost_default
-    )
+    cost_usd, cost_err = parse_nonneg_float_field(usage_raw.get("cost_usd"), "usage.cost_usd")
     if cost_err is not None:
         return AgentResponse(outcome="failed", summary=f"adapter response {cost_err}")
     model_raw = usage_raw.get("model")
