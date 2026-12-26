@@ -91,7 +91,7 @@ from garden.control.report import (
     filter_trusted_claim_comments,
     parse_garden_markers,
 )
-from garden.core.spec import verify_trust_anchor
+from garden.core.spec import TrustAnchorResult, verify_trust_anchor
 from garden.control.wake import WAKE_SENDER_JOB_NAME, WAKE_SENDER_WORKFLOW_NAME
 
 
@@ -135,6 +135,7 @@ _FAILED_CHECK_CONCLUSIONS = frozenset(
 _PASSING_CHECK_CONCLUSIONS = frozenset({"SUCCESS", "NEUTRAL", "SKIPPED"})
 _MERGE_READY_STATES = frozenset({"CLEAN", "HAS_HOOKS"})
 AWAITING_REVIEW_REASON = "awaiting_review"
+CRITERIA_MOVED_REASON = "approved_criteria_moved"
 _CANCELLED_CHECKS_REASON_PREFIX = "cancelled_checks:"
 PENDING_CRITERIA_REASON_PREFIX = "unconfirmed_issue_criteria:"
 _PR_URL_NUM_RE = re.compile(r"/pull/(\d+)(?:[/?#].*)?$")
@@ -1952,6 +1953,26 @@ def _fetch_control_plane_approval(cfg_root: Path, origin_url: str, approval_bran
     )
 
 
+def _criteria_blobs(anchor: TrustAnchorResult) -> tuple[Any, ...]:
+    """The approved files a round is judged by; other Control Plane commits don't matter."""
+    return (
+        anchor.approved_definition_blob_sha,
+        [(spec.path, spec.blob_sha) for spec in anchor.specs],
+        [(path, skill.blob_sha) for path, skill in anchor.approved_flow_skills.items()],
+    )
+
+
+def _criteria_moved_result(anchor: TrustAnchorResult, *, agent_invoked: bool) -> dict[str, Any]:
+    """Stop without a person: the next run starts over from the new approved criteria."""
+    return {
+        "outcome": "waiting",
+        "reason": CRITERIA_MOVED_REASON,
+        "detail": f"approved criteria differ at {(anchor.approval_commit or '')[:12]}",
+        "pushed": False,
+        "agent_invoked": agent_invoked,
+    }
+
+
 def _run_pr_fix_round(
     root: Path,
     snapshot: PrSnapshot,
@@ -2082,19 +2103,21 @@ def _run_pr_fix_round(
                 "agent_invoked": False,
             }
 
-        # Verify Trust Anchor strictly against freshly fetched origin/<approval_branch>
-        if layout.mode == "external":
-            anchor = verify_trust_anchor(
+        def read_anchor(worktree: Path) -> TrustAnchorResult:
+            if layout.mode != "external":
+                return verify_trust_anchor(
+                    worktree, approval_branch=approval_branch, prefer_remote=True
+                )
+            return verify_trust_anchor(
                 layout.config_repo_root,
                 layout.definition_rel_path,
                 approval_branch=approval_branch,
                 prefer_remote=anchor_prefer_remote,
                 spec_base_rel_dir=layout.spec_base_rel_dir,
             )
-        else:
-            anchor = verify_trust_anchor(
-                wt_path, approval_branch=approval_branch, prefer_remote=True
-            )
+
+        # Verify Trust Anchor strictly against freshly fetched origin/<approval_branch>
+        anchor = read_anchor(wt_path)
         if not anchor.specs_approved:
             return {
                 "outcome": "needs_human",
@@ -2118,6 +2141,9 @@ def _run_pr_fix_round(
         eff_delegation = _apply_effective_delegation(flow_cfg.delegation, anchor)
 
         if anchor.evaluation_criteria_changed:
+            if layout.mode == "external":
+                # A target PR cannot edit the Control Plane: our checkout of it is out of date.
+                return _criteria_moved_result(anchor, agent_invoked=False)
             return {
                 "outcome": "needs_human",
                 "reason": "evaluation_criteria_changed_in_pr",
@@ -2636,53 +2662,29 @@ def _run_pr_fix_round(
             }
 
         # Re-verify Trust Anchor on the frozen candidate commit (catches upstream criteria edits)
-        if layout.mode == "external":
-            if anchor_prefer_remote:
-                refetch_approval = _fetch_control_plane_approval(
-                    layout.config_repo_root, cfg_origin.stdout.strip(), approval_branch
-                )
-                if refetch_approval.returncode != 0:
-                    return {
-                        "outcome": "needs_human",
-                        "reason": "approval_branch_fetch_failed",
-                        "detail": refetch_approval.stderr.strip() or refetch_approval.stdout.strip(),
-                        "pushed": False,
-                        "agent_invoked": agent_invoked,
-                    }
-            post_anchor = verify_trust_anchor(
-                layout.config_repo_root,
-                layout.definition_rel_path,
-                approval_branch=approval_branch,
-                prefer_remote=anchor_prefer_remote,
-                spec_base_rel_dir=layout.spec_base_rel_dir,
+        if layout.mode == "external" and anchor_prefer_remote:
+            refetch_approval = _fetch_control_plane_approval(
+                layout.config_repo_root, cfg_origin.stdout.strip(), approval_branch
             )
-            if (
-                post_anchor.evaluation_criteria_changed
-                or not post_anchor.specs_approved
-                or post_anchor.approval_commit != anchor.approval_commit
-            ):
+            if refetch_approval.returncode != 0:
                 return {
                     "outcome": "needs_human",
-                    "reason": "evaluation_criteria_changed_in_candidate",
-                    "detail": (
-                        "Control Plane approved evaluation criteria changed during fix round "
-                        f"({(anchor.approval_commit or '')[:12]} -> {(post_anchor.approval_commit or '')[:12]})"
-                    ),
+                    "reason": "approval_branch_fetch_failed",
+                    "detail": refetch_approval.stderr.strip() or refetch_approval.stdout.strip(),
                     "pushed": False,
                     "agent_invoked": agent_invoked,
                 }
-        else:
-            post_anchor = verify_trust_anchor(
-                verify_wt_path, approval_branch=approval_branch, prefer_remote=True
-            )
-            if post_anchor.evaluation_criteria_changed:
-                return {
-                    "outcome": "needs_human",
-                    "reason": "evaluation_criteria_changed_in_candidate",
-                    "detail": "candidate commit differs from approved evaluation criteria on approval_branch",
-                    "pushed": False,
-                    "agent_invoked": agent_invoked,
-                }
+        post_anchor = read_anchor(verify_wt_path)
+        if layout.mode == "external" and _criteria_blobs(post_anchor) != _criteria_blobs(anchor):
+            return _criteria_moved_result(post_anchor, agent_invoked=agent_invoked)
+        if post_anchor.evaluation_criteria_changed or not post_anchor.specs_approved:
+            return {
+                "outcome": "needs_human",
+                "reason": "evaluation_criteria_changed_in_candidate",
+                "detail": "candidate commit differs from approved evaluation criteria on approval_branch",
+                "pushed": False,
+                "agent_invoked": agent_invoked,
+            }
 
         checks_to_run = _checks_to_verify_before_push(definition, flow_cfg, eff_delegation)
         for chk in checks_to_run:
@@ -3453,7 +3455,7 @@ def watch_pr(
             continue
 
         if outcome == "waiting":
-            if once or round_res.get("reason") == USAGE_LIMIT_REASON:
+            if once or round_res.get("reason") in (USAGE_LIMIT_REASON, CRITERIA_MOVED_REASON):
                 return {
                     "pr_number": pr_number,
                     "pr_url": snapshot.url,

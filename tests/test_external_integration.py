@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import dataclasses
 import io
 import json
 from pathlib import Path
@@ -27,6 +28,7 @@ from garden.control.report import (
     commit_status_state_for_verdict,
     post_github_commit_status,
 )
+from garden.core.spec import verify_trust_anchor
 from garden.core.spec_diff import analyze_spec_diff
 
 
@@ -621,56 +623,55 @@ class TestExternalPrWatchAndCommitStatus(unittest.TestCase):
             self.assertIn("Approved Specification Snapshots", prompt_md)
             self.assertIn("AC-001", prompt_md)
 
-            # Mid-round Control Plane approval advance must be rejected by candidate recheck!
-            new_pr_head = res["new_head_oid"]
-            snapshot_mid = PrSnapshot(
-                number=7,
-                url="https://github.com/example/target/pull/7",
-                state="OPEN",
-                is_draft=False,
-                is_cross_repository=False,
-                mergeable="MERGEABLE",
-                merge_state_status="UNSTABLE",
-                head_ref_name="fix-pr",
-                base_ref_name="main",
-                head_ref_oid=new_pr_head,
-                checks=(
-                    PrCheckItem(
-                        name="ci",
-                        status="failed",
-                        conclusion="FAILURE",
-                        details_url="",
-                    ),
-                ),
-                findings=(),
-            )
-            # Mutate hub's approval branch commit during the agent step to simulate mid-round advance
-            _orig_verify = __import__("garden.control.pr_watch", fromlist=["verify_trust_anchor"]).verify_trust_anchor
-            call_count = {"n": 0}
+            def run_round(head_oid: str, round_num: int, edit_hub=None) -> dict:
+                """Run a round; `edit_hub` commits to the Control Plane while the agent works."""
+                calls = 0
 
-            def _advance_hub_on_second_call(*args, **kwargs):
-                call_count["n"] += 1
-                if call_count["n"] == 2:
-                    (hub / "README.md").write_text("advanced approval\n", encoding="utf-8")
-                    _git(hub, "add", "README.md")
-                    _git(hub, "commit", "-m", "advance control plane main mid-round")
-                return _orig_verify(*args, **kwargs)
+                def verify(*args, **kwargs):
+                    nonlocal calls
+                    calls += 1
+                    if calls == 2 and edit_hub is not None:
+                        edit_hub()
+                        _git(hub, "commit", "-am", "advance control plane main mid-round")
+                    return verify_trust_anchor(*args, **kwargs)
 
-            with mock.patch("garden.control.pr_watch.verify_trust_anchor", side_effect=_advance_hub_on_second_call):
-                res_adv = _run_pr_fix_round(
-                    target,
-                    snapshot_mid,
-                    round_num=2,
-                    flow_name="implement",
-                    agent_name="mock_fixer",
-                    approval_branch="main",
-                    unaddressed_findings=[],
-                    trust_pr_code=True,
-                    garden_dir=gdir,
-                )
-            self.assertEqual(res_adv["outcome"], "needs_human")
-            self.assertEqual(res_adv["reason"], "evaluation_criteria_changed_in_candidate")
-            self.assertFalse(res_adv["pushed"])
+                with mock.patch("garden.control.pr_watch.verify_trust_anchor", side_effect=verify):
+                    return _run_pr_fix_round(
+                        target,
+                        dataclasses.replace(snapshot, head_ref_oid=head_oid),
+                        round_num=round_num,
+                        flow_name="implement",
+                        agent_name="mock_fixer",
+                        approval_branch="main",
+                        unaddressed_findings=[],
+                        trust_pr_code=True,
+                        garden_dir=gdir,
+                    )
+
+            def append(path: Path) -> None:
+                path.write_text(path.read_text(encoding="utf-8") + "\n", encoding="utf-8")
+
+            # A Control Plane commit that leaves this garden's criteria alone must not stop the round.
+            unrelated = hub / "garden.toml"
+            res_other = run_round(res["new_head_oid"], 2, lambda: append(unrelated))
+            self.assertEqual(res_other["outcome"], "pushed", msg=res_other)
+
+            # New criteria for this garden: nothing is pushed, and the next run starts over by itself.
+            definition = gdir / "garden.toml"
+            res_moved = run_round(res_other["new_head_oid"], 3, lambda: append(definition))
+            self.assertEqual(res_moved["outcome"], "waiting", msg=res_moved)
+            self.assertEqual(res_moved["reason"], "approved_criteria_moved")
+            self.assertTrue(res_moved["agent_invoked"])
+            self.assertFalse(res_moved["pushed"])
+            res_retry = run_round(res_other["new_head_oid"], 3)
+            self.assertEqual(res_retry["outcome"], "pushed", msg=res_retry)
+
+            # A Control Plane checkout that differs from the approved criteria never starts the agent.
+            append(definition)
+            res_stale = run_round(res_retry["new_head_oid"], 4)
+            self.assertEqual(res_stale["reason"], "approved_criteria_moved", msg=res_stale)
+            self.assertFalse(res_stale["agent_invoked"])
+            _git(hub, "checkout", "--", ".")
 
             # Also verify watch_pr includes hub=<hub_id> in marker comments on max_rounds cap
             with (
