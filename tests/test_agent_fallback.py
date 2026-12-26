@@ -9,6 +9,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest import mock
 
@@ -23,6 +24,7 @@ from garden.core.definition import AgentConfig, DefinitionError, load_definition
 from garden.control.doctor import _check_single_agent_availability, run_cloud_worker_doctor
 from garden.core.engine import run_flow
 from garden.control.hub import _render_hub_worker_workflow, init_hub, read_worker_config
+from garden.control import pr_watch
 from garden.control.pr_watch import PrCheckItem, PrSnapshot, _run_pr_fix_round
 from garden.control.work import work_issue
 from garden.control.worker import run_worker
@@ -696,6 +698,29 @@ class EngineAndPrWatchFallbackTests(unittest.TestCase):
             fallback_agents=fallback_agents,
         )
         return repo, origin, round_res
+
+    def test_pr_watch_time_limit_counts_only_the_agent(self) -> None:
+        real, clock_offset = time.monotonic, [0.0]
+        limits: list[float] = []
+
+        def slow_harness(*args, **kwargs):
+            clock_offset[0] += 100  # preparation, not agent time
+            return _real_resolve(*args, **kwargs)
+
+        def run_agent(*args, **kwargs):
+            limits.append(kwargs["timeout_sec"])
+            return _real_run(*args, **kwargs)
+
+        _real_resolve, _real_run = pr_watch.resolve_flow_skill, pr_watch.run_command_adapter
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            mock.patch.object(pr_watch, "resolve_flow_skill", side_effect=slow_harness),
+            mock.patch.object(pr_watch, "run_command_adapter", side_effect=run_agent),
+            mock.patch.object(pr_watch.time, "monotonic", side_effect=lambda: real() + clock_offset[0]),
+        ):
+            self._pr_fix_round_after_rate_limit(Path(tmp), fallback_agents=("gemini",))
+        self.assertEqual(limits[0], 120)
+        self.assertGreater(limits[1], 100)
 
     def test_pr_watch_fix_round_waits_when_no_agent_has_usage_left(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

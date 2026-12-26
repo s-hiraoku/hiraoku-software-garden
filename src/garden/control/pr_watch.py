@@ -1955,7 +1955,7 @@ def _run_pr_fix_round(
     fallback_agents_strict: bool = False,
 ) -> dict[str, Any]:
     """Execute one isolated, sandboxed, commit-before-verify fix round for a PR."""
-    round_started_mono = time.monotonic()
+    agent_sec_used = 0.0
     layout = resolve_garden_layout(root, garden_dir=garden_dir)
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     target_tag = hashlib.sha256(str(root.resolve()).encode("utf-8")).hexdigest()[:8]
@@ -2339,9 +2339,7 @@ def _run_pr_fix_round(
                     }
 
                 # One second at least: a fallback agent may start just as the time runs out.
-                remaining_sec = max(
-                    1.0, eff_delegation.max_duration_sec - (time.monotonic() - round_started_mono)
-                )
+                remaining_sec = max(1.0, eff_delegation.max_duration_sec - agent_sec_used)
                 try:
                     flow_skill_res = resolve_flow_skill(
                         layout.config_repo_root if layout.mode == "external" else wt_path,
@@ -2410,6 +2408,7 @@ def _run_pr_fix_round(
                     env_allow=cand_cfg.env_allow,
                     env_allow_declared=cand_cfg.env_allow_declared,
                 )
+                attempt_started = time.monotonic()
                 if cand_cfg.adapter == "mock":
                     agent_response, attempt_exit_code = run_mock_adapter(
                         cand_cfg,
@@ -2430,6 +2429,7 @@ def _run_pr_fix_round(
                         env_override=scrubbed_agent_env,
                         command_prefix=attempt_sandbox,
                     )
+                agent_sec_used += time.monotonic() - attempt_started
                 agent_invoked = True
 
                 # Why the agent could not work at all, such as a used-up plan limit.
