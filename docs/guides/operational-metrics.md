@@ -108,6 +108,20 @@ done
 
 同じ実行を何度写しても、二重には数えません。8 日分を取るのは、週 1 回の実行が少し遅れても抜けないようにするためです。ダウンロードに失敗した実行は表示されるので、Artifact がないだけかどうかを確かめてください。
 
+改善候補から改善 Issue を作るには `lesson issues` を使います。`--create` を付けなければ下書きを表示するだけで、何も書き込みません。
+
+```sh
+python3 garden.py lesson issues --garden-dir "$STORE/<garden>" --repo <owner>/<repo>
+python3 garden.py lesson issues --garden-dir "$STORE/<garden>" --repo <owner>/<repo> --create
+```
+
+- 同じ実行群で観測した教訓は 1 件の Issue にまとめます。
+- 既存の Issue（クローズ済みを含む）にある目印で重複を防ぐため、教訓を収集し直しても二重には作りません。目印は信頼できる作者の Issue だけを数えます。
+- 同時実行の排他はしません。同じリポジトリに対する `--create` は 1 つずつ実行してください。
+- 送り先は `--target-layer`（`garden` / `control_plane` / `nursery`）と `--repo` で指定します。層は `lesson promote` で設定します。
+- `garden:ready` ラベルは付けません。内容を確かめた人がラベルを付けて、着手を承認します。
+- Issue には実行記録の要約が含まれます。公開リポジトリに作る前に下書きを確認してください。
+
 次のものは `run.json` に残らないため、集まりません。大事なものは `garden feedback` で足してください。
 
 - PR の世話の失敗と、レビューの指摘

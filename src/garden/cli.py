@@ -65,7 +65,11 @@ from garden.control.intake import (
     show_proposal,
     sync_intake,
 )
-from garden.control.issues import fetch_github_issue, load_issue_context_file
+from garden.control.issues import (
+    fetch_github_issue,
+    load_issue_context_file,
+    sync_lesson_issues,
+)
 from garden.core.lessons import (
     DEFAULT_MIN_OCCURRENCES,
     VALID_LESSON_STATUSES,
@@ -818,6 +822,32 @@ def main(argv: list[str] | None = None) -> int:
                 else:
                     print(render_lessons_markdown(records, title="Promotion Candidates"), end="")
                 return 0
+            if args.lesson_action == "issues":
+                res = sync_lesson_issues(
+                    args.target,
+                    repo=args.repo,
+                    garden_dir=args.garden_dir,
+                    target_layer=args.target_layer,
+                    min_occurrences=args.min_occurrences,
+                    create=args.create,
+                )
+                if args.as_json:
+                    print(json.dumps(res, ensure_ascii=False, indent=2))
+                    return 0
+                for item in res["existing"]:
+                    print(
+                        f"existing {item['lesson_id']} state={item['state']} "
+                        f"occurrences={item['occurrences']} {item['url']}"
+                    )
+                for item in res["issues"]:
+                    ids = ",".join(item["lesson_ids"])
+                    if item["url"]:
+                        print(f"created {ids} {item['url']}")
+                    else:
+                        print(f"preview {ids}\n# {item['title']}\n{item['body']}")
+                if not res["issues"]:
+                    print("no new improvement Issues")
+                return 0
             if args.lesson_action == "promote":
                 out_path, rec = promote_lesson(
                     args.target,
@@ -840,7 +870,7 @@ def main(argv: list[str] | None = None) -> int:
                         f"ladder=L{rec['target_ladder_level']}"
                     )
                 return 0
-        except (ValueError, FileNotFoundError) as error:
+        except (ValueError, FileNotFoundError, RuntimeError) as error:
             print(f"error: {error}", file=sys.stderr)
             return 2
 
