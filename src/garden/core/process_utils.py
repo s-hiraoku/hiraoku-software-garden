@@ -115,13 +115,19 @@ def _send(kill: Callable[[int, int], None], target: int, sig: signal.Signals) ->
 
 
 def run_captured(
-    command: list[str], *, cwd: Path, env: dict[str, str], timeout: float
+    command: list[str],
+    *,
+    cwd: Path,
+    env: dict[str, str],
+    timeout: float,
+    input: str | None = None,
 ) -> subprocess.CompletedProcess[str]:
     """Like ``subprocess.run(capture_output=True)``, but leave no process behind on a timeout."""
     proc = subprocess.Popen(
         command,
         cwd=cwd,
         env=env,
+        stdin=None if input is None else subprocess.PIPE,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
@@ -129,7 +135,7 @@ def run_captured(
         start_new_session=os.name == "posix",
     )
     try:
-        stdout, stderr = proc.communicate(timeout=timeout)
+        stdout, stderr = proc.communicate(input=input, timeout=timeout)
     except subprocess.TimeoutExpired as error:
         terminate_process_tree(proc)
         try:
@@ -142,7 +148,7 @@ def run_captured(
         terminate_process_tree(proc)
         raise
     finally:
-        for stream in (proc.stdout, proc.stderr):
+        for stream in (proc.stdin, proc.stdout, proc.stderr):
             if stream is not None:
                 stream.close()
     return subprocess.CompletedProcess(command, proc.returncode, stdout, stderr)

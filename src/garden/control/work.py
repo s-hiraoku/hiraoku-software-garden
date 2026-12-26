@@ -36,6 +36,7 @@ from garden.control.pr_watch import (
     validate_watch_options,
     watch_pr,
 )
+from garden.core.partial_work import PartialWorkStore
 from garden.core.publish import reflect_run
 from garden.control.report import (
     clear_github_running,
@@ -250,6 +251,7 @@ def work_issue(
     on_pr_watch_agent_usage: Callable[[dict[str, Any]], None] | None = None,
     can_run_pr_agent_fix: Callable[..., bool | tuple[bool, str | None]] | None = None,
     require_observe_only: bool = False,
+    partial_work: PartialWorkStore | None = None,
 ) -> dict[str, Any]:
     """Execute the end-to-end Issue -> Verified PR -> PR Watch workflow for a single Issue.
 
@@ -319,6 +321,8 @@ def work_issue(
     try:
         reported_via_engine = False
         run_flow_extra: dict[str, Any] = {}
+        if partial_work is not None:
+            run_flow_extra["partial_work"] = partial_work
         if before_agent_step is not None:
             run_flow_extra["before_agent_step"] = before_agent_step
         if agent_name is not None:
