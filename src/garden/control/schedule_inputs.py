@@ -7,15 +7,18 @@ or "no overlap".
 
 from __future__ import annotations
 
+import base64
 from collections.abc import Collection, Mapping, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 import json
 import re
 from typing import Any, Protocol
+from urllib.parse import quote
 import uuid
 
 from garden.core.fs_utils import is_strict_int
+from garden.control.change_regions import SPLITTABLE, independence_reasons
 from garden.control.planner import parse_work_marker
 from garden.control.pr_watch import _run_gh
 from garden.control.schedule import (
@@ -24,6 +27,7 @@ from garden.control.schedule import (
     ScheduleCandidate,
     ScheduleSettings,
     build_schedule,
+    paths_overlap,
 )
 from garden.control.schedule_analysis import IssueText
 from garden.control.wake import WORKER_BRANCH_PREFIX
@@ -33,6 +37,11 @@ NEEDS_HUMAN_LABEL = "garden:needs-human"
 _CLOSES_RE = re.compile(r"\ACloses #(\d+)\b")
 # GitHub lists at most this many files of one PR; beyond it the list is incomplete.
 _MAX_LISTED_PR_FILES = 3000
+
+
+MAX_COMPARED_FILES = 30
+# GitHub lists at most this many files in a comparison.
+_MAX_COMPARE_FILES = 300
 
 
 class ScheduleInputError(RuntimeError):
@@ -153,6 +162,8 @@ def fetch_open_worker_prs(target: _Target) -> tuple[OpenPullRequest, ...]:
                 number=number,
                 files=fetch_pr_files(target, number),
                 by_worker=True,
+                head_sha=str(head.get("sha") or ""),
+                base_ref=str((pr.get("base") or {}).get("ref") or ""),
                 issues=tuple(
                     IssueRef(target.repo_id, int(closed))
                     for closed in _CLOSES_RE.findall(str(pr.get("body") or ""))
@@ -197,6 +208,9 @@ class IssueScope:
     paths: tuple[str, ...] | None = None
     depends_on: tuple[int, ...] = ()  # Issues of the same repository
     digest: str | None = None  # `IssueText.digest` of the text it was estimated from
+    # Per path, the definitions or sections to be edited, and the names relied on (§5.6).
+    regions: Mapping[str, Sequence[str]] = field(default_factory=dict)
+    uses: Sequence[str] = ()
 
 
 def item_ref(item: ScheduleItem) -> IssueRef:
@@ -317,9 +331,21 @@ def plan_worker_run(
     """Return the plan as stored in `schedule.plan`."""
     scopes = scopes or {}
     estimated, edges, completed, warnings = _add_estimated_dependencies(inputs, scopes)
+    checks = {
+        item_ref(item): check_regions(
+            item.target,
+            inputs.open_prs,
+            scopes.get(item_ref(item), IssueScope()),
+            settings.overlap_ignore,
+        )
+        for item in inputs.items
+    }
     candidates = [
         _schedule_candidate(
-            item, edges[item_ref(item)], scopes.get(item_ref(item), IssueScope()).paths
+            item,
+            edges[item_ref(item)],
+            scopes.get(item_ref(item), IssueScope()).paths,
+            checks[item_ref(item)],
         )
         for item in inputs.items
     ]
@@ -349,6 +375,8 @@ def plan_worker_run(
                 "paths": list(scope.paths) if scope.paths else None,
                 "depends_on": list(estimated[IssueRef(lane.repo, number)]),
                 "digest": scope.digest,
+                "regions": scope.regions,
+                "uses": list(scope.uses),
             }
             for lane in plan.lanes
             for number in lane.issues
@@ -357,6 +385,12 @@ def plan_worker_run(
         "after_merge": _startable_after_merge(
             candidates, completed, inputs.unreadable, inputs.open_prs, settings
         ),
+        # Why an Issue may or may not start next to a PR that changes the same files (§5.6).
+        "region_checks": [
+            {"repo": ref.repo, "issue": ref.number, **check}
+            for ref, found in sorted(checks.items())
+            for check in found
+        ],
     }
 
 
@@ -369,6 +403,8 @@ def planned_scope(plan: Mapping[str, Any], ref: IssueRef) -> IssueScope:
                 tuple(paths) if paths else None,
                 tuple(entry.get("depends_on") or ()),
                 entry.get("digest"),
+                entry.get("regions") or {},
+                entry.get("uses") or (),
             )
     return IssueScope()
 
@@ -378,7 +414,10 @@ def work_dependencies(item: ScheduleItem) -> tuple[int, ...]:
 
 
 def _schedule_candidate(
-    item: ScheduleItem, depends_on: Collection[IssueRef], paths: tuple[str, ...] | None
+    item: ScheduleItem,
+    depends_on: Collection[IssueRef],
+    paths: tuple[str, ...] | None,
+    checks: Sequence[Mapping[str, Any]] = (),
 ) -> ScheduleCandidate:
     return ScheduleCandidate(
         ref=item_ref(item),
@@ -386,6 +425,7 @@ def _schedule_candidate(
         priority_rank=item.candidate.priority_rank,
         depends_on=tuple(sorted(depends_on)),
         paths=paths,
+        independent_prs=frozenset(c["pr"] for c in checks if not c["reasons"]),
     )
 
 
@@ -454,10 +494,122 @@ def recheck_before_launch(
     for number in {*(marker or {}).get("depends_on", ()), *scope.depends_on}:
         dep = IssueRef(target.repo_id, number)
         completed[dep] = completed.get(dep, True) and _is_completed(_get_issue(target, number))
+    prs = fetch_open_worker_prs(target)
+    # A PR may have moved since the plan, so its diff is compared again.
+    checks = check_regions(target, prs, scope, settings.overlap_ignore)
     plan = build_schedule(
-        [_schedule_candidate(item, completed.keys(), scope.paths)],
+        [_schedule_candidate(item, completed.keys(), scope.paths, checks)],
         completed_dependencies=completed,
-        open_prs=fetch_open_worker_prs(target),
+        open_prs=prs,
         settings=settings,
     )
     return plan.waiting[0].reasons if plan.waiting else ()
+
+
+def _shared(left: Collection[str], right: Collection[str], ignore: Collection[str]) -> list[str]:
+    """The entries of `right` that overlap `left`, without the ignored ones."""
+    return sorted(
+        path
+        for path in set(right)
+        if paths_overlap((path,), tuple(left)) and not paths_overlap((path,), tuple(ignore))
+    )
+
+
+def _text_at(target: Any, path: str, sha: str) -> str | None:
+    """The file at `sha`; None when it does not exist there."""
+    try:
+        entry = _get(target, f"contents/{quote(path)}?ref={quote(sha)}")
+        if entry["encoding"] != "base64":
+            raise ValueError("too large")
+        return base64.b64decode(entry["content"]).decode()
+    except ScheduleInputError as error:
+        if "HTTP 404" in str(error):
+            return None
+        raise
+    except (KeyError, TypeError, ValueError) as error:
+        raise ScheduleInputError(f"contents/{path}: unreadable: {error}") from error
+
+
+def check_regions(
+    target: Any, prs: Sequence[OpenPullRequest], scope: IssueScope, ignore: Collection[str]
+) -> list[dict[str, Any]]:
+    """Compare the diffs of the open PRs that share a file with an Issue's estimate (§5.6).
+
+    No `reasons` means that the two are independent. What cannot be read is a reason.
+    """
+    checks: list[dict[str, Any]] = []
+    for pr in prs:
+        shared = _shared(scope.paths or (), pr.files or (), ignore)
+        if pr.repo != target.repo_id or not shared:
+            continue
+        check: dict[str, Any] = {"pr": pr.number, "head_sha": pr.head_sha, "shared": shared}
+        try:
+            check["reasons"] = _region_reasons(target, pr, scope, shared, check)
+        except ScheduleInputError as error:
+            check["reasons"] = [f"unreadable:{error}"]
+        checks.append(check)
+    return checks
+
+
+def _region_reasons(
+    target: Any, pr: OpenPullRequest, scope: IssueScope, shared: list[str], check: dict[str, Any]
+) -> list[str]:
+    unknown = [p for p in shared if not p.endswith(SPLITTABLE) or not scope.regions.get(p)]
+    unknown += [p for p in scope.paths or () if p.endswith("/")]
+    files = [name for name in pr.files or () if name.endswith(SPLITTABLE)]
+    if unknown:
+        return [f"regions_unknown:{path}" for path in unknown]
+    if len(files) > MAX_COMPARED_FILES:
+        return ["too_many_files"]
+    compared = _get(target, f"compare/{quote(pr.base_ref)}...{quote(pr.head_sha)}?per_page=1")
+    try:
+        base = check["base_sha"] = compared["base_commit"]["sha"]
+        fork = check["merge_base_sha"] = compared["merge_base_commit"]["sha"]
+    except (KeyError, TypeError) as error:
+        raise ScheduleInputError("compare: no commits") from error
+    # Python files are compared whether shared or not: one side may use what the other changes.
+    planned = {
+        path: (_text_at(target, path, base), scope.regions.get(path, ()))
+        for path in scope.paths or ()
+        if path in shared or path.endswith(".py")
+    }
+    unknown = [path for path, (text, units) in planned.items() if text is not None and not units]
+    if unknown:
+        return [f"regions_unknown:{path}" for path in unknown]
+    return independence_reasons(
+        planned=planned,
+        uses=scope.uses,
+        changes={
+            name: (_text_at(target, name, fork), _text_at(target, name, pr.head_sha))
+            for name in files
+        },
+    )
+
+
+def parallel_hold(
+    target: Any, *, pr_number: int, head_sha: str, base_ref: str, ignore: Collection[str] = ()
+) -> dict[str, Any] | None:
+    """Why a worker PR that is ready otherwise must wait or take in the base branch (§7.7)."""
+    files = fetch_pr_files(target, pr_number)
+    prior = [pr for pr in fetch_open_worker_prs(target) if pr.number < pr_number]
+    if files is None or any(pr.files is None for pr in prior):
+        raise ScheduleInputError(f"pulls/{pr_number}: unreadable files")
+    waiting = [
+        f"awaiting_prior_pr:#{pr.number}:{','.join(shared)}"
+        for pr in prior
+        if (shared := _shared(files, pr.files or (), ignore))
+    ]
+    if waiting:
+        return {"status": "waiting", "reasons": waiting}
+    compared = _get(target, f"compare/{quote(head_sha)}...{quote(base_ref)}")
+    entries = compared.get("files") or ()
+    moved = {
+        entry[key]
+        for entry in entries
+        for key in ("filename", "previous_filename")
+        if entry.get(key)
+    }
+    shared = _shared(files, moved, ignore)
+    if shared or len(entries) >= _MAX_COMPARE_FILES:
+        return {"status": "needs_fix", "reasons": [f"base_changed_files:{','.join(shared)}"]}
+    return None

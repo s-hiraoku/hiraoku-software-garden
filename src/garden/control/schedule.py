@@ -30,6 +30,8 @@ class ScheduleCandidate:
     priority_rank: int  # smaller is higher, as in `worker.PRIORITY_LEVEL_RANKS`
     depends_on: tuple[IssueRef, ...] = ()
     paths: tuple[str, ...] | None = None  # None or empty: scope unknown
+    # Open PRs that change the same files, but independent parts of them (§5.6).
+    independent_prs: frozenset[int] = frozenset()
 
 
 @dataclass(frozen=True)
@@ -39,6 +41,8 @@ class OpenPullRequest:
     files: tuple[str, ...] | None  # None: changed files could not be read
     by_worker: bool
     issues: tuple[IssueRef, ...] = ()  # Issues this PR closes
+    head_sha: str = ""
+    base_ref: str = ""
 
 
 @dataclass(frozen=True)
@@ -210,7 +214,9 @@ def build_schedule(
         for pr in prs:
             if pr.repo != ref.repo:
                 continue
-            if not paths_overlap(scopes[ref], _scope(pr.files, settings.overlap_ignore)):
+            if pr.number in by_ref[ref].independent_prs or not paths_overlap(
+                scopes[ref], _scope(pr.files, settings.overlap_ignore)
+            ):
                 continue
             if pr.by_worker:
                 reasons.append(f"waiting_merge:#{pr.number}")

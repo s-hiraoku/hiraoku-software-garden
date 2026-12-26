@@ -360,6 +360,7 @@ def work_issue(
     hub_id: str | None = None,
     require_observe_only: bool = False,
     partial_work: PartialWorkStore | None = None,
+    overlap_ignore: tuple[str, ...] = (),
 ) -> dict[str, Any]:
     """Execute the end-to-end Issue -> Verified PR -> PR Watch workflow for a single Issue.
 
@@ -661,6 +662,8 @@ def work_issue(
             watch_extra["agent_override_strict"] = False
         if fallback_agents_strict:
             watch_extra["fallback_agents_strict"] = True
+        if overlap_ignore:
+            watch_extra["overlap_ignore"] = overlap_ignore
         watch_res = watch_pr(
             root,
             int(summary["pr_number"]),

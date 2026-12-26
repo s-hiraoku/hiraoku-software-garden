@@ -125,6 +125,8 @@ def estimate_scopes(
                 (tuple(entry["paths"]) or None) if current else None,
                 tuple(entry["depends_on"]),
                 entry["digest"] if current else None,
+                (entry.get("regions") or {}) if current else {},
+                entry.get("uses") or (),
             )
     return result
 

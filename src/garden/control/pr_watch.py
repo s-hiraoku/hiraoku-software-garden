@@ -26,6 +26,7 @@ import shutil
 import subprocess
 import tempfile
 import time
+from types import SimpleNamespace
 from typing import Any
 import base64
 from urllib.parse import quote as _url_quote, unquote as _url_unquote
@@ -138,6 +139,9 @@ AWAITING_REVIEW_REASON = "awaiting_review"
 CRITERIA_MOVED_REASON = "approved_criteria_moved"
 _CANCELLED_CHECKS_REASON_PREFIX = "cancelled_checks:"
 PENDING_CRITERIA_REASON_PREFIX = "unconfirmed_issue_criteria:"
+# An earlier worker PR changes the same files (worker-schedule design §7.7).
+PRIOR_PR_REASON_PREFIX = "awaiting_prior_pr:"
+BASE_CHANGED_REASON_PREFIX = "base_changed_files:"
 _PR_URL_NUM_RE = re.compile(r"/pull/(\d+)(?:[/?#].*)?$")
 _PR_WATCH_ROUND_COMMIT_RE = re.compile(
     r"^fix\(garden\): address PR #(\d+) CI/review feedback \(round (\d+)\)"
@@ -438,15 +442,22 @@ def _set_pr_managed_label(
 def _remove_stale_pr_ready_label(
     pr_number: int, reasons: list[str], *, cwd: Path, gh_repo: str | None
 ) -> dict[str, Any]:
-    """Drop `garden:pr-ready` when the PR now waits on a cancelled check, a review, or
-    unconfirmed Issue criteria.
+    """Drop `garden:pr-ready` when the PR now waits on a cancelled check, a review, an
+    earlier PR, changes on the base branch to its files, or unconfirmed Issue criteria.
 
     Other waits (running checks, unknown mergeability) pass by themselves and keep it.
     """
     result: dict[str, Any] = {"added_labels": [], "removed_labels": [], "label_warning": None}
     if not any(
         r == AWAITING_REVIEW_REASON
-        or r.startswith((_CANCELLED_CHECKS_REASON_PREFIX, PENDING_CRITERIA_REASON_PREFIX))
+        or r.startswith(
+            (
+                _CANCELLED_CHECKS_REASON_PREFIX,
+                PENDING_CRITERIA_REASON_PREFIX,
+                PRIOR_PR_REASON_PREFIX,
+                BASE_CHANGED_REASON_PREFIX,
+            )
+        )
         for r in reasons
     ):
         return result
@@ -464,6 +475,24 @@ def _remove_stale_pr_ready_label(
         else:
             result["label_warning"] = proc.stderr.strip() or "remove-label failed"
     return result
+
+
+def _hold_behind_other_prs(
+    snapshot: PrSnapshot, root: Path, repo_identity: str | None, ignore: tuple[str, ...]
+) -> dict[str, Any] | None:
+    # Imported late: both build on this module's `gh` runner.
+    from garden.control.schedule_inputs import parallel_hold
+    from garden.control.wake import WORKER_BRANCH_PREFIX
+
+    if not repo_identity or not snapshot.head_ref_name.startswith(WORKER_BRANCH_PREFIX):
+        return None
+    return parallel_hold(
+        SimpleNamespace(repo_id=repo_identity, root=root, repo_identity=repo_identity),
+        pr_number=snapshot.number,
+        head_sha=snapshot.head_ref_oid,
+        base_ref=snapshot.base_ref_name,
+        ignore=ignore,
+    )
 
 
 def _read_pr_watch_config(layout: GardenLayout, approval_branch: str) -> PrWatchConfig:
@@ -3007,6 +3036,7 @@ def watch_pr(
     garden_dir: Path | None = None,
     claim_trusted_bots: frozenset[str] = frozenset(),
     hub_id: str | None = None,
+    overlap_ignore: tuple[str, ...] = (),
 ) -> dict[str, Any]:
     """Watch an open PR until merge_ready (`garden:pr-ready`, never auto-merges) or bounded stop."""
     if isinstance(pr_number, bool) or not isinstance(pr_number, int) or pr_number <= 0:
@@ -3102,6 +3132,17 @@ def watch_pr(
             }
 
         classification = classify_pr_snapshot(snapshot, require_review=require_review)
+        hold = None
+        # A PR that is only behind may carry the label already, and `behind_base_branch` keeps it.
+        if classification["status"] == "merge_ready" or (
+            classification["reasons"] == ["behind_base_branch"]
+        ):
+            hold = _hold_behind_other_prs(snapshot, root, pr_repo_id, overlap_ignore)
+        if hold is not None:
+            classification = hold
+            if hold["status"] == "needs_fix":
+                # The fix round merges the base branch and runs the checks on the result.
+                snapshot = replace(snapshot, merge_state_status="BEHIND")
         status = classification["status"]
         cancelled_reasons = [
             r
@@ -3241,7 +3282,8 @@ def watch_pr(
             label_res = _remove_stale_pr_ready_label(
                 pr_number, classification["reasons"], cwd=root, gh_repo=gh_repo
             )
-            if once:
+            # A person merges the earlier PR, so running out of time is not `garden:needs-human`.
+            if once or (hold is not None and time.monotonic() >= deadline_mono):
                 return {
                     "pr_number": pr_number,
                     "pr_url": snapshot.url,
@@ -3373,6 +3415,8 @@ def watch_pr(
                 "exit_code": VERDICT_EXIT_CODES["NEEDS_HUMAN"],
             }
 
+        if hold is not None:
+            _remove_stale_pr_ready_label(pr_number, hold["reasons"], cwd=root, gh_repo=gh_repo)
         rounds_used += 1
         round_res = _run_pr_fix_round(
             root,
