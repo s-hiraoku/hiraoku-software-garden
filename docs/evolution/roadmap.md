@@ -247,7 +247,7 @@ flowchart LR
   - ナーサリー自身のリポジトリで `lesson collect` → `lesson candidates` → `replay` を 1 周実行し、証拠を残している。
 
 ### MVP-14（計画中）: 実行時 Policy as Code とマルチエージェント宣言的収束（Reconciliation）
-- **目的**: 事後検証（`guard.py`）への偏重を解消し、**Harnesses as Code** としての実行時強制力とマルチエージェント環境の一貫性を確立する。`.garden/garden.toml` の宣言（Desired State）を唯一の原本として、各エージェントランタイム（Claude Code / Codex CLI / Gemini CLI 等）の実行時制約へコンパイルし、手動改変や環境差異（Drift）を検知・修復できるようにする。
+- **目的**: 事後検証（`guard.py`）への偏重を解消し、**Harness as Code** としての実行時強制力とマルチエージェント環境の一貫性を確立する。`.garden/garden.toml` の宣言（Desired State）を唯一の原本として、各エージェントランタイム（Claude Code / Codex CLI / Gemini CLI 等）の実行時制約へコンパイルし、手動改変や環境差異（Drift）を検知・修復できるようにする。
 - **取り組み（段階）**:
   1. **Policy 宣言スキーマ拡張**: `.garden/garden.toml` に実行時制約（書き込み許可/禁止パス、禁止コマンド、ネットワーク制限、最大ステップ・トークン/費用予算）を宣言する契約を `src/garden/core/` へ追加する。
   2. **マルチエージェント・コンパイラ**: 単一の宣言からエージェント固有のランタイム設定（Hooks / Sandbox / 許可ツール・MCP 定義）を生成するトランスパイラを実装する。
