@@ -3,12 +3,10 @@
 import contextlib
 import io
 import json
-from datetime import datetime
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
-import threading
 from types import SimpleNamespace
 import unittest
 from unittest import mock
@@ -24,9 +22,8 @@ from garden.control.state_store import (
     DirectoryStateStore,
     StateStoreConflictError,
     StateStoreError,
-    get_daily_ledger_entry,
     normalize_schedule_section,
-    reserve_state_store_run,
+    save_run_state,
     update_schedule_section,
 )
 from garden.control.worker import run_worker
@@ -61,7 +58,6 @@ class _LanesFixture(_Fixture):
             "max_parallel_per_garden": 1,
         }
         self.max_issues = 4
-        self.daily_max_runs = 12
         (root / "agent.py").write_text(AGENT, encoding="utf-8")
         self.agent_says({})
         self.write_lanes_catalog()
@@ -74,10 +70,6 @@ class _LanesFixture(_Fixture):
             '[repositories.lib]\nmode = "in_repo"\npath = "lib"\ndescription = "Test lib"\n'
             'check = ["true"]\nremote = "https://github.com/org/lib.git"\n'
         )
-        text = self.catalog.read_text(encoding="utf-8")
-        text = text.replace("max_issues_per_run = 2", f"max_issues_per_run = {self.max_issues}")
-        text = text.replace("daily_max_runs = 5", f"daily_max_runs = {self.daily_max_runs}")
-        self.catalog.write_text(text, encoding="utf-8")
 
     def agent_says(self, paths: dict, *, deps: dict | None = None, exit_code: int = 0) -> None:
         answer = {
@@ -99,14 +91,11 @@ class _LanesFixture(_Fixture):
             name="estimator",
             adapter="custom",
             command=(sys.executable, str(self.root / "agent.py"), str(self.root), "{prompt}"),
-            timeout_sec=60,
         )
         return SimpleNamespace(
             agents={"estimator": agent},
             workflow=SimpleNamespace(default_agent=None),
-            delegation=SimpleNamespace(
-                max_cost_usd=1.0, max_duration_sec=600, allowed_paths=("src/**", "docs/**")
-            ),
+            delegation=SimpleNamespace(max_duration_sec=600, allowed_paths=("src/**", "docs/**")),
         )
 
     def _ready_issues(self, target, **_kwargs):
@@ -137,6 +126,7 @@ class _LanesFixture(_Fixture):
                 catalog_path=self.catalog,
                 workspace=self.root,
                 once=True,
+                max_issues=self.max_issues,
                 lock_file=self.root / f"job-{name}" / "worker.lock",
                 **kwargs,
             )
@@ -173,10 +163,6 @@ class _LanesFixture(_Fixture):
         return normalize_schedule_section(self.store().read().data.get("schedule"))
 
 
-def _usage(path: Path) -> list[dict]:
-    return json.loads(path.read_text(encoding="utf-8"))["usage_entries"]
-
-
 class _Case(unittest.TestCase):
     def setUp(self) -> None:
         tmp = tempfile.TemporaryDirectory()
@@ -205,7 +191,6 @@ class ScopeEstimateTests(_Case):
         self.fx.agent_says({1: ["src/a.py"], 2: ["src/b.py"]})
         result = self.fx.plan()
         self.assertEqual(self._lanes(result), {"app-1": [1], "app-2": [2]})
-        self.assertEqual(get_daily_ledger_entry(self.fx.store().read().data)["runs"], 1)
         self.assertEqual(self.fx.started(), [])
 
         self.fx.issues[0]["body"] = "changed"
@@ -251,8 +236,6 @@ class ScopeEstimateTests(_Case):
         self.assertIn("code 3", result["schedule"]["analysis_runs"][0]["error"])
         self.fx.plan()
         self.assertEqual(len(self.fx.agent_calls()), 1)
-        # The failed run still counts.
-        self.assertEqual(get_daily_ledger_entry(self.fx.store().read().data)["runs"], 1)
 
     def test_estimate_adds_dependencies_and_never_removes_one(self) -> None:
         self.fx.blocked_by = {2: [_dep(9)]}
@@ -286,14 +269,6 @@ class ScopeEstimateTests(_Case):
         self.assertNotIn("secret-value", json.dumps(call["env"]))
         self.assertEqual(call["files"], ["README.md"])
         self.assertFalse(Path(call["cwd"]).exists())
-
-    def test_last_run_of_the_day_is_kept_for_an_issue(self) -> None:
-        self.fx.daily_max_runs = 1
-        self.fx.write_lanes_catalog()
-        result = self.fx.plan()
-        self.assertEqual(self.fx.agent_calls(), [])
-        self.assertEqual(result["schedule"]["analysis_runs"][0]["error"], "daily_limit")
-        self.assertEqual(self._lanes(result), {"app-1": [1]})
 
     def test_preview_and_dry_run_use_stored_estimates_only(self) -> None:
         self.fx.run_schedule()
@@ -433,7 +408,6 @@ class LaneTests(_Case):
         self.assertEqual([p["issue_number"] for p in done["processed"]], [1, 5])
         self.assertEqual(done["exit_code"], 0)
         self.assertEqual(self.fx.store().read().data["last_run"]["issues_processed"], 2)
-        self.assertEqual(done["daily_ledger"]["runs"], 2)
         # #1 left a PR open, so #2 has to wait for its merge.
         self.assertEqual(done["wake"]["reason"], "nothing_startable")
 
@@ -543,31 +517,6 @@ class LaneTests(_Case):
         self.assertTrue(all(RUNNER_ID_RE.match(name) for name in made))
         self.assertEqual(split_lane_id("shift-log-2"), ("shift-log", 2))
 
-    def test_parallel_reservations_stay_within_the_daily_limits(self) -> None:
-        for limits, expected in (
-            ({"daily_max_runs": 5, "daily_cost_usd": None}, 5),
-            ({"daily_max_runs": None, "daily_cost_usd": 3.0}, 3),
-        ):
-            with self.subTest(limits=limits), tempfile.TemporaryDirectory() as tmp:
-                granted: list[bool] = []
-
-                def reserve(n: int) -> None:
-                    ok, _, _ = reserve_state_store_run(
-                        DirectoryStateStore(Path(tmp), hub_id="h"),
-                        date_str="2026-12-24",
-                        reservation_id=f"r{n}",
-                        reserved_cost_usd=1.0,
-                        **limits,
-                    )
-                    granted.append(ok)
-
-                threads = [threading.Thread(target=reserve, args=(n,)) for n in range(10)]
-                for thread in threads:
-                    thread.start()
-                for thread in threads:
-                    thread.join()
-                self.assertEqual((len(granted), sum(granted)), (10, expected))
-
     def test_a_lane_outlasts_the_conflicts_of_many_others(self) -> None:
         conflicts = 12
 
@@ -580,67 +529,25 @@ class LaneTests(_Case):
                 return super().write(data, expected_version=expected_version)
 
         with tempfile.TemporaryDirectory() as tmp, mock.patch("garden.control.state_store.time.sleep"):
-            ok, _, _ = reserve_state_store_run(
-                BusyStore(Path(tmp), hub_id="h"),
-                daily_cost_usd=None,
-                daily_max_runs=5,
-                date_str="2026-12-24",
-                reservation_id="r",
-            )
-        self.assertTrue(ok)
-
-    def test_a_short_lease_starts_when_the_reservation_is_written(self) -> None:
-        clock = [1000.0]
-        conflicts = 1
-
-        class SlowStore(DirectoryStateStore):
-            def write(self, data, *, expected_version):  # type: ignore[no-untyped-def]
-                nonlocal conflicts
-                if conflicts:
-                    conflicts -= 1
-                    clock[0] += 300.0
-                    raise StateStoreConflictError("busy")
-                return super().write(data, expected_version=expected_version)
-
-        with (
-            tempfile.TemporaryDirectory() as tmp,
-            mock.patch("garden.control.state_store.time.sleep"),
-            mock.patch("garden.control.state_store.datetime") as fake,
-        ):
-            fake.now.side_effect = lambda tz=None: datetime.fromtimestamp(clock[0], tz)
-            _, _, snap = reserve_state_store_run(
-                SlowStore(Path(tmp), hub_id="h"),
-                daily_cost_usd=10.0,
-                daily_max_runs=5,
-                date_str="2026-12-24",
-                reservation_id="r",
-                reserved_cost_usd=1.0,
-                lease_ttl_sec=60,
-            )
-        self.assertEqual(snap.data["in_flight_reservations"]["r"]["expires_at"], 1360.0)
+            snap = save_run_state(BusyStore(Path(tmp), hub_id="h"), last_run={"status": "idle"})
+        self.assertEqual(snap.data["last_run"], {"status": "idle"})
 
 
 class FinishTests(_Case):
-    def test_estimate_usage_the_plan_could_not_save_is_recorded(self) -> None:
+    def test_a_plan_that_could_not_be_saved_makes_finish_fail(self) -> None:
         self.fx.write_lanes_catalog(analysis="agent")
         self.fx.issues = [_issue(1), _issue(2)]
         self.fx.agent_says({1: ["src/a.py"], 2: ["src/b.py"]})
         with (
-            mock.patch("garden.control.worker.reconcile_state_store_usage", side_effect=StateStoreError("x")),
             mock.patch("garden.control.worker.update_schedule_section", side_effect=StateStoreError("x")),
         ):
             plan = self.fx._run(
                 "plan", plan_only=True, result_file=self.fx.results_dir / "plan" / "plan.json"
             )
         self.assertEqual((plan["lanes"], plan["plan_id"]), ([], None))
-        self.assertTrue(plan["usage_unsaved"])
         done = self.fx.finish("")
         self.assertEqual(done["exit_code"], 1)
         self.assertEqual(done["finish_errors"], [])
-        ids = [e["exec_id"] for e in _usage(self.fx.results_dir / "plan" / "plan.json")]
-        self.assertTrue(ids)
-        self.assertLessEqual(set(ids), self.fx.store().read().data["recorded_executions"].keys())
-        self.assertEqual(done["daily_ledger"]["runs"], 1)
 
     def test_failed_lane_makes_finish_fail(self) -> None:
         plan_id = self._planned()
@@ -658,14 +565,12 @@ class FinishTests(_Case):
         text = self.fx.catalog.read_text(encoding="utf-8")
         start, end = text.index("[worker.state]"), text.index("[worker.schedule]")
         text = text[:start] + text[end:]
-        text = "\n".join(x for x in text.splitlines() if not x.startswith("daily_")) + "\n"
         self.fx.catalog.write_text(text, encoding="utf-8")
         self.fx.issues = [_issue(1)]
         self.assertEqual(self.fx.plan()["plan_id"], "all")
         self.fx.lane("all", "all")
         done = self.fx.finish("all")
         self.assertEqual((len(done["processed"]), done["exit_code"]), (1, 0))
-        self.assertIsNone(done["daily_ledger"])
 
     def _planned(self) -> str:
         self.fx.issues = [_issue(1), _issue(2)]
@@ -679,24 +584,18 @@ class FinishTests(_Case):
             done = self.fx.finish(plan_id)
             self.assertEqual(done["lost_lanes"], [{"lane": "lib-1", "repo": "lib"}])
             self.assertEqual(done["exit_code"], 1)
-            self.assertEqual(done["daily_ledger"]["runs"], 1)
-            self.assertAlmostEqual(done["daily_ledger"]["cost_usd"], 0.5)
         lanes = self.fx.store().read().data["last_run"]["lanes"]
         self.assertEqual([lane["status"] for lane in lanes], ["processed", "lost"])
 
-    def test_usage_a_lane_could_not_save_is_recorded(self) -> None:
+    def test_a_malformed_lane_result_is_reported(self) -> None:
         plan_id = self._planned()
         self.fx.lane("app-1", plan_id)
         path = self.fx.results_dir / "app-1" / "lane.json"
         raw = json.loads(path.read_text(encoding="utf-8"))
-        good = {"exec_id": "x-1", "date": raw["usage_entries"][0]["date"], "runs_delta": 1, "cost_usd": 0.25}
-        raw["usage_entries"] += [good, good | {"exec_id": "x-2", "cost_usd": -5}, {"exec_id": 3}]
         raw["result"]["exit_code"] = "boom"
         path.write_text(json.dumps(raw), encoding="utf-8")
         (self.fx.results_dir / "broken.json").write_text("{", encoding="utf-8")
         done = self.fx.finish(plan_id)
-        self.assertEqual(done["daily_ledger"]["runs"], 2)
-        self.assertAlmostEqual(done["daily_ledger"]["cost_usd"], 0.75)
         self.assertEqual(len(done["finish_errors"]), 1)
 
     def test_wake_when_the_run_limit_left_an_issue_behind(self) -> None:
@@ -710,15 +609,6 @@ class FinishTests(_Case):
 
         done = self.fx.finish(plan_id, wake=RuntimeError("no rights"))
         self.assertEqual((done["wake"]["reason"], done["exit_code"]), ("wake_failed", 1))
-
-    def test_no_wake_at_the_daily_limit(self) -> None:
-        self.fx.max_issues, self.fx.daily_max_runs = 1, 1
-        self.fx.write_lanes_catalog()
-        plan_id = self._planned()
-        self.fx.lane("app-1", plan_id)
-        done = self.fx.finish(plan_id)
-        self.assertFalse(done["wake"]["sent"])
-        self.fx.wake.assert_not_called()
 
     def test_runs_that_start_nothing_wake_twice_at_most_and_try_others_first(self) -> None:
         self.fx.max_issues = 1
@@ -813,9 +703,10 @@ class WorkflowTests(unittest.TestCase):
         self.assertIn("permissions:\n  contents: read", self.head)
         self.assertEqual(self.text.count("contents: write"), 1)
         self.assertIn("contents: write", self.finish)
-        for secret in ("GARDEN_TARGET_TOKEN", "ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN"):
+        for secret in ("GARDEN_TARGET_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN"):
             self.assertIn(secret, self.lane)
             self.assertNotIn(secret, self.finish)
+        self.assertNotIn("API_KEY", self.text)
         self.assertNotRegex(self.text, r"@[A-Z_]+@")
         self.assertEqual(
             self.text.count("persist-credentials: false"), self.text.count("actions/checkout@")
@@ -854,9 +745,7 @@ class DoctorTests(_Case):
         self.assertIn("no plan / lane / finish jobs", check())
         workflow.write_text(_render_hub_worker_workflow(hub_id="h", nursery_ref="v9.9.9"), encoding="utf-8")
         self.assertIsNone(check())
-        self.fx.max_issues = 1
-        self.fx.write_lanes_catalog()
-        self.assertIn("max_issues_per_run", check())
+        workflow.write_text("worker --once\n", encoding="utf-8")
         self.fx.write_lanes_catalog(mode="off")
         self.assertIsNone(check())
 

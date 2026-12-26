@@ -75,7 +75,6 @@ allowed_paths = []
 forbidden_paths = [".garden/**", "docs/specs/**", ".github/workflows/**"]
 max_retries = 0
 max_duration_sec = 60
-max_cost_usd = 0.0
 require_checks = ["restore_check", "cleanup_check", "auth_inv"]
 
 [checks.restore_check]
@@ -238,7 +237,6 @@ allowed_paths = []
 forbidden_paths = [".garden/**", "docs/specs/**", ".github/workflows/**"]
 max_retries = 0
 max_duration_sec = 60
-max_cost_usd = 0.0
 require_checks = ["check_ac1", "check_ac2"]
 
 [checks.check_ac1]
@@ -473,7 +471,6 @@ allowed_paths = []
 forbidden_paths = [".garden/**", "docs/specs/**", ".github/workflows/**"]
 max_retries = 0
 max_duration_sec = 60
-max_cost_usd = 0.0
 require_checks = ["check_a", "check_b"]
 
 [checks.check_a]

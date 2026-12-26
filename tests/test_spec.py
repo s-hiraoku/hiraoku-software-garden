@@ -48,7 +48,6 @@ allowed_paths = ["src/**"]
 forbidden_paths = []
 max_retries = 1
 max_duration_sec = 300
-max_cost_usd = 2.0
 [checks.c1]
 command = ["python3", "-c", "pass"]
 covers = ["AC-001"]
@@ -108,7 +107,6 @@ paths = ["docs/specs/app.md"]
 mode = "observe_only"
 max_retries = 0
 max_duration_sec = 60
-max_cost_usd = 0.0
 [checks.c1]
 command = ["python3", "-c", "pass"]
 covers = ["AC-001"]
@@ -152,7 +150,6 @@ paths = ["docs/specs/app.md"]
 mode = "observe_only"
 max_retries = 0
 max_duration_sec = 60
-max_cost_usd = 0.0
 [checks.c1]
 command = ["python3", "-c", "pass"]
 covers = ["AC-999"]

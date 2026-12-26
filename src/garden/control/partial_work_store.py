@@ -1,7 +1,7 @@
 """Keep unfinished Issue work next to the worker state store (`garden.core.partial_work`).
 
 Each Issue has its own branch of the private `git_branch` state repository, so saving one
-never conflicts with the ledger or with another lane. Other backends turn the feature off.
+never conflicts with `state.json` or with another lane. Other backends turn the feature off.
 """
 
 from __future__ import annotations

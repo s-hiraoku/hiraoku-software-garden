@@ -77,7 +77,6 @@ def _configure_external_garden(hub: Path, repo_id: str, *, check_file: str) -> N
         'mode = "observe_only"\n'
         "max_retries = 0\n"
         "max_duration_sec = 60\n"
-        "max_cost_usd = 0.0\n\n"
         "[checks.exists_check]\n"
         f'command = ["python3", "-c", "import pathlib, sys; sys.exit(0 if pathlib.Path({check_file!r}).is_file() else 1)"]\n'
         'covers = ["AC-001"]\n'

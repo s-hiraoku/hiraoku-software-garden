@@ -180,7 +180,6 @@ paths = ["docs/specs/app.md"]
 mode = "observe_only"
 max_retries = 0
 max_duration_sec = 120
-max_cost_usd = 0.0
 
 [checks.smoke]
 kind = "check"

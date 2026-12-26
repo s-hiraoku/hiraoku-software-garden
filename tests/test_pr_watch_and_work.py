@@ -62,7 +62,6 @@ mode = "{delegation_mode}"
 allowed_paths = ["src/**"]
 max_retries = 2
 max_duration_sec = 120
-max_cost_usd = 2.0
 require_checks = ["verify_ready"]
 [checks.verify_ready]
 command = {json.dumps(chk)}

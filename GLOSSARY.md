@@ -64,7 +64,7 @@ flowchart LR
 | **提案の採用** | 運用担当者が、引き渡される文面（`summary_sha`）を確かめたうえで提案を仕事にすると決めること。行き先は修正（`fix`）・仕様変更案（`spec`）・調査（`investigate`） | `garden proposal adopt <提案 ID> <fix\|spec\|investigate> --summary-sha <sha>`（却下は `garden proposal reject`） |
 | **実行基盤** | ワーカーなどの処理を動かす場所。手元の機械、CI ランナー、常駐ホスト、マネージドな実行サービスなど。満たすべき条件（実行基盤の契約）を満たせば種類を問わない | [ワーカーのクラウド実行設計書](docs/design/cloud-worker.md) |
 | **実行者 ID（`runner_id`）** | 同じコントロールプレーンのワーカーを、動く場所ごとに区別する名前（例: `cloud-ci`、`laptop`）。着手マーカーに書き、同じ `hub_id` でも実行者 ID が違えば他の担当として手を引く | `[worker].runner_id` または `GARDEN_RUNNER_ID` |
-| **状態ストア** | 使い捨ての実行環境の外で、ワーカーの起動をまたいで残す状態（一日の費用の台帳、外部エージェント連携の提案ストア）の非公開の置き場所 | `[worker.state]`（`git_branch` / `directory` / `command`）。提案ストアは `[intake].store_backend = "state_store"` で写す |
+| **状態ストア** | 使い捨ての実行環境の外で、ワーカーの起動をまたいで残す状態（実行計画、最後の実行の記録、外部エージェント連携の提案ストア）の非公開の置き場所 | `[worker.state]`（`git_branch` / `directory` / `command`）。提案ストアは `[intake].store_backend = "state_store"` で写す |
 | **起床通知** | ラベル付与などのイベントを受けてワーカーを早めに一回起こす合図。何に着手するかは起きたワーカーが対象の最新の状態から決め、合図の中身は着手の判断に使わない | 定期起動を補う。届かなかった分は定期起動が拾う。`garden hub wake`（`repository_dispatch` の `garden-wake`） |
 | **運用ループ** | イベントか時刻で繰り返し起動する、決まった仕事の定義。PR の世話と Issue の実装がある。工程⑦の「外側のループ」とも、外から仕事を持ち込む外部エージェントとも別のもの | コントロールプレーンの `[loops.<名前>]`。`garden loop`（[運用ループ設計書](docs/design/operation-loops.md)） |
 | **スケジューラー** | 決めた間隔で運用ループへ起床通知を送る外部の仕組み。仕事そのものは実行しない | GitHub Actions の `schedule`、macOS の `launchd` |
@@ -119,7 +119,7 @@ Software Meta Factoryの改善対象を明確にするため、Agent SystemをMo
 | **証拠** | 確認した条件・手順・結果・未確認の点を示す記録 | 各ステップのログ、テスト生成物、`formal.json`、`summary.md` |
 | **総合判定（5 種）** | フロー実行の最終判定と CLI 終了コード | `SATISFIED` (`0`: 充足) / `UNSATISFIED` (`1`: 挙動不一致) / `INCONCLUSIVE` (`3`: **判定不能**＝環境不備や証拠欠損) / `NEEDS_HUMAN` (`4`: 人判断待ち) / `ABORTED` (`5`: 明示中断) |
 | **委譲範囲・委譲モード** | ガーデンに任せる編集パス・上限・反映権限の範囲 | 3 段階: `observe_only`（観測のみ）/ `propose_pr`（PR 提案まで）/ `auto_merge`（条件付き自動マージ） |
-| **事後ガード** | エージェント実行後に禁止パス改変・履歴書き換え・コスト/時間上限を検査する安全装置 | `src/garden/core/guard.py`（違反時は `NEEDS_HUMAN`） |
+| **事後ガード** | エージェント実行後に禁止パス改変・履歴書き換え・時間の上限を検査する安全装置 | `src/garden/core/guard.py`（違反時は `NEEDS_HUMAN`） |
 | **反映ゲート** | 検証済み変更（`verified_commit`）の PR 作成・自動マージ可否を決める決定論的ゲート | `garden reflect`（`--base` 祖先照合・ガード通過ファイル差分照合、既定ドライラン） |
 | **育成** | トリガーを受けて AI が委譲範囲内で実装と検証を繰り返すこと | 人の収穫（完成・リリース判断）は含まない |
 | **結実** | ガーデンが承認済み仕様の全条件を満たしたと判断し、成果物と証拠を添えて「収穫の準備ができた」と人に知らせること | 機能（仕様）ごとに、承認ブランチ上の統合版で判定する（[詳細設計書 §6.5](docs/design/detailed-design.md#65-結実の単位と判定する版)）。内部識別子 `kind=harvest`・ラベル `garden:harvest-ready` |

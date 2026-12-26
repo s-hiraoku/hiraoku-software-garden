@@ -1,9 +1,8 @@
-"""Pluggable durable state store (`git_branch`, `directory`, `command`) and daily cost/run ledger (MVP-11 Step 2)."""
+"""Pluggable durable state store (`git_branch`, `directory`, `command`) (MVP-11 Step 2)."""
 
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import datetime, timezone
 import hashlib
 import json
 import math
@@ -32,7 +31,7 @@ STATE_SCHEMA_VERSION = 1
 STATE_FILENAME = "state.json"
 # Mirrored Proposal Store bundle (MVP-11 Step 3); validated by garden.control.proposal_store_sync.
 PROPOSAL_STORE_STATE_KEY = "proposal_store"
-# Latest execution plan (worker-schedule design §6.1). Unlike the ledger it can be rebuilt.
+# Latest execution plan (worker-schedule design §6.1). It can be rebuilt.
 SCHEDULE_STATE_KEY = "schedule"
 SCHEDULE_STATE_SCHEMA = "garden-schedule/1"
 MAX_ACCURACY_RECORDS = 50
@@ -61,9 +60,6 @@ def empty_worker_state(*, hub_id: str | None = None) -> dict[str, Any]:
     return {
         "schema_version": STATE_SCHEMA_VERSION,
         "hub_id": hub_id,
-        "ledger": {},
-        "recorded_executions": {},
-        "in_flight_reservations": {},
         "pr_care": {},
         "last_run": None,
     }
@@ -84,7 +80,7 @@ def _usable_analysis_entry(entry: Any) -> bool:
 def normalize_schedule_section(raw: Any) -> dict[str, Any]:
     """Return a usable `schedule` section; anything malformed becomes an empty one.
 
-    Losing it never loosens a limit, so a broken section must not block the ledger (§6.1).
+    It can be rebuilt, so a broken section must not block the rest (§6.1).
     """
     section: dict[str, Any] = {
         "schema": SCHEDULE_STATE_SCHEMA,
@@ -192,98 +188,6 @@ def _normalize_state_payload(raw: Any, *, hub_id: str | None = None) -> dict[str
             )
         base["hub_id"] = cleaned_hub
 
-    raw_ledger = raw.get("ledger", {})
-    if not isinstance(raw_ledger, dict):
-        raise StateStoreError("state store 'ledger' must be a JSON object")
-    ledger: dict[str, dict[str, Any]] = {}
-    for day, rec in raw_ledger.items():
-        if not isinstance(day, str) or not re.match(r"^\d{4}-\d{2}-\d{2}$", day):
-            raise StateStoreError(f"state store ledger has invalid date key: {day!r}")
-        if not isinstance(rec, dict):
-            raise StateStoreError(f"state store ledger entry for {day!r} must be an object")
-        cost = rec.get("cost_usd", 0.0)
-        runs = rec.get("runs", 0)
-        unk = rec.get("unknown_cost_runs", 0)
-        unbounded_unk = rec.get("unbounded_unknown_cost", False)
-        if (
-            isinstance(cost, bool)
-            or not isinstance(cost, (int, float))
-            or not math.isfinite(float(cost))
-            or float(cost) < 0.0
-        ):
-            raise StateStoreError(f"state store ledger[{day!r}].cost_usd invalid: {cost!r}")
-        if isinstance(runs, bool) or not isinstance(runs, int) or runs < 0:
-            raise StateStoreError(f"state store ledger[{day!r}].runs invalid: {runs!r}")
-        if isinstance(unk, bool) or not isinstance(unk, int) or unk < 0:
-            raise StateStoreError(
-                f"state store ledger[{day!r}].unknown_cost_runs invalid: {unk!r}"
-            )
-        if not isinstance(unbounded_unk, bool):
-            raise StateStoreError(
-                f"state store ledger[{day!r}].unbounded_unknown_cost must be boolean"
-            )
-        ledger[day] = {
-            "cost_usd": round(float(cost), 6),
-            "runs": int(runs),
-            "unknown_cost_runs": int(unk),
-            "unbounded_unknown_cost": unbounded_unk,
-        }
-        loop_runs = rec.get("loop_runs")
-        if loop_runs is not None:
-            if not isinstance(loop_runs, dict) or not all(
-                is_strict_int(count) and count >= 0 for count in loop_runs.values()
-            ):
-                raise StateStoreError(
-                    f"state store ledger[{day!r}].loop_runs invalid: {loop_runs!r}"
-                )
-            ledger[day]["loop_runs"] = dict(loop_runs)
-    base["ledger"] = ledger
-
-    raw_recorded = raw.get("recorded_executions", {})
-    if not isinstance(raw_recorded, dict):
-        raise StateStoreError("state store 'recorded_executions' must be a JSON object")
-    recorded_executions: dict[str, str] = {}
-    for exec_id, day_val in raw_recorded.items():
-        if not isinstance(exec_id, str) or not exec_id.strip() or not isinstance(day_val, str):
-            raise StateStoreError(
-                f"state store recorded_executions[{exec_id!r}] invalid: {day_val!r}"
-            )
-        recorded_executions[exec_id.strip()] = day_val
-    base["recorded_executions"] = recorded_executions
-
-    raw_in_flight = raw.get("in_flight_reservations", {})
-    if not isinstance(raw_in_flight, dict):
-        raise StateStoreError("state store 'in_flight_reservations' must be a JSON object")
-    in_flight: dict[str, dict[str, Any]] = {}
-    for res_id, res_rec in raw_in_flight.items():
-        if not isinstance(res_id, str) or not res_id.strip() or not isinstance(res_rec, dict):
-            raise StateStoreError(
-                f"state store in_flight_reservations[{res_id!r}] invalid: {res_rec!r}"
-            )
-        r_date = res_rec.get("date")
-        r_cost = res_rec.get("cost_usd", 0.0)
-        r_exp = res_rec.get("expires_at", 0.0)
-        if (
-            not isinstance(r_date, str)
-            or not re.match(r"^\d{4}-\d{2}-\d{2}$", r_date)
-            or isinstance(r_cost, bool)
-            or not isinstance(r_cost, (int, float))
-            or not math.isfinite(float(r_cost))
-            or float(r_cost) < 0.0
-            or isinstance(r_exp, bool)
-            or not isinstance(r_exp, (int, float))
-            or not math.isfinite(float(r_exp))
-        ):
-            raise StateStoreError(
-                f"state store in_flight_reservations[{res_id!r}] malformed: {res_rec!r}"
-            )
-        in_flight[res_id.strip()] = {
-            "date": r_date,
-            "cost_usd": round(float(r_cost), 6),
-            "expires_at": float(r_exp),
-        }
-    base["in_flight_reservations"] = in_flight
-
     raw_pr_care = raw.get("pr_care", {})
     if not isinstance(raw_pr_care, dict):
         raise StateStoreError("state store 'pr_care' must be a JSON object")
@@ -318,177 +222,6 @@ def _normalize_state_payload(raw: Any, *, hub_id: str | None = None) -> dict[str
     if raw.get(LOOPS_STATE_KEY) is not None:
         base[LOOPS_STATE_KEY] = normalize_loops_section(raw[LOOPS_STATE_KEY])
     return base
-
-
-def _utc_date_str(ts: float | None = None) -> str:
-    dt = (
-        datetime.now(timezone.utc)
-        if ts is None
-        else datetime.fromtimestamp(ts, tz=timezone.utc)
-    )
-    return dt.strftime("%Y-%m-%d")
-
-
-def get_daily_ledger_entry(
-    state_data: dict[str, Any], *, date_str: str | None = None
-) -> dict[str, Any]:
-    day = date_str or _utc_date_str()
-    ledger = state_data.get("ledger")
-    if isinstance(ledger, dict) and isinstance(ledger.get(day), dict):
-        rec = ledger[day]
-        return {
-            "date": day,
-            "cost_usd": round(float(rec.get("cost_usd", 0.0)), 6),
-            "runs": int(rec.get("runs", 0)),
-            "unknown_cost_runs": int(rec.get("unknown_cost_runs", 0)),
-            "unbounded_unknown_cost": bool(rec.get("unbounded_unknown_cost", False)),
-        }
-    return {
-        "date": day,
-        "cost_usd": 0.0,
-        "runs": 0,
-        "unknown_cost_runs": 0,
-        "unbounded_unknown_cost": False,
-    }
-
-
-def get_loop_runs(state_data: dict[str, Any], loop: str, *, date_str: str | None = None) -> int:
-    """Agent runs that one operation loop reserved on that day."""
-    rec = (state_data.get("ledger") or {}).get(date_str or _utc_date_str()) or {}
-    return int((rec.get("loop_runs") or {}).get(loop, 0))
-
-
-def _active_in_flight_cost(
-    state_data: dict[str, Any], *, date_str: str, now_ts: float
-) -> float:
-    in_flight = state_data.get("in_flight_reservations")
-    if not isinstance(in_flight, dict):
-        return 0.0
-    total = 0.0
-    for rec in in_flight.values():
-        if (
-            isinstance(rec, dict)
-            and rec.get("date") == date_str
-            and float(rec.get("expires_at", 0.0)) > now_ts
-        ):
-            total += max(0.0, float(rec.get("cost_usd", 0.0)))
-    return round(total, 6)
-
-
-def check_daily_budget(
-    state_data: dict[str, Any],
-    *,
-    daily_cost_usd: float | None,
-    daily_max_runs: int | None,
-    date_str: str | None = None,
-    now_ts: float | None = None,
-    loop_share: tuple[str, int] | None = None,
-) -> tuple[bool, str | None]:
-    """Return `(within_budget, exceeded_reason)` against `daily_cost_usd` and `daily_max_runs`.
-
-    `loop_share` is an operation loop and its own part of `daily_max_runs`.
-    """
-    day = date_str or _utc_date_str()
-    entry = get_daily_ledger_entry(state_data, date_str=day)
-    if daily_cost_usd is not None and entry.get("unbounded_unknown_cost"):
-        return (
-            False,
-            f"daily_cost_limit_unbounded_unknown_cost:{entry['unknown_cost_runs']}",
-        )
-    effective_now = now_ts if now_ts is not None else datetime.now(timezone.utc).timestamp()
-    in_flight_cost = _active_in_flight_cost(state_data, date_str=day, now_ts=effective_now)
-    effective_cost = round(entry["cost_usd"] + in_flight_cost, 6)
-    if daily_cost_usd is not None and effective_cost >= daily_cost_usd:
-        return (
-            False,
-            f"daily_cost_limit_reached:{effective_cost:.4f}/{daily_cost_usd:.4f}",
-        )
-    if daily_max_runs is not None and entry["runs"] >= daily_max_runs:
-        return (
-            False,
-            f"daily_max_runs_reached:{entry['runs']}/{daily_max_runs}",
-        )
-    if loop_share is not None:
-        loop, share = loop_share
-        used = get_loop_runs(state_data, loop, date_str=day)
-        if used >= share:
-            return False, f"daily_max_runs_reached:{loop}:{used}/{share}"
-    return True, None
-
-
-def record_ledger_usage(
-    state_data: dict[str, Any],
-    *,
-    cost_usd: float | None,
-    cost_unknown: bool,
-    fallback_max_cost_usd: float | None,
-    runs_delta: int = 1,
-    date_str: str | None = None,
-    exec_id: str | None = None,
-) -> dict[str, Any]:
-    """Add an agent execution's cost and run count to the daily ledger (§9.3).
-
-    When `cost_unknown` is True (or `cost_usd` is None), conservatively charges
-    `fallback_max_cost_usd` (if positive) so unknown costs never undercount spend.
-    If no positive `fallback_max_cost_usd` is available, marks `unbounded_unknown_cost=True`
-    so `check_daily_budget` fails closed whenever `daily_cost_usd` is configured.
-    When `exec_id` is provided, duplicate calls with the same `exec_id` are ignored
-    (idempotent replay).
-    """
-    day = date_str or _utc_date_str()
-    recorded = state_data.setdefault("recorded_executions", {})
-    if exec_id is not None:
-        if exec_id in recorded:
-            existing = get_daily_ledger_entry(state_data, date_str=day)
-            return existing | {"charged_usd": 0.0, "duplicate_exec_id": True}
-        recorded[exec_id] = day
-        if len(recorded) > 500:
-            # The store is saved with sorted keys, so age is only visible in the day. Entries of
-            # the newest day stay: a lane's usage may still be replayed (worker-schedule design §8).
-            newest = max(recorded.values())
-            oldest_first = sorted((k for k in recorded if recorded[k] < newest), key=lambda k: recorded[k])
-            for old_key in oldest_first[: len(recorded) - 500]:
-                recorded.pop(old_key, None)
-
-    ledger = state_data.setdefault("ledger", {})
-    rec = ledger.setdefault(
-        day,
-        {
-            "cost_usd": 0.0,
-            "runs": 0,
-            "unknown_cost_runs": 0,
-            "unbounded_unknown_cost": False,
-        },
-    )
-    charged = 0.0
-    effective_runs = max(int(runs_delta), 0)
-    if cost_unknown or cost_usd is None or not math.isfinite(float(cost_usd)):
-        rec["unknown_cost_runs"] = int(rec.get("unknown_cost_runs", 0)) + max(effective_runs, 1)
-        if (
-            fallback_max_cost_usd is not None
-            and not isinstance(fallback_max_cost_usd, bool)
-            and math.isfinite(float(fallback_max_cost_usd))
-            and float(fallback_max_cost_usd) > 0
-        ):
-            charged = float(fallback_max_cost_usd)
-        else:
-            rec["unbounded_unknown_cost"] = True
-    else:
-        charged = max(0.0, float(cost_usd))
-    rec["cost_usd"] = round(float(rec.get("cost_usd", 0.0)) + charged, 6)
-    rec["runs"] = int(rec.get("runs", 0)) + effective_runs
-    # Keep at most the most recent 60 UTC days to prevent unbounded growth.
-    if len(ledger) > 60:
-        for old_day in sorted(ledger.keys())[:-60]:
-            ledger.pop(old_day, None)
-    return {
-        "date": day,
-        "charged_usd": round(charged, 6),
-        "cost_usd": rec["cost_usd"],
-        "runs": rec["runs"],
-        "unknown_cost_runs": rec["unknown_cost_runs"],
-        "unbounded_unknown_cost": bool(rec.get("unbounded_unknown_cost", False)),
-    }
 
 
 def _resolve_git_remote_url(repository: str) -> str:
@@ -1018,164 +751,26 @@ def open_state_store(
     raise StateStoreError(f"unsupported state store backend: {state_cfg.backend!r}")
 
 
-def _apply_usage_entries(state_data: dict[str, Any], entries: list[dict[str, Any]]) -> bool:
-    mutated = False
-    in_flight = state_data.setdefault("in_flight_reservations", {})
-    for item in entries:
-        exec_id = item.get("exec_id")
-        if not isinstance(exec_id, str) or not exec_id.strip():
-            continue
-        settle_id = item.get("settle_reservation_id")
-        if isinstance(settle_id, str) and settle_id in in_flight:
-            in_flight.pop(settle_id, None)
-            mutated = True
-        if exec_id in (state_data.get("recorded_executions") or {}):
-            continue
-        record_ledger_usage(
-            state_data,
-            cost_usd=item.get("cost_usd"),
-            cost_unknown=bool(item.get("cost_unknown", False)),
-            fallback_max_cost_usd=item.get("fallback_max_cost_usd"),
-            runs_delta=int(item.get("runs_delta", 0)),
-            date_str=str(item.get("date") or _utc_date_str()),
-            exec_id=exec_id,
-        )
-        mutated = True
-    return mutated
-
-
 def _wait_before_retry(attempt: int) -> None:
     """Spread out writers that just conflicted; the first attempt does not wait."""
     if attempt:
         time.sleep(random.uniform(0.05, min(0.25 * 2**attempt, 10.0)))
 
 
-def reserve_state_store_run(
+def save_run_state(
     store: DirectoryStateStore | GitBranchStateStore | CommandStateStore,
-    *,
-    daily_cost_usd: float | None,
-    daily_max_runs: int | None,
-    date_str: str,
-    reservation_id: str,
-    reserved_cost_usd: float = 0.0,
-    runs_delta: int = 1,
-    lease_ttl_sec: int = 3600,
-    pending_entries: list[dict[str, Any]] | None = None,
-    now_ts: float | None = None,
-    max_retries: int = CAS_ATTEMPTS,
-    loop: str | None = None,
-    loop_max_runs: int | None = None,
-) -> tuple[bool, str | None, StateSnapshot]:
-    """Atomically reconcile pending usage and reserve one run slot + in-flight cost via CAS.
-
-    Prevents concurrent runners on separate hosts (and multi-step or nested flows) from
-    exceeding `daily_max_runs` or `daily_cost_usd`. Returns `(reserved, blocked_reason,
-    latest_snapshot)`. Raises `StateStoreError` if the store cannot be read or written.
-    """
-    last_conflict: StateStoreConflictError | None = None
-    eff_now = now_ts if now_ts is not None else datetime.now(timezone.utc).timestamp()
-    safe_reserved_cost = (
-        round(float(reserved_cost_usd), 6)
-        if (
-            not isinstance(reserved_cost_usd, bool)
-            and isinstance(reserved_cost_usd, (int, float))
-            and math.isfinite(float(reserved_cost_usd))
-            and float(reserved_cost_usd) > 0.0
-        )
-        else 0.0
-    )
-    eff_runs_delta = max(int(runs_delta), 0)
-    for attempt in range(max(max_retries, 1)):
-        _wait_before_retry(attempt)
-        snap = store.read()
-        in_flight = snap.data.setdefault("in_flight_reservations", {})
-        for old_id in [
-            k for k, v in in_flight.items() if float(v.get("expires_at", 0.0)) <= eff_now
-        ]:
-            in_flight.pop(old_id, None)
-        reconciled = bool(pending_entries and _apply_usage_entries(snap.data, pending_entries))
-        within, reason = check_daily_budget(
-            snap.data,
-            daily_cost_usd=daily_cost_usd,
-            daily_max_runs=daily_max_runs if eff_runs_delta > 0 else None,
-            date_str=date_str,
-            now_ts=eff_now,
-            loop_share=(
-                (loop, loop_max_runs)
-                if loop is not None and loop_max_runs is not None and eff_runs_delta > 0
-                else None
-            ),
-        )
-        if within and daily_cost_usd is not None and safe_reserved_cost > 0.0:
-            cur_entry = get_daily_ledger_entry(snap.data, date_str=date_str)
-            cur_in_flight = _active_in_flight_cost(snap.data, date_str=date_str, now_ts=eff_now)
-            projected_cost = round(cur_entry["cost_usd"] + cur_in_flight + safe_reserved_cost, 6)
-            if projected_cost > daily_cost_usd:
-                within = False
-                reason = (
-                    f"daily_cost_limit_would_exceed:{projected_cost:.4f}/{daily_cost_usd:.4f}"
-                )
-        if not within:
-            if reconciled:
-                try:
-                    new_ver = store.write(snap.data, expected_version=snap.version)
-                    snap = StateSnapshot(data=snap.data, version=new_ver)
-                except StateStoreConflictError:
-                    continue
-            return False, reason, snap
-        if eff_runs_delta > 0:
-            record_ledger_usage(
-                snap.data,
-                cost_usd=0.0,
-                cost_unknown=False,
-                fallback_max_cost_usd=None,
-                runs_delta=eff_runs_delta,
-                date_str=date_str,
-                exec_id=reservation_id,
-            )
-            if loop is not None:
-                loop_runs = snap.data["ledger"][date_str].setdefault("loop_runs", {})
-                loop_runs[loop] = loop_runs.get(loop, 0) + eff_runs_delta
-        if safe_reserved_cost > 0.0:
-            # Retries can take longer than a short lease, so it starts at this write, not before them.
-            lease_start = now_ts if now_ts is not None else datetime.now(timezone.utc).timestamp()
-            in_flight[reservation_id] = {
-                "date": date_str,
-                "cost_usd": safe_reserved_cost,
-                "expires_at": float(lease_start + max(int(lease_ttl_sec), 60)),
-            }
-        try:
-            new_ver = store.write(snap.data, expected_version=snap.version)
-            return True, None, StateSnapshot(data=snap.data, version=new_ver)
-        except StateStoreConflictError as err:
-            last_conflict = err
-            continue
-    assert last_conflict is not None
-    raise last_conflict
-
-
-def reconcile_state_store_usage(
-    store: DirectoryStateStore | GitBranchStateStore | CommandStateStore,
-    entries: list[dict[str, Any]],
     *,
     pr_care_updates: dict[str, float] | None = None,
     last_run: dict[str, Any] | None = None,
     loop: str | None = None,
     max_retries: int = CAS_ATTEMPTS,
 ) -> StateSnapshot:
-    """Idempotently replay usage entries (keyed by `exec_id`), settle reservations, and save metadata via CAS."""
+    """Save when PRs were last cared for and what the last run did, via CAS."""
     last_conflict: StateStoreConflictError | None = None
-    eff_now = datetime.now(timezone.utc).timestamp()
     for attempt in range(max(max_retries, 1)):
         _wait_before_retry(attempt)
         snap = store.read()
-        mutated = _apply_usage_entries(snap.data, entries)
-        in_flight = snap.data.setdefault("in_flight_reservations", {})
-        for old_id in [
-            k for k, v in in_flight.items() if float(v.get("expires_at", 0.0)) <= eff_now
-        ]:
-            in_flight.pop(old_id, None)
-            mutated = True
+        mutated = False
         if pr_care_updates:
             cur_care = snap.data.setdefault("pr_care", {})
             for k, v in pr_care_updates.items():

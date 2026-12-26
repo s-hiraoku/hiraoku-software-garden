@@ -204,7 +204,6 @@ def build_agent_prompt(request: AgentRequest) -> str:
             f"- Mode: `{deleg.get('mode')}`",
             f"- Allowed paths: `{allowed}`",
             f"- Forbidden paths (NEVER touch or rename): `{forbidden}`",
-            f"- Max step cost (USD): `{deleg.get('max_cost_usd')}`",
         ]
     )
 
@@ -461,7 +460,6 @@ def build_agent_prompt(request: AgentRequest) -> str:
                         "model": None,
                         "input_tokens": 0,
                         "output_tokens": 0,
-                        "cost_usd": 0.0,
                     },
                 }
                 | (
@@ -720,10 +718,7 @@ def _build_response_from_payload(
             summary=f"adapter payload {out_err}",
             usage=cli_usage or AgentUsage(),
         )
-    cost_default = 0.0 if usage_raw.get("cost_unknown") is not True else None
-    cost_usd, cost_err = parse_nonneg_float_field(
-        usage_raw.get("cost_usd"), "usage.cost_usd", default=cost_default
-    )
+    cost_usd, cost_err = parse_nonneg_float_field(usage_raw.get("cost_usd"), "usage.cost_usd")
     if cost_err is not None:
         return AgentResponse(
             outcome="failed",

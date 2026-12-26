@@ -24,7 +24,6 @@ class PostAgentGuardTests(unittest.TestCase):
             forbidden_paths=(".garden/**", "docs/specs/**"),
             max_retries=2,
             max_duration_sec=300,
-            max_cost_usd=3.0,
         )
 
     def test_catches_committed_forbidden_edit_against_target_commit(self):
@@ -63,23 +62,6 @@ class PostAgentGuardTests(unittest.TestCase):
             guard = verify_post_agent_guard(repo, target_commit, self._delegation())
             self.assertFalse(guard.ok)
             self.assertTrue(any("history_rewritten" in v for v in guard.violations))
-
-    def test_catches_cost_and_duration_limits(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            repo, base_commit = self._make_repo(tmp)
-            guard = verify_post_agent_guard(
-                repo,
-                base_commit,
-                self._delegation(),
-                step_cost_usd=1.5,
-                agent_max_cost_usd=1.0,
-                cumulative_cost_usd=3.5,
-                elapsed_sec=400.0,
-            )
-            self.assertFalse(guard.ok)
-            self.assertTrue(any("agent_cost_limit_exceeded" in v for v in guard.violations))
-            self.assertTrue(any("flow_cost_limit_exceeded" in v for v in guard.violations))
-            self.assertTrue(any("duration_limit_exceeded" in v for v in guard.violations))
 
     def test_match_glob_preserves_leading_dot_in_hidden_directories(self):
         self.assertTrue(match_glob(".garden/garden.toml", ".garden/**"))

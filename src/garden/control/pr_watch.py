@@ -13,7 +13,6 @@ spec-verified `garden:harvest-ready` label).
 
 from __future__ import annotations
 
-from collections.abc import Callable
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 import hashlib
@@ -34,6 +33,7 @@ from urllib.parse import quote as _url_quote, unquote as _url_unquote
 from garden.core.adapters import (
     AgentRequest,
     AgentResponse,
+    USAGE_LIMIT_REASON,
     classify_agent_fallback_reason,
     resolve_agent_candidates,
     run_command_adapter,
@@ -1944,14 +1944,11 @@ def _run_pr_fix_round(
     flow_name: str | None,
     agent_name: str | None,
     approval_branch: str,
-    cumulative_cost_known: float,
     unaddressed_findings: list[PrReviewFinding],
     previous_local_failure: dict[str, Any] | None = None,
     sandbox_cmd: tuple[str, ...] = (),
     trust_pr_code: bool = False,
     garden_dir: Path | None = None,
-    before_agent_invoke: Callable[[float], bool | tuple[bool, str | None]] | None = None,
-    on_agent_usage: Callable[[dict[str, Any]], None] | None = None,
     worker_default_agent: str | None = None,
     fallback_agents: tuple[str, ...] = (),
     agent_override_strict: bool = True,
@@ -1986,7 +1983,6 @@ def _run_pr_fix_round(
                     "reason": "approval_branch_fetch_failed",
                     "detail": fetch_approval.stderr.strip() or fetch_approval.stdout.strip(),
                     "pushed": False,
-                    "cost_usd": 0.0,
                     "agent_invoked": False,
                 }
         else:
@@ -2004,7 +2000,6 @@ def _run_pr_fix_round(
                 "reason": "approval_branch_fetch_failed",
                 "detail": fetch_approval.stderr.strip() or fetch_approval.stdout.strip(),
                 "pushed": False,
-                "cost_usd": 0.0,
                 "agent_invoked": False,
             }
 
@@ -2020,7 +2015,6 @@ def _run_pr_fix_round(
             "reason": "git_fetch_head_failed",
             "detail": fetch_head.stderr.strip() or fetch_head.stdout.strip(),
             "pushed": False,
-            "cost_usd": 0.0,
             "agent_invoked": False,
         }
 
@@ -2037,7 +2031,6 @@ def _run_pr_fix_round(
                 "reason": "git_fetch_base_failed",
                 "detail": fetch_base.stderr.strip() or fetch_base.stdout.strip(),
                 "pushed": False,
-                "cost_usd": 0.0,
                 "agent_invoked": False,
             }
 
@@ -2059,7 +2052,6 @@ def _run_pr_fix_round(
             "reason": "worktree_create_failed",
             "detail": add_wt.stderr.strip() or add_wt.stdout.strip(),
             "pushed": False,
-            "cost_usd": 0.0,
             "agent_invoked": False,
         }
 
@@ -2071,7 +2063,6 @@ def _run_pr_fix_round(
                 "reason": "pr_head_moved_concurrently",
                 "detail": f"expected {snapshot.head_ref_oid[:12]}, remote is now {actual_head[:12]}",
                 "pushed": False,
-                "cost_usd": 0.0,
                 "agent_invoked": False,
             }
 
@@ -2094,7 +2085,6 @@ def _run_pr_fix_round(
                 "reason": "spec_not_approved",
                 "detail": anchor.spec_failure_reason or "approved specs unavailable",
                 "pushed": False,
-                "cost_usd": 0.0,
                 "agent_invoked": False,
             }
 
@@ -2120,7 +2110,6 @@ def _run_pr_fix_round(
                     "automated PR fixes are disabled for evaluation-criteria changes"
                 ),
                 "pushed": False,
-                "cost_usd": 0.0,
                 "agent_invoked": False,
             }
 
@@ -2133,7 +2122,6 @@ def _run_pr_fix_round(
                     "automated PR fixes require propose_pr (or higher)"
                 ),
                 "pushed": False,
-                "cost_usd": 0.0,
                 "agent_invoked": False,
             }
 
@@ -2160,7 +2148,6 @@ def _run_pr_fix_round(
                     "configure --sandbox-cmd or pass --trust-pr-code only in an already isolated environment"
                 ),
                 "pushed": False,
-                "cost_usd": 0.0,
                 "agent_invoked": False,
             }
 
@@ -2193,7 +2180,6 @@ def _run_pr_fix_round(
                 "reason": "harness_requirements_missing",
                 "detail": first_err,
                 "pushed": False,
-                "cost_usd": 0.0,
                 "agent_invoked": False,
             }
 
@@ -2230,7 +2216,6 @@ def _run_pr_fix_round(
                         "reason": "merge_base_failed",
                         "detail": merge_proc.stderr.strip() or merge_proc.stdout.strip(),
                         "pushed": False,
-                        "cost_usd": 0.0,
                         "agent_invoked": False,
                     }
                 conflict_set = set(conflict_files)
@@ -2254,12 +2239,6 @@ def _run_pr_fix_round(
         ]
         needs_agent = bool(conflict_files or failed_checks or selected_findings_dicts)
 
-        round_max_cost_usd = (
-            agent_cfg.max_cost_usd
-            if agent_cfg.max_cost_usd is not None
-            else eff_delegation.max_cost_usd
-        )
-        step_cost_usd: float | None = 0.0
         agent_invoked = False
         agent_response: AgentResponse | None = None
         fallback_attempts: list[dict[str, Any]] = []
@@ -2298,11 +2277,6 @@ def _run_pr_fix_round(
             for cand_idx, cand_cfg in enumerate(candidate_agents):
                 is_last_candidate = cand_idx == len(candidate_agents) - 1
                 agent_cfg = cand_cfg
-                round_max_cost_usd = (
-                    cand_cfg.max_cost_usd
-                    if cand_cfg.max_cost_usd is not None
-                    else eff_delegation.max_cost_usd
-                )
                 attempt_dir = (
                     agent_step_dir
                     if cand_idx == 0
@@ -2339,8 +2313,6 @@ def _run_pr_fix_round(
                         "reason": "pr_sandbox_unavailable",
                         "detail": "no sandbox available for agent",
                         "pushed": False,
-                        "cost_usd": step_cost_usd,
-                        "max_cost_usd": round_max_cost_usd,
                         "agent_invoked": agent_invoked,
                     }
 
@@ -2363,33 +2335,13 @@ def _run_pr_fix_round(
                         "reason": "harness_requirements_missing",
                         "detail": harness_err,
                         "pushed": False,
-                        "cost_usd": step_cost_usd,
-                        "max_cost_usd": round_max_cost_usd,
                         "agent_invoked": agent_invoked,
                     }
 
-                remaining_budget = max(0.0, eff_delegation.max_cost_usd - cumulative_cost_known)
-                effective_step_cap = (
-                    min(cand_cfg.max_cost_usd, remaining_budget)
-                    if cand_cfg.max_cost_usd is not None
-                    else remaining_budget
+                # One second at least: a fallback agent may start just as the time runs out.
+                remaining_sec = max(
+                    1.0, eff_delegation.max_duration_sec - (time.monotonic() - round_started_mono)
                 )
-                if before_agent_invoke is not None:
-                    inv_gate = before_agent_invoke(effective_step_cap)
-                    if isinstance(inv_gate, tuple):
-                        inv_ok, inv_reason = bool(inv_gate[0]), inv_gate[1]
-                    else:
-                        inv_ok, inv_reason = bool(inv_gate), None
-                    if not inv_ok:
-                        return {
-                            "outcome": "waiting",
-                            "reason": str(inv_reason or "agent_fixes_deferred_budget_or_state"),
-                            "detail": "PR fix agent blocked by live daily budget/reservation gate",
-                            "pushed": False,
-                            "cost_usd": 0.0,
-                            "agent_invoked": agent_invoked,
-                        }
-
                 try:
                     flow_skill_res = resolve_flow_skill(
                         layout.config_repo_root if layout.mode == "external" else wt_path,
@@ -2416,8 +2368,6 @@ def _run_pr_fix_round(
                         "reason": "flow_skill_unavailable",
                         "detail": str(error),
                         "pushed": False,
-                        "cost_usd": step_cost_usd,
-                        "max_cost_usd": round_max_cost_usd,
                         "agent_invoked": agent_invoked,
                     }
 
@@ -2440,7 +2390,6 @@ def _run_pr_fix_round(
                         "mode": eff_delegation.mode,
                         "allowed_paths": list(eff_delegation.allowed_paths),
                         "forbidden_paths": list(eff_delegation.forbidden_paths),
-                        "max_cost_usd": effective_step_cap,
                     },
                     context={
                         "pr_fix": {
@@ -2467,6 +2416,7 @@ def _run_pr_fix_round(
                         request,
                         worktree=wt_path,
                         step_dir=attempt_dir,
+                        timeout_sec=remaining_sec,
                         env_override=scrubbed_agent_env,
                         command_prefix=attempt_sandbox,
                     )
@@ -2476,21 +2426,23 @@ def _run_pr_fix_round(
                         request,
                         worktree=wt_path,
                         step_dir=attempt_dir,
+                        timeout_sec=remaining_sec,
                         env_override=scrubbed_agent_env,
                         command_prefix=attempt_sandbox,
                     )
-                attempt_cost_usd = agent_response.usage.cost_usd
-                if (
-                    agent_response.outcome == "timeout"
-                    and attempt_cost_usd == 0.0
-                    and agent_response.usage.input_tokens == 0
-                    and agent_response.usage.output_tokens == 0
-                ):
-                    attempt_cost_usd = None
                 agent_invoked = True
 
+                # Why the agent could not work at all, such as a used-up plan limit.
+                unavailable_reason: str | None = None
                 fallback_reason: str | None = None
-                if agent_response.outcome == "failed" and not is_last_candidate:
+                if agent_response.outcome == "failed":
+                    unavailable_reason = classify_agent_fallback_reason(
+                        adapter=cand_cfg.adapter,
+                        response=agent_response,
+                        exit_code=attempt_exit_code,
+                        step_dir=attempt_dir,
+                    )
+                if unavailable_reason is not None and not is_last_candidate:
                     post_diff_paths = set(_list_diff_paths_z(wt_path, actual_head))
                     post_untracked = snapshot_untracked_files(wt_path)
                     mutated_worktree = (
@@ -2502,37 +2454,7 @@ def _run_pr_fix_round(
                         )
                     )
                     if not mutated_worktree:
-                        fallback_reason = classify_agent_fallback_reason(
-                            adapter=cand_cfg.adapter,
-                            response=agent_response,
-                            exit_code=attempt_exit_code,
-                            step_dir=attempt_dir,
-                        )
-
-                reported_cost = attempt_cost_usd
-                if (
-                    fallback_reason is not None
-                    and reported_cost is None
-                    and agent_response.usage.input_tokens == 0
-                    and agent_response.usage.output_tokens == 0
-                ):
-                    reported_cost = 0.0
-
-                if reported_cost is None:
-                    step_cost_usd = None
-                elif step_cost_usd is not None:
-                    step_cost_usd = round(step_cost_usd + reported_cost, 6)
-
-                if on_agent_usage is not None:
-                    on_agent_usage(
-                        {
-                            "agent": cand_cfg.name,
-                            "cost_usd": reported_cost,
-                            "cost_unknown": reported_cost is None,
-                            "max_cost_usd": round_max_cost_usd,
-                            "agent_invoked": True,
-                        }
-                    )
+                        fallback_reason = unavailable_reason
 
                 if fallback_reason is not None:
                     fallback_attempts.append(
@@ -2554,8 +2476,6 @@ def _run_pr_fix_round(
                         "detail": agent_response.summary,
                         "question": agent_response.question,
                         "pushed": False,
-                        "cost_usd": step_cost_usd,
-                        "max_cost_usd": round_max_cost_usd,
                         "agent_invoked": agent_invoked,
                         "agent": cand_cfg.name,
                         "adapter": cand_cfg.adapter,
@@ -2565,14 +2485,20 @@ def _run_pr_fix_round(
                         res_nsd["fallback_used"] = True
                         res_nsd["fallback_attempts"] = fallback_attempts
                     return res_nsd
+                if unavailable_reason == "rate_limit":
+                    return {
+                        "outcome": "waiting",
+                        "reason": USAGE_LIMIT_REASON,
+                        "detail": agent_response.summary,
+                        "pushed": False,
+                        "agent_invoked": agent_invoked,
+                    }
                 if agent_response.outcome != "completed":
                     res_fail: dict[str, Any] = {
                         "outcome": "needs_human",
                         "reason": f"agent_{agent_response.outcome}",
                         "detail": agent_response.summary,
                         "pushed": False,
-                        "cost_usd": step_cost_usd,
-                        "max_cost_usd": round_max_cost_usd,
                         "agent_invoked": agent_invoked,
                         "agent": cand_cfg.name,
                         "adapter": cand_cfg.adapter,
@@ -2594,8 +2520,6 @@ def _run_pr_fix_round(
                 "reason": "unresolved_merge_conflicts",
                 "detail": f"unresolved conflict marker(s) in: {', '.join(still_conflicted)}",
                 "pushed": False,
-                "cost_usd": step_cost_usd,
-                "max_cost_usd": round_max_cost_usd,
                 "agent_invoked": agent_invoked,
             }
 
@@ -2606,20 +2530,10 @@ def _run_pr_fix_round(
             if _hash_worktree_entry(wt_path / rel) == expected_hash
         )
 
-        next_cum_cost = (
-            round(cumulative_cost_known + step_cost_usd, 6)
-            if step_cost_usd is not None
-            else cumulative_cost_known
-        )
         guard_res = verify_post_agent_guard(
             wt_path,
             actual_head,
             eff_delegation,
-            step_cost_usd=step_cost_usd,
-            agent_max_cost_usd=agent_cfg.max_cost_usd,
-            cumulative_cost_usd=next_cum_cost,
-            allow_unknown_cost=agent_cfg.allow_unknown_cost,
-            elapsed_sec=time.monotonic() - round_started_mono,
             baseline_untracked=baseline_untracked,
             ignore_prefixes=(".garden/runs/", ".garden/worktrees/"),
             ignore_paths=untouched_base_paths,
@@ -2630,8 +2544,6 @@ def _run_pr_fix_round(
                 "reason": "guard_violation",
                 "detail": "; ".join(guard_res.violations),
                 "pushed": False,
-                "cost_usd": step_cost_usd,
-                "max_cost_usd": round_max_cost_usd,
                 "agent_invoked": agent_invoked,
             }
 
@@ -2641,8 +2553,6 @@ def _run_pr_fix_round(
                 "reason": "no_changes_produced",
                 "detail": "fix round produced no file changes to push",
                 "pushed": False,
-                "cost_usd": step_cost_usd,
-                "max_cost_usd": round_max_cost_usd,
                 "agent_invoked": agent_invoked,
             }
 
@@ -2659,8 +2569,6 @@ def _run_pr_fix_round(
                     "reason": "git_add_failed",
                     "detail": add_proc.stderr.strip(),
                     "pushed": False,
-                    "cost_usd": step_cost_usd,
-                    "max_cost_usd": round_max_cost_usd,
                     "agent_invoked": agent_invoked,
                 }
 
@@ -2678,8 +2586,6 @@ def _run_pr_fix_round(
                     "reason": "git_commit_failed",
                     "detail": commit_proc.stderr.strip() or commit_proc.stdout.strip(),
                     "pushed": False,
-                    "cost_usd": step_cost_usd,
-                    "max_cost_usd": round_max_cost_usd,
                     "agent_invoked": agent_invoked,
                 }
 
@@ -2690,8 +2596,6 @@ def _run_pr_fix_round(
                 "reason": "no_commit_created",
                 "detail": "fix round produced no new commit to push",
                 "pushed": False,
-                "cost_usd": step_cost_usd,
-                "max_cost_usd": round_max_cost_usd,
                 "agent_invoked": agent_invoked,
             }
 
@@ -2705,8 +2609,6 @@ def _run_pr_fix_round(
                 "reason": "verify_worktree_create_failed",
                 "detail": add_verify_wt.stderr.strip() or add_verify_wt.stdout.strip(),
                 "pushed": False,
-                "cost_usd": step_cost_usd,
-                "max_cost_usd": round_max_cost_usd,
                 "agent_invoked": agent_invoked,
             }
 
@@ -2722,8 +2624,6 @@ def _run_pr_fix_round(
                         "reason": "approval_branch_fetch_failed",
                         "detail": refetch_approval.stderr.strip() or refetch_approval.stdout.strip(),
                         "pushed": False,
-                        "cost_usd": step_cost_usd,
-                        "max_cost_usd": round_max_cost_usd,
                         "agent_invoked": agent_invoked,
                     }
             post_anchor = verify_trust_anchor(
@@ -2746,8 +2646,6 @@ def _run_pr_fix_round(
                         f"({(anchor.approval_commit or '')[:12]} -> {(post_anchor.approval_commit or '')[:12]})"
                     ),
                     "pushed": False,
-                    "cost_usd": step_cost_usd,
-                    "max_cost_usd": round_max_cost_usd,
                     "agent_invoked": agent_invoked,
                 }
         else:
@@ -2760,8 +2658,6 @@ def _run_pr_fix_round(
                     "reason": "evaluation_criteria_changed_in_candidate",
                     "detail": "candidate commit differs from approved evaluation criteria on approval_branch",
                     "pushed": False,
-                    "cost_usd": step_cost_usd,
-                    "max_cost_usd": round_max_cost_usd,
                     "agent_invoked": agent_invoked,
                 }
 
@@ -2785,8 +2681,6 @@ def _run_pr_fix_round(
                     "reason": "pr_sandbox_unavailable",
                     "detail": "no sandbox available for local check verification",
                     "pushed": False,
-                    "cost_usd": step_cost_usd,
-                    "max_cost_usd": round_max_cost_usd,
                     "agent_invoked": agent_invoked,
                 }
             res = run_check(
@@ -2805,8 +2699,6 @@ def _run_pr_fix_round(
                     "reason": f"local_check_inconclusive:{chk.name}",
                     "detail": res.detail,
                     "pushed": False,
-                    "cost_usd": step_cost_usd,
-                    "max_cost_usd": round_max_cost_usd,
                     "agent_invoked": agent_invoked,
                 }
             if res.status != "passed":
@@ -2815,8 +2707,6 @@ def _run_pr_fix_round(
                     "reason": f"local_check_failed:{chk.name}",
                     "detail": res.detail,
                     "pushed": False,
-                    "cost_usd": step_cost_usd,
-                    "max_cost_usd": round_max_cost_usd,
                     "agent_invoked": agent_invoked,
                 }
 
@@ -2831,8 +2721,6 @@ def _run_pr_fix_round(
                 "reason": "pr_branch_deleted_remotely",
                 "detail": f"remote branch refs/heads/{snapshot.head_ref_name} no longer exists; refusing to recreate",
                 "pushed": False,
-                "cost_usd": step_cost_usd,
-                "max_cost_usd": round_max_cost_usd,
                 "agent_invoked": agent_invoked,
             }
         remote_sha = remote_lines[0].split()[0]
@@ -2842,8 +2730,6 @@ def _run_pr_fix_round(
                 "reason": "pr_head_moved_concurrently",
                 "detail": f"remote branch advanced to {remote_sha[:12]} during verification",
                 "pushed": False,
-                "cost_usd": step_cost_usd,
-                "max_cost_usd": round_max_cost_usd,
                 "agent_invoked": agent_invoked,
             }
 
@@ -2860,8 +2746,6 @@ def _run_pr_fix_round(
                 "reason": "git_push_failed",
                 "detail": push_proc.stderr.strip() or push_proc.stdout.strip(),
                 "pushed": False,
-                "cost_usd": step_cost_usd,
-                "max_cost_usd": round_max_cost_usd,
                 "agent_invoked": agent_invoked,
             }
 
@@ -2878,8 +2762,6 @@ def _run_pr_fix_round(
             "changed_files": list(guard_res.changed_files),
             "delivered_finding_versions": delivered_finding_versions,
             "delivered_thread_ids": delivered_thread_ids,
-            "cost_usd": step_cost_usd,
-            "max_cost_usd": round_max_cost_usd,
             "agent_invoked": agent_invoked,
             "agent": agent_cfg.name,
             "adapter": agent_cfg.adapter,
@@ -3100,10 +2982,6 @@ def watch_pr(
     garden_dir: Path | None = None,
     claim_trusted_bots: frozenset[str] = frozenset(),
     hub_id: str | None = None,
-    allow_agent_fixes: bool = True,
-    can_run_agent_fix: Callable[..., bool | tuple[bool, str | None]] | None = None,
-    on_agent_usage: Callable[[dict[str, Any]], None] | None = None,
-    on_round_complete: Callable[[dict[str, Any]], None] | None = None,
 ) -> dict[str, Any]:
     """Watch an open PR until merge_ready (`garden:pr-ready`, never auto-merges) or bounded stop."""
     if isinstance(pr_number, bool) or not isinstance(pr_number, int) or pr_number <= 0:
@@ -3125,9 +3003,6 @@ def watch_pr(
     started_mono = time.monotonic()
     deadline_mono = started_mono + max_wait_sec
     rounds_used = 0
-    cumulative_cost_known = 0.0
-    cost_unknown = False
-    last_round_max_cost: float | None = None
     round_history: list[dict[str, Any]] = []
     stale_pre_push_head: str | None = None
     addressed_finding_versions: set[str] = set()
@@ -3168,8 +3043,6 @@ def watch_pr(
                 "detail": hydration_err,
                 "rounds_used": 0,
                 "rounds": [],
-                "cost_usd": 0.0,
-                "cost_unknown": False,
                 "exit_code": VERDICT_EXIT_CODES["INCONCLUSIVE"],
             }
 
@@ -3231,9 +3104,6 @@ def watch_pr(
                 "reasons": [],
                 "rounds_used": rounds_used,
                 "rounds": round_history,
-                "cost_usd": None if cost_unknown else cumulative_cost_known,
-                "cost_unknown": cost_unknown,
-                "fallback_max_cost_usd": last_round_max_cost,
                 "exit_code": 0,
             }
 
@@ -3245,9 +3115,6 @@ def watch_pr(
                 "reasons": classification["reasons"],
                 "rounds_used": rounds_used,
                 "rounds": round_history,
-                "cost_usd": None if cost_unknown else cumulative_cost_known,
-                "cost_unknown": cost_unknown,
-                "fallback_max_cost_usd": last_round_max_cost,
                 "exit_code": 1,
             }
 
@@ -3260,9 +3127,6 @@ def watch_pr(
                 "detail": snapshot.review_threads_error,
                 "rounds_used": rounds_used,
                 "rounds": round_history,
-                "cost_usd": None if cost_unknown else cumulative_cost_known,
-                "cost_unknown": cost_unknown,
-                "fallback_max_cost_usd": last_round_max_cost,
                 "exit_code": VERDICT_EXIT_CODES["INCONCLUSIVE"],
             }
 
@@ -3276,9 +3140,6 @@ def watch_pr(
                     "reasons": ["awaiting_refresh_after_push"],
                     "rounds_used": rounds_used,
                     "rounds": round_history,
-                    "cost_usd": None if cost_unknown else cumulative_cost_known,
-                    "cost_unknown": cost_unknown,
-                    "fallback_max_cost_usd": last_round_max_cost,
                     "exit_code": 0,
                 }
             _sleep_capped()
@@ -3298,9 +3159,6 @@ def watch_pr(
                 "head_ref_oid": snapshot.head_ref_oid,
                 "rounds_used": rounds_used,
                 "rounds": round_history,
-                "cost_usd": None if cost_unknown else cumulative_cost_known,
-                "cost_unknown": cost_unknown,
-                "fallback_max_cost_usd": last_round_max_cost,
                 "labels": label_res,
                 "label_warning": label_res.get("label_warning"),
                 "exit_code": 0,
@@ -3317,9 +3175,6 @@ def watch_pr(
                 "reasons": classification["reasons"],
                 "rounds_used": rounds_used,
                 "rounds": round_history,
-                "cost_usd": None if cost_unknown else cumulative_cost_known,
-                "cost_unknown": cost_unknown,
-                "fallback_max_cost_usd": last_round_max_cost,
                 "labels": label_res,
                 "exit_code": VERDICT_EXIT_CODES["NEEDS_HUMAN"],
             }
@@ -3336,9 +3191,6 @@ def watch_pr(
                     "reasons": classification["reasons"],
                     "rounds_used": rounds_used,
                     "rounds": round_history,
-                    "cost_usd": None if cost_unknown else cumulative_cost_known,
-                    "cost_unknown": cost_unknown,
-                    "fallback_max_cost_usd": last_round_max_cost,
                     "labels": label_res,
                     "label_warning": label_res["label_warning"],
                     "exit_code": 0,
@@ -3363,9 +3215,6 @@ def watch_pr(
                     "reasons": ["max_wait_sec_exceeded", *classification["reasons"]],
                     "rounds_used": rounds_used,
                     "rounds": round_history,
-                    "cost_usd": None if cost_unknown else cumulative_cost_known,
-                    "cost_unknown": cost_unknown,
-                    "fallback_max_cost_usd": last_round_max_cost,
                     "labels": label_res,
                     "exit_code": VERDICT_EXIT_CODES["NEEDS_HUMAN"],
                 }
@@ -3393,9 +3242,6 @@ def watch_pr(
                 "reasons": ["max_wait_sec_exceeded", *classification["reasons"]],
                 "rounds_used": rounds_used,
                 "rounds": round_history,
-                "cost_usd": None if cost_unknown else cumulative_cost_known,
-                "cost_unknown": cost_unknown,
-                "fallback_max_cost_usd": last_round_max_cost,
                 "labels": label_res,
                 "exit_code": VERDICT_EXIT_CODES["NEEDS_HUMAN"],
             }
@@ -3441,25 +3287,8 @@ def watch_pr(
                 ],
                 "rounds_used": rounds_used,
                 "rounds": round_history,
-                "cost_usd": None if cost_unknown else cumulative_cost_known,
-                "cost_unknown": cost_unknown,
-                "fallback_max_cost_usd": last_round_max_cost,
                 "labels": label_res,
                 "exit_code": VERDICT_EXIT_CODES["NEEDS_HUMAN"],
-            }
-
-        if not allow_agent_fixes:
-            return {
-                "pr_number": pr_number,
-                "pr_url": snapshot.url,
-                "status": "waiting",
-                "reasons": ["agent_fixes_deferred_budget_or_state", *classification["reasons"]],
-                "rounds_used": rounds_used,
-                "rounds": round_history,
-                "cost_usd": None if cost_unknown else cumulative_cost_known,
-                "cost_unknown": cost_unknown,
-                "fallback_max_cost_usd": last_round_max_cost,
-                "exit_code": 0,
             }
 
         if rounds_used >= max_rounds:
@@ -3482,47 +3311,11 @@ def watch_pr(
                 "reasons": ["max_rounds_exceeded", *classification["reasons"]],
                 "rounds_used": rounds_used,
                 "rounds": round_history,
-                "cost_usd": None if cost_unknown else cumulative_cost_known,
-                "cost_unknown": cost_unknown,
-                "fallback_max_cost_usd": last_round_max_cost,
                 "labels": label_res,
                 "exit_code": VERDICT_EXIT_CODES["NEEDS_HUMAN"],
             }
 
-        if can_run_agent_fix is not None:
-            gate_res = can_run_agent_fix()
-            if isinstance(gate_res, tuple):
-                gate_ok, gate_reason = bool(gate_res[0]), gate_res[1]
-            else:
-                gate_ok, gate_reason = bool(gate_res), None
-            if not gate_ok:
-                defer_reasons = ["agent_fixes_deferred_budget_or_state"]
-                if gate_reason:
-                    defer_reasons.append(str(gate_reason))
-                defer_reasons.extend(classification["reasons"])
-                return {
-                    "pr_number": pr_number,
-                    "pr_url": snapshot.url,
-                    "status": "waiting",
-                    "reasons": defer_reasons,
-                    "rounds_used": rounds_used,
-                    "rounds": round_history,
-                    "cost_usd": None if cost_unknown else cumulative_cost_known,
-                    "cost_unknown": cost_unknown,
-                    "fallback_max_cost_usd": last_round_max_cost,
-                    "exit_code": 0,
-                }
-
         rounds_used += 1
-        usage_emitted_in_round = False
-        round_extra: dict[str, Any] = {}
-        if on_agent_usage is not None:
-            def _round_agent_usage_cb(u_info: dict[str, Any]) -> None:
-                nonlocal usage_emitted_in_round
-                usage_emitted_in_round = True
-                on_agent_usage(u_info)
-
-            round_extra["on_agent_usage"] = _round_agent_usage_cb
         round_res = _run_pr_fix_round(
             root,
             snapshot,
@@ -3530,7 +3323,6 @@ def watch_pr(
             flow_name=flow_name,
             agent_name=agent_name,
             approval_branch=approval_branch,
-            cumulative_cost_known=cumulative_cost_known,
             unaddressed_findings=unaddressed_findings,
             previous_local_failure=previous_local_failure,
             sandbox_cmd=sandbox_cmd,
@@ -3540,21 +3332,8 @@ def watch_pr(
             fallback_agents=fallback_agents,
             agent_override_strict=agent_override_strict,
             fallback_agents_strict=fallback_agents_strict,
-            **round_extra,
         )
-        if usage_emitted_in_round:
-            round_res["usage_reported"] = True
         round_history.append(round_res)
-        if on_round_complete is not None:
-            on_round_complete(round_res)
-        step_cost = round_res.get("cost_usd")
-        if step_cost is None:
-            cost_unknown = True
-        else:
-            cumulative_cost_known = round(cumulative_cost_known + float(step_cost), 6)
-        round_max_cost = round_res.get("max_cost_usd")
-        if round_max_cost is not None:
-            last_round_max_cost = round_max_cost
 
         outcome = round_res["outcome"]
         if outcome == "pushed":
@@ -3597,9 +3376,6 @@ def watch_pr(
                     "reasons": classification["reasons"],
                     "rounds_used": rounds_used,
                     "rounds": round_history,
-                    "cost_usd": None if cost_unknown else cumulative_cost_known,
-                    "cost_unknown": cost_unknown,
-                    "fallback_max_cost_usd": round_max_cost,
                     "exit_code": 0,
                 }
                 if round_marker_warning is not None:
@@ -3615,16 +3391,13 @@ def watch_pr(
                     "reasons": ["max_wait_sec_after_push"],
                     "rounds_used": rounds_used,
                     "rounds": round_history,
-                    "cost_usd": None if cost_unknown else cumulative_cost_known,
-                    "cost_unknown": cost_unknown,
-                    "fallback_max_cost_usd": round_max_cost,
                     "exit_code": 0,
                 }
             _sleep_capped()
             continue
 
         if outcome == "waiting":
-            if once:
+            if once or round_res.get("reason") == USAGE_LIMIT_REASON:
                 return {
                     "pr_number": pr_number,
                     "pr_url": snapshot.url,
@@ -3632,9 +3405,6 @@ def watch_pr(
                     "reasons": [str(round_res.get("reason") or "waiting"), *cancelled_reasons],
                     "rounds_used": rounds_used,
                     "rounds": round_history,
-                    "cost_usd": None if cost_unknown else cumulative_cost_known,
-                    "cost_unknown": cost_unknown,
-                    "fallback_max_cost_usd": round_max_cost,
                     "exit_code": 0,
                 }
             _sleep_capped()
@@ -3652,9 +3422,6 @@ def watch_pr(
                 "detail": round_res.get("detail"),
                 "rounds_used": rounds_used,
                 "rounds": round_history,
-                "cost_usd": None if cost_unknown else cumulative_cost_known,
-                "cost_unknown": cost_unknown,
-                "fallback_max_cost_usd": round_max_cost,
                 "labels": label_res,
                 "exit_code": VERDICT_EXIT_CODES["INCONCLUSIVE"],
             }
@@ -3686,9 +3453,6 @@ def watch_pr(
                     "detail": round_res.get("detail"),
                     "rounds_used": rounds_used,
                     "rounds": round_history,
-                    "cost_usd": None if cost_unknown else cumulative_cost_known,
-                    "cost_unknown": cost_unknown,
-                    "fallback_max_cost_usd": round_max_cost,
                     "labels": label_res,
                     "exit_code": VERDICT_EXIT_CODES["NEEDS_HUMAN"],
                 }
@@ -3724,9 +3488,6 @@ def watch_pr(
             "detail": round_res.get("detail"),
             "rounds_used": rounds_used,
             "rounds": round_history,
-            "cost_usd": None if cost_unknown else cumulative_cost_known,
-            "cost_unknown": cost_unknown,
-            "fallback_max_cost_usd": round_max_cost,
             "labels": label_res,
             "exit_code": VERDICT_EXIT_CODES["NEEDS_HUMAN"],
         }

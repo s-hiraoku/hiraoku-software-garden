@@ -80,7 +80,6 @@ def _multi_harness_definition_toml(
         'forbidden_paths = [".garden/**", "docs/specs/**"]\n'
         "max_retries = 1\n"
         "max_duration_sec = 120\n"
-        "max_cost_usd = 2.0\n\n"
         "[checks.unit]\n"
         'kind = "check"\n'
         f'command = [{json.dumps(sys.executable)}, "-c", "import pathlib; assert pathlib.Path(\'src/out.txt\').read_text().strip() == \'ok\'"]\n'
@@ -89,7 +88,6 @@ def _multi_harness_definition_toml(
         f"adapter = {json.dumps(adapter)}\n"
         f"command = {json.dumps(cmd)}\n"
         "timeout_sec = 30\n"
-        "max_cost_usd = 1.0\n\n"
         "[flows.implement]\n"
         'scope = "all_specs"\n'
         "[[flows.implement.steps]]\n"

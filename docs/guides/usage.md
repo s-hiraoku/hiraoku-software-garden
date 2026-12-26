@@ -129,7 +129,7 @@ garden report path/to/your-repo/.garden/runs/<run_id>
 | `SATISFIED` | `0` | すべての条件をチェックで確かめられた |
 | `UNSATISFIED` | `1` | 満たしていない条件がある |
 | `INCONCLUSIVE` | `3` | 確かめられなかった条件がある（チェックがない、環境不備、結果を判断できないなど） |
-| `NEEDS_HUMAN` | `4` | 人の判断が必要になった（仕様未承認、仕様判断の問い、委譲範囲外の変更、時間・コスト上限超過など） |
+| `NEEDS_HUMAN` | `4` | 人の判断が必要になった（仕様未承認、仕様判断の問い、委譲範囲外の変更、時間の上限超過など） |
 | `ABORTED` | `5` | `on_fail = "abort"` などの指定により、フローを途中で打ち切った |
 
 CLI の引数やガーデン定義に誤りがある場合は、終了コード `2` を返します。
@@ -217,7 +217,7 @@ python3 garden.py --workspace "$PWD/../projects" --catalog my-garden.toml check 
 
 ```sh
 # 1. 空のコントロールプレーンリポジトリを初期化（[hub].id・gardens/・hub-watch.yml を生成）
-garden hub init --target . --hub-id personal-hub --nursery-ref v0.12.3
+garden hub init --target . --hub-id personal-hub --nursery-ref v0.13.0
 
 # 2. 対象リポジトリを External（無汚染）モードで登録
 garden hub add https://github.com/you/my-cli.git --type cli
@@ -387,7 +387,7 @@ CI ワークフローの発火条件は次のとおりです。
 - [Nursery CI](../../.github/workflows/ci.yml) は、すべての PR と `main` への push で実行されます。
 - [CodeRabbit Trigger](../../.github/workflows/coderabbit-trigger.yml) は、PR を開いたとき（下書きは解除したとき）に CodeRabbit の「Trigger review」チェックボックスを自動で入れます。無料枠の上限に当たった場合は、枠が戻る時刻まで待って `@coderabbitai review` をコメントします。CodeRabbit は GitHub Actions のボット名義の操作に反応しないため、シークレット `CODERABBIT_TRIGGER_TOKEN`（このリポジトリだけを対象に Pull requests の Read and write を許可した、ユーザーの fine-grained PAT）が必要です。未設定なら警告を出して何もしません。フォークからの PR は対象外です。
 - [Garden Self-Dogfood](../../.github/workflows/garden-dogfood.yml) は、`main` への push、手動実行（`workflow_dispatch`）、および `.garden/**`、`docs/specs/**`、対象ワークフロー、形式検証スキルを変更する PR で実行されます。
-- [Release tag version](../../.github/workflows/version-tag.yml) は、`v*` タグの push 後に、タグ名から先頭の `v` を除いた文字列と `src/garden/__init__.py` の `__version__` を比べます。タグを打つ前に、その値へ合わせたコミットを `main` へマージします。いまの `__version__` は `0.12.3` なので、合わせる前に別バージョンのタグを push すると失敗します。失敗したタグは動かさず、同じ名前では打ち直さず、`--nursery-ref` にも使いません。`__version__` を次の版に合わせたコミットをマージしてから、その版の新しいタグを push します。`v0.12.0` と `v0.12.1` は、`__version__` がまだ一つ前の版（`0.11.0` と `0.12.0`）のコミットに付いて失敗したタグなので使いません。`v0.12.2` 以降を使います。
+- [Release tag version](../../.github/workflows/version-tag.yml) は、`v*` タグの push 後に、タグ名から先頭の `v` を除いた文字列と `src/garden/__init__.py` の `__version__` を比べます。タグを打つ前に、その値へ合わせたコミットを `main` へマージします。いまの `__version__` は `0.13.0` なので、合わせる前に別バージョンのタグを push すると失敗します。失敗したタグは動かさず、同じ名前では打ち直さず、`--nursery-ref` にも使いません。`__version__` を次の版に合わせたコミットをマージしてから、その版の新しいタグを push します。`v0.12.0` と `v0.12.1` は、`__version__` がまだ一つ前の版（`0.11.0` と `0.12.0`）のコミットに付いて失敗したタグなので使いません。`v0.12.2` 以降を使います。
 
 ---
 

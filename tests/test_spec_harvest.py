@@ -77,7 +77,7 @@ def _make_multi_spec_repo(
         f'[spec]\npaths = ["docs/specs/alpha.md", "docs/specs/beta.md", "docs/specs/gamma.md"]\n'
         f'approval_branch = "main"\n'
         f'[delegation]\nmode = "observe_only"\nallowed_paths = []\nforbidden_paths = []\n'
-        f"max_retries = 0\nmax_duration_sec = 60\nmax_cost_usd = 1.0\n"
+        f"max_retries = 0\nmax_duration_sec = 60\n"
         f'[checks.alpha_chk]\nkind = "check"\ncommand = {json.dumps([sys.executable, "-c", "print(1)"])}\n'
         f'covers = ["AC-001"]\n'
         f'[checks.beta_chk]\nkind = "check"\ncommand = {json.dumps(b_cmd)}\n'

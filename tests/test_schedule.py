@@ -202,12 +202,10 @@ class OrderTests(unittest.TestCase):
         plan = build_schedule(items, deferred=[ref(2)], settings=settings())
         self.assertEqual(lanes(plan), [("g1-1", (1, 2))])
 
-    def test_run_and_daily_limits(self) -> None:
+    def test_run_limit(self) -> None:
         items = [candidate(1), candidate(2)]
-        plan = build_schedule(items, remaining_runs=1, settings=settings())
-        self.assertEqual(reasons(plan), {ref(2): ("daily_limit",)})
-        plan = build_schedule(items, remaining_runs=0, settings=settings())
-        self.assertEqual(plan.lanes, ())
+        plan = build_schedule(items, settings=settings(max_issues_per_run=1))
+        self.assertEqual(reasons(plan), {ref(2): ("run_limit",)})
 
 
 class LaneTests(unittest.TestCase):

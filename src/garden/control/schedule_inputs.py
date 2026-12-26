@@ -306,7 +306,6 @@ def new_plan_id(now: float) -> str:
 def plan_worker_run(
     inputs: PlanInputs,
     *,
-    remaining_runs: int | None,
     settings: ScheduleSettings,
     mode: str,
     now: float,
@@ -328,7 +327,6 @@ def plan_worker_run(
         candidates,
         completed_dependencies=completed,
         open_prs=inputs.open_prs,
-        remaining_runs=remaining_runs,
         settings=settings,
         pr_care_repos=pr_care_repos,
         allowed_paths=allowed_paths,

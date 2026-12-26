@@ -15,6 +15,7 @@ def run_mock_adapter(
     *,
     worktree: Path,
     step_dir: Path,
+    timeout_sec: float,
     env_override: dict[str, str] | None = None,
     command_prefix: tuple[str, ...] = (),
 ) -> tuple[AgentResponse, int | None]:
@@ -24,6 +25,7 @@ def run_mock_adapter(
         request,
         worktree=worktree,
         step_dir=step_dir,
+        timeout_sec=timeout_sec,
         env_override=env_override,
         command_prefix=command_prefix,
     )

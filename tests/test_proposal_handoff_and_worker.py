@@ -126,7 +126,7 @@ def _init_control_plane(
         '[spec]\npaths = ["specs/notifications.md"]\napproval_branch = "main"\n\n'
         '[delegation]\nmode = "propose_pr"\nallowed_paths = ["src/**"]\n'
         'forbidden_paths = [".garden/**", "specs/notifications.md"]\n'
-        'max_retries = 1\nmax_duration_sec = 120\nmax_cost_usd = 1.0\nrequire_checks = ["unit"]\n\n'
+        'max_retries = 1\nmax_duration_sec = 120\nrequire_checks = ["unit"]\n\n'
         '[checks.unit]\nkind = "check"\ncommand = ["true"]\ntimeout_sec = 30\ncovers = ["AC-001"]\n\n'
         '[flows.implement_issue]\nscope = "flow_checks"\n'
         '[[flows.implement_issue.steps]]\nid = "c1"\ntype = "check"\ncheck = "unit"\n\n'

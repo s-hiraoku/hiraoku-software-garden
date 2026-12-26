@@ -40,7 +40,7 @@ MANAGED_LABEL_SPECS: dict[str, tuple[str, str]] = {
 CLAIM_MARKER_RE = re.compile(r"<!--\s*garden:claim\s+v1\s+([^>]+?)\s*-->")
 HUB_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,62}$")
 RUNNER_ID_RE = HUB_ID_RE
-DEFAULT_CLAIM_TTL_SEC = 7200
+DEFAULT_CLAIM_TTL_SEC = 12_000  # longer than the lane job (180 minutes) that holds the claims
 VALID_CLAIM_OUTCOMES = ("succeeded", "failed")
 TRUSTED_CLAIM_ASSOCIATIONS: frozenset[str] = frozenset(
     {"OWNER", "MEMBER", "COLLABORATOR"}

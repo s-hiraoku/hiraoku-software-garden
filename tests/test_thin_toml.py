@@ -49,7 +49,6 @@ def _thin_toml(
             'adapter = "mock"\n'
             f"command = {json.dumps(agent_cmd)}\n"
             "timeout_sec = 30\n"
-            "max_cost_usd = 1.0\n"
         )
     proposed_section = (
         '[checks.experimental]\nkind = "check"\nstatus = "proposed"\n'
@@ -78,7 +77,6 @@ def _thin_toml(
         'forbidden_paths = [".github/workflows/**"]\n'
         f"max_retries = {max_retries}\n"
         "max_duration_sec = 120\n"
-        "max_cost_usd = 2.0\n\n"
         "[checks.unit]\n"
         'kind = "check"\n'
         f"command = {json.dumps(chk)}\n"

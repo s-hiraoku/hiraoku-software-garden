@@ -13,7 +13,7 @@ Three repositories are involved, all in the person's account or organization:
 | --- | --- | --- |
 | Target (for example `app`) | Their product. It gets pull requests, and one small workflow if they want fast wake-ups | As it is |
 | Control Plane (`garden-control-plane`) | Specs, checks and limits for every target, and the workflow that runs the worker | Private |
-| State store (`garden-state`) | The worker's ledger of runs and costs | Private, always |
+| State store (`garden-state`) | The worker's plan, last run and saved partial work | Private, always |
 
 The nursery (`s-hiraoku/hiraoku-software-garden`) is public and is only read. Nobody needs a copy of it.
 
@@ -73,7 +73,7 @@ gh repo create OWNER/STATE --private
 gh repo create OWNER/CP --private
 ```
 
-Leave both empty. If a name exists, look at it: an empty private repository, or one that already plays this role, is reused. If `STATE` is public, stop and ask, because the ledger must not be public. If creating is refused, give the person <https://github.com/new> with the exact name and "Private", and continue when they say it is done.
+Leave both empty. If a name exists, look at it: an empty private repository, or one that already plays this role, is reused. If `STATE` is public, stop and ask, because saved work must not be public. If creating is refused, give the person <https://github.com/new> with the exact name and "Private", and continue when they say it is done.
 
 ## 5. Write the settings
 
@@ -84,7 +84,7 @@ garden hub init --target . --hub-id HUB_ID --with-worker-workflow --state-reposi
 garden hub add --hub . --id ID --type TYPE https://github.com/OWNER/APP.git
 ```
 
-`HUB_ID` is a short lower-case name, such as the owner's. `TYPE` is `cli`, `web-frontend`, `http-api` or `library`. Propose lower daily limits than the generated ones for a first trial (`daily_max_runs`, `daily_cost_usd` under `[worker]`).
+`HUB_ID` is a short lower-case name, such as the owner's. `TYPE` is `cli`, `web-frontend`, `http-api` or `library`.
 
 ### 5.1 The garden
 
@@ -99,8 +99,7 @@ Follow sections 2 and 3 of `garden-setup` to read the target and decide the cond
   allowed_paths = ["src/**", "test/**"]
   forbidden_paths = [".garden/**", ".github/workflows/**"]
   max_retries = 1
-  max_duration_sec = 1200
-  max_cost_usd = 3.0
+  max_duration_sec = 3600
   require_checks = ["tests"]
 
   [checks.tests]
@@ -117,10 +116,7 @@ Follow sections 2 and 3 of `garden-setup` to read the target and decide the cond
     "--permission-mode", "acceptEdits",
     "--allowedTools", "Read,Edit,Write,Glob,Grep,Bash(npm ci:*),Bash(npm test:*),Bash(git diff:*),Bash(git status:*)",
     "--append-system-prompt", "Run `npm ci` before the tests if node_modules is missing.",
-    "--max-turns", "40",
   ]
-  timeout_sec = 900
-  max_cost_usd = 1.5
 
   [workflow]
   default_agent = "claude"
@@ -212,7 +208,7 @@ Then hand over one item at a time, wait, and check it with the table in step 3 b
    gh secret set CLAUDE_CODE_OAUTH_TOKEN --repo OWNER/CP   # shown by `claude setup-token`
    ```
 
-   With an API key they set `ANTHROPIC_API_KEY` instead. Never both: the key would win, and be billed per use. A subscription is for the person's own repositories; a company uses its own contract or key.
+   The worker runs on a subscription only: it never passes a pay-per-use API key to an agent. A personal subscription is for the person's own repositories; a company uses its own contract.
 5. **Protection of `main` in the target**, so that only pull requests change it: `https://github.com/OWNER/APP/settings/branches`. Private repositories on a free plan cannot do this; say so and go on.
 
 ## 7. Go live

@@ -164,7 +164,7 @@ def _init_control_plane(
         '[spec]\npaths = ["docs/specs/notifications.md"]\napproval_branch = "main"\n\n'
         '[delegation]\nmode = "propose_pr"\nallowed_paths = ["src/**"]\n'
         'forbidden_paths = [".github/workflows/**"]\n'
-        "max_retries = 1\nmax_duration_sec = 120\nmax_cost_usd = 1.0\n"
+        "max_retries = 1\nmax_duration_sec = 120\n"
         'require_checks = ["unit"]\n\n'
         '[checks.unit]\nkind = "check"\ncommand = ["python3", "-c", "pass"]\n'
         'timeout_sec = 30\ncovers = ["AC-004", "INV-001"]\n'
@@ -1040,7 +1040,7 @@ class IntakeScanAndLifecycleTests(unittest.TestCase):
                 '[target_harness]\nname = "h"\nversion = 1\n'
                 '[spec]\npaths = ["docs/specs/notifications.md"]\napproval_branch = "main"\n'
                 '[delegation]\nmode = "observe_only"\nallowed_paths = []\nforbidden_paths = [".github/workflows/**"]\n'
-                'max_retries = 0\nmax_duration_sec = 60\nmax_cost_usd = 1.0\nrequire_checks = ["unit"]\n'
+                'max_retries = 0\nmax_duration_sec = 60\nrequire_checks = ["unit"]\n'
                 '[checks.unit]\nkind = "check"\ncommand = ["python3", "-c", "pass"]\ntimeout_sec = 10\ncovers = ["AC-004"]\n',
                 encoding="utf-8",
             )

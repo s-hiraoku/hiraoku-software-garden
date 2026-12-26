@@ -24,8 +24,7 @@ mode = "observe_only"
 allowed_paths = []
 forbidden_paths = [".garden/**", "docs/specs/**", ".github/workflows/**"]
 max_retries = 1
-max_duration_sec = 900
-max_cost_usd = 4.0
+max_duration_sec = 3600
 
 [defaults.checks.ui_smoke]
 kind = "check"

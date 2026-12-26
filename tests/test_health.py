@@ -104,7 +104,6 @@ class HealthTests(unittest.TestCase):
         text = definition.read_text(encoding="utf-8")
         text = text.replace('mode = "observe_only"', 'mode = "propose_pr"')
         text = text.replace("allowed_paths = []", 'allowed_paths = ["src/**"]')
-        text = text.replace("max_cost_usd = 0.0", "max_cost_usd = 1.0")
         text += '\n[agents.claude]\nadapter = "claude"\ncommand = ["claude", "-p"]\n'
         definition.write_text(text, encoding="utf-8")
         return catalog
@@ -141,7 +140,7 @@ class HealthTests(unittest.TestCase):
         self.github.owner_type = "Organization"
         self.github.secrets = []
         self.assertEqual([s for s, _ in self._found(self._check(catalog), "secrets")], ["warn"])
-        self.github.org_secrets = ["GARDEN_TARGET_TOKEN", "GARDEN_STATE_TOKEN", "ANTHROPIC_API_KEY"]
+        self.github.org_secrets = ["GARDEN_TARGET_TOKEN", "GARDEN_STATE_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN"]
         self.assertEqual([s for s, _ in self._found(self._check(catalog), "secrets")], ["ok"])
 
     def test_each_agent_step_needs_its_own_login(self) -> None:
@@ -153,17 +152,17 @@ class HealthTests(unittest.TestCase):
         definition = next((catalog.parent / "gardens").glob("*/garden.toml"))
         with definition.open("a", encoding="utf-8") as handle:
             handle.write(
-                '\n[agents.codex]\nadapter = "codex"\ncommand = ["codex", "exec"]\n'
+                '\n[agents.second]\nadapter = "claude"\ncommand = ["claude", "-p"]\nenv_allow = ["SECOND_LOGIN"]\n'
                 '\n[workflow]\ndefault_agent = "claude"\n'
                 '\n[flows.implement]\nmax_iterations = 1\n'
-                '[[flows.implement.steps]]\nid = "build"\ntype = "agent"\nagent = "codex"\n'
+                '[[flows.implement.steps]]\nid = "build"\ntype = "agent"\nagent = "second"\n'
             )
         result = self._check(catalog)
         self.assertEqual([s for s, _ in self._found(result, "garden_definition")], ["ok"])
         errors = [detail for severity, detail in self._found(result, "secrets") if severity == "error"]
         self.assertEqual(len(errors), 1)
-        self.assertIn("OPENAI_API_KEY", errors[0])
-        self.github.secrets.append("OPENAI_API_KEY")
+        self.assertIn("SECOND_LOGIN", errors[0])
+        self.github.secrets.append("SECOND_LOGIN")
         self.assertEqual([s for s, _ in self._found(self._check(catalog), "secrets")], ["ok"])
 
     def test_top_level_hub_id_is_a_control_plane_too(self) -> None:

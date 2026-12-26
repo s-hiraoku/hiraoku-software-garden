@@ -17,7 +17,6 @@ from garden.control.planner import render_work_marker
 from garden.control.state_store import (
     DirectoryStateStore,
     StateStoreError,
-    get_daily_ledger_entry,
     normalize_schedule_section,
     save_schedule_plan,
 )
@@ -89,8 +88,7 @@ class _Fixture:
     def write_catalog(self, schedule: str = "") -> None:
         self.catalog.write_text(
             '[hub]\nid = "cloud-hub"\n\n'
-            '[worker]\nrunner_id = "cloud-ci"\ndaily_max_runs = 5\ndaily_cost_usd = 10.0\n'
-            "max_issues_per_run = 2\n\n"
+            '[worker]\nrunner_id = "cloud-ci"\n\n'
             f'[worker.state]\nbackend = "directory"\npath = {json.dumps(str(self.state_dir))}\n\n'
             f"{schedule}\n"
             '[repositories.app]\nmode = "in_repo"\npath = "app"\ndescription = "Test app"\n'
@@ -134,7 +132,6 @@ class _Fixture:
             "skipped_duplicate": False,
             "agent_steps_executed": 1,
             "usage": {"input_tokens": 1, "output_tokens": 1, "cost_usd": 0.5, "cost_unknown": False},
-            "max_cost_usd": 1.0,
             "exit_code": 0,
         }
         with (
@@ -170,6 +167,7 @@ class _Fixture:
             catalog_path=self.catalog,
             workspace=self.root,
             once=True,
+            max_issues=2,
             lock_file=self.root / "worker.lock",
         )
 
@@ -228,8 +226,20 @@ class WorkerScheduleTests(unittest.TestCase):
         self.assertEqual(plan["mode"], "shadow")
         self.assertEqual([lane["issues"] for lane in plan["lanes"]], [[2]])
         self.assertEqual(plan["waiting"][0]["reasons"], ["waiting_dependency:#9"])
-        # Both runs are in the ledger, so saving the plan did not drop it.
-        self.assertEqual(get_daily_ledger_entry(data)["runs"], 4)
+        # Saving the plan did not drop the rest of the state.
+        self.assertEqual(data["last_run"]["issues_processed"], 2)
+
+    def test_usage_limit_keeps_the_issue_ready_and_tries_it_again_later(self) -> None:
+        self.fx.issues = [_issue(1)]
+        with self.fx.github():
+            self.fx.work.return_value = {"verdict": "INCONCLUSIVE", "usage_limited": True, "exit_code": 3}
+            result = self.fx.call_worker()
+            self.fx.unlabel.assert_not_called()
+        self.assertEqual(result["exit_code"], 0)
+        self.assertTrue(result["processed"][0]["usage_limited"])
+        self.assertTrue(result["processed"][0]["deferred"])
+        self.assertEqual(self.fx.claim.call_args.kwargs["outcome"], "failed")
+        self.assertGreater(self.fx.claim.call_args.kwargs["retry_after"], 0)
 
     def test_shadow_still_works_issues_when_the_plan_cannot_be_built_or_saved(self) -> None:
         self.fx.issues = [_issue(1)]
@@ -325,13 +335,13 @@ class WorkerScheduleTests(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn("schedule_inputs_failed", out)
 
-    def test_broken_section_is_rebuilt_without_losing_the_ledger(self) -> None:
+    def test_broken_section_is_rebuilt_without_losing_the_rest(self) -> None:
         self.fx.issues = [_issue(1)]
         self.fx.run_worker()
         store = self.fx.store()
         state_file = next(self.fx.state_dir.rglob("*.json"))
         raw = json.loads(state_file.read_text(encoding="utf-8"))
-        ledger = raw["ledger"]
+        last_run = raw["last_run"]
         plan = {"plan_id": "p", "lanes": [], "waiting": []}
         for broken in ("text", [], {"schema": "other/9"}, {"schema": "garden-schedule/1", "plan": 3}):
             with self.subTest(broken=broken):
@@ -339,7 +349,7 @@ class WorkerScheduleTests(unittest.TestCase):
                 save_schedule_plan(store, plan)
                 data = store.read().data
                 self.assertEqual(data["schedule"]["plan"], plan)
-                self.assertEqual(data["ledger"], ledger)
+                self.assertEqual(data["last_run"], last_run)
 
 
 class ScheduledLaunchTests(unittest.TestCase):
@@ -499,22 +509,6 @@ class ScheduledLaunchTests(unittest.TestCase):
             self.assertEqual(self.fx.started(), [])
         self.assertEqual([lane["issues"] for lane in result["schedule"]["lanes"]], [[1]])
         self.assertEqual(self._skipped(result), {1: "pre_exec_unauthorized_labeler"})
-
-    def test_short_remaining_time_stops_the_next_launch(self) -> None:
-        self.fx.issues = [_issue(1)]
-        text = self.fx.catalog.read_text(encoding="utf-8")
-        self.fx.catalog.write_text(
-            text.replace("[worker]\n", "[worker]\nmax_runtime_sec = 3600\n"), encoding="utf-8"
-        )
-        for needed, started in ((3600, []), (1200, [1]), (None, [1])):
-            with (
-                self.subTest(needed=needed),
-                mock.patch("garden.control.worker._garden_max_duration_sec", return_value=needed),
-            ):
-                result = self.fx.run_worker()
-                self.assertEqual(self.fx.started(), started)
-                if not started:
-                    self.assertEqual(self._skipped(result), {1: "schedule_time_limit"})
 
     def test_unsaved_or_unreadable_state_starts_nothing(self) -> None:
         self.fx.issues = [_issue(1)]

@@ -185,8 +185,7 @@ mode = "propose_pr"                  # observe_only | propose_pr | auto_merge
 allowed_paths = ["src/**", "tests/**"]
 forbidden_paths = [".garden/**", "docs/specs/**", ".github/workflows/**"]
 max_retries = 2
-max_duration_sec = 900
-max_cost_usd = 5.0
+max_duration_sec = 3600
 require_checks = ["unit_test", "relay_e2e"]
 
 [checks.unit_test]
@@ -220,9 +219,6 @@ status = "active"
 [agents.default]
 adapter = "codex"                    # codex | claude | gemini | antigravity | custom | mock
 command = ["codex", "exec", "--sandbox", "workspace-write"]
-timeout_sec = 600
-max_cost_usd = 2.0                   # 省略可。allow_unknown_cost = true とは併用不可
-# allow_unknown_cost = false         # 費用を返さない CLI（例: Gemini CLI）で max_retries/max_duration_sec 制御に明示同意する場合のみ true
 
 [pr_watch]
 require_review = false               # true: 信頼するレビュアーのレビューが済むまで garden:pr-ready を付けない
@@ -312,10 +308,10 @@ kind = "auto"
 | `[common_harness]` | 必須 | `name`（既定 `"pstack"`）、`ref`（40文字小文字16進数 SHA）、`skills`（このガーデンが使う pstack スキルの一覧）、`required_skills`（任意。ナーサリーの `harnesses/pstack.toml` の `[skills].core` に加えて、このガーデンで必須にする pstack スキル）。宣言場所の分担は §7.2 を参照。 |
 | `[target_harness]` | 必須 | `name`（非空文字列）、`version`（1以上の整数）、`setup`（任意の非空文字列配列）、`required_skills`（任意。対象リポジトリに置く製品固有の必須スキル）、`required_mcp`（任意。必須 MCP サーバー一覧）。宣言場所の分担は §7.2 を参照。 |
 | `[spec]` | 必須 | `paths`（1件以上のリポジトリ相対パス、親参照 `..` 禁止）、`approval_branch`（既定 `"main"`）。 |
-| `[delegation]` | 必須 | `mode` は `observe_only` / `propose_pr` / `auto_merge`。`allowed_paths` は `propose_pr` と `auto_merge` で1件以上を必須とし、`observe_only` では省略または空配列を許容する。`max_retries`（0以上の整数、**フロー全体での累計再試行上限**）、`max_duration_sec`（正整数）、`max_cost_usd`（0以上の数値、**フロー1回あたりの累計コスト上限**）。`forbidden_paths` には実装上つねに `.garden/**` と `[spec].paths` 全件を強制追加する（記述漏れがあっても CLI が自動付与し除外不可）。 |
+| `[delegation]` | 必須 | `mode` は `observe_only` / `propose_pr` / `auto_merge`。`allowed_paths` は `propose_pr` と `auto_merge` で1件以上を必須とし、`observe_only` では省略または空配列を許容する。`max_retries`（0以上の整数、**フロー全体での累計再試行上限**）、`max_duration_sec`（正整数、**一件のエージェント作業時間の合計**。チェックの時間は含めない）。`forbidden_paths` には実装上つねに `.garden/**` と `[spec].paths` 全件を強制追加する（記述漏れがあっても CLI が自動付与し除外不可）。 |
 | `[checks.<name>]` | 1件以上 | `command` は非空文字列配列。`kind` は `"check"` または `"formal_check"`。`status` は `"active"` または `"proposed"`（既定 `"active"`）。`formal_check` では `tool`・`model_path`・`invariants` を必須とする。`verifies`（任意）は確かめる種類の宣言で、`types`・`lint`・`tests`・`ui`・`mutation`・`formal` から選ぶ。`garden doctor` の警告だけに使い、判定には使わない。 |
 | `[verification]` | 任意 | `has_ui`（真偽値。既定は `web-frontend` だけ `true`）、`not_applicable`（この対象では使わない検証の種類）。[足りない検証の見つけ方](../guides/harness-setup.md#6-足りない検証を見つけて足す) |
-| `[agents.<name>]` | 任意（`agent` ステップ利用時は必須） | `adapter` は `"codex"` / `"claude"` / `"antigravity"` / `"custom"` / `"mock"`。`command` は非空文字列配列。`timeout_sec`（正整数）。`max_cost_usd`（任意、**1回のエージェント呼び出しあたりの上限**。実効上限は `min(agent.max_cost_usd, remaining_flow_budget)`）。 |
+| `[agents.<name>]` | 任意（`agent` ステップ利用時は必須） | `adapter` は `"codex"` / `"claude"` / `"antigravity"` / `"custom"` / `"mock"`。`command` は非空文字列配列。一回の呼び出しに使える時間は、`max_duration_sec` の残り。古い定義の `timeout_sec`・`max_cost_usd`・`allow_unknown_cost` は読み飛ばす。 |
 | `[flows.<name>]` | 1件以上 | `scope` は `"flow_checks"`（既定）または `"all_specs"`。`steps` は1件以上。各 `step.id` はフロー内で一意。参照する `check` / `agent` / `fix_step` / `gate.require_checks` がすべて実在すること。ステップ属性の制約は直下の表を参照。 |
 | `[[triggers]]` | 任意 | `id` は一意。`flow` が `[flows]` に存在すること。 |
 
@@ -337,7 +333,7 @@ kind = "auto"
   - フローのモードが `propose_pr` または `auto_merge` の場合、省略時はデフォルトのリストを継承する。明示する場合はデフォルトのリストの非空の部分集合とし、空配列は設定エラー（終了コード `2`）とする。
   - フローのモードが `observe_only` の場合、省略または空配列の指定で許可パスを空にする。非空の指定は設定エラー（終了コード `2`）とする。
 - `forbidden_paths`: デフォルトとの和集合をとる（削除不可、追加のみ）。
-- `max_retries`, `max_duration_sec`, `max_cost_usd`: すべて `flow.value <= default.value` であること。
+- `max_retries`, `max_duration_sec`: どちらも `flow.value <= default.value` であること。
 - `require_checks`: デフォルトの必須チェックを削除できない（追加のみ）。
 
 ---
@@ -638,8 +634,7 @@ CLI は `.garden/runs/<run-id>/steps/<nn>-<step_id>/` 配下に `request.json` �
   "delegation": {
     "mode": "propose_pr",
     "allowed_paths": ["src/**", "tests/**"],
-    "forbidden_paths": [".garden/**", "docs/specs/**", ".github/workflows/**"],
-    "max_cost_usd": 2.0
+    "forbidden_paths": [".garden/**", "docs/specs/**", ".github/workflows/**"]
   },
   "context": {
     "failed_step_id": "run_e2e",
@@ -694,7 +689,7 @@ CLI は `response.json` の `changed_files` を信頼せず、必ずワークツ
 - `mode == "observe_only"` なのに変更・未追跡ファイルが 1 件以上ある場合は違反とする。
 - いずれかのパスが `forbidden_paths` に一致する場合は違反とする。
 - `propose_pr` と `auto_merge` では、`allowed_paths` のどのパターンにも一致しないパスがある場合は違反とする。
-- 1 回のエージェント呼び出しの `cost_usd > min(agent.max_cost_usd, remaining_flow_budget)`、またはフロー累計 `cost_usd > delegation.max_cost_usd`、またはフロー経過時間 `> delegation.max_duration_sec` の場合は上限超過とする。
+- エージェントの作業時間の合計が `delegation.max_duration_sec` を超えた場合は上限超過とする。
 
 違反・超過時は、許可外の差分を自動反映や PR 作成に進めず、`NEEDS_HUMAN` として証拠を残します。
 
@@ -769,8 +764,7 @@ CLI は `response.json` の `changed_files` を信頼せず、必ずワークツ
   "effective_delegation": {
     "mode": "propose_pr",
     "max_retries": 2,
-    "max_duration_sec": 900,
-    "max_cost_usd": 5.0
+    "max_duration_sec": 3600
   },
   "started_at": "2026-11-23T08:45:00Z",
   "finished_at": "2026-11-23T08:47:12Z",
@@ -902,8 +896,7 @@ recommended_skills = ["create-verification-skill", "maintain-verification-skill"
 mode = "observe_only"
 forbidden_paths = [".garden/**", "docs/specs/**", ".github/workflows/**"]
 max_retries = 1
-max_duration_sec = 600
-max_cost_usd = 3.0
+max_duration_sec = 3600
 
 [defaults.checks.smoke]
 kind = "check"

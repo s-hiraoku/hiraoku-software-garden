@@ -51,7 +51,6 @@ def _repo_toml(
         'forbidden_paths = [".garden/**", "docs/specs/**"]\n'
         "max_retries = 1\n"
         "max_duration_sec = 120\n"
-        "max_cost_usd = 2.0\n\n"
         "[checks.unit]\n"
         'kind = "check"\n'
         f'command = [{json.dumps(sys.executable)}, "-c", "import pathlib; assert pathlib.Path(\'src/out.txt\').read_text().strip() == \'ok\'"]\n'
@@ -60,7 +59,6 @@ def _repo_toml(
         f"adapter = {json.dumps(adapter)}\n"
         f"command = {json.dumps(agent_cmd)}\n"
         "timeout_sec = 30\n"
-        "max_cost_usd = 1.0\n"
         f"{wf_block}\n"
         "[flows.implement]\n"
         'scope = "all_specs"\n'
@@ -642,7 +640,7 @@ class FlowSkillResolutionAndTrustAnchorTests(unittest.TestCase):
                 '[target_harness]\nname = "obs-h"\nversion = 1\n'
                 '[spec]\npaths = ["docs/specs/app.md"]\napproval_branch = "main"\n'
                 '[delegation]\nmode = "observe_only"\nallowed_paths = []\nforbidden_paths = [".garden/**"]\n'
-                "max_retries = 0\nmax_duration_sec = 60\nmax_cost_usd = 1.0\n"
+                "max_retries = 0\nmax_duration_sec = 60\n"
                 '[checks.unit]\nkind = "check"\ncommand = ["python3", "-c", "pass"]\ncovers = ["AC-001", "AC-002", "INV-001"]\n'
                 '[agents.investigator]\nadapter = "mock"\ncommand = ["python3", "-c", "pass"]\ntimeout_sec = 30\n'
                 '[workflow]\nflow_skill = "missing-investigate-flow"\n'
