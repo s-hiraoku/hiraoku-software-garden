@@ -401,20 +401,12 @@ def render_spec_harvest_markdown(
     return "\n".join(lines) + "\n"
 
 
-_PARTIAL_WORK_NOTES: dict[str, dict[str, str]] = {
-    "resume": {
-        "resumed": "前回の途中から始めました。",
-        "not_applicable": "前回の途中の差分は今の版に当てられず、最初から始めました。",
-        "load_failed": "前回の途中の差分を読めず、最初から始めました。",
-    },
-    "save": {
-        "saved": "変更を保存しました。次の実行は続きから始めます。",
-        "discarded": "再開しても続けて終わらなかったため、保存した差分を捨てました。次は最初から始めます。",
-        "outside_delegation": "許可範囲の外の変更を含むため、今回の変更は保存していません。",
-        "contains_secret": "秘密の値らしい文字列を含むため、今回の変更は保存していません。",
-        "too_large": "差分が大きすぎるため、今回の変更は保存していません。",
-        "save_failed": "変更を保存できませんでした。",
-    },
+_PARTIAL_WORK_NOTES = {
+    "resumed": "前回の途中から始めました。",
+    "saved": "変更を保存しました。次の実行は続きから始めます。",
+    "discarded": "再開しても仕上がらなかったため、保存した差分を捨てました。次は最初から始めます。",
+    "refused": "許可範囲の外の変更か、秘密の値らしい文字列を含むため、今回の変更は保存していません。",
+    "failed": "変更を保存できませんでした。",
 }
 
 
@@ -546,15 +538,9 @@ def render_summary_markdown(
             if question.get("blocked_work"):
                 lines.append(f"- **保留している仕事**: {question['blocked_work']}")
 
-    partial = run_data.get("partial_work")
-    if isinstance(partial, dict):
-        notes = [
-            _PARTIAL_WORK_NOTES[key][str(partial[key])]
-            for key in ("resume", "save")
-            if str(partial.get(key)) in _PARTIAL_WORK_NOTES[key]
-        ]
-        if notes:
-            lines.extend(["", f"- **途中の作業**: {' '.join(notes)}"])
+    partial_note = _PARTIAL_WORK_NOTES.get(str(run_data.get("partial_work")))
+    if partial_note:
+        lines.extend(["", f"- **途中の作業**: {partial_note}"])
 
     artifacts_url = run_data.get("artifacts_url")
     if isinstance(artifacts_url, str) and artifacts_url.strip():

@@ -321,13 +321,12 @@ def build_agent_prompt(request: AgentRequest) -> str:
             if comment_blocks:
                 sections.extend(["", "### Approved Issue Comments", *comment_blocks])
 
-    resumed_ctx = request.context.get("resumed_work") if isinstance(request.context, dict) else None
-    if isinstance(resumed_ctx, dict):
+    if isinstance(request.context, dict) and request.context.get("resumed_work"):
         sections.extend(
             [
                 "",
                 "## Unfinished Work From An Earlier Run",
-                f"An earlier run on this task stopped before it finished (reason: {_inline_code(str(resumed_ctx.get('stop_reason') or 'unknown'))}). Its uncommitted changes are already in this worktree, and no check has passed on them.",
+                "An earlier run on this task stopped before it finished. Its uncommitted changes are already in this worktree, and no check has passed on them.",
                 "Review them first with `git status` and `git diff`. Keep what is right, fix or remove what is wrong or half-written, then finish the task.",
             ]
         )

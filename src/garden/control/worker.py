@@ -23,7 +23,7 @@ and labels, the open-PR links, and the authorization of the latest
 from __future__ import annotations
 
 from collections import Counter
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import json
@@ -32,7 +32,6 @@ from pathlib import Path
 import re
 import shutil
 import signal
-import sys
 import tempfile
 import threading
 import time
@@ -82,7 +81,7 @@ from garden.control.loops import (
     pr_care_loop,
     read_loops,
 )
-from garden.control.partial_work_store import partial_work_opener
+from garden.control.partial_work_store import GitPartialWorkStore
 from garden.control.planner import parse_work_marker
 from garden.control.pr_watch import (
     DEFAULT_TRUSTED_REVIEW_BOTS,
@@ -130,11 +129,13 @@ from garden.control.schedule_lanes import (
 from garden.core.partial_work import PartialWorkStore
 from garden.core.spec import verify_trust_anchor
 from garden.control.state_store import (
+    GitBranchStateStore,
     LOOPS_STATE_KEY,
     SCHEDULE_STATE_KEY,
     StateSnapshot,
     StateStoreError,
     normalize_loops_section,
+    ensure_state_store_private,
     open_state_store,
     normalize_schedule_section,
     save_run_state,
@@ -2714,11 +2715,8 @@ def poll_worker_once(
                     target, cand.number, ready_label=ready_label
                 )
                 if partial_work is not None:
-                    try:
+                    with suppress(RuntimeError, OSError):  # a leftover only takes up space
                         partial_work.clear()
-                    except (RuntimeError, OSError) as error:
-                        # The Issue is done; a leftover only takes up space.
-                        print(f"warning: saved partial work not removed: {error}", file=sys.stderr)
             if investigation_close_failed is not None:
                 repo_errors.append(
                     {
@@ -3206,15 +3204,15 @@ def run_worker(
             else None
         )
 
-        open_partial_work = (
-            partial_work_opener(
-                worker_cfg.state,
-                hub_id=effective_hub_id,
-                base_dir=catalog_path.resolve().parent if catalog_path is not None else None,
+        def _open_partial_work(repo_id: str, issue_number: int) -> PartialWorkStore:
+            state_cfg = worker_cfg.state
+            assert state_cfg is not None and isinstance(remote_state_store, GitBranchStateStore)
+            base_dir = catalog_path.resolve().parent if catalog_path is not None else None
+            return GitPartialWorkStore(
+                remote_state_store.repository,
+                f"partial-work/{effective_hub_id}/{repo_id}/issue-{issue_number}",
+                ensure_private=lambda: ensure_state_store_private(state_cfg, base_dir=base_dir),
             )
-            if worker_cfg.state is not None and effective_hub_id is not None
-            else None
-        )
 
         def _cycle(*, is_dry_run: bool) -> dict[str, Any]:
             # A one-shot run is bounded from process start, a resident worker per cycle.
@@ -3611,7 +3609,9 @@ def run_worker(
                     if care_only or not loops
                     else [t.repo_id for t in resolved_targets if pr_care_loop(loops, t.repo_id) is None]
                 ),
-                open_partial_work=open_partial_work,
+                open_partial_work=(
+                    _open_partial_work if isinstance(remote_state_store, GitBranchStateStore) else None
+                ),
             )
             if loop_cfg is not None:
                 result = result | {"loop": loop_cfg.name, "stale_loops": stale_loops}

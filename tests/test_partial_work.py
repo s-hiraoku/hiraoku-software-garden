@@ -12,18 +12,17 @@ import time
 import unittest
 from unittest import mock
 
-from garden.control.hub import WorkerStateConfig
-from garden.control.partial_work_store import GitPartialWorkStore, partial_work_opener
+from garden.control.partial_work_store import GitPartialWorkStore
 from garden.control.state_store import GitBranchStateStore, StateStoreError
 from garden.control.worker import WorkerTarget, poll_worker_once
 from garden.core.definition import DelegationConfig
 from garden.core.engine import EngineRunResult, run_flow
-from garden.core.git_utils import git_output, git_run
+from garden.core.git_utils import git_output
 from garden.core.partial_work import (
-    PartialWork,
     PartialWorkRefused,
-    apply_partial_patch,
     capture_partial_patch,
+    keep_partial_work,
+    resume_partial_work,
 )
 from tests.test_agent_fallback import (
     _git,
@@ -69,23 +68,23 @@ FROM_SCRATCH = (
 
 class MemoryStore:
     def __init__(self) -> None:
-        self.work: PartialWork | None = None
+        self.work: bytes | None = None
 
-    def load(self) -> PartialWork | None:
+    def load(self) -> bytes | None:
         return self.work
 
-    def save(self, work: PartialWork) -> None:
-        self.work = work
+    def save(self, patch: bytes) -> None:
+        self.work = patch
 
     def clear(self) -> None:
         self.work = None
 
 
 class BrokenStore(MemoryStore):
-    def load(self) -> PartialWork | None:
+    def load(self) -> bytes | None:
         raise StateStoreError("down")
 
-    def save(self, work: PartialWork) -> None:
+    def save(self, patch: bytes) -> None:
         raise StateStoreError("down")
 
 
@@ -143,14 +142,13 @@ class ResumePartialWorkTests(unittest.TestCase):
         stopped = self._run(HALF_DONE + HANG)
         self.assertEqual(stopped.verdict, "NEEDS_HUMAN")
         self.assertIn("timed out", stopped.run_data["escalation"]["detail"])
-        self.assertEqual(stopped.run_data["partial_work"], {"save": "saved"})
-        assert stopped.run_dir is not None and self.store.work is not None
+        self.assertEqual(stopped.run_data["partial_work"], "saved")
+        assert stopped.run_dir is not None
         self.assertIn("続きから", (stopped.run_dir / "summary.md").read_text(encoding="utf-8"))
-        self.assertEqual(self.store.work.stop_reason, "agent_failed")
 
         done = self._run(FINISH_THE_REST)
         self.assertEqual(done.verdict, "SATISFIED", done.run_data)
-        self.assertEqual(done.run_data["partial_work"], {"resume": "resumed"})
+        self.assertEqual(done.run_data["partial_work"], "resumed")
         self.assertEqual(done.run_data["agent_changed_files"], ["src/app.py", "src/new.py"])
         commit = done.run_data["verified_commit"]
         self.assertEqual(_git(self.repo, "show", f"{commit}:src/new.py"), "X = 1")
@@ -166,35 +164,60 @@ class ResumePartialWorkTests(unittest.TestCase):
         self.assertIsNone(res.run_data["usage"]["cost_usd"])
 
     def test_question_keeps_the_changes(self) -> None:
-        self._run(HALF_DONE + _answer(outcome="needs_spec_decision"))
-        assert self.store.work is not None
-        self.assertEqual(self.store.work.stop_reason, "needs_spec_decision")
+        res = self._run(HALF_DONE + _answer(outcome="needs_spec_decision"))
+        self.assertEqual(res.run_data["escalation"]["reason"], "needs_spec_decision")
+        self.assertIsNotNone(self.store.work)
 
-    def test_resumed_changes_still_have_to_pass_the_checks(self) -> None:
+    def test_resumed_changes_that_fail_the_checks_are_dropped(self) -> None:
         self._stop_half_done()
-        self.assertEqual(self._run(PRELUDE + _answer()).verdict, "UNSATISFIED")
-
-    def test_starts_over_after_two_resumed_runs_that_did_not_finish(self) -> None:
-        self._stop_half_done()
-        self._run(PRELUDE + _answer())
-        assert self.store.work is not None
-        self.assertEqual(self.store.work.resumed_failures, 1)
         res = self._run(PRELUDE + _answer())
-        self.assertEqual(res.run_data["partial_work"], {"resume": "resumed", "save": "discarded"})
+        self.assertEqual(res.verdict, "UNSATISFIED")
+        self.assertEqual(res.run_data["partial_work"], "discarded")
         self.assertIsNone(self.store.work)
         self.assertEqual(self._run(FROM_SCRATCH).verdict, "SATISFIED")
 
-    def test_usage_limit_does_not_count_and_keeps_the_same_changes(self) -> None:
+    def test_resumed_changes_are_dropped_when_the_failed_check_aborts_the_flow(self) -> None:
+        toml = self.repo / ".garden" / "garden.toml"
+        with toml.open("a", encoding="utf-8") as file:
+            file.write(
+                '\n[flows.implement]\nscope = "all_specs"\n'
+                '[[flows.implement.steps]]\nid = "implement"\ntype = "agent"\n'
+                'agent = "claude"\npurpose = "implement"\n'
+                '[[flows.implement.steps]]\nid = "verify"\ntype = "check"\n'
+                'check = "verify_app"\non_fail = "abort"\n'
+            )
+        _git(self.repo, "commit", "-qam", "abort on a failed check")
         self._stop_half_done()
+        res = self._run(PRELUDE + _answer())
+        self.assertEqual(res.verdict, "ABORTED", res.run_data)
+        self.assertEqual(res.run_data["partial_work"], "discarded")
+        self.assertIsNone(self.store.work)
+
+    def test_a_resumed_run_that_times_out_saves_its_progress(self) -> None:
+        self._use_short_time_limit()
+        self._stop_half_done()
+        res = self._run(PRELUDE + "Path('src/more.py').write_text('')\n" + HANG)
+        self.assertEqual(res.run_data["partial_work"], "saved")
         assert self.store.work is not None
-        patch = self.store.work.patch
+        for name in (b"src/new.py", b"src/more.py"):
+            self.assertIn(name, self.store.work)
+
+    def test_resumed_changes_the_agent_took_back_are_dropped(self) -> None:
+        self._stop_half_done()
+        undo = "Path('src/new.py').unlink()\nPath('src/app.py').write_text(\"VALUE = 'before'\\n\")\n"
+        res = self._run(PRELUDE + undo + _answer(outcome="failed"))
+        self.assertEqual(res.run_data["partial_work"], "discarded")
+        self.assertIsNone(self.store.work)
+
+    def test_usage_limit_keeps_the_same_changes(self) -> None:
+        self._stop_half_done()
+        patch = self.store.work
         _write_claude_rate_limit_stub(self.claude)
         for _ in range(3):
             result = self._run(None)
             self.assertEqual(result.verdict, "INCONCLUSIVE")
             self.assertEqual(result.run_data["escalation"]["reason"], "usage_limit")
-            assert self.store.work is not None
-            self.assertEqual((self.store.work.patch, self.store.work.resumed_failures), (patch, 0))
+            self.assertEqual(self.store.work, patch)
 
     def test_resumed_changes_do_not_block_the_fallback_agent(self) -> None:
         repo = self._repo("with-fallback", fallback_agents=["gemini"])
@@ -209,22 +232,20 @@ class ResumePartialWorkTests(unittest.TestCase):
         _git(self.repo, "commit", "-qam", "moved")
         res = self._run(FROM_SCRATCH)
         self.assertEqual(res.verdict, "SATISFIED", res.run_data)
-        self.assertEqual(res.run_data["partial_work"], {"resume": "not_applicable"})
+        self.assertNotIn("partial_work", res.run_data)
 
     def test_changes_outside_the_delegation_are_not_kept(self) -> None:
         res = self._run(
             HALF_DONE + "Path('docs/specs/app.md').write_text('x')\n" + _answer(outcome="failed")
         )
-        self.assertEqual(res.run_data["partial_work"], {"save": "outside_delegation"})
+        self.assertEqual(res.run_data["partial_work"], "refused")
         self.assertIsNone(self.store.work)
 
-    def test_a_refused_attempt_keeps_the_earlier_changes_and_counts(self) -> None:
+    def test_a_refused_attempt_leaves_the_earlier_changes(self) -> None:
         self._stop_half_done()
-        assert self.store.work is not None
-        patch = self.store.work.patch
+        patch = self.store.work
         self._run(PRELUDE + "Path('docs/specs/app.md').write_text('x')\n" + _answer())
-        assert self.store.work is not None
-        self.assertEqual((self.store.work.patch, self.store.work.resumed_failures), (patch, 1))
+        self.assertEqual(self.store.work, patch)
 
     def test_secrets_are_not_kept(self) -> None:
         with mock.patch.dict(os.environ, {"CLAUDE_CODE_OAUTH_TOKEN": "local-value-1234"}):
@@ -234,16 +255,14 @@ class ResumePartialWorkTests(unittest.TestCase):
             ):
                 with self.subTest(body):
                     res = self._run(PRELUDE + body + _answer(outcome="failed"))
-                    self.assertEqual(res.run_data["partial_work"], {"save": "contains_secret"})
+                    self.assertEqual(res.run_data["partial_work"], "refused")
                     self.assertIsNone(self.store.work)
 
     def test_an_unreachable_store_does_not_change_the_verdict(self) -> None:
         self.store = BrokenStore()
         res = self._run(HALF_DONE + _answer(outcome="failed"))
         self.assertEqual(res.run_data["escalation"]["reason"], "agent_failed")
-        self.assertEqual(
-            res.run_data["partial_work"], {"resume": "load_failed", "save": "save_failed"}
-        )
+        self.assertEqual(res.run_data["partial_work"], "failed")
         done = self._run(FROM_SCRATCH)
         self.assertEqual(done.verdict, "SATISFIED", done.run_data)
 
@@ -278,21 +297,18 @@ class CapturePartialPatchTests(unittest.TestCase):
 
     def test_deleted_text_and_binary_preimages_are_screened(self) -> None:
         for prefix in (b"config=", b"\0"):
-            with self.subTest(prefix=prefix):
+            with (
+                self.subTest(prefix=prefix),
+                mock.patch.dict(os.environ, {"EXAMPLE_TOKEN": self.SECRET.decode()}),
+            ):
                 base = self._commit_fixture(prefix + self.SECRET)
                 _git(self.repo, "rm", "-q", "fixture")
                 with self.assertRaisesRegex(PartialWorkRefused, "contains_secret"):
-                    capture_partial_patch(
-                        self.repo, base, self.DELEGATION,
-                        environ={"EXAMPLE_TOKEN": self.SECRET.decode()},
-                    )
+                    capture_partial_patch(self.repo, base, self.DELEGATION)
                 _git(self.repo, "reset", "-q", "--hard", base)
                 (self.repo / "fixture").write_bytes(prefix + b"clean")
                 with self.assertRaisesRegex(PartialWorkRefused, "contains_secret"):
-                    capture_partial_patch(
-                        self.repo, base, self.DELEGATION,
-                        environ={"EXAMPLE_TOKEN": self.SECRET.decode()},
-                    )
+                    capture_partial_patch(self.repo, base, self.DELEGATION)
 
     def test_snapshot_ignores_a_staged_edit_already_reverted_in_the_worktree(self) -> None:
         base = self._commit_fixture(b"original\n")
@@ -301,7 +317,7 @@ class CapturePartialPatchTests(unittest.TestCase):
         (self.repo / "fixture").write_text("original\n")
         (self.repo / "new").write_text("keep me\n")
 
-        patch = capture_partial_patch(self.repo, base, self.DELEGATION, environ={})
+        patch = capture_partial_patch(self.repo, base, self.DELEGATION)
 
         self.assertIn(b"+keep me", patch)
         self.assertNotIn(b"staged version", patch)
@@ -318,7 +334,7 @@ class CapturePartialPatchTests(unittest.TestCase):
             return result
 
         with mock.patch("garden.core.partial_work.git_output", side_effect=change_after_snapshot):
-            patch = capture_partial_patch(self.repo, base, self.DELEGATION, environ={})
+            patch = capture_partial_patch(self.repo, base, self.DELEGATION)
         self.assertIn(b"+snapshot", patch)
         self.assertNotIn(b"later change", patch)
 
@@ -326,21 +342,19 @@ class CapturePartialPatchTests(unittest.TestCase):
         base = self._commit_fixture(b"original\n")
         new = self.repo / "new"
         new.write_text("keep me\n")
-        patch = capture_partial_patch(self.repo, base, self.DELEGATION, environ={})
+        patch = capture_partial_patch(self.repo, base, self.DELEGATION)
         new.unlink()
         (self.repo / ".gitignore").write_text("/new\n")
         _git(self.repo, "add", ".gitignore")
         _git(self.repo, "commit", "-qm", "Ignore fixture output")
         updated_base = _git(self.repo, "rev-parse", "HEAD")
-        denied = DelegationConfig("propose_pr", ("**",), ("new",), 0, 60, 1.0)
-        patch_file = self.repo / "resume.patch"
-        paths = apply_partial_patch(self.repo, updated_base, denied, patch, patch_file=patch_file)
-        self.assertEqual(paths, ())
+        denied = DelegationConfig("propose_pr", ("**",), ("new",), 0, 60)
+        store = MemoryStore()
+        store.work = patch
+        self.assertEqual(resume_partial_work(store, self.repo, updated_base, denied), ())
         self.assertFalse(new.exists())
 
-        paths = apply_partial_patch(
-            self.repo, updated_base, self.DELEGATION, patch, patch_file=patch_file
-        )
+        paths = resume_partial_work(store, self.repo, updated_base, self.DELEGATION)
         self.assertEqual(paths, ("new",))
         self.assertEqual(_git(self.repo, "diff", "--name-only", updated_base), "new")
 
@@ -352,105 +366,68 @@ class CapturePartialPatchTests(unittest.TestCase):
                 if commit_deletion:
                     _git(self.repo, "commit", "-qm", "Remove fixture")
                 (self.repo / "new").write_text("keep me\n")
-                patch = capture_partial_patch(self.repo, base, self.DELEGATION, environ={})
-                self.assertIsNotNone(patch)
+                store = MemoryStore()
+                kept = keep_partial_work(
+                    store, self.repo, base, self.DELEGATION, resumed=False, checks_failed=False
+                )
+                self.assertEqual(kept, "saved")
                 _git(self.repo, "reset", "-q", "--hard", base)
                 (self.repo / "new").unlink()
-                patch_file = self.repo / "resume.patch"
-
-                def inspect_patch(repo, *args):
-                    if args[0] == "apply":
-                        self.assertEqual(stat.S_IMODE(patch_file.stat().st_mode), 0o600)
-                    return git_run(repo, *args)
-
-                with mock.patch("garden.core.partial_work.git_run", side_effect=inspect_patch):
-                    paths = apply_partial_patch(
-                        self.repo, base, self.DELEGATION, patch, patch_file=patch_file
-                    )
+                paths = resume_partial_work(store, self.repo, base, self.DELEGATION)
                 self.assertCountEqual(paths, ("fixture", "new"))
                 self.assertFalse((self.repo / "fixture").exists())
                 self.assertEqual((self.repo / "new").read_text(), "keep me\n")
-                self.assertFalse(patch_file.exists())
                 _git(self.repo, "reset", "-q", "--hard", base)
                 self.assertFalse((self.repo / "new").exists())
 
 
 class PartialWorkStoreTests(unittest.TestCase):
-    WORK = PartialWork(b"diff \xff\r\n binary\n", "agent_failed", 1)
+    PATCH = b"diff \xff\r\n binary\n"
 
     def setUp(self) -> None:
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
-        self.tmp = Path(tmp.name)
+        self.bare = Path(tmp.name) / "state.git"
+        subprocess.run(["git", "init", "-q", "--bare", str(self.bare)], check=True)
 
-    def _bare(self) -> Path:
-        path = self.tmp / "state.git"
-        subprocess.run(["git", "init", "-q", "--bare", str(path)], check=True)
-        return path
-
-    def _config(self) -> WorkerStateConfig:
-        return WorkerStateConfig(
-            backend="git_branch", repository=str(self._bare()), branch="garden-state"
+    def _store(self, number: int, ensure_private: mock.Mock | None = None) -> GitPartialWorkStore:
+        return GitPartialWorkStore(
+            str(self.bare),
+            f"partial-work/hub/app/issue-{number}",
+            ensure_private=ensure_private or mock.Mock(),
         )
 
     def test_round_trip_per_issue_leaves_the_worker_state_alone(self) -> None:
-        cfg = self._config()
-        assert cfg.repository is not None
-        state = GitBranchStateStore(cfg.repository, "garden-state", hub_id="hub")
+        state = GitBranchStateStore(str(self.bare), "garden-state", hub_id="hub")
         version = state.write(state.read().data, expected_version=None)
-        open_work = partial_work_opener(cfg, hub_id="hub")
-        assert open_work is not None
-        store = open_work("app", 7)
+        store = self._store(7)
         self.assertIsNone(store.load())
         store.clear()
-        store.save(PartialWork(b"older", "x"))
-        store.save(self.WORK)
-        self.assertEqual(open_work("app", 7).load(), self.WORK)
-        self.assertIsNone(open_work("app", 8).load())
+        store.save(b"older")
+        store.save(self.PATCH)
+        self.assertEqual(self._store(7).load(), self.PATCH)
+        self.assertIsNone(self._store(8).load())
         self.assertEqual(state.read().version, version)
         store.clear()
         self.assertIsNone(store.load())
 
-    def test_store_writes_private_patch_and_metadata(self) -> None:
-        store = GitPartialWorkStore(
-            str(self._bare()), "partial-work/test", ensure_private=lambda: None
-        )
+    def test_store_writes_a_private_patch(self) -> None:
+        store = self._store(7)
         original_git = store._run_git
 
-        def inspect_state_files(args, *, cwd, **kwargs):
+        def inspect_patch(args, *, cwd, **kwargs):
             if args[0] == "add":
-                for name in ("work.patch", "work.json"):
-                    self.assertEqual(stat.S_IMODE((cwd / name).stat().st_mode), 0o600)
+                self.assertEqual(stat.S_IMODE((cwd / "work.patch").stat().st_mode), 0o600)
             return original_git(args, cwd=cwd, **kwargs)
 
-        with mock.patch.object(store, "_run_git", side_effect=inspect_state_files):
-            store.save(self.WORK)
-        self.assertEqual(store.load(), self.WORK)
-
-    def test_damaged_metadata_is_refused(self) -> None:
-        cfg = self._config()
-        open_work = partial_work_opener(cfg, hub_id="hub")
-        assert open_work is not None and cfg.repository is not None
-        open_work("app", 7).save(self.WORK)
-        clone = self.tmp / "clone"
-        branch = "partial-work/hub/app/issue-7"
-        subprocess.run(["git", "clone", "-q", "-b", branch, cfg.repository, str(clone)], check=True)
-        (clone / "work.json").write_text("{}")
-        _git(clone, "-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-qam", "x")
-        _git(clone, "push", "-q", "origin", branch)
-        with self.assertRaises(StateStoreError):
-            open_work("app", 7).load()
+        with mock.patch.object(store, "_run_git", side_effect=inspect_patch):
+            store.save(self.PATCH)
 
     def test_nothing_is_pushed_unless_the_repository_is_private(self) -> None:
-        bare = self._bare()
         refuse = mock.Mock(side_effect=StateStoreError("public"))
         with self.assertRaisesRegex(StateStoreError, "public"):
-            GitPartialWorkStore(str(bare), "partial-work/x", ensure_private=refuse).save(self.WORK)
-        self.assertEqual(_git(bare, "for-each-ref"), "")
-
-    def test_other_backends_turn_the_feature_off(self) -> None:
-        cfg = WorkerStateConfig(backend="directory", path=str(self.tmp / "state"))
-        self.assertIsNone(partial_work_opener(cfg, hub_id="hub"))
+            self._store(7, refuse).save(self.PATCH)
+        self.assertEqual(_git(self.bare, "for-each-ref"), "")
 
 
 class WorkerPartialWorkTests(unittest.TestCase):
@@ -484,7 +461,7 @@ class WorkerPartialWorkTests(unittest.TestCase):
         ):
             with self.subTest(work_res["verdict"]):
                 store = MemoryStore()
-                store.save(PartialWork(b"p", "r"))
+                store.save(b"p")
                 work = self._poll(work_res, store)
                 self.assertIs(work.call_args.kwargs["partial_work"], store)
                 self.assertEqual(store.work is not None, kept)
