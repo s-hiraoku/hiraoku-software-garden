@@ -29,11 +29,12 @@ from garden.control.schedule import paths_overlap
 
 ANALYSIS_SCHEMA = "garden-schedule-analysis/1"
 # Part of the cache key: raise it when the instructions change.
-PROMPT_VERSION = 1
+PROMPT_VERSION = 2
 ANALYSIS_TIMEOUT_SEC = 600
 
 MAX_PATHS = 50
 MAX_PATH_CHARS = 200
+MAX_UNITS = 30
 MAX_DEPENDENCIES = 20
 MAX_REASON_CHARS = 300
 MAX_BODY_CHARS = 8000
@@ -83,6 +84,15 @@ def _clean_path(raw: Any) -> str | None:
     return "/".join(parts) + ("/" if text.endswith("/") else "")
 
 
+def _clean_names(raw: Any) -> list[str] | None:
+    """Definition names or headings; None when the list is missing, too long or has a bad entry."""
+    if not isinstance(raw, list) or len(raw) > MAX_UNITS:
+        return None
+    if not all(isinstance(n, str) and 0 < len(n.strip()) <= MAX_PATH_CHARS for n in raw):
+        return None
+    return sorted({n.strip() for n in raw})
+
+
 def parse_analysis(text: str, asked: Collection[int]) -> dict[int, dict[str, Any]] | None:
     """Read the last analysis object in the agent's output, and drop what does not fit.
 
@@ -130,6 +140,15 @@ def parse_analysis(text: str, asked: Collection[int]) -> dict[int, dict[str, Any
             if isinstance(reason, str)
             else "",
         }
+        regions, uses = item.get("regions"), _clean_names(item.get("uses"))
+        if isinstance(regions, dict) and uses is not None:
+            # Without both, the Issue is compared by path only (§5.6).
+            found[number]["uses"] = uses
+            found[number]["regions"] = {
+                path: names
+                for path in found[number]["paths"]
+                if (names := _clean_names(regions.get(path)))
+            }
     return found
 
 
@@ -150,6 +169,8 @@ def build_analysis_prompt(issues: Sequence[IssueText]) -> str:
             {
                 "number": issues[0].number,
                 "paths": ["src/app/store.py", "tests/test_store.py", "docs/guides/"],
+                "regions": {"src/app/store.py": ["Store", "load_store"]},
+                "uses": ["StoreError"],
                 "depends_on": [],
                 "reason": "one short sentence",
             }
@@ -169,6 +190,11 @@ def build_analysis_prompt(issues: Sequence[IssueText]) -> str:
             "  this repository updates together with such a change. Name files, or a directory that",
             "  ends with `/` when you cannot tell which files in it. No wildcards. Leave the list",
             "  empty when you cannot tell.",
+            "- `regions`: for each existing Python or Markdown file in `paths`, everything the pull",
+            "  request will edit in it: the names of top-level functions, classes and variables, new",
+            "  ones included, or the texts of existing Markdown headings. Leave a file out when you",
+            "  cannot tell, or when anything else in it will change.",
+            "- `uses`: the functions, classes and variables whose behavior the change relies on.",
             "- `depends_on`: numbers of Issues in this repository that must be finished before this",
             "  one can be implemented. Only list what the text or the code shows to be required.",
             "  Do not list parent or tracking Issues, Issues that are merely related, or Issues that",

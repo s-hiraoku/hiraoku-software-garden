@@ -24,7 +24,7 @@ from __future__ import annotations
 
 from collections import Counter
 from contextlib import contextmanager, suppress
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 import json
 import os
@@ -246,6 +246,7 @@ class WorkerTarget:
     gh_repo: str
     garden_dir: Path | None = None
     hub_id: str | None = None
+    overlap_ignore: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -1696,14 +1697,20 @@ def _pr_ready_removed(pr: dict[str, Any]) -> dict[str, list[str]]:
     return {"pr_ready_removed": reasons} if reasons else {}
 
 
-# What takes `garden:pr-ready` off again. Other states (running checks, a moved base branch,
-# a pending review) either pass by themselves or are the merging person's call.
-_STALE_PR_READY_REASONS = ("merge_conflict", "failed_checks:", "unresolved_reviews:")
+# What takes `garden:pr-ready` off again. Other states (running checks, a pending review, changes
+# on the base branch to other files) either pass by themselves or are the merging person's call.
+_STALE_PR_READY_REASONS = (
+    "merge_conflict",
+    "failed_checks:",
+    "unresolved_reviews:",
+    "awaiting_prior_pr:",
+    "base_changed_files:",
+)
 
 
 def _stale_pr_ready_reasons(status: dict[str, Any]) -> list[str]:
     """Why a `garden:pr-ready` PR is no longer ready, from a `watch_pr(dry_run=True)` result."""
-    if status.get("status") != "needs_fix":
+    if status.get("status") not in ("needs_fix", "waiting"):
         return []
     return [r for r in status.get("reasons") or [] if r.startswith(_STALE_PR_READY_REASONS)]
 
@@ -1847,6 +1854,7 @@ def _care_for_open_prs(
                             trusted_reviewers=trusted_reviewers,
                             garden_dir=target.garden_dir,
                             hub_id=target.hub_id,
+                            overlap_ignore=target.overlap_ignore,
                         )
                     )
                     if stale_reasons and not dry_run:
@@ -1882,6 +1890,7 @@ def _care_for_open_prs(
                         trusted_reviewers=trusted_reviewers,
                         garden_dir=target.garden_dir,
                         hub_id=target.hub_id,
+                        overlap_ignore=target.overlap_ignore,
                     )
                 except (DefinitionError, GitError, ValueError, RuntimeError, OSError):
                     status = {}  # the lane reports the failure
@@ -1971,6 +1980,8 @@ def _care_for_open_prs(
         if claim_trusted_bots:
             # The runner that opened the PR may have recorded rounds and addressed findings on it.
             watch_extra["claim_trusted_bots"] = claim_trusted_bots | _own_authors(target)
+        if target.overlap_ignore:
+            watch_extra["overlap_ignore"] = target.overlap_ignore
         if worker_default_agent is not None:
             watch_extra["worker_default_agent"] = worker_default_agent
         if fallback_agents:
@@ -3145,6 +3156,9 @@ def run_worker(
             base_branch=base_branch,
             default_hub_id=effective_hub_id,
         )
+        resolved_targets = [
+            replace(t, overlap_ignore=worker_cfg.schedule.overlap_ignore) for t in resolved_targets
+        ]
         if not resolved_targets:
             return {
                 "status": "no_targets",

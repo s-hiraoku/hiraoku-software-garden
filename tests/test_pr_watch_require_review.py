@@ -53,7 +53,7 @@ class RequireReviewTests(unittest.TestCase):
             "mergeable": "MERGEABLE",
             "mergeStateStatus": "CLEAN",
             "reviewDecision": "",
-            "headRefName": "garden/x",
+            "headRefName": "feature/x",
             "baseRefName": "main",
             "headRefOid": "a" * 40,
             "statusCheckRollup": [_check("test", "SUCCESS")],
