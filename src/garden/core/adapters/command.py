@@ -93,13 +93,14 @@ def run_command_adapter(
     argv, stdin_text = prepare_provider_command(agent.adapter, agent.command, prompt_text)
 
     try:
-        # Nothing the agent started may still write files once this returns.
+        # Clean up the process group and any descendants the OS still exposes.
         proc = run_captured(
             [*command_prefix, *argv],
             cwd=worktree,
             env=env,
             input=stdin_text,
             timeout=agent.timeout_sec,
+            cleanup_on_success=True,
         )
     except subprocess.TimeoutExpired as error:
         out_bytes = (

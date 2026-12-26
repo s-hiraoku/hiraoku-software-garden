@@ -1305,20 +1305,21 @@ def run_flow(
                 and not attempt_mutated_worktree
             )
 
-            fallback_reason: str | None = None
-            if (
-                response.outcome == "failed"
-                and not is_last_candidate
-                and not attempt_mutated_worktree
-                and (guard_res.ok or only_zero_token_cost_unverifiable)
-                and elapsed <= eff_delegation.max_duration_sec
-            ):
-                fallback_reason = classify_agent_fallback_reason(
+            provider_failure = None
+            if response.outcome == "failed" and not attempt_mutated_worktree:
+                provider_failure = classify_agent_fallback_reason(
                     adapter=agent_cfg.adapter,
                     response=response,
                     exit_code=exit_code,
                     step_dir=attempt_dir,
                 )
+            fallback_reason = (
+                provider_failure
+                if not is_last_candidate
+                and (guard_res.ok or only_zero_token_cost_unverifiable)
+                and elapsed <= eff_delegation.max_duration_sec
+                else None
+            )
 
             recorded_step_cost = step_cost_usd
             if (
@@ -1413,6 +1414,9 @@ def run_flow(
                 # Invalidate cached check results whenever files changed
                 check_cache.clear()
 
+            # An unavailable provider did not exercise the resumed patch,
+            # including when its response had no cost for the guard to verify.
+            stopped_without_fault = provider_failure not in (None, "timeout")
             if not guard_res.ok:
                 needs_human = True
                 escalation = {
@@ -1435,12 +1439,6 @@ def run_flow(
 
             if response.outcome != "completed":
                 needs_human = True
-                stopped_without_fault = classify_agent_fallback_reason(
-                    adapter=agent_cfg.adapter,
-                    response=response,
-                    exit_code=exit_code,
-                    step_dir=attempt_dir,
-                ) not in (None, "timeout")
                 escalation = {
                     "kind": "escalation",
                     "reason": f"agent_{response.outcome}",

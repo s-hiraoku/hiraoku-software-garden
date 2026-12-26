@@ -13,9 +13,11 @@ from dataclasses import dataclass
 import os
 from pathlib import Path
 import re
+import tempfile
 from typing import Protocol
 
 from garden.core.definition import DelegationConfig
+from garden.core.fs_utils import atomic_write_private_bytes
 from garden.core.git_utils import GitError, git_bytes, git_output, git_run
 from garden.core.guard import verify_post_agent_guard
 
@@ -56,24 +58,44 @@ class PartialWorkRefused(Exception):
     """The changes must not be kept; the message is a short reason code."""
 
 
-def _contains_secret(worktree: Path, paths: tuple[str, ...], environ: Mapping[str, str]) -> bool:
+def _patch_blobs(
+    worktree: Path, target_commit: str, tree: str, allowed_paths: tuple[str, ...]
+) -> set[str]:
+    """Identify the preimage and postimage blobs of the exact tree diff being saved."""
+    entries = git_bytes(
+        worktree, "diff-tree", "-r", "--raw", "--no-commit-id", "-z", "--no-abbrev",
+        "--no-renames", "--ignore-submodules=none", target_commit, tree,
+    ).split(b"\0")[:-1]
+    allowed = {os.fsencode(path) for path in allowed_paths}
+    blobs: set[str] = set()
+    for header, path in zip(entries[::2], entries[1::2], strict=True):
+        if path not in allowed:
+            raise PartialWorkRefused("outside_delegation")
+        old_mode, new_mode, old_oid, new_oid, _status = header[1:].split()
+        for mode, oid in ((old_mode, old_oid), (new_mode, new_oid)):
+            # Absent entries and submodule commits have no blob in this repository.
+            if mode not in (b"000000", b"160000"):
+                blobs.add(oid.decode("ascii"))
+    return blobs
+
+
+def _reject_secrets(
+    worktree: Path, patch: bytes, blobs: set[str], environ: Mapping[str, str]
+) -> None:
     values = [
         value.strip().encode("utf-8", errors="surrogateescape")
         for name, value in environ.items()
         if _SECRET_ENV_NAME_RE.search(name) and len(value.strip()) >= _MIN_SECRET_VALUE_CHARS
     ]
-    for rel in paths:
-        path = worktree / rel
-        # The patch encodes binary files, so the files themselves are searched.
-        if path.is_symlink():
-            content = os.fsencode(os.readlink(path))
-        elif path.is_file():
-            content = path.read_bytes()
-        else:
-            continue
-        if _SECRET_CONTENT_RE.search(content) or any(value in content for value in values):
-            return True
-    return False
+
+    def contains_secret(content: bytes) -> bool:
+        return bool(_SECRET_CONTENT_RE.search(content)) or any(value in content for value in values)
+
+    # Binary patches encode the content. Scan both Git blobs, as well as the patch headers.
+    if contains_secret(patch) or any(
+        contains_secret(git_bytes(worktree, "cat-file", "blob", oid)) for oid in sorted(blobs)
+    ):
+        raise PartialWorkRefused("contains_secret")
 
 
 def capture_partial_patch(
@@ -92,28 +114,32 @@ def capture_partial_patch(
         raise PartialWorkRefused("outside_delegation")
     if not guard.changed_files:
         return None
-    if _contains_secret(worktree, guard.changed_files, os.environ if environ is None else environ):
-        raise PartialWorkRefused("contains_secret")
-    git_output(worktree, "--literal-pathspecs", "add", "-A", "--", *guard.changed_files)
-    try:
-        patch = git_bytes(
-            worktree,
-            "diff",
-            "--cached",
-            "--binary",
-            "--full-index",
-            "--no-renames",
-            "--no-color",
-            "--no-ext-diff",
-            "--no-textconv",
-            "--src-prefix=a/",
-            "--dst-prefix=b/",
-            target_commit,
-        )
-    finally:
-        git_run(worktree, "reset", "-q")
+    # Capture the final files without inheriting stale entries or altering the real index.
+    with tempfile.TemporaryDirectory(prefix="garden-partial-index-") as temp:
+        env = {**os.environ, "GIT_INDEX_FILE": str(Path(temp) / "index")}
+        git_output(worktree, "read-tree", target_commit, env=env)
+        git_output(worktree, "add", "-A", "--", ".", env=env)
+        tree = git_output(worktree, "write-tree", env=env)
+    # The saved patch and its checks use the same immutable Git tree.
+    blobs = _patch_blobs(worktree, target_commit, tree, guard.changed_files)
+    patch = git_bytes(
+        worktree,
+        "diff",
+        "--binary",
+        "--full-index",
+        "--no-renames",
+        "--no-color",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--ignore-submodules=none",
+        "--src-prefix=a/",
+        "--dst-prefix=b/",
+        target_commit,
+        tree,
+    )
     if len(patch) > MAX_PARTIAL_PATCH_BYTES:
         raise PartialWorkRefused("too_large")
+    _reject_secrets(worktree, patch, blobs, os.environ if environ is None else environ)
     return patch or None
 
 
@@ -130,7 +156,7 @@ def apply_partial_patch(
     Returns () and leaves the worktree clean when the patch conflicts with the current
     target commit or no longer fits the delegated paths.
     """
-    patch_file.write_bytes(patch)
+    atomic_write_private_bytes(patch_file, patch)
     try:
         applied = git_run(
             worktree, "apply", "--3way", "--whitespace=nowarn", str(patch_file.resolve())
@@ -138,8 +164,8 @@ def apply_partial_patch(
     finally:
         patch_file.unlink()
     if applied.returncode == 0:
-        # Leave the changes unstaged, as an agent would.
-        git_output(worktree, "reset", "-q")
+        # Keep the index populated so even additions now ignored by Git are
+        # visible to the guard and removed by a hard reset if rejected.
         guard = verify_post_agent_guard(worktree, target_commit, delegation)
         if guard.ok:
             return guard.changed_files

@@ -1,4 +1,4 @@
-"""Run a command so that a timeout stops everything it started, not only itself."""
+"""Run commands and clean up their process groups and discoverable descendants."""
 
 from __future__ import annotations
 
@@ -121,8 +121,9 @@ def run_captured(
     env: dict[str, str],
     timeout: float,
     input: str | None = None,
+    cleanup_on_success: bool = False,
 ) -> subprocess.CompletedProcess[str]:
-    """Like ``subprocess.run(capture_output=True)``, but leave no process behind on a timeout."""
+    """Capture command output and clean up discoverable processes on timeout or request."""
     proc = subprocess.Popen(
         command,
         cwd=cwd,
@@ -147,6 +148,9 @@ def run_captured(
         # The new session keeps Ctrl-C from reaching the command by itself.
         terminate_process_tree(proc)
         raise
+    else:
+        if cleanup_on_success:
+            terminate_process_tree(proc)
     finally:
         for stream in (proc.stdin, proc.stdout, proc.stderr):
             if stream is not None:

@@ -20,7 +20,7 @@ from garden.control.state_store import (
     ensure_state_store_private,
     open_state_store,
 )
-from garden.core.fs_utils import is_strict_int
+from garden.core.fs_utils import atomic_write_private_bytes, is_strict_int
 from garden.core.partial_work import PartialWork, PartialWorkStore
 
 
@@ -81,8 +81,8 @@ class GitPartialWorkStore(GitBranchStateStore):
         self._ensure_private()
         meta = {"stop_reason": work.stop_reason, "resumed_failures": work.resumed_failures}
         with self._scratch_repo() as (path, git, _):
-            (path / PATCH_FILENAME).write_bytes(work.patch)
-            (path / META_FILENAME).write_text(json.dumps(meta) + "\n", encoding="utf-8")
+            atomic_write_private_bytes(path / PATCH_FILENAME, work.patch)
+            atomic_write_private_bytes(path / META_FILENAME, (json.dumps(meta) + "\n").encode("utf-8"))
             git("add", "--", PATCH_FILENAME, META_FILENAME)
             git(*_COMMIT_CONFIG, "commit", "-q", "-m", "chore(garden-state): keep unfinished work")
             # Only the latest changes matter, so the branch never grows a history.
