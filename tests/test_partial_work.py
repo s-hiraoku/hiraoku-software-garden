@@ -126,7 +126,8 @@ class ResumePartialWorkTests(unittest.TestCase):
         return res
 
     def _stop_half_done(self) -> None:
-        self.assertEqual(self._run(HALF_DONE + HANG).verdict, "NEEDS_HUMAN")
+        # Most resume tests only need an unfinished checkpoint, not a real timeout.
+        self.assertEqual(self._run(HALF_DONE + _answer(outcome="failed")).verdict, "NEEDS_HUMAN")
         self.assertIsNotNone(self.store.work)
 
     def test_timeout_keeps_the_changes_and_the_next_run_finishes_them(self) -> None:
@@ -210,7 +211,9 @@ class ResumePartialWorkTests(unittest.TestCase):
         self.assertEqual(res.run_data["partial_work"], {"resume": "not_applicable"})
 
     def test_changes_outside_the_delegation_are_not_kept(self) -> None:
-        res = self._run(HALF_DONE + "Path('docs/specs/app.md').write_text('x')\n" + HANG)
+        res = self._run(
+            HALF_DONE + "Path('docs/specs/app.md').write_text('x')\n" + _answer(outcome="failed")
+        )
         self.assertEqual(res.run_data["partial_work"], {"save": "outside_delegation"})
         self.assertIsNone(self.store.work)
 
@@ -229,13 +232,13 @@ class ResumePartialWorkTests(unittest.TestCase):
                 "Path('src/new.py').write_text('ghp_' + 'a' * 36)\n",
             ):
                 with self.subTest(body):
-                    res = self._run(PRELUDE + body + HANG)
+                    res = self._run(PRELUDE + body + _answer(outcome="failed"))
                     self.assertEqual(res.run_data["partial_work"], {"save": "contains_secret"})
                     self.assertIsNone(self.store.work)
 
     def test_an_unreachable_store_does_not_change_the_verdict(self) -> None:
         self.store = BrokenStore()
-        res = self._run(HALF_DONE + HANG)
+        res = self._run(HALF_DONE + _answer(outcome="failed"))
         self.assertEqual(res.run_data["escalation"]["reason"], "agent_failed")
         self.assertEqual(
             res.run_data["partial_work"], {"resume": "load_failed", "save": "save_failed"}

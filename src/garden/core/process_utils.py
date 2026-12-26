@@ -81,6 +81,8 @@ def terminate_process_tree(proc: subprocess.Popen[str]) -> None:
     if os.name == "posix":
         root = proc.pid
         family = _family(_list_processes() or {}, root, {})
+        if proc.returncode is not None and not family:
+            return
         for sig in (signal.SIGTERM, signal.SIGKILL):
             # The group signal also covers a system without `ps`. Until `proc` is reaped
             # (at the end), its pid and group id cannot be given to another process.
