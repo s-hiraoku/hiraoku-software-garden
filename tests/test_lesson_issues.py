@@ -10,13 +10,22 @@ import tempfile
 import unittest
 
 from garden.control.issues import sync_lesson_issues
-from garden.core.lessons import collect_lessons, lessons_dir, list_lessons
+from garden.core.lessons import (
+    collect_lessons,
+    lesson_issue_key,
+    lessons_dir,
+    list_lessons,
+    parse_lesson_issue_keys,
+    promote_lesson,
+)
 
 
 class FakeGh:
     def __init__(self) -> None:
         self.issues: list[dict[str, str]] = []
         self.fail_list = False
+        self.fail_edit = False
+        self.edits = 0
 
     def __call__(self, args, *, cwd, timeout):
         def done(out: str = "", code: int = 0):
@@ -25,10 +34,27 @@ class FakeGh:
         if args[:2] == ["api", "--paginate"]:
             if self.fail_list:
                 return done(code=1)
-            return done("".join(json.dumps(i) + "\n" for i in self.issues))
+            repo = args[2].split("/")[1:3]
+            prefix = f"https://github.com/{'/'.join(repo)}/issues/"
+            return done("".join(
+                json.dumps(i) + "\n" for i in self.issues if i["html_url"].startswith(prefix)
+            ))
+        if args[:2] == ["api", "--method"]:
+            method, endpoint = args[2:4]
+            url = "https://github.com/" + endpoint.removeprefix("repos/")
+            issue = next(i for i in self.issues if i["html_url"] == url)
+            if method == "GET":
+                return done(json.dumps(issue))
+            if method == "PATCH":
+                if self.fail_edit:
+                    return done(code=1)
+                issue["body"] = args[5].removeprefix("body=")
+                self.edits += 1
+                return done()
         if args[:2] == ["issue", "create"]:
             body = next(a for a in args if a.startswith("--body="))[len("--body=") :]
-            url = f"https://github.com/o/r/issues/{len(self.issues) + 1}"
+            repo = args[args.index("-R") + 1]
+            url = f"https://github.com/{repo}/issues/{len(self.issues) + 1}"
             self.issues.append(
                 {
                     "html_url": url,
@@ -62,7 +88,7 @@ class LessonIssueTest(unittest.TestCase):
         collect_lessons(self.root, repo_id="demo")
 
     def _sync(self, **kwargs):
-        return sync_lesson_issues(self.root, repo="o/r", gh_runner=self.gh, **kwargs)
+        return sync_lesson_issues(self.root, repo=kwargs.pop("repo", "o/r"), gh_runner=self.gh, **kwargs)
 
     def _recollect_from_scratch(self) -> None:
         shutil.rmtree(lessons_dir(self.root))
@@ -91,6 +117,58 @@ class LessonIssueTest(unittest.TestCase):
         result = self._sync(create=True)
         self.assertEqual(len(self.gh.issues), 1)
         self.assertEqual(len(result["existing"]), 2)
+
+    def test_later_sibling_marker_survives_recollection_with_different_runs(self) -> None:
+        self._run_record("r1", "forbidden_path: a")
+        self._sync(create=True)
+        original_body = self.gh.issues[0]["body"]
+        self._run_record("r2", "forbidden_path: a")
+        expected_keys = {lesson_issue_key(rec) for rec in list_lessons(self.root)}
+
+        self._sync()
+        self.assertEqual(self.gh.issues[0]["body"], original_body)
+        self._sync(create=True)
+        self.assertEqual(parse_lesson_issue_keys(self.gh.issues[0]["body"]), expected_keys)
+        self.assertTrue(self.gh.issues[0]["body"].endswith(original_body))
+        self._sync(create=True)
+        self.assertEqual(self.gh.edits, 1)
+
+        self._run_record("r3", "forbidden_path: b")
+        self._recollect_from_scratch()
+        result = self._sync(create=True)
+        self.assertEqual(len(self.gh.issues), 2)  # Only the new guard violation files an Issue.
+        self.assertEqual(len(result["issues"][0]["lesson_ids"]), 1)
+        self.assertEqual(len(result["existing"]), 2)
+
+    def test_failed_marker_write_leaves_sibling_unlinked_for_retry(self) -> None:
+        self._run_record("r1", "forbidden_path: a")
+        self._sync(create=True)
+        self._run_record("r2", "forbidden_path: a")
+        self.gh.fail_edit = True
+
+        with self.assertRaises(RuntimeError):
+            self._sync(create=True)
+
+        sibling = next(rec for rec in list_lessons(self.root) if rec["source"] != "guard_violation")
+        self.assertNotIn("issue_url", sibling["promotion"])
+        self.gh.fail_edit = False
+        self._sync(create=True)
+        self.assertEqual(self.gh.edits, 1)
+        self.assertEqual(len(self.gh.issues), 1)
+
+    def test_promotion_creates_issue_in_new_repository(self) -> None:
+        self._run_record("r1", "forbidden_path: a")
+        original = self._sync(create=True)["issues"][0]["url"]
+        lesson_id = list_lessons(self.root)[0]["lesson_id"]
+        promote_lesson(self.root, lesson_id, target_layer="nursery")
+
+        result = self._sync(repo="o/nursery", target_layer="nursery", create=True)
+        new_url = result["issues"][0]["url"]
+        self.assertIn("/o/nursery/issues/", new_url)
+        self.assertEqual(self.gh.issues[0]["html_url"], original)
+        repeated = self._sync(repo="o/nursery", target_layer="nursery", create=True)
+        self.assertEqual(repeated["issues"], [])
+        self.assertEqual(repeated["existing"][0]["url"], new_url)
 
     def test_recollection_does_not_duplicate_even_after_close(self) -> None:
         self._run_record("r1", "forbidden_path: a")

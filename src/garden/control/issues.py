@@ -356,6 +356,40 @@ def _list_lesson_issues(
     return by_key, states
 
 
+def _persist_lesson_issue_key(
+    owner_repo: str,
+    issue_number: str,
+    key: str,
+    *,
+    cwd: Path,
+    gh_runner: Callable[..., subprocess.CompletedProcess[str]] | None,
+) -> None:
+    endpoint = f"repos/{owner_repo}/issues/{issue_number}"
+    out = _run_gh(["api", "--method", "GET", endpoint], cwd=cwd, gh_runner=gh_runner)
+    try:
+        data = json.loads(out)
+    except json.JSONDecodeError as error:
+        raise RuntimeError(f"gh api returned invalid JSON for {endpoint}: {error}") from error
+    if not isinstance(data, dict) or "pull_request" in data or "body" not in data:
+        raise RuntimeError(f"gh api did not return an Issue body for {endpoint}")
+    expected_url = f"https://github.com/{owner_repo}/issues/{issue_number}"
+    if str(data.get("html_url") or "").casefold() != expected_url.casefold():
+        raise RuntimeError(f"gh api returned an Issue outside {endpoint}")
+    body = data["body"]
+    if body is None:
+        body = ""
+    if not isinstance(body, str):
+        raise RuntimeError(f"gh api returned a non-text Issue body for {endpoint}")
+    if key in parse_lesson_issue_keys(body):
+        return
+    marker = f"<!-- garden:lesson v1 key={key} -->"
+    _run_gh(
+        ["api", "--method", "PATCH", endpoint, "-f", f"body={marker}\n\n{body}"],
+        cwd=cwd,
+        gh_runner=gh_runner,
+    )
+
+
 def sync_lesson_issues(
     target_root: Path,
     *,
@@ -385,12 +419,17 @@ def sync_lesson_issues(
     ]
     by_key, states = _list_lesson_issues(owner_repo, cwd=target_root, gh_runner=gh_runner)
 
+    issue_url_pattern = re.compile(
+        rf"https://github\.com/{re.escape(owner_repo)}/issues/([1-9][0-9]*)", re.IGNORECASE
+    )
+
     def recorded_url(rec: dict[str, Any]) -> str:
         promo = rec.get("promotion") if isinstance(rec.get("promotion"), dict) else {}
-        return str(promo.get("issue_url") or "")
+        url = str(promo.get("issue_url") or "")
+        return url if issue_url_pattern.fullmatch(url) else ""
 
     def known_url(rec: dict[str, Any]) -> str:
-        return recorded_url(rec) or by_key.get(lesson_issue_key(rec), "")
+        return by_key.get(lesson_issue_key(rec)) or recorded_url(rec)
 
     # A sibling signal of an already filed failure (same runs) joins that Issue.
     url_by_runs = {
@@ -415,8 +454,17 @@ def sync_lesson_issues(
                 "occurrences": rec.get("occurrences"),
             }
         )
-        if create and not recorded_url(rec):
-            record_lesson_issue(target_root, lesson_id, url, garden_dir=garden_dir)
+        if create:
+            key = lesson_issue_key(rec)
+            if key not in by_key:
+                match = issue_url_pattern.fullmatch(url)
+                if match is None:
+                    raise RuntimeError(f"invalid Issue URL for {owner_repo}: {url!r}")
+                _persist_lesson_issue_key(
+                    owner_repo, match[1], key, cwd=target_root, gh_runner=gh_runner
+                )
+            if recorded_url(rec) != url:
+                record_lesson_issue(target_root, lesson_id, url, garden_dir=garden_dir)
 
     issues: list[dict[str, Any]] = []
     for group in group_related_lessons(pending):
