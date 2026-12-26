@@ -1,0 +1,30 @@
+schema_version = 1
+name = "hirastack"
+upstream = "https://github.com/s-hiraoku/hirastack"
+subpath = "."
+pinned_ref = "0062087c7801db583c44d5211b61c704a4f4df3c"
+
+[skills]
+core = [
+  "create-design-verification",
+  "maintain-design-verification",
+  "verify-design",
+  "shift-left",
+]
+optional = [
+  "open-verified-pr",
+  "samwise-gardening",
+  "samwise-getting-started",
+  "samwise-survey",
+  "setup-hirastack",
+]
+
+[resolution]
+search_paths = [
+  "~/.gemini/config/plugins/hirastack",
+  "~/.cursor/plugins/hirastack",
+  ".agents/skills",
+]
+skill_subpaths = [
+  "skills",
+]

@@ -1196,15 +1196,15 @@ _WORKER_WORKFLOW_PARTS = {
 """,
     "PSTACK": """\
       # Common harness skills: set repository variable GARDEN_PSTACK_ADAPTER
-      # (e.g. 'claude' or 'claude codex', space-separated) to install the pinned pstack skills for each agent.
-      - name: Sync pinned pstack skills
+      # (e.g. 'claude' or 'claude codex', space-separated) to install all pinned common harnesses for each agent.
+      - name: Sync pinned common harness skills
         if: ${{ vars.GARDEN_PSTACK_ADAPTER != '' }}
         env:
           PSTACK_ADAPTER: ${{ vars.GARDEN_PSTACK_ADAPTER }}
         run: |
           read -r -a ADAPTERS <<< "$PSTACK_ADAPTER"
           for ad in "${ADAPTERS[@]}"; do
-            python3 .garden/nursery-cli/garden.py harness sync-pstack --adapter "$ad" --apply
+            python3 .garden/nursery-cli/garden.py harness sync --all --adapter "$ad" --apply
           done
 """,
     "PREFLIGHT": """\

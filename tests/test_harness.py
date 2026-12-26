@@ -2002,6 +2002,10 @@ agent = "custom_a"
         listed_names = [item["name"] for item in listed]
         self.assertIn("pstack", listed_names)
         self.assertIn("mattpocock-skills", listed_names)
+        self.assertIn("hirastack", listed_names)
+        hs_entry = {item["name"]: item for item in listed}["hirastack"]
+        self.assertEqual(hs_entry["skill_subpaths"], ["skills"])
+        self.assertIn("verify-design", hs_entry["core_skills"])
         mp_entry = {item["name"]: item for item in listed}["mattpocock-skills"]
         self.assertEqual(
             mp_entry["pinned_ref"], "6f7f7831a625f040a8e06a0e7954826b87ce775a"
