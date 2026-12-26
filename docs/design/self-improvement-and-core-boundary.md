@@ -105,7 +105,7 @@ flowchart TD
 
 ### 4.1 完了条件ごとの検証マッピング（`CriterionReport` の拡張）
 
-現在の [src/garden/core/issue_criteria.py](../../src/garden/core/issue_criteria.py) と [src/garden/core/adapters/base.py](../../src/garden/core/adapters/base.py) の `CriterionReport` は `criterion` / `confirmed` / `evidence` のみを持っています。これを後方互換を保ったまま拡張します。
+[src/garden/core/issue_criteria.py](../../src/garden/core/issue_criteria.py) と [src/garden/core/adapters/base.py](../../src/garden/core/adapters/base.py) の `CriterionReport` は、`criterion` / `confirmed` / `evidence` に加えて、省略できる `verification_kind` と `verification_ref`（既定はどちらも空文字）を持ちます。この 2 つは、後方互換を保ったまま Phase 2 で追加しました。
 
 ```json
 {
