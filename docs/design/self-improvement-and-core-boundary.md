@@ -2,8 +2,8 @@
 
 この文書は、[ADR-0001: ナーサリーを唯一の恒久資産とし、確率論から決定論への自己改善ループを中核に据える](../adr/0001-nursery-as-core-asset-and-self-improvement.md) を実装可能な粒度へ落とし込んだ技術設計書です。用語は [用語集（ユビキタス言語）](../../GLOSSARY.md) に従います。
 
-> **文書の状態（設計・未実装）**
-> 本設計の Phase 1〜4 はまだ実装していません。実装は §7 の段階的プランに沿って 1 Phase ずつ進めます。実行アダプタ（ワーカー・PR 監視・並列レーン・外部受付箱）の新規機能増築は、本設計の中核が 1 周通るまで凍結します。
+> **文書の状態（Phase 1〜4 実装済み）**
+> §5.2 の収集ソースのうち、PR のレビュー指摘と人手の修正コミットの収集は未実装です。§3.1 の表は、`src/garden/core/`（第 0・1 層）と `src/garden/control/`（第 2 層）へ分けた後の現在のモジュール名です。§3.2 と §7 は設計時の記録なので、分割前の名前（`src/garden/hub.py` など）のまま残しています。実行アダプタ（ワーカー・PR 監視・並列レーン・外部受付箱）の新規機能増築は、本設計の中核が 1 周通るまで凍結します。
 
 ---
 
@@ -73,10 +73,10 @@ flowchart TD
 
 | 層（下から上） | 役割 | 所属モジュール |
 | --- | --- | --- |
-| **0. Foundation** | 外部環境に依存しない純粋ユーティリティ | `garden`, `garden.fs_utils`, `garden.git_utils`, `garden.process_utils`, `garden.env_sanitize`, `garden.resources`, `garden.proposal`, `garden.feedback` |
-| **1. Core Asset（腐らない核）** | 定義・仕様・Trust Anchor・ガード・チェック・エンジン・成果物・テンプレート・自己改善コア | `garden.definition`, `garden.layout`（新設予定）, `garden.spec`, `garden.spec_diff`, `garden.guard`, `garden.checks`, `garden.harness`, `garden.issue_criteria`, `garden.artifacts`, `garden.templates`, `garden.adapters.*`, `garden.engine`, `garden.planner`, `garden.publish`, `garden.lessons`（新設予定）, `garden.replay`（新設予定）, `garden.release_gate`, `garden.harness_setup` |
-| **2. Execution Adapters（実行アダプタ）** | GitHub API・コントロールプレーン・ワーカー・PR 監視・並列計画・運用ループ・外部受付箱・状態ストア | `garden.catalog`, `garden.issues`, `garden.report`, `garden.hub`, `garden.hub_watch`, `garden.wake`, `garden.hooks`, `garden.state_store`, `garden.work`, `garden.pr_watch`, `garden.worker`, `garden.loops`, `garden.loop_schedulers`, `garden.schedule`, `garden.schedule_analysis`, `garden.schedule_estimates`, `garden.schedule_inputs`, `garden.schedule_lanes`, `garden.intake`, `garden.handoff.*`, `garden.proposal_store`, `garden.proposal_store_sync`, `garden.doctor`, `garden.health`, `garden.fleet`, `garden.metrics`, `garden.work_metrics` |
-| **3. Entrypoint** | CLI 統合エントリポイント | `garden.cli`, `garden.__main__` |
+| **0. Foundation** | 外部環境に依存しない純粋ユーティリティ | `garden`, `garden.core`, `garden.core.fs_utils`, `garden.core.git_utils`, `garden.core.repo_identity`, `garden.core.process_utils`, `garden.core.env_sanitize`, `garden.core.resources`, `garden.core.proposal`, `garden.core.feedback` |
+| **1. Core Asset（腐らない核）** | 定義・仕様・Trust Anchor・ガード・チェック・エンジン・成果物・テンプレート・自己改善コア | `garden.core.definition`, `garden.core.layout`, `garden.core.spec`, `garden.core.spec_diff`, `garden.core.guard`, `garden.core.checks`, `garden.core.harness`, `garden.core.issue_criteria`, `garden.core.artifacts`, `garden.core.templates`, `garden.core.adapters`, `garden.core.adapters.base`, `garden.core.adapters.command`, `garden.core.adapters.fallback`, `garden.core.adapters.mock`, `garden.core.adapters.providers`, `garden.core.plan_core`, `garden.core.engine`, `garden.core.publish`, `garden.core.lessons`, `garden.core.replay`, `garden.core.harness_setup` |
+| **2. Execution Adapters（実行アダプタ）** | GitHub API・コントロールプレーン・ワーカー・PR 監視・並列計画・運用ループ・外部受付箱・状態ストア | `garden.control`, `garden.control.catalog`, `garden.control.issues`, `garden.control.report`, `garden.control.planner`, `garden.control.release_gate`, `garden.control.hub`, `garden.control.hub_watch`, `garden.control.wake`, `garden.control.hooks`, `garden.control.state_store`, `garden.control.work`, `garden.control.pr_watch`, `garden.control.worker`, `garden.control.worker_state`, `garden.control.loops`, `garden.control.loop_schedulers`, `garden.control.schedule`, `garden.control.schedule_analysis`, `garden.control.schedule_estimates`, `garden.control.schedule_inputs`, `garden.control.schedule_lanes`, `garden.control.intake`, `garden.control.handoff`, `garden.control.handoff.github_issue`, `garden.control.proposal_store`, `garden.control.proposal_store_sync`, `garden.control.doctor`, `garden.control.health`, `garden.control.fleet`, `garden.control.metrics`, `garden.control.work_metrics` |
+| **3. Entrypoint** | CLI 統合エントリポイント | `garden.cli`, `garden.cli_parser`, `garden.__main__` |
 
 ### 3.2 現状の逆流（違反）と段階的な解消方針
 
@@ -105,7 +105,7 @@ flowchart TD
 
 ### 4.1 完了条件ごとの検証マッピング（`CriterionReport` の拡張）
 
-現在の [src/garden/issue_criteria.py](../../src/garden/issue_criteria.py) と [src/garden/adapters/base.py](../../src/garden/adapters/base.py) の `CriterionReport` は `criterion` / `confirmed` / `evidence` のみを持っています。これを後方互換を保ったまま拡張します。
+[src/garden/core/issue_criteria.py](../../src/garden/core/issue_criteria.py) と [src/garden/core/adapters/base.py](../../src/garden/core/adapters/base.py) の `CriterionReport` は、`criterion` / `confirmed` / `evidence` に加えて、省略できる `verification_kind` と `verification_ref`（既定はどちらも空文字）を持ちます。この 2 つは、後方互換を保ったまま Phase 2 で追加しました。
 
 ```json
 {
@@ -156,7 +156,7 @@ flowchart TD
   - External モード（コントロールプレーン）: `gardens/<repo-id>/lessons/<lesson-id>.json`（または状態ストアの `lessons` 区画）
 - **収集ソース（決定論的抽出）**:
   1. `run.json` の非合格終了（`UNSATISFIED` / `INCONCLUSIVE` / `NEEDS_HUMAN`）、事後ガード違反（`guard.violations`）、`retries_used > 0` からの自動抽出。
-  2. `garden pr-watch` が処理した PR のレビュー指摘（信頼レビュアー・CodeRabbit・Codex）および、ワーカー PR に対して**人が手で追加した修正コミット**（ボット以外の author によるコミット）の差分要約。
+  2. （未実装）`garden pr-watch` が処理した PR のレビュー指摘（信頼レビュアー・CodeRabbit・Codex）および、ワーカー PR に対して**人が手で追加した修正コミット**（ボット以外の author によるコミット）の差分要約。
   3. 既存の介入レコード（`.garden/interventions/*.json`）。
 - **最小スキーマ（`schema: "garden-lesson/1"`）**:
 

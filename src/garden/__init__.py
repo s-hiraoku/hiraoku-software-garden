@@ -1,3 +1,3 @@
 """Nursery CLI and deterministic execution core for Software Garden."""
 
-__version__ = "0.12.2"
+__version__ = "0.12.3"

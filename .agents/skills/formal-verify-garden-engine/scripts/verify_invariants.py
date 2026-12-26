@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Bounded exhaustive formal invariant verifier for hiraoku-software-garden core.
 
-Directly exercises the real production functions in `src/garden/engine.py`,
-`src/garden/artifacts.py`, and `src/garden/definition.py` across every reachable
+Directly exercises the real production functions in `src/garden/core/engine.py`,
+`src/garden/core/artifacts.py`, and `src/garden/core/definition.py` across every reachable
 state combination within explicit bounds, emitting minimal counterexamples in
 plain code terms whenever an invariant breaks.
 
