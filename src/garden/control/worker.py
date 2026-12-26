@@ -2673,6 +2673,8 @@ def poll_worker_once(
             )
             if partial_work is not None:
                 work_extra["partial_work"] = partial_work
+            if target.overlap_ignore:
+                work_extra["overlap_ignore"] = target.overlap_ignore
             work_res = work_issue(
                 target.root,
                 issue_number=cand.number,

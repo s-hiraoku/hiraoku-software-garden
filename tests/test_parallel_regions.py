@@ -25,6 +25,7 @@ from garden.control.schedule_inputs import (
     plan_worker_run,
 )
 from garden.control.worker import _stale_pr_ready_reasons
+from garden.core.git_utils import GitError
 from tests.helpers import commit_all, init_target_repo
 
 CODE = """\
@@ -154,6 +155,23 @@ class IndependenceTests(unittest.TestCase):
             "c.py": (caller, None, caller.replace("helper()", "helper() or 1")),
         }
         self.assertEqual(reasons("a.py", FIRST, ["second"], also=also), ["used_by_pr:helper"])
+
+    def test_module_code_that_is_not_split_counts(self) -> None:
+        # State bound by unpacking or under a condition is shared state all the same.
+        for line in ("CACHE, OTHER = {}, {}", "if LIMIT:\n    CACHE = {}"):
+            base = CODE.replace("CACHE = {}", line)
+            head = base.replace("os.sep", "os.linesep")
+            self.assertEqual(reasons("a.py", head, ["recall"], base=base), ["shared_state:CACHE"])
+        # A conditional definition may be what the plan uses; a file the PR adds is used by nobody.
+        old, new = ("if 1:\n    def helper():\n        return %d\n" % n for n in (1, 2))
+        for text, expected in ((old, ["module_level_changed:b.py"]), (None, [])):
+            also = {"b.py": (text, None, new)}
+            self.assertEqual(reasons("a.py", FIRST, ["second"], also=also), expected)
+
+    def test_a_replaced_import_is_an_interface_of_its_module(self) -> None:
+        also = {"b.py": ("from old import helper\n", None, "from new import helper\n")}
+        got = reasons("a.py", FIRST, ["second"], uses=["helper"], also=also)
+        self.assertEqual(got, ["uses_changed:helper"])
 
     def test_an_import_alias_stands_for_the_original_name(self) -> None:
         base = "from b import helper as h\n\n\ndef one():\n    return h()\n\n\ndef two():\n    pass\n"
@@ -352,6 +370,16 @@ class PrReadyGateTests(unittest.TestCase):
         self.assertEqual(result["labels"]["removed_labels"], ["garden:pr-ready"])
         label.assert_not_called()
         self.assertEqual(self._watch(hold, head="feature/x")[0]["status"], "merge_ready")
+
+    def test_the_ready_label_goes_before_the_base_is_taken_in(self) -> None:
+        hold = {"status": "needs_fix", "reasons": ["base_changed_files:a.py"]}
+        with (
+            mock.patch("garden.control.pr_watch._run_pr_fix_round", side_effect=GitError("stop")),
+            mock.patch("garden.control.pr_watch._remove_stale_pr_ready_label") as remove,
+            self.assertRaises(GitError),
+        ):
+            self._watch(hold)
+        self.assertEqual(remove.call_args.args, (9, hold["reasons"]))
 
     def test_a_ready_pr_is_taken_up_again(self) -> None:
         for status, reason, state in (

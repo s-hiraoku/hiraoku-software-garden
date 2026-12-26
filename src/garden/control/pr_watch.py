@@ -141,6 +141,7 @@ _CANCELLED_CHECKS_REASON_PREFIX = "cancelled_checks:"
 PENDING_CRITERIA_REASON_PREFIX = "unconfirmed_issue_criteria:"
 # An earlier worker PR changes the same files (worker-schedule design §7.7).
 PRIOR_PR_REASON_PREFIX = "awaiting_prior_pr:"
+BASE_CHANGED_REASON_PREFIX = "base_changed_files:"
 _PR_URL_NUM_RE = re.compile(r"/pull/(\d+)(?:[/?#].*)?$")
 _PR_WATCH_ROUND_COMMIT_RE = re.compile(
     r"^fix\(garden\): address PR #(\d+) CI/review feedback \(round (\d+)\)"
@@ -442,7 +443,7 @@ def _remove_stale_pr_ready_label(
     pr_number: int, reasons: list[str], *, cwd: Path, gh_repo: str | None
 ) -> dict[str, Any]:
     """Drop `garden:pr-ready` when the PR now waits on a cancelled check, a review, an
-    earlier PR, or unconfirmed Issue criteria.
+    earlier PR, changes on the base branch to its files, or unconfirmed Issue criteria.
 
     Other waits (running checks, unknown mergeability) pass by themselves and keep it.
     """
@@ -450,7 +451,12 @@ def _remove_stale_pr_ready_label(
     if not any(
         r == AWAITING_REVIEW_REASON
         or r.startswith(
-            (_CANCELLED_CHECKS_REASON_PREFIX, PENDING_CRITERIA_REASON_PREFIX, PRIOR_PR_REASON_PREFIX)
+            (
+                _CANCELLED_CHECKS_REASON_PREFIX,
+                PENDING_CRITERIA_REASON_PREFIX,
+                PRIOR_PR_REASON_PREFIX,
+                BASE_CHANGED_REASON_PREFIX,
+            )
         )
         for r in reasons
     ):
@@ -3409,6 +3415,8 @@ def watch_pr(
                 "exit_code": VERDICT_EXIT_CODES["NEEDS_HUMAN"],
             }
 
+        if hold is not None:
+            _remove_stale_pr_ready_label(pr_number, hold["reasons"], cwd=root, gh_repo=gh_repo)
         rounds_used += 1
         round_res = _run_pr_fix_round(
             root,

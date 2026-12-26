@@ -74,6 +74,8 @@ def _usable_analysis_entry(entry: Any) -> bool:
         and all(isinstance(p, str) for p in entry["paths"])
         and isinstance(entry.get("depends_on"), list)
         and all(is_strict_int(d) and d > 0 for d in entry["depends_on"])
+        and isinstance(entry.get("regions", {}), dict)
+        and isinstance(entry.get("uses", []), list)
     )
 
 

@@ -25,6 +25,7 @@ class _Unit:
     text: str
     names: frozenset[str] = frozenset()  # identifiers it refers to
     kind: str = ""  # "import", or "state" for a module variable that code could change
+    binds: frozenset[str] = frozenset()  # variables set by module code that is not split
 
 
 def _names(node: ast.AST) -> frozenset[str]:
@@ -78,7 +79,14 @@ def _python_units(text: str) -> dict[str, _Unit]:
                 fixed = _is_constant(node.value) and name not in rebound
                 _add(name, _Unit(source, _names(node), "" if fixed else "state"))
         else:
-            rest = _Unit(f"{rest.text}\n{source}", rest.names | _names(node))
+            binds = {
+                child.id
+                for child in ast.walk(node)
+                if isinstance(child, ast.Name) and isinstance(child.ctx, ast.Store)
+            }
+            rest = _Unit(
+                f"{rest.text}\n{source}", rest.names | _names(node), binds=rest.binds | binds
+            )
     return {**units, _REST: rest}
 
 
@@ -103,6 +111,12 @@ def _markdown_units(text: str) -> dict[str, _Unit]:
             bodies[current] = []
         bodies[current].append(line)
     return {key: _Unit("\n".join(body).rstrip()) for key, body in bodies.items()}
+
+
+def _state(units: Mapping[str, _Unit]) -> set[str]:
+    """Module variables that code could change."""
+    rest = units[_REST].binds if _REST in units else frozenset()
+    return {key for key, unit in units.items() if unit.kind == "state"} | rest
 
 
 def _references(units: Mapping[str, _Unit], keys: Collection[str]) -> set[str]:
@@ -154,7 +168,7 @@ def independence_reasons(
             return {}
 
     changed: dict[str, set[str]] = {}
-    imported: dict[str, set[str]] = {}  # changed imports, which matter only inside their own file
+    imported: dict[str, set[str]] = {}  # added imports, which matter only inside their own file
     pr_names: set[str] = set()  # Python names the pull request adds, removes or changes
     pr_uses: set[str] = set()  # what those definitions refer to
     names: set[str] = set()  # the same two for the planned change
@@ -167,12 +181,15 @@ def independence_reasons(
             imported[path] = {
                 key
                 for key in changed[path]
-                if (after.get(key) or before[key]).kind == "import"
+                if key not in before and after[key].kind == "import"
                 and not path.endswith("__init__.py")  # its imports are the package's interface
             }
             pr_names |= changed[path] - imported[path] - {_REST}
             pr_uses |= _references(before, changed[path]) | _references(after, changed[path])
-            state |= {k for units in (before, after) for k, u in units.items() if u.kind == "state"}
+            state |= _state(before) | _state(after)
+            if base is not None and _REST in changed[path]:
+                # It may define names that other files use, and which ones is unknown.
+                reasons.add(f"module_level_changed:{path}")
 
     for path, (text, wanted) in planned.items():
         units = _split(path, text)
@@ -190,7 +207,7 @@ def independence_reasons(
                 for name in (needed | set(uses)) & imported.get(path, set())
             }
             refers |= needed
-            state |= {key for key, unit in units.items() if unit.kind == "state"}
+            state |= _state(units)
         else:
             for section in wanted:
                 reasons |= _section_reasons(path, section, units, changed.get(path, set()) - {_REST})
