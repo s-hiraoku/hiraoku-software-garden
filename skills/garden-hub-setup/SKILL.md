@@ -153,7 +153,7 @@ npm test
 
 Adapt both to the target. For Python packages, `prepare.sh` creates a virtual environment in `$HOME/.cache/garden/ID-venv`, and `check.sh` creates it only if it is missing and then calls its `python`. Anything the checks write must go into the working copy, under a path the target's `.gitignore` covers, or into `$TMPDIR`.
 
-In `.github/workflows/worker.yml`, add this to the **`lane`** job, after "Sync pinned pstack skills":
+In `.github/workflows/worker.yml`, add this to the **`lane`** job, after "Sync pinned common harness skills":
 
 ```yaml
       - name: Prepare target dependencies (ID)

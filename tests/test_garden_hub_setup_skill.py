@@ -53,7 +53,7 @@ class GardenHubSetupSkillTests(unittest.TestCase):
             # The step goes into the lane job, between two steps that must exist there.
             workflow = Path(".github/workflows/worker.yml").read_text(encoding="utf-8")
             lane = workflow[workflow.index("\n  lane:\n") : workflow.index("\n  finish:\n")]
-            self.assertIn("- name: Sync pinned pstack skills", lane)
+            self.assertIn("- name: Sync pinned common harness skills", lane)
             step = next(body for lang, body in blocks if lang == "yaml")
             for name in ("matrix.lane.repo", "vars.GARDEN_WORKER_REPOS", "secrets.GARDEN_TARGET_TOKEN"):
                 self.assertIn(name, step)

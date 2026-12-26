@@ -42,6 +42,11 @@ jobs:
           fi
           unticked='- \[ \] (?<box><!-- \{"checkboxId":"[^"]+"\} --> Trigger review)'
 
+          give_up() {
+            echo "::warning::GitHub refused the request; check that CODERABBIT_TRIGGER_TOKEN can write to pull requests in $REPO, and trigger the review by hand"
+            exit 0
+          }
+
           # Sets $id and $body from CodeRabbit's summary comment (empty if none).
           read_summary() {
             local comment
@@ -65,7 +70,7 @@ jobs:
           if [[ "$body" == *"--> Trigger review"* ]]; then
             jq -n --arg body "$body" --arg re "$unticked" \
               '{body: ($body | sub($re; "- [x] \(.box)"))}' |
-              gh api -X PATCH "repos/$REPO/issues/comments/$id" --input - --silent
+              gh api -X PATCH "repos/$REPO/issues/comments/$id" --input - --silent || give_up
             echo "Ticked the checkbox in comment $id"
             for ((i = 0; i < 9; i++)); do
               sleep 10
@@ -93,7 +98,7 @@ jobs:
               echo "The PR is no longer open; not asking again"
               exit 0
             fi
-            gh api -X POST "repos/$REPO/issues/$PR/comments" -f body='@coderabbitai review' --silent
+            gh api -X POST "repos/$REPO/issues/$PR/comments" -f body='@coderabbitai review' --silent || give_up
             sleep 60
             read_summary
           done
