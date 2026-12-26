@@ -98,15 +98,19 @@ class ResumePartialWorkTests(unittest.TestCase):
         self.gemini = self.tmp / "gemini.py"
         _write_gemini_success_stub(self.gemini)
         self.store = MemoryStore()
+        self.attempt = 0
         self.repo = self._repo("repo", fallback_agents=[])
 
     def _repo(self, name: str, *, fallback_agents: list[str]) -> Path:
-        repo = _init_repo_with_claude_and_gemini(
+        return _init_repo_with_claude_and_gemini(
             self.tmp / name,
             claude_script=self.claude,
             gemini_script=self.gemini,
             fallback_agents=fallback_agents,
         )
+
+    def _use_short_agent_timeout(self) -> None:
+        repo = self.repo
         toml = repo / ".garden" / "garden.toml"
         toml.write_text(
             toml.read_text(encoding="utf-8").replace(
@@ -115,13 +119,17 @@ class ResumePartialWorkTests(unittest.TestCase):
             encoding="utf-8",
         )
         _git(repo, "commit", "-qam", "short agent timeout")
-        return repo
 
     def _run(self, script: str | None, repo: Path | None = None) -> EngineRunResult:
         if script is not None:
             self.claude.write_text(script, encoding="utf-8")
         root = repo or self.repo
-        res = run_flow(root, "implement", force=True, partial_work=self.store)
+        self.attempt += 1
+        # Model separate worker invocations even when the test starts them in one second.
+        res = run_flow(
+            root, "implement", trigger_id=f"test-attempt-{self.attempt}",
+            force=True, partial_work=self.store,
+        )
         self.assertEqual(list((root / ".garden" / "worktrees").iterdir()), [])
         return res
 
@@ -131,8 +139,10 @@ class ResumePartialWorkTests(unittest.TestCase):
         self.assertIsNotNone(self.store.work)
 
     def test_timeout_keeps_the_changes_and_the_next_run_finishes_them(self) -> None:
+        self._use_short_agent_timeout()
         stopped = self._run(HALF_DONE + HANG)
         self.assertEqual(stopped.verdict, "NEEDS_HUMAN")
+        self.assertIn("timed out", stopped.run_data["escalation"]["detail"])
         self.assertEqual(stopped.run_data["partial_work"], {"save": "saved"})
         assert stopped.run_dir is not None and self.store.work is not None
         self.assertIn("続きから", (stopped.run_dir / "summary.md").read_text(encoding="utf-8"))
@@ -243,9 +253,11 @@ class ResumePartialWorkTests(unittest.TestCase):
         self.assertEqual(
             res.run_data["partial_work"], {"resume": "load_failed", "save": "save_failed"}
         )
-        self.assertEqual(self._run(FROM_SCRATCH).verdict, "SATISFIED")
+        done = self._run(FROM_SCRATCH)
+        self.assertEqual(done.verdict, "SATISFIED", done.run_data)
 
     def test_nothing_the_agent_started_writes_after_the_timeout(self) -> None:
+        self._use_short_agent_timeout()
         late = self.tmp / "late"
         child = f"import time; time.sleep(4); open({str(late)!r}, 'w')"
         self._run(
