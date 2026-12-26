@@ -32,6 +32,7 @@ from pathlib import Path
 import re
 import shutil
 import signal
+import sys
 import tempfile
 import threading
 import time
@@ -82,6 +83,7 @@ from garden.control.loops import (
     pr_care_loop,
     read_loops,
 )
+from garden.control.partial_work_store import partial_work_opener
 from garden.control.planner import parse_work_marker
 from garden.control.pr_watch import (
     DEFAULT_TRUSTED_REVIEW_BOTS,
@@ -126,6 +128,7 @@ from garden.control.schedule_lanes import (
     split_lane_id,
     write_lane_result,
 )
+from garden.core.partial_work import PartialWorkStore
 from garden.core.spec import verify_trust_anchor
 from garden.control.state_store import (
     LOOPS_STATE_KEY,
@@ -2380,6 +2383,7 @@ def poll_worker_once(
     care_only: bool = False,
     care_repo_ids: Collection[str] | None = None,
     loop_share: tuple[str, int] | None = None,
+    open_partial_work: Callable[[str, int], PartialWorkStore] | None = None,
 ) -> dict[str, Any]:
     """Execute a single poll cycle across resolved_targets, processing up to max_issues.
 
@@ -3120,6 +3124,13 @@ def poll_worker_once(
                 work_extra["fallback_agents"] = tuple(fallback_agents)
             if fallback_agents_strict:
                 work_extra["fallback_agents_strict"] = True
+            partial_work = (
+                open_partial_work(target.repo_id, cand.number)
+                if open_partial_work is not None and not is_proposal_investigation
+                else None
+            )
+            if partial_work is not None:
+                work_extra["partial_work"] = partial_work
             work_res = work_issue(
                 target.root,
                 issue_number=cand.number,
@@ -3192,6 +3203,12 @@ def poll_worker_once(
                 ready_remove_warn = _remove_ready_label(
                     target, cand.number, ready_label=ready_label
                 )
+                if partial_work is not None:
+                    try:
+                        partial_work.clear()
+                    except (RuntimeError, OSError) as error:
+                        # The Issue is done; a leftover only takes up space.
+                        print(f"warning: saved partial work not removed: {error}", file=sys.stderr)
             if investigation_close_failed is not None:
                 repo_errors.append(
                     {
@@ -3728,6 +3745,16 @@ def run_worker(
             else None
         )
 
+        open_partial_work = (
+            partial_work_opener(
+                worker_cfg.state,
+                hub_id=effective_hub_id,
+                base_dir=catalog_path.resolve().parent if catalog_path is not None else None,
+            )
+            if worker_cfg.state is not None and effective_hub_id is not None
+            else None
+        )
+
         def _cycle(*, is_dry_run: bool) -> dict[str, Any]:
             # A one-shot run is bounded from process start, a resident worker per cycle.
             run_started = started if once or dry_run else time.monotonic()
@@ -4245,6 +4272,7 @@ def run_worker(
                     else [t.repo_id for t in resolved_targets if pr_care_loop(loops, t.repo_id) is None]
                 ),
                 loop_share=loop_share,
+                open_partial_work=open_partial_work,
             )
             if loop_cfg is not None:
                 result = result | {"loop": loop_cfg.name, "stale_loops": stale_loops}

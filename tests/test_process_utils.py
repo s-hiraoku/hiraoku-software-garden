@@ -184,6 +184,21 @@ class ProcessTreeTests(unittest.TestCase):
                 self._run(self._command("ignore"))
         self.assertFalse(_is_running(int(self.pid_file.read_text())))
 
+    def test_successful_agent_return_cleans_up_its_background_process_group(self) -> None:
+        start_child = (
+            "import pathlib, subprocess, sys, time\n"
+            "subprocess.Popen([sys.executable, '-c', sys.argv[1], sys.argv[2], 'clean'], "
+            "stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
+            "while not pathlib.Path(sys.argv[2]).exists(): time.sleep(0.02)\n"
+            "print('done')\n"
+        )
+        done = run_captured(
+            [sys.executable, "-c", start_child, _SERVER, str(self.pid_file)],
+            cwd=self.dir, env=dict(os.environ), timeout=3, cleanup_on_success=True,
+        )
+        self.assertEqual((done.returncode, done.stdout), (0, "done\n"))
+        self.assertFalse(_is_running(int(self.pid_file.read_text())))
+
     def test_finished_command_returns_its_output_and_exit_code(self) -> None:
         done = self._run(
             [sys.executable, "-c", "import sys; print('out'); print('err', file=sys.stderr); sys.exit(3)"]

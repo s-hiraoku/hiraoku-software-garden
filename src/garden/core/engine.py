@@ -62,6 +62,14 @@ from garden.core.harness import (
 )
 from garden.core.layout import resolve_garden_layout
 from garden.core.issue_criteria import extract_issue_criteria, match_criteria_reports
+from garden.core.partial_work import (
+    MAX_RESUMED_FAILURES,
+    PartialWork,
+    PartialWorkRefused,
+    PartialWorkStore,
+    apply_partial_patch,
+    capture_partial_patch,
+)
 from garden.core.plan_core import PlanValidationError, validate_work_plan
 from garden.core.spec import SpecError, TrustAnchorResult, verify_trust_anchor
 from garden.core.spec_diff import analyze_spec_diff
@@ -527,6 +535,7 @@ def run_flow(
     fallback_agents_strict: bool = False,
     issue_fetcher: Callable[[int, Path], dict[str, Any]] | None = None,
     issue_comments_fetcher: Callable[[int, Path], list[str]] | None = None,
+    partial_work: PartialWorkStore | None = None,
 ) -> EngineRunResult:
     started_dt = datetime.now(timezone.utc)
     started_mono = time.monotonic()
@@ -775,6 +784,7 @@ def run_flow(
         worktree_branch: str | None = None,
         verified_commit: str | None = None,
         agent_changed_files: list[str] | None = None,
+        partial_work_result: dict[str, Any] | None = None,
     ) -> EngineRunResult:
         finished_dt = datetime.now(timezone.utc)
         duration_sec = round(time.monotonic() - started_mono, 3)
@@ -836,6 +846,8 @@ def run_flow(
             run_data["spec_diff"] = spec_diff_payload
         if spec_diff_error is not None:
             run_data["spec_diff_error"] = spec_diff_error
+        if partial_work_result:
+            run_data["partial_work"] = partial_work_result
         if validated_plan is not None:
             run_data["plan"] = validated_plan
         if layout.mode == "external":
@@ -938,6 +950,59 @@ def run_flow(
     escalation: dict[str, Any] | None = None
     requested_report_kind = "auto"
 
+    resumed_work: PartialWork | None = None
+    # A stop that says nothing about the changes: the agent was unavailable, out of budget, or asked.
+    stopped_without_fault = False
+    partial_work_result: dict[str, Any] = {}
+
+    def _resume_partial_work(store: PartialWorkStore) -> None:
+        nonlocal resumed_work
+        try:
+            saved = store.load()
+        except (RuntimeError, OSError):
+            partial_work_result["resume"] = "load_failed"
+            return
+        if saved is None:
+            return
+        files = apply_partial_patch(
+            worktree_path,
+            target_commit,
+            eff_delegation,
+            saved.patch,
+            patch_file=run_dir / "resume.patch",
+        )
+        partial_work_result["resume"] = "resumed" if files else "not_applicable"
+        if files:
+            resumed_work = saved
+            agent_changed_paths.update(files)
+
+    def _keep_partial_work(store: PartialWorkStore, stop_reason: str) -> None:
+        """Save the unfinished changes; a failure here never changes the run's verdict."""
+        failures = 0
+        if resumed_work is not None:
+            failures = resumed_work.resumed_failures + (0 if stopped_without_fault else 1)
+        try:
+            if failures >= MAX_RESUMED_FAILURES:
+                store.clear()
+                partial_work_result["save"] = "discarded"
+                return
+            try:
+                patch = capture_partial_patch(worktree_path, target_commit, eff_delegation)
+            except PartialWorkRefused as refusal:
+                partial_work_result["save"] = str(refusal)
+                if resumed_work is None:
+                    return
+                # What this run started from is still sound, but this attempt counts.
+                patch = resumed_work.patch
+            else:
+                partial_work_result["save"] = "saved" if patch is not None else "no_changes"
+            if patch is not None:
+                store.save(PartialWork(patch, stop_reason, failures))
+            elif resumed_work is not None:
+                store.clear()
+        except (GitError, RuntimeError, OSError):
+            partial_work_result["save"] = "save_failed"
+
     def _next_step_dir(label: str) -> tuple[Path, str]:
         nonlocal step_counter
         step_counter += 1
@@ -1019,6 +1084,7 @@ def run_flow(
         agent_step: StepConfig, context: dict[str, Any]
     ) -> tuple[AgentResponse, bool]:
         nonlocal needs_human, inconclusive_occurred, escalation, validated_plan, criteria_reports
+        nonlocal stopped_without_fault
         assert agent_step.agent is not None
         candidates = _step_agent_candidates(agent_step)
         assert candidates
@@ -1028,6 +1094,8 @@ def run_flow(
         enriched_context = dict(context)
         if resolved_issue is not None and "issue" not in enriched_context:
             enriched_context["issue"] = resolved_issue
+        if resumed_work is not None:
+            enriched_context["resumed_work"] = {"stop_reason": resumed_work.stop_reason}
         if agent_step.purpose == "plan":
             enriched_context["plan_output_path"] = str((sdir / "plan.json").resolve())
 
@@ -1158,6 +1226,7 @@ def run_flow(
                     gate_ok, gate_reason = bool(gate), None
                 if not gate_ok:
                     needs_human = True
+                    stopped_without_fault = True
                     escalation = {
                         "kind": "escalation",
                         "reason": str(gate_reason or "daily_budget_exceeded"),
@@ -1236,20 +1305,21 @@ def run_flow(
                 and not attempt_mutated_worktree
             )
 
-            fallback_reason: str | None = None
-            if (
-                response.outcome == "failed"
-                and not is_last_candidate
-                and not attempt_mutated_worktree
-                and (guard_res.ok or only_zero_token_cost_unverifiable)
-                and elapsed <= eff_delegation.max_duration_sec
-            ):
-                fallback_reason = classify_agent_fallback_reason(
+            provider_failure = None
+            if response.outcome == "failed" and not attempt_mutated_worktree:
+                provider_failure = classify_agent_fallback_reason(
                     adapter=agent_cfg.adapter,
                     response=response,
                     exit_code=exit_code,
                     step_dir=attempt_dir,
                 )
+            fallback_reason = (
+                provider_failure
+                if not is_last_candidate
+                and (guard_res.ok or only_zero_token_cost_unverifiable)
+                and elapsed <= eff_delegation.max_duration_sec
+                else None
+            )
 
             recorded_step_cost = step_cost_usd
             if (
@@ -1344,6 +1414,9 @@ def run_flow(
                 # Invalidate cached check results whenever files changed
                 check_cache.clear()
 
+            # An unavailable provider did not exercise the resumed patch,
+            # including when its response had no cost for the guard to verify.
+            stopped_without_fault = provider_failure not in (None, "timeout")
             if not guard_res.ok:
                 needs_human = True
                 escalation = {
@@ -1355,6 +1428,7 @@ def run_flow(
 
             if response.outcome == "needs_spec_decision":
                 needs_human = True
+                stopped_without_fault = True
                 escalation = {
                     "kind": "spec_question",
                     "reason": "needs_spec_decision",
@@ -1531,6 +1605,16 @@ def run_flow(
                         },
                         requested_report_kind="escalation",
                     )
+
+        keeps_partial_work = (
+            partial_work is not None
+            and created_worktree
+            and eff_delegation.mode != "observe_only"
+            and bool(runnable_agent_steps)
+        )
+        if keeps_partial_work:
+            assert partial_work is not None
+            _resume_partial_work(partial_work)
 
         for step in flow.steps:
             if step.run_on_demand:
@@ -1801,6 +1885,12 @@ def run_flow(
         elif not keep_worktree:
             recorded_branch = None
 
+        if keeps_partial_work and verdict != "SATISFIED":
+            assert partial_work is not None
+            _keep_partial_work(
+                partial_work, str((escalation or {}).get("reason") or verdict.lower())
+            )
+
         return _finalize(
             verdict=verdict,
             step_records=step_records,
@@ -1812,6 +1902,7 @@ def run_flow(
             worktree_branch=recorded_branch,
             verified_commit=verified_commit,
             agent_changed_files=sorted(agent_changed_paths),
+            partial_work_result=partial_work_result,
         )
     finally:
         if created_worktree and not keep_worktree:

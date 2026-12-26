@@ -19,6 +19,7 @@ from garden.core.adapters.providers import (
 from garden.core.definition import AgentConfig
 from garden.core.env_sanitize import FORBIDDEN_ENV_ALLOW_KEYS, build_allowed_env
 from garden.core.fs_utils import atomic_write_private_bytes, ensure_no_symlink_subpath
+from garden.core.process_utils import run_captured
 
 
 PROVIDER_ADAPTERS = ("codex", "claude", "gemini", "antigravity")
@@ -92,15 +93,14 @@ def run_command_adapter(
     argv, stdin_text = prepare_provider_command(agent.adapter, agent.command, prompt_text)
 
     try:
-        proc = subprocess.run(
+        # Clean up the process group and any descendants the OS still exposes.
+        proc = run_captured(
             [*command_prefix, *argv],
             cwd=worktree,
             env=env,
             input=stdin_text,
-            capture_output=True,
-            text=True,
             timeout=agent.timeout_sec,
-            check=False,
+            cleanup_on_success=True,
         )
     except subprocess.TimeoutExpired as error:
         out_bytes = (

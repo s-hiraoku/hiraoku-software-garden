@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from pathlib import Path
 import subprocess
 
@@ -29,17 +30,20 @@ def is_valid_git_ref_name(name: str) -> bool:
     return True
 
 
-def git_run(path: Path, *args: str, text: bool = True) -> subprocess.CompletedProcess:
+def git_run(
+    path: Path, *args: str, text: bool = True, env: Mapping[str, str] | None = None
+) -> subprocess.CompletedProcess:
     return subprocess.run(
         ["git", "-C", str(path), *args],
         capture_output=True,
         text=text,
         check=False,
+        env=env,
     )
 
 
-def git_output(path: Path, *args: str) -> str:
-    result = git_run(path, *args, text=True)
+def git_output(path: Path, *args: str, env: Mapping[str, str] | None = None) -> str:
+    result = git_run(path, *args, text=True, env=env)
     if result.returncode != 0:
         raise GitError(result.stderr.strip() or f"git {' '.join(args)} failed")
     return result.stdout.strip()

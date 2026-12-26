@@ -1,4 +1,4 @@
-"""Run a command so that a timeout stops everything it started, not only itself."""
+"""Run commands and clean up their process groups and discoverable descendants."""
 
 from __future__ import annotations
 
@@ -81,6 +81,8 @@ def terminate_process_tree(proc: subprocess.Popen[str]) -> None:
     if os.name == "posix":
         root = proc.pid
         family = _family(_list_processes() or {}, root, {})
+        if proc.returncode is not None and not family:
+            return
         for sig in (signal.SIGTERM, signal.SIGKILL):
             # The group signal also covers a system without `ps`. Until `proc` is reaped
             # (at the end), its pid and group id cannot be given to another process.
@@ -115,13 +117,20 @@ def _send(kill: Callable[[int, int], None], target: int, sig: signal.Signals) ->
 
 
 def run_captured(
-    command: list[str], *, cwd: Path, env: dict[str, str], timeout: float
+    command: list[str],
+    *,
+    cwd: Path,
+    env: dict[str, str],
+    timeout: float,
+    input: str | None = None,
+    cleanup_on_success: bool = False,
 ) -> subprocess.CompletedProcess[str]:
-    """Like ``subprocess.run(capture_output=True)``, but leave no process behind on a timeout."""
+    """Capture command output and clean up discoverable processes on timeout or request."""
     proc = subprocess.Popen(
         command,
         cwd=cwd,
         env=env,
+        stdin=None if input is None else subprocess.PIPE,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
@@ -129,7 +138,7 @@ def run_captured(
         start_new_session=os.name == "posix",
     )
     try:
-        stdout, stderr = proc.communicate(timeout=timeout)
+        stdout, stderr = proc.communicate(input=input, timeout=timeout)
     except subprocess.TimeoutExpired as error:
         terminate_process_tree(proc)
         try:
@@ -141,8 +150,11 @@ def run_captured(
         # The new session keeps Ctrl-C from reaching the command by itself.
         terminate_process_tree(proc)
         raise
+    else:
+        if cleanup_on_success:
+            terminate_process_tree(proc)
     finally:
-        for stream in (proc.stdout, proc.stderr):
+        for stream in (proc.stdin, proc.stdout, proc.stderr):
             if stream is not None:
                 stream.close()
     return subprocess.CompletedProcess(command, proc.returncode, stdout, stderr)
