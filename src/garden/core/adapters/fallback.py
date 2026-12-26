@@ -39,7 +39,7 @@ _RATE_LIMIT_RE = re.compile(
     r"|\btoo many requests\b"
     r"|\b(?:http(?:[/\s]?\d(?:\.\d)?)?|status(?:\s+code)?|api\s+error|error|code)[\"']?\s*[:=\s]\s*429\b"
     r"|\busage limit\b"
-    r"|\bhit your limit\b"
+    r"|\bhit your (?:[^.\n]{0,40} )?limit\b"
     r"|\breached your [^.\n]{0,40}limit\b"
     r"|\blimit reached\b"
     r"|\bout of extra usage\b"

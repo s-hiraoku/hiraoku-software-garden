@@ -257,6 +257,18 @@ class FallbackClassifierUnitTests(unittest.TestCase):
             "rate_limit",
         )
 
+        for limit in ("5-hour limit · resets 2:10pm (UTC)", "weekly limit"):
+            with self.subTest(limit=limit):
+                claude_rl = AgentResponse(
+                    outcome="failed",
+                    summary="claude adapter did not emit a valid Garden JSON response "
+                    f"(exit_code=1): You've hit your {limit}",
+                )
+                self.assertEqual(
+                    classify_agent_fallback_reason(adapter="claude", response=claude_rl, exit_code=1),
+                    "rate_limit",
+                )
+
         gemini_rl = AgentResponse(
             outcome="failed",
             summary="gemini adapter did not emit a valid Garden JSON response (exit_code=1)",

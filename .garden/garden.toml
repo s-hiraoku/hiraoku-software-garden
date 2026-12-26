@@ -44,7 +44,6 @@ forbidden_paths = [
 ]
 max_retries = 2
 max_duration_sec = 3600
-max_cost_usd = 3.0  # 効かない。main の CLI が v0.13.0 になる前の自己検証が必須とするためだけに残す（次の PR で消す）
 require_checks = ["catalog_compat", "unit_integration", "formal_invariants"]
 
 [checks.catalog_compat]
