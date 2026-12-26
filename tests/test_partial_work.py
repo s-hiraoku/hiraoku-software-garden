@@ -176,6 +176,23 @@ class ResumePartialWorkTests(unittest.TestCase):
         self.assertIsNone(self.store.work)
         self.assertEqual(self._run(FROM_SCRATCH).verdict, "SATISFIED")
 
+    def test_resumed_changes_are_dropped_when_the_failed_check_aborts_the_flow(self) -> None:
+        toml = self.repo / ".garden" / "garden.toml"
+        with toml.open("a", encoding="utf-8") as file:
+            file.write(
+                '\n[flows.implement]\nscope = "all_specs"\n'
+                '[[flows.implement.steps]]\nid = "implement"\ntype = "agent"\n'
+                'agent = "claude"\npurpose = "implement"\n'
+                '[[flows.implement.steps]]\nid = "verify"\ntype = "check"\n'
+                'check = "verify_app"\non_fail = "abort"\n'
+            )
+        _git(self.repo, "commit", "-qam", "abort on a failed check")
+        self._stop_half_done()
+        res = self._run(PRELUDE + _answer())
+        self.assertEqual(res.verdict, "ABORTED", res.run_data)
+        self.assertEqual(res.run_data["partial_work"], "discarded")
+        self.assertIsNone(self.store.work)
+
     def test_a_resumed_run_that_times_out_saves_its_progress(self) -> None:
         self._use_short_time_limit()
         self._stop_half_done()

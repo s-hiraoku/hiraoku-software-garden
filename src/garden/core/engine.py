@@ -942,6 +942,7 @@ def run_flow(
     inconclusive_occurred = False
     failed_occurred = False
     aborted = False
+    aborted_on_fail = False
     escalation: dict[str, Any] | None = None
     requested_report_kind = "auto"
 
@@ -1542,7 +1543,7 @@ def run_flow(
 
                     # res.status == "failed"
                     if step.on_fail == "abort":
-                        aborted = True
+                        aborted = aborted_on_fail = True
                         escalation = {
                             "kind": "escalation",
                             "reason": f"aborted_on_fail:{step.id}",
@@ -1751,7 +1752,7 @@ def run_flow(
                 target_commit,
                 eff_delegation,
                 resumed=resumed,
-                checks_failed=verdict == "UNSATISFIED",
+                checks_failed=aborted_on_fail or verdict == "UNSATISFIED",
             )
 
         return _finalize(
