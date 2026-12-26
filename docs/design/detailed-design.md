@@ -699,7 +699,7 @@ CLI は `response.json` の `changed_files` を信頼せず、必ずワークツ
 
 ### 6.1 Run Artifacts のディレクトリ規約
 
-ローカル実行・GitHub Actions Artifacts ともに同一レイアウトを出力します。
+ローカル実行と GitHub Actions は、同じレイアウトで出力します。GitHub Actions の Artifact に保存するのは `run.json` と `summary.md` だけです。エージェントとチェックの生の出力（`steps/`）は保存しません。
 
 ```text
 .garden/runs/<run-id>/
