@@ -24,12 +24,14 @@ If the Issue or review feedback contradicts an Approved Specification, **do not 
 
 ## 2. Judge Scope and Choose Skills from the Toolbox
 
-Review `## Required Step Skills` (read all listed files first if present) and `## Available Skills (Toolbox)` (read **only** the `SKILL.md` files relevant to this task):
+Review `## Required Step Skills` (read all listed files first if present) and `## Available Skills (Toolbox)`. Use the `pstack` harness skills deliberately according to the task, while always letting `## Delegation Boundaries` (and the ban on external Git/GitHub actions) override any skill instruction:
 
-- **Small, well-scoped change** (e.g., adding focused unit tests, fixing an obvious 1-file bug, small refactor): Keep design brief, optionally read `tdd` to write a tight failing test first, and make the minimal change.
-- **Interface, schema, or architecture change**: Read `codebase-design` and/or `domain-modeling` from the Toolbox before editing so module boundaries and terminology stay clean.
-- **Unclear bug or failing check / CI regression**: Read `diagnosing-bugs` from the Toolbox; reproduce the failure first, isolate the root cause, fix it cleanly, and add a regression test.
-- **Multi-file or complex feature work**: Read `poteto-mode` (or other relevant harness skills) to sequence small, independently verifiable units.
+- **Standard implementation & multi-step fixes (`implement`, non-trivial `pr_fix`)**: Read and follow `poteto-mode` from the Toolbox to break work into small, independently verifiable units. When subagent/skill tools (`Agent`, `Skill`) are allowed in the runtime, use them for independent review and verification passes; if disallowed, run the same structured checks in a single pass.
+- **Behavior testing & verification skills**: Run any relevant target verification skill (e.g., `verify-*`) to prove real behavior. If no verification skill exists yet and the skill directory is within `allowed_paths`, use `create-verification-skill` to add one.
+- **Maintaining verification skills after behavior/spec changes**: When a change adds or alters user-facing behavior, CLI flags, schemas, or contracts, read and apply `maintain-verification-skill` so the target verification skill stays in sync. If the verification skill path is outside `allowed_paths` or inside `forbidden_paths`, do not touch it; instead note the required maintenance in `summary`.
+- **Formal verification of critical invariants**: When changing state transitions, trust/approval gates, permission boundaries, or safety invariants — or when the Issue requests formal verification — read and apply `create-formal-verification-skill`. If an existing formal verifier is in `forbidden_paths`, never modify or weaken it; document the proposed invariant update in `summary`.
+- **Bug fixes, CI/review feedback, and sedimentation**: Read `correct` (and `diagnosing-bugs` when the root cause is unclear) to reproduce first, fix cleanly, and sediment the failure class into deterministic checks or regression tests.
+- **Focused edits & design**: For small 1-file changes, keep overhead minimal (optionally `tdd`); for interface/schema/architecture changes, consult `codebase-design` / `domain-modeling`.
 
 Never read unrelated Toolbox skills just for completeness.
 
