@@ -51,6 +51,15 @@ def select_analysis_agent(definition: GardenDefinition, agent_name: str | None) 
     return definition.agents[name]
 
 
+def _regions(entry: Mapping[str, Any]) -> dict[str, tuple[str, ...]]:
+    raw = entry.get("regions")
+    return {
+        path: tuple(u for u in units if isinstance(u, str))
+        for path, units in (raw.items() if isinstance(raw, dict) else ())
+        if isinstance(units, list)
+    }
+
+
 def _text(item: ScheduleItem) -> IssueText:
     return IssueText(item.candidate.number, item.candidate.title, item.candidate.body)
 
@@ -125,6 +134,9 @@ def estimate_scopes(
                 (tuple(entry["paths"]) or None) if current else None,
                 tuple(entry["depends_on"]),
                 entry["digest"] if current else None,
+                _regions(entry) if current else {},
+                tuple(u for u in entry.get("uses") or () if isinstance(u, str)),
+                entry["base_sha"],
             )
     return result
 

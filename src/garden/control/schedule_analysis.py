@@ -7,6 +7,7 @@ entry. Without a usable answer the Issue's scope is unknown, so it runs serially
 
 from __future__ import annotations
 
+import ast
 from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -29,11 +30,12 @@ from garden.control.schedule import paths_overlap
 
 ANALYSIS_SCHEMA = "garden-schedule-analysis/1"
 # Part of the cache key: raise it when the instructions change.
-PROMPT_VERSION = 1
+PROMPT_VERSION = 2
 ANALYSIS_TIMEOUT_SEC = 600
 
 MAX_PATHS = 50
 MAX_PATH_CHARS = 200
+MAX_UNITS = 30
 MAX_DEPENDENCIES = 20
 MAX_REASON_CHARS = 300
 MAX_BODY_CHARS = 8000
@@ -83,6 +85,15 @@ def _clean_path(raw: Any) -> str | None:
     return "/".join(parts) + ("/" if text.endswith("/") else "")
 
 
+def _clean_names(raw: Any) -> list[str]:
+    """Unit names; empty (unknown) when any entry is unusable or there are too many."""
+    if not isinstance(raw, list) or len(raw) > MAX_UNITS:
+        return []
+    if not all(isinstance(n, str) and 0 < len(n.strip()) <= MAX_PATH_CHARS for n in raw):
+        return []
+    return sorted({n.strip() for n in raw})
+
+
 def parse_analysis(text: str, asked: Collection[int]) -> dict[int, dict[str, Any]] | None:
     """Read the last analysis object in the agent's output, and drop what does not fit.
 
@@ -130,6 +141,17 @@ def parse_analysis(text: str, asked: Collection[int]) -> dict[int, dict[str, Any
             if isinstance(reason, str)
             else "",
         }
+        raw_regions = item.get("regions")
+        regions = {
+            path: names
+            for key, value in (raw_regions.items() if isinstance(raw_regions, dict) else ())
+            if (path := _clean_path(key)) in paths and (names := _clean_names(value))
+        }
+        if regions:
+            found[number]["regions"] = regions
+            uses = _clean_names(item.get("uses"))
+            if uses:
+                found[number]["uses"] = uses
     return found
 
 
@@ -150,6 +172,8 @@ def build_analysis_prompt(issues: Sequence[IssueText]) -> str:
             {
                 "number": issues[0].number,
                 "paths": ["src/app/store.py", "tests/test_store.py", "docs/guides/"],
+                "regions": {"src/app/store.py": ["Store", "load_store"], "docs/x.md": ["Saving"]},
+                "uses": ["StoreError"],
                 "depends_on": [],
                 "reason": "one short sentence",
             }
@@ -169,6 +193,11 @@ def build_analysis_prompt(issues: Sequence[IssueText]) -> str:
             "  this repository updates together with such a change. Name files, or a directory that",
             "  ends with `/` when you cannot tell which files in it. No wildcards. Leave the list",
             "  empty when you cannot tell.",
+            "- `regions`: for each existing Python or Markdown file in `paths`, everything the change",
+            "  will edit in it: names of top-level functions, classes or variables, or Markdown",
+            "  heading texts. Leave a file out when you cannot tell, or when the change adds new",
+            "  definitions or sections to it, or edits anything else in it.",
+            "- `uses`: names of functions, classes or variables whose behavior the change relies on.",
             "- `depends_on`: numbers of Issues in this repository that must be finished before this",
             "  one can be implemented. Only list what the text or the code shows to be required.",
             "  Do not list parent or tracking Issues, Issues that are merely related, or Issues that",
@@ -344,3 +373,244 @@ def summarize_accuracy(records: Sequence[Mapping[str, Any]]) -> dict[str, Any] |
         "rate": round(foreseen / changed, 3) if changed else None,
         "fully_foreseen_prs": sum(r.get("changed") == r.get("foreseen") for r in records),
     }
+# Whether two changes to one file are independent (worker-schedule design §5.6). A file is
+# split into units: the top-level definitions and imported names of a Python file, or the
+# sections of a Markdown file. Anything that cannot be decided is a reason to wait, so an
+# empty list of reasons is the only proof of independence.
+
+# Everything of a file that belongs to no named unit: other statements, a Markdown preamble.
+MODULE_UNIT = "<module>"
+SECTION_SEPARATOR = " > "
+_HEADING_RE = re.compile(r"^(#{1,6})[ \t]+(.*?)[ \t#]*$")
+_FENCE_RE = re.compile(r"^[ \t]*(```|~~~)")
+
+
+@dataclass(frozen=True)
+class FileChange:
+    """One file of a pull request. A text is None when the file does not exist on that side."""
+
+    path: str
+    base: str | None
+    head: str | None
+
+
+@dataclass(frozen=True)
+class _Unit:
+    text: str
+    names: frozenset[str]  # identifiers the unit refers to
+    mutable: bool = False  # a module variable that code could change
+
+
+def is_splittable(path: str) -> bool:
+    return path.endswith((".py", ".md"))
+
+
+def _identifiers(node: ast.AST) -> set[str]:
+    found: set[str] = set()
+    for child in ast.walk(node):
+        if isinstance(child, ast.Name):
+            found.add(child.id)
+        elif isinstance(child, ast.Attribute):
+            found.add(child.attr)
+        elif isinstance(child, ast.alias):
+            found.add(child.name.rpartition(".")[2])
+    return found
+
+
+def _is_constant(node: ast.expr | None) -> bool:
+    if isinstance(node, ast.Constant):
+        return True
+    return isinstance(node, ast.Tuple) and all(_is_constant(item) for item in node.elts)
+
+
+def _split_python(text: str) -> dict[str, _Unit] | None:
+    try:
+        tree = ast.parse(text)
+    except (SyntaxError, ValueError):
+        return None
+    lines = text.split("\n")
+    rebound = {name for node in ast.walk(tree) if isinstance(node, ast.Global) for name in node.names}
+    units: dict[str, _Unit] = {}
+    rest: list[str] = []
+
+    for node in tree.body:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            start = min([node.lineno, *(d.lineno for d in node.decorator_list)])
+            added = {
+                node.name: _Unit(
+                    "\n".join(lines[start - 1 : node.end_lineno]), frozenset(_identifiers(node))
+                )
+            }
+        elif isinstance(node, (ast.Import, ast.ImportFrom)):
+            source = f"{'.' * getattr(node, 'level', 0)}{getattr(node, 'module', None) or ''}"
+            if any(alias.name == "*" for alias in node.names):
+                return None
+            added = {
+                alias.asname or alias.name.partition(".")[0]: _Unit(
+                    f"{source}:{alias.name}:{alias.asname}", frozenset()
+                )
+                for alias in node.names
+            }
+        elif isinstance(node, (ast.Assign, ast.AnnAssign)) and all(
+            isinstance(t, ast.Name)
+            for t in (node.targets if isinstance(node, ast.Assign) else [node.target])
+        ):
+            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+            added = {
+                t.id: _Unit(
+                    ast.dump(node),
+                    frozenset(_identifiers(node) - {t.id}),
+                    mutable=t.id in rebound or not _is_constant(node.value),
+                )
+                for t in targets
+                if isinstance(t, ast.Name)
+            }
+        else:
+            rest.append(ast.dump(node))
+            continue
+        if units.keys() & added.keys():
+            return None  # redefined names (overloads, fallbacks) have no single place
+        units.update(added)
+    units[MODULE_UNIT] = _Unit("\n".join(rest), frozenset())
+    return units
+
+
+def _split_markdown(text: str) -> dict[str, _Unit] | None:
+    bodies: dict[str, list[str]] = {MODULE_UNIT: []}
+    stack: list[tuple[int, str]] = []
+    current = MODULE_UNIT
+    fence: str | None = None
+    for line in text.split("\n"):
+        mark = _FENCE_RE.match(line)
+        if mark:
+            fence = None if fence == mark[1] else (fence or mark[1])
+        heading = None if fence or mark else _HEADING_RE.match(line)
+        if heading:
+            level = len(heading[1])
+            stack = [(lv, title) for lv, title in stack if lv < level] + [(level, heading[2])]
+            current = SECTION_SEPARATOR.join(title for _, title in stack)
+            if current in bodies:
+                return None
+            bodies[current] = []
+        bodies[current].append(line)
+    return {
+        key: _Unit("\n".join(body).rstrip(), frozenset()) for key, body in bodies.items()
+    }
+
+
+def _split(path: str, text: str) -> dict[str, _Unit] | None:
+    if path.endswith(".py"):
+        return _split_python(text)
+    if path.endswith(".md"):
+        return _split_markdown(text)
+    return None
+
+
+def _changed(base: Mapping[str, _Unit], head: Mapping[str, _Unit]) -> set[str]:
+    return {
+        key
+        for key in base.keys() | head.keys()
+        if key not in base or key not in head or base[key].text != head[key].text
+    }
+
+
+def _resolve_section(wanted: str, units: Mapping[str, _Unit]) -> str | None:
+    """The one section that `wanted` (a heading, or a heading path) names."""
+    title = wanted.lstrip("#").strip()
+    found = [
+        key
+        for key in units
+        if key != MODULE_UNIT and (key == title or key.endswith(SECTION_SEPARATOR + title))
+    ]
+    return found[0] if len(found) == 1 else None
+
+
+def _nested(left: str, right: str) -> bool:
+    return (
+        left == right
+        or left.startswith(right + SECTION_SEPARATOR)
+        or right.startswith(left + SECTION_SEPARATOR)
+    )
+
+
+def independence_reasons(
+    *,
+    planned_units: Mapping[str, Sequence[str]],
+    planned_texts: Mapping[str, str | None],
+    uses: Sequence[str],
+    changes: Sequence[FileChange],
+) -> list[str]:
+    """Why the planned change must wait for the pull request; empty when they are independent.
+
+    `planned_units` names, for every file both sides change, what the planned change edits.
+    `changes` holds the pull request's Markdown and Python files, shared or not: a Python
+    name it changes anywhere may be an interface the planned change uses.
+    """
+    reasons: set[str] = set()
+    by_path = {change.path: change for change in changes}
+    pr_names: set[str] = set()  # Python names the PR adds, removes or changes
+    pr_references: set[str] = set()  # identifiers used by what the PR changes
+    pr_mutable: set[str] = set()
+
+    split: dict[str, tuple[dict[str, _Unit], dict[str, _Unit], set[str]]] = {}
+    for change in changes:
+        base = _split(change.path, change.base) if change.base is not None else {}
+        head = _split(change.path, change.head) if change.head is not None else {}
+        if base is None or head is None:
+            reasons.add(f"unparsable:{change.path}")
+            continue
+        changed = _changed(base, head)
+        split[change.path] = (base, head, changed)
+        if change.path.endswith(".py"):
+            pr_names |= changed - {MODULE_UNIT}
+            for name in changed:
+                for side in (base, head):
+                    if name in side:
+                        pr_references |= side[name].names
+
+    for path, wanted in sorted(planned_units.items()):
+        text = planned_texts.get(path)
+        if not is_splittable(path):
+            reasons.add(f"unsupported_file:{path}")
+            continue
+        if not wanted:
+            reasons.add(f"regions_unknown:{path}")
+            continue
+        change = by_path.get(path)
+        units = _split(path, text) if text is not None else None
+        if change is None or change.base is None or change.head is None or units is None:
+            reasons.add(f"unreadable_or_new_file:{path}")
+            continue
+        if path not in split:
+            continue  # already reported as unparsable
+        changed = split[path][2]
+        if MODULE_UNIT in changed:
+            reasons.add(f"module_level_changed:{path}")
+        for name in wanted:
+            if path.endswith(".md"):
+                key = _resolve_section(name, units)
+                if key is None:
+                    reasons.add(f"unit_not_found:{path}::{name}")
+                    continue
+                reasons.update(
+                    f"same_unit:{path}::{key}"
+                    for other in changed
+                    if other != MODULE_UNIT and _nested(key, other)
+                )
+                continue
+            unit = units.get(name)
+            if unit is None or name == MODULE_UNIT:
+                reasons.add(f"unit_not_found:{path}::{name}")
+                continue
+            if name in pr_names:
+                reasons.add(f"same_unit:{path}::{name}")
+            if name in pr_references:
+                reasons.add(f"used_by_pr:{path}::{name}")
+            reasons.update(f"uses_changed:{path}::{other}" for other in unit.names & pr_names)
+            pr_mutable = {
+                key for key, other in units.items() if other.mutable and key in pr_references
+            }
+            reasons.update(f"shared_state:{path}::{key}" for key in unit.names & pr_mutable)
+    if any(path.endswith(".py") for path in planned_units):
+        reasons.update(f"uses_changed:{name}" for name in set(uses) & pr_names)
+    return sorted(reasons)

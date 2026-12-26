@@ -238,6 +238,7 @@ class PrSnapshot:
     review_threads_complete: bool = True
     review_threads_error: str | None = None
     pending_criteria: int = 0
+    closes: tuple[int, ...] = ()  # the Issue the body's first line closes
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -1297,6 +1298,10 @@ def build_pr_snapshot(
         review_threads_complete=review_threads_complete,
         review_threads_error=review_threads_error,
         pending_criteria=count_pending_criteria(str(pr_view_data.get("body") or "")),
+        closes=tuple(
+            int(number)
+            for number in re.findall(r"\ACloses #(\d+)\b", str(pr_view_data.get("body") or ""))
+        ),
     )
 
 
@@ -3100,6 +3105,28 @@ def watch_pr(
             }
 
         classification = classify_pr_snapshot(snapshot, require_review=require_review)
+        hold = None
+        if classification["status"] == "merge_ready" and snapshot.closes and pr_repo_id:
+            # Imported late: the module builds on this one's `gh` runner.
+            from garden.control.schedule_inputs import hold_parallel_pr
+
+            hold = hold_parallel_pr(
+                root,
+                repo_identity=pr_repo_id,
+                gh_repo=gh_repo,
+                pr_number=pr_number,
+                head_ref=snapshot.head_ref_name,
+                head_sha=snapshot.head_ref_oid,
+                base_ref=snapshot.base_ref_name,
+                closes=snapshot.closes,
+                trusted_reviewers=trusted_reviewers,
+            )
+            if hold is not None and hold.behind:
+                # The fix round merges the base branch and runs the checks on the result.
+                snapshot = replace(snapshot, merge_state_status="BEHIND")
+                classification = classify_pr_snapshot(snapshot, require_review=require_review)
+            elif hold is not None:
+                classification = {"status": "waiting", "reasons": list(hold.reasons)}
         status = classification["status"]
         cancelled_reasons = [
             r
@@ -3239,7 +3266,23 @@ def watch_pr(
             label_res = _remove_stale_pr_ready_label(
                 pr_number, classification["reasons"], cwd=root, gh_repo=gh_repo
             )
-            if once:
+            if hold is not None:
+                marker = (
+                    f"<!-- garden:v1 kind=pr_watch_parallel_hold pr={pr_number}{hub_marker_attr} -->"
+                )
+                comments = fetch_github_issue_comments(pr_number, cwd=root, gh_repo=gh_repo)
+                if not any(marker in comment for comment in comments):
+                    _post_pr_comment(
+                        pr_number,
+                        f"{marker}\n"
+                        "### [Garden] 先行する PR を待っています\n\n"
+                        f"- 理由: `{', '.join(classification['reasons'])}`\n"
+                        "- 先行する PR の変更を取り込んで確認するまで、`garden:pr-ready` は付けません。\n",
+                        cwd=root,
+                        gh_repo=gh_repo,
+                    )
+            # A prior PR is merged by a person: polling here would end in `garden:needs-human`.
+            if once or hold is not None:
                 return {
                     "pr_number": pr_number,
                     "pr_url": snapshot.url,

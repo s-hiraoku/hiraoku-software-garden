@@ -39,6 +39,8 @@ class OpenPullRequest:
     files: tuple[str, ...] | None  # None: changed files could not be read
     by_worker: bool
     issues: tuple[IssueRef, ...] = ()  # Issues this PR closes
+    head_sha: str = ""
+    base_sha: str = ""
 
 
 @dataclass(frozen=True)
@@ -92,7 +94,7 @@ def _label(ref: IssueRef, repo: str) -> str:
     return f"#{ref.number}" if ref.repo == repo else f"{ref.repo}#{ref.number}"
 
 
-def _contains(outer: str, inner: str) -> bool:
+def path_contains(outer: str, inner: str) -> bool:
     """True when `inner` is `outer` or lies under the directory `outer`."""
     base = outer.rstrip("/")
     return inner.rstrip("/") == base or inner.startswith(base + "/")
@@ -103,14 +105,14 @@ def _scope(
 ) -> tuple[str, ...] | None:
     if paths is None:
         return None
-    return tuple(p for p in paths if not any(_contains(i, p) for i in ignore))
+    return tuple(p for p in paths if not any(path_contains(i, p) for i in ignore))
 
 
 def paths_overlap(left: tuple[str, ...] | None, right: tuple[str, ...] | None) -> bool:
     """None is an unknown scope, which overlaps everything in the same garden."""
     if left is None or right is None:
         return True
-    return any(_contains(a, b) or _contains(b, a) for a in left for b in right)
+    return any(path_contains(a, b) or path_contains(b, a) for a in left for b in right)
 
 
 def _reachable(start: IssueRef, edges: Mapping[IssueRef, set[IssueRef]]) -> set[IssueRef]:
@@ -135,6 +137,7 @@ def build_schedule(
     allowed_paths: Mapping[str, Sequence[str]] | None = None,
     deferred: Collection[IssueRef] = (),
     unreadable_dependencies: Collection[IssueRef] = (),
+    independent: Collection[tuple[IssueRef, int]] = (),
 ) -> SchedulePlan:
     """Choose this run's Issues, explain the waiting ones, and split them into lanes.
 
@@ -142,6 +145,8 @@ def build_schedule(
     completed; a missing entry means its state is unreadable, so it is waited for.
     `deferred` are Issues the previous run passed over; they are ordered last.
     `unreadable_dependencies` are candidates whose dependency list could not be read; they wait.
+    `independent` holds (Issue, worker PR number) pairs that share files but were shown to edit
+    independent parts of them (§5.6).
     """
     completed = completed_dependencies or {}
     by_ref = {c.ref: c for c in candidates}
@@ -211,6 +216,8 @@ def build_schedule(
             if pr.repo != ref.repo:
                 continue
             if not paths_overlap(scopes[ref], _scope(pr.files, settings.overlap_ignore)):
+                continue
+            if (ref, pr.number) in independent:
                 continue
             if pr.by_worker:
                 reasons.append(f"waiting_merge:#{pr.number}")

@@ -1,31 +1,42 @@
 """Collect the inputs of the worker execution plan from GitHub (worker-schedule design §4.1).
 
-Read-only: every call is a GET. The plan itself is built by the pure functions in
-`garden.control.schedule`. A lookup that fails makes the Issue wait; it never means "no dependency"
+Every call is a GET, except the marker comment of a parallel launch. The plan itself is built by
+the pure functions in `garden.control.schedule`. A lookup that fails makes the Issue wait; it never means "no dependency"
 or "no overlap".
 """
 
 from __future__ import annotations
 
-from collections.abc import Collection, Mapping, Sequence
-from dataclasses import dataclass, replace
+import base64
+from collections.abc import Callable, Collection, Mapping, Sequence
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 import json
+from pathlib import Path
 import re
 from typing import Any, Protocol
+from urllib.parse import quote
 import uuid
 
 from garden.core.fs_utils import is_strict_int
 from garden.control.planner import parse_work_marker
 from garden.control.pr_watch import _run_gh
+from garden.control.report import _fetch_github_issue_comments_checked
 from garden.control.schedule import (
     IssueRef,
     OpenPullRequest,
     ScheduleCandidate,
     ScheduleSettings,
     build_schedule,
+    path_contains,
+    paths_overlap,
 )
-from garden.control.schedule_analysis import IssueText
+from garden.control.schedule_analysis import (
+    FileChange,
+    IssueText,
+    independence_reasons,
+    is_splittable,
+)
 from garden.control.wake import WORKER_BRANCH_PREFIX
 
 NEEDS_HUMAN_LABEL = "garden:needs-human"
@@ -153,6 +164,8 @@ def fetch_open_worker_prs(target: _Target) -> tuple[OpenPullRequest, ...]:
                 number=number,
                 files=fetch_pr_files(target, number),
                 by_worker=True,
+                head_sha=str(head.get("sha") or ""),
+                base_sha=str((pr.get("base") or {}).get("sha") or ""),
                 issues=tuple(
                     IssueRef(target.repo_id, int(closed))
                     for closed in _CLOSES_RE.findall(str(pr.get("body") or ""))
@@ -197,6 +210,11 @@ class IssueScope:
     paths: tuple[str, ...] | None = None
     depends_on: tuple[int, ...] = ()  # Issues of the same repository
     digest: str | None = None  # `IssueText.digest` of the text it was estimated from
+    # Per path, the definitions or sections to be edited, and the names relied on (§5.6).
+    regions: Mapping[str, tuple[str, ...]] = field(default_factory=dict)
+    uses: tuple[str, ...] = ()
+    base_sha: str = ""  # the commit the estimate was made from
+    peers: bool = False  # the plan works on another Issue of the same repository
 
 
 def item_ref(item: ScheduleItem) -> IssueRef:
@@ -317,6 +335,7 @@ def plan_worker_run(
     """Return the plan as stored in `schedule.plan`."""
     scopes = scopes or {}
     estimated, edges, completed, warnings = _add_estimated_dependencies(inputs, scopes)
+    region_checks = collect_region_checks(inputs, scopes, settings.overlap_ignore)
     candidates = [
         _schedule_candidate(
             item, edges[item_ref(item)], scopes.get(item_ref(item), IssueScope()).paths
@@ -332,6 +351,7 @@ def plan_worker_run(
         allowed_paths=allowed_paths,
         deferred=deferred,
         unreadable_dependencies=inputs.unreadable,
+        independent=independent_pairs(region_checks),
     )
     planned = plan.to_dict()
     planned["warnings"] = sorted({*planned["warnings"], *warnings})
@@ -349,14 +369,32 @@ def plan_worker_run(
                 "paths": list(scope.paths) if scope.paths else None,
                 "depends_on": list(estimated[IssueRef(lane.repo, number)]),
                 "digest": scope.digest,
+                "regions": {path: list(units) for path, units in scope.regions.items()},
+                "uses": list(scope.uses),
+                "base_sha": scope.base_sha,
             }
             for lane in plan.lanes
             for number in lane.issues
             for scope in [scopes.get(IssueRef(lane.repo, number), IssueScope())]
         ],
         "after_merge": _startable_after_merge(
-            candidates, completed, inputs.unreadable, inputs.open_prs, settings
+            candidates,
+            completed,
+            inputs.unreadable,
+            inputs.open_prs,
+            settings,
+            independent_pairs(region_checks),
         ),
+        # Why each shared file did or did not let an Issue start next to a PR, and at which versions.
+        "region_checks": region_checks,
+    }
+
+
+def independent_pairs(checks: Sequence[Mapping[str, Any]]) -> set[tuple[IssueRef, int]]:
+    return {
+        (IssueRef(check["repo"], check["issue"]), check["pr"])
+        for check in checks
+        if check["independent"]
     }
 
 
@@ -369,6 +407,15 @@ def planned_scope(plan: Mapping[str, Any], ref: IssueRef) -> IssueScope:
                 tuple(paths) if paths else None,
                 tuple(entry.get("depends_on") or ()),
                 entry.get("digest"),
+                {p: tuple(u) for p, u in (entry.get("regions") or {}).items()},
+                tuple(entry.get("uses") or ()),
+                str(entry.get("base_sha") or ""),
+                any(
+                    number != ref.number
+                    for lane in plan.get("lanes") or ()
+                    if lane["repo"] == ref.repo
+                    for number in lane["issues"]
+                ),
             )
     return IssueScope()
 
@@ -395,6 +442,7 @@ def _startable_after_merge(
     unreadable: Collection[IssueRef],
     open_prs: Sequence[OpenPullRequest],
     settings: ScheduleSettings,
+    independent: Collection[tuple[IssueRef, int]] = (),
 ) -> list[dict[str, Any]]:
     """For each worker PR, the waiting Issues that merging it alone would let start.
 
@@ -409,6 +457,7 @@ def _startable_after_merge(
             open_prs=prs,
             settings=unlimited,
             unreadable_dependencies=unreadable,
+            independent=independent,
         )
         return {IssueRef(lane.repo, number) for lane in plan.lanes for number in lane.issues}
 
@@ -439,7 +488,7 @@ def recheck_before_launch(
     """Read one planned Issue's dependencies and the garden's worker PRs again (§7.3).
 
     Returns why it must wait after all; empty when it may start. Raises `ScheduleInputError`
-    when a lookup fails.
+    when a lookup fails. An Issue that may start next to another PR is marked first (§7.7).
     """
     target = item.target
     completed = fetch_issue_dependencies(target, item.candidate.number, garden_ids=garden_ids)
@@ -454,10 +503,270 @@ def recheck_before_launch(
     for number in {*(marker or {}).get("depends_on", ()), *scope.depends_on}:
         dep = IssueRef(target.repo_id, number)
         completed[dep] = completed.get(dep, True) and _is_completed(_get_issue(target, number))
+    prs = fetch_open_worker_prs(target)
+    # The PR may have moved since the plan, so its diff is compared again.
+    independent = {
+        (item_ref(item), pr.number)
+        for pr in prs
+        if scope.paths
+        and shared_files(scope.paths, pr.files or (), settings.overlap_ignore)
+        and check_regions(
+            target,
+            pr,
+            paths=scope.paths,
+            regions=scope.regions,
+            uses=scope.uses,
+            planned_sha=scope.base_sha,
+            ignore=settings.overlap_ignore,
+        )["independent"]
+    }
     plan = build_schedule(
         [_schedule_candidate(item, completed.keys(), scope.paths)],
         completed_dependencies=completed,
-        open_prs=fetch_open_worker_prs(target),
+        open_prs=prs,
         settings=settings,
+        independent=independent,
     )
-    return plan.waiting[0].reasons if plan.waiting else ()
+    if plan.waiting:
+        return plan.waiting[0].reasons
+    # A PR that may run into this one has to be found again after the work (§7.7).
+    if scope.peers or prs:
+        announce_parallel(target, item.candidate.number, settings.overlap_ignore)
+    return ()
+
+
+# Work on one file in parallel with an open worker PR (§5.6, §7.7). Before a launch,
+# `check_regions` compares a PR's actual diff with an Issue's estimate. The worker then leaves
+# a marker on the Issue (the one write here), and `hold_parallel_pr` keeps the later PR from
+# `garden:pr-ready` until the earlier one is merged and the later one was checked with it.
+
+MAX_COMPARED_FILES = 30
+# GitHub's compare answer lists at most this many files.
+_MAX_COMPARE_FILES = 300
+_MARKER_RE = re.compile(r"<!-- garden:parallel v1 issue=(\d+)(?: ignore=(\S*))? -->")
+
+
+@dataclass(frozen=True)
+class _Repo:
+    repo_id: str
+    root: Any
+    repo_identity: str
+
+
+def _text_at(target: Any, path: str, sha: str) -> str | None:
+    """The file at `sha`; None when it does not exist there."""
+    try:
+        entry = _get(target, f"contents/{quote(path)}?ref={quote(sha)}")
+    except ScheduleInputError as error:
+        if "HTTP 404" in str(error):
+            return None
+        raise
+    if not isinstance(entry, dict) or entry.get("encoding") != "base64":
+        raise ScheduleInputError(f"contents/{path}: not a readable file")
+    try:
+        return base64.b64decode(str(entry.get("content") or "")).decode("utf-8")
+    except ValueError as error:
+        raise ScheduleInputError(f"contents/{path}: {error}") from error
+
+
+def _merge_base(target: Any, base: str, head: str) -> str:
+    compared = _get(target, f"compare/{quote(base)}...{quote(head)}?per_page=1")
+    sha = (compared.get("merge_base_commit") or {}).get("sha") if isinstance(compared, dict) else None
+    if not isinstance(sha, str) or not sha:
+        raise ScheduleInputError("compare: no merge base")
+    return sha
+
+
+def shared_files(
+    paths: Collection[str], files: Collection[str], ignore: Collection[str] = ()
+) -> list[str]:
+    """The `files` that lie under `paths`, without the ignored ones."""
+    return sorted(
+        name
+        for name in set(files)
+        if any(path_contains(path, name) for path in paths)
+        and not any(path_contains(i, name) for i in ignore)
+    )
+
+
+def check_regions(
+    target: Any,
+    pr: OpenPullRequest,
+    *,
+    paths: Sequence[str],
+    regions: Mapping[str, Sequence[str]],
+    uses: Sequence[str],
+    planned_sha: str,
+    ignore: Collection[str] = (),
+) -> dict[str, Any]:
+    """Compare an open PR's diff with what an Issue is expected to edit, and say why.
+
+    Never raises: whatever cannot be read becomes a reason to wait.
+    """
+    shared = shared_files(paths, pr.files or (), ignore)
+    record: dict[str, Any] = {
+        "pr": pr.number,
+        "head_sha": pr.head_sha,
+        "planned_sha": planned_sha,
+        "merge_base_sha": None,
+        "shared": shared,
+        "regions": {path: list(regions.get(path, ())) for path in shared},
+        "independent": False,
+        "reasons": [],
+    }
+    unknown = [f"regions_unknown:{path}" for path in shared if not regions.get(path)]
+    unknown += [f"unsupported_file:{path}" for path in shared if not is_splittable(path)]
+    compared = [name for name in pr.files or () if is_splittable(name)]
+    if pr.files is None or not shared:
+        record["reasons"] = ["pr_files_unreadable"]
+    elif unknown:
+        record["reasons"] = sorted(unknown)
+    elif not pr.head_sha or not pr.base_sha or not planned_sha:
+        record["reasons"] = ["version_unknown"]
+    elif len(compared) > MAX_COMPARED_FILES:
+        record["reasons"] = ["too_many_files"]
+    else:
+        try:
+            merge_base = _merge_base(target, pr.base_sha, pr.head_sha)
+            record["merge_base_sha"] = merge_base
+            changes = [
+                FileChange(
+                    name,
+                    _text_at(target, name, merge_base),
+                    _text_at(target, name, pr.head_sha),
+                )
+                for name in compared
+            ]
+            record["reasons"] = independence_reasons(
+                planned_units={path: regions[path] for path in shared},
+                planned_texts={path: _text_at(target, path, planned_sha) for path in shared},
+                uses=uses,
+                changes=changes,
+            )
+            record["independent"] = not record["reasons"]
+        except ScheduleInputError as error:
+            record["reasons"] = [f"diff_unreadable:{error}"]
+    return record
+
+
+def collect_region_checks(
+    inputs: PlanInputs, scopes: Mapping[IssueRef, IssueScope], ignore: Sequence[str] = ()
+) -> list[dict[str, Any]]:
+    """`check_regions` for every candidate and open PR that share a file."""
+    checks: list[dict[str, Any]] = []
+    for item in sorted(inputs.items, key=item_ref):
+        ref = item_ref(item)
+        scope = scopes.get(ref, IssueScope())
+        for pr in inputs.open_prs:
+            if pr.repo != ref.repo or not shared_files(scope.paths or (), pr.files or (), ignore):
+                continue
+            check = check_regions(
+                item.target,
+                pr,
+                paths=scope.paths or (),
+                regions=scope.regions,
+                uses=scope.uses,
+                planned_sha=scope.base_sha,
+                ignore=ignore,
+            )
+            checks.append({"repo": ref.repo, "issue": ref.number, **check})
+    return checks
+
+
+def parallel_marker(issue_number: int, ignore: Sequence[str] = ()) -> str:
+    listed = ",".join(quote(path) for path in ignore)
+    return f"<!-- garden:parallel v1 issue={issue_number} ignore={listed} -->"
+
+
+def announce_parallel(target: Any, issue_number: int, ignore: Sequence[str] = ()) -> None:
+    """Mark the Issue, before its launch, as worked next to other PRs. Raises on failure."""
+    body = (
+        f"{parallel_marker(issue_number, ignore)}\n"
+        "[Garden] ほかの PR と並行して着手します。同じファイルを変える先行 PR がマージされ、"
+        "その変更を取り込んで確認するまで、この Issue の PR に `garden:pr-ready` を付けません。\n"
+    )
+    host, _, slug = target.repo_identity.partition("/")
+    proc = _run_gh(
+        ["issue", "comment", str(issue_number), "--repo", f"{host}/{slug}", "--body", body],
+        cwd=target.root,
+        timeout=60,
+    )
+    if proc.returncode != 0:
+        raise ScheduleInputError(f"could not mark issue #{issue_number}: {proc.stderr.strip()}")
+
+
+@dataclass(frozen=True)
+class Hold:
+    behind: bool  # True: take in the base branch and check again; False: wait
+    reasons: tuple[str, ...]
+
+
+def hold_parallel_pr(
+    root: Path,
+    *,
+    repo_identity: str,
+    gh_repo: str | None,
+    pr_number: int,
+    head_ref: str,
+    head_sha: str,
+    base_ref: str,
+    closes: Sequence[int],
+    trusted_reviewers: frozenset[str] = frozenset(),
+) -> Hold | None:
+    """Why a marked PR must not get `garden:pr-ready` yet; None when nothing holds it.
+
+    A lookup that fails holds the PR.
+    """
+    if not head_ref.startswith(WORKER_BRANCH_PREFIX):
+        return None
+    ignore: set[str] = set()
+    marked = False
+    for issue in closes:
+        comments = _fetch_github_issue_comments_checked(
+            issue, cwd=root, gh_repo=gh_repo, trusted_reviewers=trusted_reviewers
+        )
+        if comments is None:
+            return Hold(False, ("parallel_check_unreadable",))
+        for body in comments:
+            for number, listed in _MARKER_RE.findall(body):
+                if int(number) == issue:
+                    marked = True
+                    ignore.update(filter(None, (listed or "").split(",")))
+    if not marked:
+        return None
+
+    target = _Repo(repo_identity.rpartition("/")[2], root, repo_identity)
+    try:
+        files = fetch_pr_files(target, pr_number)
+        if files is None:
+            raise ScheduleInputError(f"pulls/{pr_number}/files: unreadable")
+        reasons: list[str] = []
+        for other in fetch_open_worker_prs(target):
+            if other.number >= pr_number:
+                continue
+            if other.files is None:
+                reasons.append(f"awaiting_prior_pr:#{other.number}")
+                continue
+            shared = shared_files(files, other.files, ignore)
+            if shared:
+                reasons.append(f"awaiting_prior_pr:#{other.number}")
+                reasons.append(f"shared_files:#{other.number}:{','.join(shared)}")
+        if reasons:
+            return Hold(False, tuple(reasons))
+        compared = _get(target, f"compare/{quote(head_sha)}...{quote(base_ref)}")
+        listed_files = compared.get("files") if isinstance(compared, dict) else None
+        if not isinstance(listed_files, list):
+            raise ScheduleInputError("compare: no file list")
+        moved = [
+            str(entry.get(key))
+            for entry in listed_files
+            if isinstance(entry, dict)
+            for key in ("filename", "previous_filename")
+            if entry.get(key)
+        ]
+        shared = shared_files(files, moved, ignore)
+        if shared or len(listed_files) >= _MAX_COMPARE_FILES:
+            return Hold(True, (f"base_changed_shared_files:{','.join(shared)}",))
+    except ScheduleInputError as error:
+        return Hold(False, (f"parallel_check_unreadable:{error}",))
+    return None

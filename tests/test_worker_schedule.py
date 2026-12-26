@@ -105,7 +105,9 @@ class _Fixture:
 
     def _schedule_gh(self, args, **_kwargs):
         self.schedule_calls.append(tuple(args))
-        path = args[1].removeprefix("repos/org/app/").partition("?")[0]
+        if args[:2] == ["issue", "comment"]:  # the marker of a parallel launch
+            return subprocess.CompletedProcess(["gh"], 0, "url", "")
+        path =args[1].removeprefix("repos/org/app/").partition("?")[0]
         if self.on_schedule_call is not None:
             self.on_schedule_call(path)
         if path.count("/") == 1 and path.startswith("issues/"):
