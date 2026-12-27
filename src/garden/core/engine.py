@@ -22,6 +22,7 @@ from garden.core.adapters import (
     run_mock_adapter,
 )
 from garden.core.adapters.base import CriterionReport
+from garden.core.adapters.skill_usage import find_opened_skills
 from garden.core.artifacts import (
     detect_workflow_run_url,
     find_satisfied_marker,
@@ -825,6 +826,7 @@ def run_flow(
             ),
             "escalation": escalation,
             "steps": step_records,
+            "skills_opened": skills_opened,
         }
         if resolved_issue is not None:
             run_data["issue"] = {
@@ -870,6 +872,7 @@ def run_flow(
     validated_plan: dict[str, Any] | None = None
     criteria_reports: tuple[CriterionReport, ...] = ()
     agent_sec_used = 0.0
+    skills_opened: list[dict[str, Any]] = []
     usage_totals: dict[str, Any] = {
         "input_tokens": 0,
         "output_tokens": 0,
@@ -1167,6 +1170,7 @@ def run_flow(
                 )
 
             attempt_started = time.monotonic()
+            attempt_started_at = time.time()
             files_before = hash_worktree() if criteria_reports else {}
             if agent_cfg.adapter == "mock":
                 response, exit_code = run_mock_adapter(
@@ -1190,6 +1194,18 @@ def run_flow(
                 criteria_reports = ()
 
             agent_sec_used += time.monotonic() - attempt_started
+            skills_opened.append(
+                {
+                    "step_id": agent_step.id,
+                    "agent": agent_cfg.name,
+                    "skills": find_opened_skills(
+                        agent_cfg.adapter,
+                        run_id=run_id,
+                        step_id=agent_step.id,
+                        since=attempt_started_at,
+                    ),
+                }
+            )
 
             guard_res = verify_post_agent_guard(
                 worktree_path,
