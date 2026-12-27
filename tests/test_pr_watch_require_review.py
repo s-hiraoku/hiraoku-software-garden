@@ -123,7 +123,7 @@ class RequireReviewTests(unittest.TestCase):
 
     def assert_waits(self, outcome):
         self.assertEqual(outcome, ("waiting", ["awaiting_review"]))
-        self.assertEqual((self.fix_rounds, self.labels), (0, set()))
+        self.assertEqual((self.fix_rounds, self.labels), (0, {"garden:review-pending"}))
 
     def test_disabled_by_default(self):
         self.assertEqual(self._watch(), ("merge_ready", []))
@@ -143,7 +143,7 @@ class RequireReviewTests(unittest.TestCase):
         labels = {"garden:pr-ready"}
         outcome = self._watch_required(labels=labels, comments=[_item(BOT, body)])
         self.assertEqual(outcome, ("waiting", ["review_in_progress", "awaiting_review"]))
-        self.assertEqual(labels, set())
+        self.assertEqual(labels, {"garden:review-pending"})
 
     def test_only_trusted_reviewers_other_than_the_author_count(self):
         stranger = {"login": "someone", "__typename": "User"}
@@ -212,11 +212,11 @@ class RequireReviewTests(unittest.TestCase):
     def test_pr_ready_is_removed_while_waiting_and_comes_back(self):
         labels = {"garden:pr-ready", "bug"}
         self._watch(labels=labels, statusCheckRollup=[_check("test", "CANCELLED")])
-        self.assertEqual(labels, {"bug"})
+        self.assertEqual(labels, {"garden:ci-pending", "bug"})
         self._watch(labels=labels)
         self.assertEqual(labels, {"garden:pr-ready", "bug"})
         self._watch_required(labels=labels)
-        self.assertEqual(labels, {"bug"})
+        self.assertEqual(labels, {"garden:review-pending", "bug"})
 
     def test_running_checks_keep_pr_ready(self):
         running = _check("test", "") | {"status": "IN_PROGRESS"}

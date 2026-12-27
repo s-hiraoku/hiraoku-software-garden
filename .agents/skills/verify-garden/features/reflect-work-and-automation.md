@@ -27,6 +27,7 @@ Preconditions:
 
 ## Gotchas
 
+- Progress labels on Issue and PR lists (worker-cloud guide §3.7) need GitHub, so drive them with the fake: `PYTHONPATH=src python3 -m unittest tests.test_progress_labels tests.test_pr_watch_require_review tests.test_pr_watch_cancelled_checks`.
 - The following live GitHub API paths are `verified-unreachable` offline (prerequisite: authenticated `gh` CLI and a writable real GitHub repository with open Issues/PRs) and must never be run against real production repos during local verification:
   - `garden reflect --execute` (`git push` + `gh pr create` / `gh pr merge --auto`)
   - Live `garden pr-watch` snapshot fetching, sandboxed fix pushes, and `garden:pr-ready` / `garden:needs-human` label transitions
