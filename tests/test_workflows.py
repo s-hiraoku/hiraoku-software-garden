@@ -122,6 +122,11 @@ class WorkflowYamlTests(unittest.TestCase):
         self.assertLess(text.index("harness sync-pstack"), text.index("- name: Run Garden flow"))
         self.assertLess(text.index("--mark-running"), text.index("- name: Run Garden flow"))
         self.assertLess(text.index("- name: Post report to GitHub Issue / PR"), text.index("--clear-running"))
+        # The report writes diagnostics.json, so the upload must come after it
+        self.assertIn("run_dir }}/diagnostics.json", text)
+        self.assertLess(
+            text.index("--post-github-issue"), text.index("- name: Upload Run Artifacts")
+        )
 
     def test_garden_dogfood_workflow_uses_trusted_origin_main_cli_and_reusable_smoke(self):
         text = (REPO_ROOT / ".github" / "workflows" / "garden-dogfood.yml").read_text(
