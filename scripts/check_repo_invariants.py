@@ -1368,6 +1368,7 @@ MODULE_LAYERS: dict[str, int] = {
     "garden.core.adapters.fallback": 1,
     "garden.core.adapters.mock": 1,
     "garden.core.adapters.providers": 1,
+    "garden.core.adapters.skill_usage": 1,
     "garden.core.plan_core": 1,
     "garden.core.partial_work": 1,
     "garden.core.engine": 1,

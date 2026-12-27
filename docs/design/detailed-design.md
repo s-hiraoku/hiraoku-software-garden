@@ -785,9 +785,12 @@ CLI は `response.json` の `changed_files` を信頼せず、必ずワークツ
   "agent_changed_files": ["src/relay.py", "tests/test_relay.py"],
   "artifacts_url": "https://github.com/example/target/actions/runs/1234567890",
   "escalation": null,
-  "steps": ["steps/01-run_e2e/step.json", "steps/02-fix_failure/step.json"]
+  "steps": ["steps/01-run_e2e/step.json", "steps/02-fix_failure/step.json"],
+  "skills_opened": [{ "step_id": "fix_failure", "agent": "claude", "skills": ["garden-flow", "poteto-mode"] }]
 }
 ```
+
+`skills_opened` は、エージェントのステップごとに、開いたスキルの名前を残します。Claude Code と Antigravity CLI が機械に残す会話の記録から調べます。何も開かなければ `[]`、記録が見つからないか、ほかの CLI を使ったときは `null` です。開いたことだけを示し、手順に従ったかどうかは示しません。
 
 ### 6.3 人への引き渡しと再開プロトコル（GitHub Issue / PR）
 
