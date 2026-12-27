@@ -293,16 +293,6 @@ jobs:
           PY
           exit "${EXIT_CODE}"
 
-      - name: Upload Run Artifacts
-        if: always() && steps.garden_run.outputs.run_dir != '' && steps.garden_run.outputs.skipped_duplicate != 'true'
-        uses: actions/upload-artifact@v4
-        with:
-          name: garden-run-${{ inputs.flow }}-${{ github.run_id }}
-          # Keep only the outcome; agent and check output (steps/) stays on the runner.
-          path: |
-            ${{ steps.garden_run.outputs.run_dir }}/run.json
-            ${{ steps.garden_run.outputs.run_dir }}/summary.md
-
       - name: Publish run summary to Job Summary
         if: always() && steps.garden_run.outputs.run_dir != '' && steps.garden_run.outputs.skipped_duplicate != 'true'
         env:
@@ -332,6 +322,18 @@ jobs:
           python3 "${RUNNER_TEMP}/garden-nursery/garden.py" report \
             "${RUN_DIR}" \
             --notify-tracking-issues
+
+      - name: Upload Run Artifacts
+        if: always() && steps.garden_run.outputs.run_dir != '' && steps.garden_run.outputs.skipped_duplicate != 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: garden-run-${{ inputs.flow }}-${{ github.run_id }}
+          # After the report, which writes diagnostics.json when a person is needed.
+          # Keep only the outcome; agent and check output (steps/) stays on the runner.
+          path: |
+            ${{ steps.garden_run.outputs.run_dir }}/run.json
+            ${{ steps.garden_run.outputs.run_dir }}/summary.md
+            ${{ steps.garden_run.outputs.run_dir }}/diagnostics.json
 
       - name: Clear garden:running when report is skipped
         if: always() && inputs.issue_number != 0 && (steps.garden_run.outputs.run_dir == '' || steps.garden_run.outputs.skipped_duplicate == 'true')
