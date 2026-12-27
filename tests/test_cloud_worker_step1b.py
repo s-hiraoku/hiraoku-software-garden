@@ -708,6 +708,11 @@ class TestCloudWorkerPrCareAndNoWatchSplit(unittest.TestCase):
                     json.dumps({"comments": list(pr_comments), "commits": list(pr_commits)}),
                     "",
                 )
+            # Progress labels (`garden:fixing`, `garden:ci-pending`).
+            if args[:2] == ["issue", "view"]:
+                return subprocess.CompletedProcess(["gh", *args], 0, '{"labels": []}', "")
+            if args[:2] in (["issue", "edit"], ["label", "create"]):
+                return subprocess.CompletedProcess(["gh", *args], 0, "", "")
             raise AssertionError(f"unexpected gh call: {args}")
 
         snap_needs_fix = PrSnapshot(

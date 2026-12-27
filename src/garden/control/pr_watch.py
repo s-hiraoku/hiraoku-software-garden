@@ -15,6 +15,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
+from functools import partial
 import hashlib
 import json
 import os
@@ -85,7 +86,14 @@ from garden.control.issues import (
     parse_repo_identity,
 )
 from garden.control.report import (
+    CI_PENDING_LABEL,
+    CRITERIA_PENDING_LABEL,
+    FIXING_LABEL,
     MANAGED_LABEL_SPECS,
+    PR_TRANSIENT_LABELS,
+    label_edit_args,
+    pr_label_change,
+    pr_wait_label,
     AgentStop,
     build_diagnosis,
     render_diagnosis_markdown,
@@ -116,6 +124,7 @@ PR_WATCH_MANAGED_LABELS: tuple[str, ...] = (
     "garden:running",
     "garden:needs-human",
     "garden:pr-ready",
+    *PR_TRANSIENT_LABELS,
 )
 _WRITE_PERMISSIONS = frozenset({"admin", "maintain", "write"})
 _CODEX_BOT_LOGINS = frozenset({"chatgpt-codex-connector", "chatgpt-codex-connector[bot]"})
@@ -443,6 +452,30 @@ def _set_pr_managed_label(
         "removed_labels": removed,
         "label_warning": "; ".join(warnings) if warnings else None,
     }
+
+
+def _show_pr_progress(
+    pr_number: int, desired: str | None, *, cwd: Path, gh_repo: str | None = None
+) -> str | None:
+    """Show where an open PR stands (None: nothing to show). Returns a warning, never raises.
+
+    A failed update is repeated by the next look at the PR.
+    """
+    try:
+        current = _fetch_pr_attached_labels(pr_number, cwd=cwd, gh_repo=gh_repo)
+        if current is None:
+            return "could not read labels"
+        add, remove = pr_label_change(current, desired)
+        if not add and not remove:
+            return None
+        for lbl in add:
+            _ensure_pr_label(lbl, cwd=cwd, gh_repo=gh_repo)
+        proc = _run_gh(
+            label_edit_args(pr_number, add, remove), cwd=cwd, gh_repo=gh_repo
+        )
+    except (RuntimeError, OSError) as error:
+        return str(error)
+    return None if proc.returncode == 0 else proc.stderr.strip() or "label edit failed"
 
 
 def _remove_stale_pr_ready_label(
@@ -3194,6 +3227,8 @@ def watch_pr(
         if remaining > 0:
             time.sleep(min(poll_interval_sec, remaining))
 
+    show = partial(_show_pr_progress, pr_number, cwd=root, gh_repo=gh_repo)
+
     while True:
         snapshot = fetch_pr_snapshot(
             pr_number,
@@ -3250,6 +3285,10 @@ def watch_pr(
                 "exit_code": 0,
             }
 
+        # GitHub's own state says merged or closed, and an unreadable PR shows no guess.
+        if status in ("merged", "closed", "inconclusive"):
+            show(None)
+
         if status == "merged":
             return {
                 "pr_number": pr_number,
@@ -3286,6 +3325,7 @@ def watch_pr(
 
         # If GitHub hasn't yet refreshed past the pre-push HEAD we already fixed, wait!
         if stale_pre_push_head is not None and snapshot.head_ref_oid == stale_pre_push_head:
+            show(CI_PENDING_LABEL)
             if once or time.monotonic() >= deadline_mono:
                 return {
                     "pr_number": pr_number,
@@ -3323,6 +3363,7 @@ def watch_pr(
             label_res = _remove_stale_pr_ready_label(
                 pr_number, classification["reasons"], cwd=root, gh_repo=gh_repo
             )
+            show(CRITERIA_PENDING_LABEL)
             marker = (
                 f"<!-- garden:v1 kind=pr_watch_criteria_pending pr={pr_number}{hub_marker_attr} -->"
             )
@@ -3378,6 +3419,7 @@ def watch_pr(
             label_res = _remove_stale_pr_ready_label(
                 pr_number, classification["reasons"], cwd=root, gh_repo=gh_repo
             )
+            show(pr_wait_label(classification["reasons"]))
             # A person merges the earlier PR, so running out of time is not `garden:needs-human`.
             if once or (hold is not None and time.monotonic() >= deadline_mono):
                 return {
@@ -3523,7 +3565,9 @@ def watch_pr(
             _remove_stale_pr_ready_label(pr_number, hold["reasons"], cwd=root, gh_repo=gh_repo)
         rounds_used += 1
         trace = _RoundTrace()
-        round_res = _run_pr_fix_round(
+        show(FIXING_LABEL)
+        fix_round = partial(
+            _run_pr_fix_round,
             root,
             snapshot,
             trace=trace,
@@ -3541,9 +3585,18 @@ def watch_pr(
             agent_override_strict=agent_override_strict,
             fallback_agents_strict=fallback_agents_strict,
         )
+        try:
+            round_res = fix_round()
+        except BaseException:
+            show(None)
+            raise
         round_history.append(round_res)
 
         outcome = round_res["outcome"]
+        if outcome == "pushed":
+            show(CI_PENDING_LABEL)
+        elif outcome == "waiting":
+            show(None)
         if outcome == "pushed":
             stale_pre_push_head = snapshot.head_ref_oid
             previous_local_failure = None

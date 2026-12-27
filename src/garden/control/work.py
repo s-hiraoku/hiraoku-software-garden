@@ -50,6 +50,7 @@ from garden.control.report import (
     build_diagnosis,
     clear_github_running,
     fetch_github_issue_comments,
+    mark_github_pr_open,
     mark_github_running,
     parse_garden_markers,
     post_github_report,
@@ -613,9 +614,12 @@ def work_issue(
                         cwd=root,
                         gh_repo=gh_repo,
                     )
-                clear_res = clear_github_running(effective_issue_num, cwd=root, gh_repo=gh_repo)
-                if not clear_res.get("label_warning"):
-                    marked_running = False
+                summary["issue_label_warning"] = mark_github_pr_open(
+                    effective_issue_num, cwd=root, gh_repo=gh_repo
+                )["label_warning"]
+                # When the swap fails, `running` stays so that a later poll finds the Issue
+                # and repeats it (the Issue loses `garden:ready` once its PR exists).
+                marked_running = False
         else:
             # Always cap reflect to propose_pr: `garden work` never enables auto-merge!
             ref_res = reflect_run(
@@ -672,9 +676,10 @@ def work_issue(
                     gh_repo=gh_repo,
                 )
                 summary["issue_note_warning"] = note_warn
-                clear_res = clear_github_running(effective_issue_num, cwd=root, gh_repo=gh_repo)
-                if not clear_res.get("label_warning"):
-                    marked_running = False
+                summary["issue_label_warning"] = mark_github_pr_open(
+                    effective_issue_num, cwd=root, gh_repo=gh_repo
+                )["label_warning"]
+                marked_running = False
 
         if not watch or summary["pr_number"] is None:
             # In cloud/--no-watch mode, PR handoff relies on the `work_pr_created` marker;
