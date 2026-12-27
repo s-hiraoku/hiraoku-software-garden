@@ -157,11 +157,15 @@ def fetch_open_worker_prs(target: _Target) -> tuple[OpenPullRequest, ...]:
             or str(head_slug or "").lower() != slug
         ):
             continue
+        entries = _pr_file_entries(target, number)
         prs.append(
             OpenPullRequest(
                 repo=target.repo_id,
                 number=number,
-                files=fetch_pr_files(target, number),
+                files=_changed_names(entries),
+                added=frozenset(
+                    str(e.get("filename")) for e in entries or () if e.get("status") == "added"
+                ),
                 by_worker=True,
                 head_sha=str(head.get("sha") or ""),
                 base_ref=str((pr.get("base") or {}).get("ref") or ""),
@@ -176,11 +180,19 @@ def fetch_open_worker_prs(target: _Target) -> tuple[OpenPullRequest, ...]:
 
 def fetch_pr_files(target: _Target, pr_number: int) -> tuple[str, ...] | None:
     """Changed files, both names of a rename; None (overlaps everything) when unreadable."""
+    return _changed_names(_pr_file_entries(target, pr_number))
+
+
+def _pr_file_entries(target: _Target, pr_number: int) -> list[dict[str, Any]] | None:
     try:
         entries = _get_list(target, f"pulls/{pr_number}/files?per_page=100")
     except ScheduleInputError:
         return None
-    if len(entries) >= _MAX_LISTED_PR_FILES:
+    return entries if len(entries) < _MAX_LISTED_PR_FILES else None
+
+
+def _changed_names(entries: Sequence[Mapping[str, Any]] | None) -> tuple[str, ...] | None:
+    if entries is None:
         return None
     names = {
         name

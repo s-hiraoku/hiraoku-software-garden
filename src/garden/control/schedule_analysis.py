@@ -29,7 +29,7 @@ from garden.control.schedule import paths_overlap
 
 ANALYSIS_SCHEMA = "garden-schedule-analysis/1"
 # Part of the cache key: raise it when the instructions change.
-PROMPT_VERSION = 3
+PROMPT_VERSION = 4
 ANALYSIS_TIMEOUT_SEC = 600
 
 MAX_PATHS = 50
@@ -192,7 +192,7 @@ def build_analysis_prompt(issues: Sequence[IssueText], blockers: Blockers | None
         "issues": [
             {
                 "number": issues[0].number,
-                "paths": ["src/app/store.py", "tests/test_store.py", "docs/guides/"],
+                "paths": ["src/app/store.py", "tests/test_store.py", "docs/guides/store.md"],
                 "regions": {"src/app/store.py": ["Store", "load_store"]},
                 "uses": ["StoreError"],
                 "depends_on": [],
@@ -212,9 +212,11 @@ def build_analysis_prompt(issues: Sequence[IssueText], blockers: Blockers | None
             "For every Issue, answer:",
             "- `paths`: the files its pull request will most likely change or add, relative to the",
             "  repository root. Include tests, docs, indexes, changelogs and generated files that",
-            "  this repository updates together with such a change. Name files, or a directory that",
-            "  ends with `/` when you cannot tell which files in it. No wildcards. Leave the list",
-            "  empty when you cannot tell.",
+            "  this repository updates together with such a change. Name each file: look at the",
+            "  code to find the ones to change, and give a new file the name it would get here. A",
+            "  directory that ends with `/` holds back every Issue that changes anything in it, so",
+            "  use one only when even that does not tell you the files. No wildcards. Leave the",
+            "  list empty when you cannot tell.",
             "- `regions`: for each existing Python or Markdown file in `paths`, everything the pull",
             "  request will edit in it: the names of top-level functions, classes and variables, new",
             "  ones included, or the texts of existing Markdown headings. Leave a file out when you",
