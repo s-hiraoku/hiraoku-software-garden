@@ -7,7 +7,7 @@ import unittest
 from unittest.mock import patch
 
 from garden.control.issues import load_issue_context_file
-from garden.core.publish import evaluate_reflect_gate, reflect_run
+from garden.core.publish import _send, evaluate_reflect_gate, reflect_run
 from tests.helpers import PSTACK_SHA, commit_all, git, init_target_repo, run_cli, sample_spec
 from tests.test_engine import _build_fixture_repo
 
@@ -35,6 +35,14 @@ class ReflectGateTests(unittest.TestCase):
         }
         data.update(overrides)
         return data
+
+    def test_a_push_waiting_for_a_dialog_ends_and_says_so(self):
+        # The credential helper is a child that keeps the output open after its parent is gone.
+        with (
+            patch("garden.core.publish._SEND_TIMEOUT_SEC", 0.5),
+            self.assertRaisesRegex(RuntimeError, "keychain dialog"),
+        ):
+            _send(["sh", "-c", "sleep 30 & wait"], Path.cwd())
 
     def test_auto_merge_allowed_only_when_every_gate_passes(self):
         decision = evaluate_reflect_gate(self._base_run())
@@ -498,7 +506,7 @@ check = "verify_ready"
                     )
                 return real_run(argv, *args, **kwargs)
 
-            with patch("garden.core.publish.subprocess.run", side_effect=_fake_run):
+            with patch("garden.core.publish.run_captured", side_effect=_fake_run):
                 ref_res = reflect_run(Path(payload["run_dir"]), execute=True)
 
             self.assertTrue(ref_res["executed"])
@@ -523,7 +531,7 @@ check = "verify_ready"
             run_json_path.write_text(json.dumps(run_json_data), encoding="utf-8")
             captured_pr_cmd.clear()
             captured_pr_body.clear()
-            with patch("garden.core.publish.subprocess.run", side_effect=_fake_run):
+            with patch("garden.core.publish.run_captured", side_effect=_fake_run):
                 ref_cross = reflect_run(Path(payload["run_dir"]), execute=True)
             self.assertTrue(ref_cross["executed"])
             self.assertFalse(ref_cross["issue_linked"])
@@ -539,7 +547,7 @@ check = "verify_ready"
             # A verified repository selector pins `gh pr create` to that repository
             captured_pr_cmd.clear()
             captured_pr_body.clear()
-            with patch("garden.core.publish.subprocess.run", side_effect=_fake_run):
+            with patch("garden.core.publish.run_captured", side_effect=_fake_run):
                 reflect_run(
                     Path(payload["run_dir"]),
                     execute=True,

@@ -206,7 +206,7 @@ class PullRequestBodyTests(unittest.TestCase):
                     )
                 return real_run(argv, *args, **kwargs)
 
-            with patch("garden.core.publish.subprocess.run", side_effect=capture):
+            with patch("garden.core.publish.run_captured", side_effect=capture):
                 reflect_run(run_dir, execute=True, allow_auto_merge=False)
             return json.loads((run_dir / "run.json").read_text()), bodies[0]
 
