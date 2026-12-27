@@ -43,6 +43,7 @@ class OpenPullRequest:
     issues: tuple[IssueRef, ...] = ()  # Issues this PR closes
     head_sha: str = ""
     base_ref: str = ""
+    added: frozenset[str] = frozenset()  # Those of `files` that did not exist before this PR
 
 
 @dataclass(frozen=True)
@@ -115,6 +116,19 @@ def paths_overlap(left: tuple[str, ...] | None, right: tuple[str, ...] | None) -
     if left is None or right is None:
         return True
     return any(_contains(a, b) or _contains(b, a) for a in left for b in right)
+
+
+def _pr_scope(
+    pr: OpenPullRequest, scope: tuple[str, ...] | None, ignore: tuple[str, ...]
+) -> tuple[str, ...] | None:
+    """The PR's files to compare with an Issue's scope.
+
+    An estimated directory stands for files in it that the Issue may change. A file that the
+    PR adds is not on the base branch, so it counts only when the estimate names it.
+    """
+    if pr.files is None or scope is None:
+        return None
+    return _scope(tuple(f for f in pr.files if f not in pr.added or f in scope), ignore)
 
 
 def _reachable(start: IssueRef, edges: Mapping[IssueRef, set[IssueRef]]) -> set[IssueRef]:
@@ -217,7 +231,7 @@ def build_schedule(
             if pr.repo != ref.repo:
                 continue
             if pr.number in by_ref[ref].independent_prs or not paths_overlap(
-                scopes[ref], _scope(pr.files, settings.overlap_ignore)
+                scopes[ref], _pr_scope(pr, scopes[ref], settings.overlap_ignore)
             ):
                 continue
             if pr.by_worker:
