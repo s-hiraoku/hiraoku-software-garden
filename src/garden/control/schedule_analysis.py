@@ -137,12 +137,16 @@ def parse_analysis(
             # Dropping only a part of the list would hide an overlap: the scope is unknown.
             paths = set()
         deps = _issue_numbers(item.get("depends_on")) - {number}
-        shown = {blocker.number for blocker in (blockers or {}).get(number, ())}
+        needless = _issue_numbers(item.get("not_needed"))
         reason = item.get("reason")
         found[number] = {
             "paths": sorted(p for p in paths if p is not None),
             "depends_on": sorted(deps)[:MAX_DEPENDENCIES],
-            "not_needed": sorted(_issue_numbers(item.get("not_needed")) & shown),
+            "not_needed": {
+                str(blocker.number): blocker.digest
+                for blocker in (blockers or {}).get(number, ())
+                if blocker.number in needless
+            },
             "reason": " ".join(str(reason).split())[:MAX_REASON_CHARS]
             if isinstance(reason, str)
             else "",

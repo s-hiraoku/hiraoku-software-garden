@@ -3310,16 +3310,19 @@ def run_worker(
                         )
                     )
                 except (ValueError, GitError) as err:
+                    # The launches that finished have to leave the pool in any case.
+                    finished = pool.collect() if pool is not None else LaunchReport()
                     return {
                         "status": "error",
                         "dry_run": is_dry_run,
                         "targets_checked": [t.repo_id for t in resolved_targets],
                         "skipped_targets": [],
                         "eligible_count": 0,
-                        "processed": [],
-                        "skipped_issues": [],
+                        "processed": finished.processed,
+                        "skipped_issues": finished.skipped_issues,
                         "repo_errors": [
-                            {"repo": "*", "error": f"intake_config_reload_failed: {err}"}
+                            *finished.repo_errors,
+                            {"repo": "*", "error": f"intake_config_reload_failed: {err}"},
                         ],
                         "stop_requested": False,
                         "exit_code": 1,

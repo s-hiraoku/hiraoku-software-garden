@@ -76,6 +76,7 @@ def _usable_analysis_entry(entry: Any) -> bool:
         and all(is_strict_int(d) and d > 0 for d in entry["depends_on"])
         and isinstance(entry.get("regions", {}), dict)
         and isinstance(entry.get("uses", []), list)
+        and isinstance(entry.get("not_needed", {}), dict)
     )
 
 

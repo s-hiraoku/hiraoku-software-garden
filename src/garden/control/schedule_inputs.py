@@ -119,13 +119,13 @@ def _is_completed(issue: Mapping[str, Any]) -> bool:
 
 def fetch_issue_dependencies(
     target: _Target, issue_number: int, *, garden_ids: Mapping[str, str]
-) -> dict[IssueRef, bool]:
-    """Return the Issue's "blocked by" Issues and whether each is closed as completed.
+) -> dict[IssueRef, tuple[bool, IssueText]]:
+    """Return the Issue's "blocked by" Issues: whether each is closed as completed, and its text.
 
     `garden_ids` maps `host/owner/repo` to the garden ID.
     """
     host = target.repo_identity.split("/")[0]
-    found: dict[IssueRef, bool] = {}
+    found: dict[IssueRef, tuple[bool, IssueText]] = {}
     for issue in _get_list(target, f"issues/{issue_number}/dependencies/blocked_by?per_page=100"):
         number = issue.get("number")
         _, sep, slug = str(issue.get("repository_url") or "").partition("/repos/")
@@ -133,7 +133,8 @@ def fetch_issue_dependencies(
             raise ScheduleInputError(f"issue #{issue_number}: unreadable dependency entry")
         slug = slug.lower()
         repo = garden_ids.get(f"{host.lower()}/{slug}", slug)
-        found[IssueRef(repo, number)] = _is_completed(issue)
+        text = IssueText(number, str(issue.get("title") or ""), str(issue.get("body") or ""))
+        found[IssueRef(repo, number)] = _is_completed(issue), text
     return found
 
 
@@ -199,6 +200,9 @@ class PlanInputs:
     completed: Mapping[IssueRef, bool]
     unreadable: frozenset[IssueRef]
     open_prs: tuple[OpenPullRequest, ...]
+    # Per candidate, the unfinished "blocked by" Issues of the same repository that its scope
+    # estimate may call needless. A `garden:work` dependency is not one of them.
+    blockers: Mapping[IssueRef, tuple[IssueText, ...]] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -207,8 +211,9 @@ class IssueScope:
 
     paths: tuple[str, ...] | None = None
     depends_on: tuple[int, ...] = ()  # Issues of the same repository
-    # "Blocked by" Issues of the same repository that this one can be done without (§4.2).
-    not_needed: tuple[int, ...] = ()
+    # The "blocked by" Issues that this one can be done without, with the `IssueText.digest` that
+    # was judged (§4.2). JSON keys are strings.
+    not_needed: Mapping[str, str] = field(default_factory=dict)
     digest: str | None = None  # `IssueText.digest` of the text it was estimated from
     # Per path, the definitions or sections to be edited, and the names relied on (§5.6).
     regions: Mapping[str, Sequence[str]] = field(default_factory=dict)
@@ -233,6 +238,7 @@ def collect_plan_inputs(
     dependencies: dict[IssueRef, frozenset[IssueRef]] = {}
     completed: dict[IssueRef, bool] = {}
     unreadable: set[IssueRef] = set()
+    blockers: dict[IssueRef, tuple[IssueText, ...]] = {}
     for item in items:
         repo = item.target.repo_id
         unresolved = unresolved_work_dependencies.get(repo, set())
@@ -246,36 +252,16 @@ def collect_plan_inputs(
         except ScheduleInputError:
             unreadable.add(item_ref(item))
             linked = {}
-        for dep, done in [*found.items(), *linked.items()]:
+        blockers[item_ref(item)] = _open_blockers(item, linked)
+        for dep, done in [*found.items(), *((dep, done) for dep, (done, _) in linked.items())]:
             completed[dep] = completed.get(dep, True) and done
         dependencies[item_ref(item)] = frozenset(found.keys() | linked.keys())
 
     targets = {item.target.repo_id: item.target for item in items}
     open_prs = [pr for _, target in sorted(targets.items()) for pr in fetch_open_worker_prs(target)]
     return PlanInputs(
-        tuple(items), dependencies, completed, frozenset(unreadable), tuple(open_prs)
+        tuple(items), dependencies, completed, frozenset(unreadable), tuple(open_prs), blockers
     )
-
-
-def fetch_blockers(item: ScheduleItem, inputs: PlanInputs) -> tuple[IssueText, ...]:
-    """The unfinished "blocked by" Issues of the same repository. Unreadable ones are left out."""
-    target = item.target
-    found: list[IssueText] = []
-    for dep in sorted(inputs.dependencies.get(item_ref(item), ())):
-        if (
-            dep.repo != target.repo_id
-            or dep.number in work_dependencies(item)
-            or inputs.completed.get(dep) is True
-        ):
-            continue
-        try:
-            issue = _get_issue(target, dep.number)
-        except ScheduleInputError:
-            continue
-        found.append(
-            IssueText(dep.number, str(issue.get("title") or ""), str(issue.get("body") or ""))
-        )
-    return tuple(found)
 
 
 def existing_issues(target: _Target, numbers: Collection[int]) -> set[int]:
@@ -291,10 +277,28 @@ def existing_issues(target: _Target, numbers: Collection[int]) -> set[int]:
     return found
 
 
-def _needless(item: ScheduleItem, scope: IssueScope) -> set[IssueRef]:
-    """The "blocked by" Issues not worth waiting for. A `garden:work` dependency always is."""
-    numbers = {*scope.not_needed} - {*scope.depends_on} - {*work_dependencies(item)}
-    return {IssueRef(item.target.repo_id, number) for number in numbers}
+def _open_blockers(
+    item: ScheduleItem, linked: Mapping[IssueRef, tuple[bool, IssueText]]
+) -> tuple[IssueText, ...]:
+    return tuple(
+        text
+        for dep, (done, text) in sorted(linked.items(), key=lambda entry: entry[0])
+        if not done
+        and dep.repo == item.target.repo_id
+        and dep.number not in work_dependencies(item)
+    )
+
+
+def _needless(
+    item: ScheduleItem, scope: IssueScope, blockers: Sequence[IssueText]
+) -> set[IssueRef]:
+    """The blockers not worth waiting for. One edited since it was judged is waited for."""
+    return {
+        IssueRef(item.target.repo_id, blocker.number)
+        for blocker in blockers
+        if blocker.number not in scope.depends_on
+        and scope.not_needed.get(str(blocker.number)) == blocker.digest
+    }
 
 
 def _reaches(start: IssueRef, goal: IssueRef, edges: Mapping[IssueRef, set[IssueRef]]) -> bool:
@@ -324,12 +328,10 @@ def _add_estimated_dependencies(
     warnings: list[str] = []
     for item in inputs.items:
         ref = item_ref(item)
-        needless = edges[ref] & _needless(item, scopes.get(ref, IssueScope()))
+        needless = _needless(item, scopes.get(ref, IssueScope()), inputs.blockers.get(ref, ()))
         edges[ref] -= needless
         warnings += [
-            f"dependency_not_needed:{ref.repo}#{ref.number}:#{dep.number}"
-            for dep in needless
-            if inputs.completed.get(dep) is not True
+            f"dependency_not_needed:{ref.repo}#{ref.number}:#{dep.number}" for dep in needless
         ]
     for item in sorted(inputs.items, key=item_ref):
         ref = item_ref(item)
@@ -414,7 +416,7 @@ def plan_worker_run(
                 "issue": number,
                 "paths": list(scope.paths) if scope.paths else None,
                 "depends_on": list(estimated[IssueRef(lane.repo, number)]),
-                "not_needed": list(scope.not_needed),
+                "not_needed": scope.not_needed,
                 "digest": scope.digest,
                 "regions": scope.regions,
                 "uses": list(scope.uses),
@@ -443,7 +445,7 @@ def planned_scope(plan: Mapping[str, Any], ref: IssueRef) -> IssueScope:
             return IssueScope(
                 tuple(paths) if paths else None,
                 tuple(entry.get("depends_on") or ()),
-                tuple(entry.get("not_needed") or ()),
+                entry.get("not_needed") or {},
                 entry.get("digest"),
                 entry.get("regions") or {},
                 entry.get("uses") or (),
@@ -524,9 +526,9 @@ def recheck_before_launch(
     when a lookup fails.
     """
     target = item.target
-    needless = _needless(item, scope)
     linked = fetch_issue_dependencies(target, item.candidate.number, garden_ids=garden_ids)
-    completed = {dep: done for dep, done in linked.items() if dep not in needless}
+    needless = _needless(item, scope, _open_blockers(item, linked))
+    completed = {dep: done for dep, (done, _) in linked.items() if dep not in needless}
     issue = _get_issue(target, item.candidate.number)
     body = str(issue.get("body") or "")
     text = IssueText(item.candidate.number, str(issue.get("title") or ""), body)

@@ -111,12 +111,10 @@ class LocalParallelTests(unittest.TestCase):
         self.fx.issues = [_issue(1), _issue(2), _issue(3)]
         self.fx.agent_says({1: ["src/1.py"], 2: ["src/2.py"], 3: ["src/1.py"]})
         polled = threading.Event()
-        reasons: list[str] = []
 
         def seen(path: str) -> None:
-            if path == "pulls" and self.fx.begun:
-                if len(self.fx.prs) == 1:
-                    polled.set()
+            if path == "pulls" and self.fx.begun and len(self.fx.prs) == 1:
+                polled.set()
 
         self.fx.on_schedule_call = seen
         self.fx.on_work = lambda n: n == 1 and self.assertTrue(polled.wait(WAIT_SEC))
@@ -179,6 +177,18 @@ class LocalParallelTests(unittest.TestCase):
 
         self.fx.on_work = work
         self.assertEqual(self._done(self.fx.run()), [1, 2])
+
+    def test_run_ends_when_the_settings_break_meanwhile(self) -> None:
+        self.fx.issues = [_issue(1)]
+
+        def read(*_args, **_kwargs):
+            if self.fx.begun:
+                raise ValueError("bad [intake]")
+
+        with mock.patch("garden.control.worker.read_optional_intake_config", side_effect=read):
+            result = self.fx.run()
+        self.assertEqual(self._done(result), [1])
+        self.assertIn("intake_config_reload_failed", result["repo_errors"][0]["error"])
 
     def test_one_issue_at_a_time_without_a_parallel_setting(self) -> None:
         self.fx.write_lanes_catalog(max_parallel_per_garden=1)

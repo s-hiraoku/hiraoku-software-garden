@@ -264,8 +264,8 @@ class ScopeEstimateTests(_Case):
         self.assertEqual(self.fx.section()["analysis"]["app#1"]["depends_on"], [2])
 
     def test_needless_blocker_is_not_waited_for_and_is_reported(self) -> None:
-        self.fx.blocked_by = {2: [_dep(9)]}
-        self.fx.work_deps = {9: _dep(9) | {"title": "Blocker", "body": "Only comes first"}}
+        blocker = _dep(9) | {"title": "Blocker", "body": "Only comes first"}
+        self.fx.blocked_by = {2: [blocker]}
         self.fx.agent_says({1: ["src/a.py"], 2: ["src/b.py"]}, not_needed={2: [9]})
         plan = self.fx.plan()
         self.assertEqual(self._lanes(plan), {"app-1": [1], "app-2": [2]})
@@ -275,12 +275,25 @@ class ScopeEstimateTests(_Case):
         self.assertEqual(self.fx.started(), [2])
 
         # A blocker added later was not judged, and an edited Issue has to be judged again.
-        self.fx.blocked_by = {2: [_dep(9), _dep(8)]}
+        self.fx.blocked_by = {2: [blocker, _dep(8)]}
         self.assertEqual(self._reasons(self.fx.plan())[2], ["waiting_dependency:#8"])
-        self.fx.blocked_by = {2: [_dep(9)]}
+        self.fx.blocked_by = {2: [blocker]}
         self.fx.issues[1]["body"] = "It uses the result of #9."
         self.fx.agent_says({1: ["src/a.py"], 2: ["src/b.py"]})
         self.assertEqual(self._reasons(self.fx.plan())[2], ["waiting_dependency:#9"])
+
+    def test_edited_blocker_is_waited_for_and_judged_again(self) -> None:
+        blocker = _dep(9) | {"title": "Blocker", "body": "Only comes first"}
+        self.fx.blocked_by = {2: [blocker]}
+        self.fx.agent_says({1: ["src/a.py"], 2: ["src/b.py"]}, not_needed={2: [9]})
+        plan = self.fx.plan()
+        blocker["body"] = "Issue #2 builds on this result"
+        result = self.fx.lane("app-2", plan["plan_id"])
+        self.assertEqual(self.fx.started(), [])
+        self.assertEqual(self._skipped(result), {2: "schedule_recheck:waiting_dependency:#9"})
+        self.fx.agent_says({1: ["src/a.py"], 2: ["src/b.py"]})
+        self.assertEqual(self._reasons(self.fx.plan())[2], ["waiting_dependency:#9"])
+        self.assertEqual(len(self.fx.agent_calls()), 2)
 
     def test_only_a_shown_blocker_can_be_needless(self) -> None:
         self.fx.blocked_by = {2: [_dep(9)], 1: [_dep(9)]}
@@ -294,7 +307,7 @@ class ScopeEstimateTests(_Case):
         self.assertEqual(
             self._reasons(plan), {1: ["waiting_dependency:#9"], 2: ["waiting_dependency:#9"]}
         )
-        self.assertEqual(self.fx.section()["analysis"]["app#1"]["not_needed"], [])
+        self.assertEqual(self.fx.section()["analysis"]["app#1"]["not_needed"], {})
 
     def test_estimated_cycle_does_not_block_both(self) -> None:
         self.fx.agent_says({1: ["src/a.py"], 2: ["src/b.py"]}, deps={1: [2], 2: [1]})
@@ -367,7 +380,7 @@ class ParseAnalysisTests(unittest.TestCase):
         )
         self.assertEqual(
             found,
-            {1: {"paths": ["docs/", "src/a.py"], "depends_on": [4], "not_needed": [], "reason": ""}},
+            {1: {"paths": ["docs/", "src/a.py"], "depends_on": [4], "not_needed": {}, "reason": ""}},
         )
 
     def test_one_bad_path_makes_the_scope_unknown(self) -> None:

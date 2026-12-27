@@ -27,7 +27,6 @@ from garden.control.schedule_inputs import (
     PlanInputs,
     ScheduleItem,
     existing_issues,
-    fetch_blockers,
     item_ref,
     work_dependencies,
 )
@@ -95,7 +94,13 @@ def estimate_scopes(
 
         def _current(item: ScheduleItem) -> bool:
             entry = result.analysis.get(analysis_key(repo, item.candidate.number))
-            return entry is not None and is_current(entry, _text(item), target.root, base_sha)
+            if entry is None or not is_current(entry, _text(item), target.root, base_sha):
+                return False
+            judged = entry.get("not_needed") or {}
+            return all(
+                judged.get(str(blocker.number), blocker.digest) == blocker.digest
+                for blocker in inputs.blockers.get(item_ref(item), ())
+            )
 
         # An Issue waiting for a `garden:work` dependency has not passed the label check yet.
         outdated = [
@@ -125,7 +130,7 @@ def estimate_scopes(
             result.scopes[item_ref(item)] = IssueScope(
                 (tuple(entry["paths"]) or None) if current else None,
                 tuple(entry["depends_on"]),
-                tuple(entry.get("not_needed") or ()) if current else (),
+                (entry.get("not_needed") or {}) if current else {},
                 entry["digest"] if current else None,
                 (entry.get("regions") or {}) if current else {},
                 entry.get("uses") or (),
@@ -157,7 +162,7 @@ def _ask(
         return
     report["ran"] = True
     texts = [_text(item) for item in asked]
-    blockers = {item.candidate.number: fetch_blockers(item, inputs) for item in asked}
+    blockers = {item.candidate.number: inputs.blockers.get(item_ref(item), ()) for item in asked}
     run = run_analysis(target.root, base_sha, agent, texts, blockers)
     report["cost_usd"] = run.usage.cost_usd
     if run.found is None:
