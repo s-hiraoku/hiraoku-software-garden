@@ -28,7 +28,7 @@ from garden.core.artifacts import _extract_explicit_hub_id
 from garden.core.definition import DefinitionError, GardenDefinition, ensure_flow_available
 from garden.core.engine import VERDICT_EXIT_CODES, resolve_flow_for_trigger, run_flow
 from garden.core.fs_utils import is_strict_int
-from garden.core.git_utils import repo_root
+from garden.core.git_utils import GitError, repo_root
 from garden.core.issue_criteria import (
     criteria_problem,
     flow_implements,
@@ -47,11 +47,13 @@ from garden.core.partial_work import PartialWorkStore
 from garden.core.publish import reflect_run
 from garden.control.report import (
     apply_needs_human_label,
+    build_diagnosis,
     clear_github_running,
     fetch_github_issue_comments,
     mark_github_running,
     parse_garden_markers,
     post_github_report,
+    render_diagnosis_markdown,
 )
 from garden.core.spec import verify_trust_anchor
 
@@ -181,7 +183,19 @@ def _request_issue_criteria(
         "本文に「## 受け入れ条件」または「## 完了条件」の見出しを置き、その下に箇条書きを書いてください。\n\n"
         "```markdown\n## 受け入れ条件\n\n- [ ] `python3 -m unittest` が成功する\n"
         "- [ ] （人が確認）実機で表示を確かめる\n```\n\n"
-        "直したら `garden:needs-human` を外してください（`garden:ready` がなければ付けます）。\n",
+        "直したら `garden:needs-human` を外してください（`garden:ready` がなければ付けます）。\n\n"
+        + "\n".join(
+            render_diagnosis_markdown(
+                build_diagnosis(
+                    source="issue",
+                    run_id=None,
+                    stage="issue_preflight",
+                    reason="issue_criteria_missing",
+                ),
+                saved=True,
+            )
+        )
+        + "\n",
         cwd=cwd,
         gh_repo=gh_repo,
     )
@@ -274,6 +288,26 @@ def _load_work_definition(
     else:
         anchor = verify_trust_anchor(root, approval_branch=approval_branch)
     return anchor.active_definition
+
+
+def _planned_checks(
+    root: Path, flow_name: str, *, approval_branch: str, garden_dir: Path | None
+) -> list[str] | None:
+    """The checks a complete run of `flow_name` executes, or None when they cannot be read."""
+    try:
+        definition = _load_work_definition(
+            root, approval_branch=approval_branch, garden_dir=garden_dir
+        )
+        names = [
+            name
+            for step in definition.flows[flow_name].steps
+            if not step.run_on_demand
+            for name in ((step.check,) if step.type == "check" else step.require_checks)
+            if name and definition.checks[name].status == "active"
+        ]
+    except (DefinitionError, GitError, ValueError, OSError, KeyError):
+        return None
+    return list(dict.fromkeys(names))
 
 
 def _resolve_work_flow_name(
@@ -530,7 +564,13 @@ def work_issue(
             if should_touch_github_issue and run_res.run_dir is not None and not usage_limited:
                 assert effective_issue_num is not None
                 summary["issue_report"] = post_github_report(
-                    run_res.run_dir, effective_issue_num, cwd=root, gh_repo=gh_repo
+                    run_res.run_dir,
+                    effective_issue_num,
+                    cwd=root,
+                    gh_repo=gh_repo,
+                    planned_checks=_planned_checks(
+                        root, actual_flow, approval_branch=approval_branch, garden_dir=garden_dir
+                    ),
                 )
                 marked_running = False
             return summary

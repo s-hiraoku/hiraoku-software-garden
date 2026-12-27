@@ -916,6 +916,7 @@ def _render_hub_watch_workflow(nursery_ref: str) -> str:
         "          path: |\n"
         "            gardens/*/runs/*/run.json\n"
         "            gardens/*/runs/*/summary.md\n"
+        "            gardens/*/runs/*/diagnostics.json\n"
         "          if-no-files-found: ignore\n"
         "          retention-days: 30\n"
     )
@@ -1090,6 +1091,7 @@ jobs:
           path: |
             gardens/*/runs/*/run.json
             gardens/*/runs/*/summary.md
+            gardens/*/runs/*/diagnostics.json
           if-no-files-found: ignore
           retention-days: 30
 

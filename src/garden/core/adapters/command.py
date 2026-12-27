@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import time
 
 from garden.core.adapters.base import AgentRequest, AgentResponse, load_agent_response
 from garden.core.adapters.providers import (
@@ -17,12 +18,19 @@ from garden.core.adapters.providers import (
     prepare_provider_command,
 )
 from garden.core.definition import AgentConfig
-from garden.core.env_sanitize import FORBIDDEN_ENV_ALLOW_KEYS, build_allowed_env
+from garden.core.env_sanitize import (
+    FORBIDDEN_ENV_ALLOW_KEYS,
+    build_allowed_env,
+    public_detail,
+    redact_text,
+    redact_value,
+)
 from garden.core.fs_utils import atomic_write_private_bytes, ensure_no_symlink_subpath
 from garden.core.process_utils import run_captured
 
 
 PROVIDER_ADAPTERS = ("codex", "claude", "gemini", "antigravity")
+PROCESS_FACTS_FILENAME = "process.json"
 
 
 def _safe_write_step_file(step_dir: Path, path: Path, content: bytes) -> str | None:
@@ -92,6 +100,31 @@ def run_command_adapter(
 
     argv, stdin_text = prepare_provider_command(agent.adapter, agent.command, prompt_text)
 
+    started_mono = time.monotonic()
+
+    def record_process(
+        *,
+        started: bool = True,
+        timed_out: bool = False,
+        exit_code: int | None = None,
+        stdout_bytes: int = 0,
+        stderr_bytes: int = 0,
+    ) -> None:
+        """Keep what was seen of the process, sizes only, for the diagnosis of a stop."""
+        seen = {
+            "started": started,
+            "timed_out": timed_out,
+            "limit_sec": float(timeout_sec),
+            "elapsed_sec": round(time.monotonic() - started_mono, 3),
+            "exit_code": exit_code,
+            "response_file": res_path.is_file(),
+            "stdout_bytes": stdout_bytes,
+            "stderr_bytes": stderr_bytes,
+        }
+        _safe_write_step_file(
+            step_dir, step_dir / PROCESS_FACTS_FILENAME, json.dumps(seen).encode("utf-8")
+        )
+
     try:
         # Clean up the process group and any descendants the OS still exposes.
         proc = run_captured(
@@ -115,6 +148,7 @@ def run_command_adapter(
         )
         _safe_write_step_file(step_dir, stdout_file, out_bytes)
         _safe_write_step_file(step_dir, stderr_file, err_bytes)
+        record_process(timed_out=True, stdout_bytes=len(out_bytes), stderr_bytes=len(err_bytes))
         return (
             AgentResponse(
                 outcome="failed",
@@ -127,6 +161,7 @@ def run_command_adapter(
         _safe_write_step_file(
             step_dir, stderr_file, str(error).encode("utf-8", errors="replace")
         )
+        record_process(started=False)
         return (
             AgentResponse(
                 outcome="failed",
@@ -134,6 +169,12 @@ def run_command_adapter(
             ),
             None,
         )
+
+    record_process(
+        exit_code=proc.returncode,
+        stdout_bytes=len(proc.stdout.encode("utf-8", errors="replace")),
+        stderr_bytes=len(proc.stderr.encode("utf-8", errors="replace")),
+    )
 
     # Guard against a sandboxed agent swapping step_dir artifacts for symlinks
     # targeting outside step_dir before the unsandboxed parent reads/writes them (H4).
@@ -227,4 +268,20 @@ def run_command_adapter(
             question=response.question,
             usage=response.usage,
         )
-    return response, proc.returncode
+    # The agent's own words reach run.json, comments and uploads: hide secrets at the source.
+    return (
+        replace(
+            response,
+            summary=public_detail(response.summary),
+            question=redact_value(response.question),
+            issue_criteria=tuple(
+                replace(
+                    report,
+                    evidence=redact_text(report.evidence),
+                    verification_ref=redact_text(report.verification_ref),
+                )
+                for report in response.issue_criteria
+            ),
+        ),
+        proc.returncode,
+    )

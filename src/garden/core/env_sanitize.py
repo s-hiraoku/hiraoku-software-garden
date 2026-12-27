@@ -9,6 +9,56 @@ from typing import Iterable, Mapping
 
 ENV_VAR_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
+REDACTED = "[REDACTED]"
+_SECRET_ENV_NAME_RE = re.compile(r"TOKEN|SECRET|PASSWORD|API_?KEY|PRIVATE_KEY|^GARDEN_HOOK_", re.I)
+_SECRET_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"\bgh[pousr]_[A-Za-z0-9_]{10,}"),
+    re.compile(r"\bgithub_pat_[A-Za-z0-9_]{10,}"),
+    re.compile(r"\bsk-[A-Za-z0-9_-]{12,}"),
+    re.compile(r"\bAKIA[0-9A-Z]{16}\b"),
+    re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]{10,}"),
+    re.compile(r"(?<=://)[^/\s@]+:[^/\s@]+(?=@)"),
+    re.compile(r"-----BEGIN (?:[A-Z]+ )*PRIVATE KEY-----.*?(?:-----END [A-Z ]*KEY-----|\Z)", re.S),
+)
+_NO_GARDEN_JSON = "did not emit a valid Garden JSON response"
+
+
+def secret_env_values() -> list[str]:
+    """Values of environment variables whose names say they hold a secret."""
+    return [
+        value.strip()
+        for name, value in os.environ.items()
+        if _SECRET_ENV_NAME_RE.search(name) and len(value.strip()) >= 8
+    ]
+
+
+def redact_text(text: str) -> str:
+    """`text` with secrets hidden, for anything that is published or uploaded."""
+    for value in sorted(secret_env_values(), key=len, reverse=True):
+        text = text.replace(value, REDACTED)
+    for pattern in _SECRET_PATTERNS:
+        text = pattern.sub(REDACTED, text)
+    return text
+
+
+def redact_value(value: object) -> object:
+    """Copy of JSON-shaped `value` with every string redacted, so it stays valid JSON."""
+    if isinstance(value, str):
+        return redact_text(value)
+    if isinstance(value, dict):
+        return {redact_value(key): redact_value(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [redact_value(item) for item in value]
+    return value
+
+
+def public_detail(detail: object) -> str:
+    """`detail` without secrets and without the provider output quoted by an adapter."""
+    text = redact_text(str(detail or ""))
+    start = text.find(_NO_GARDEN_JSON)
+    end = text.find(")", start) if start >= 0 else -1
+    return text if end < 0 else f"{text[: end + 1]}（出力の抜粋は公開しません）"
+
 # Non-secret baseline variables required by POSIX shells, locales, TLS trust stores,
 # and common polyglot toolchains (Python / Node / Go / Rust / Nix / Volta).
 BASE_ALLOWED_ENV_KEYS: frozenset[str] = frozenset(

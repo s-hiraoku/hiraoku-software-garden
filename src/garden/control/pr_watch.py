@@ -13,7 +13,7 @@ spec-verified `garden:harvest-ready` label).
 
 from __future__ import annotations
 
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -59,6 +59,7 @@ from garden.core.engine import (
 from garden.core.env_sanitize import (
     DEFAULT_ADAPTER_ALLOWED_ENV_KEYS as _ADAPTER_ALLOWED_ENV_KEYS,
     build_allowed_env,
+    public_detail,
 )
 from garden.core.git_utils import (
     GitError,
@@ -85,6 +86,11 @@ from garden.control.issues import (
 )
 from garden.control.report import (
     MANAGED_LABEL_SPECS,
+    AgentStop,
+    build_diagnosis,
+    render_diagnosis_markdown,
+    safe_item,
+    write_diagnostics,
     _fetch_issue_comments_graphql,
     _resolve_github_target,
     comments_need_author_type_enrichment,
@@ -2002,10 +2008,65 @@ def _criteria_moved_result(anchor: TrustAnchorResult, *, agent_invoked: bool) ->
     }
 
 
+@dataclass
+class _RoundTrace:
+    """How far a fix round got, for the diagnosis when it stops for a person."""
+
+    run_id: str | None = None
+    stage: str = "prepare"
+    agent: AgentStop | None = None
+    fallback_attempts: list[dict[str, Any]] = field(default_factory=list)
+    planned_checks: list[str] | None = None  # None until the definition is read
+    ran_checks: list[str] = field(default_factory=list)
+
+
+def _stop_for_person(
+    root: Path,
+    pr_number: int,
+    *,
+    reason: str,
+    marker: str,
+    heading: str,
+    body: list[str],
+    rounds_used: int,
+    trace: _RoundTrace | None = None,
+    garden_dir: Path | None = None,
+    gh_repo: str | None = None,
+) -> dict[str, Any]:
+    """Label the PR `garden:needs-human`, keep the diagnosis and say on the PR why."""
+    label_res = _set_pr_managed_label(pr_number, "garden:needs-human", cwd=root, gh_repo=gh_repo)
+    trace = trace or _RoundTrace(stage="pr_watch")
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    run_id = trace.run_id or f"pr-watch-{pr_number}-{stamp}-stop-{secrets.token_hex(4)}"
+    diagnosis = build_diagnosis(
+        source="pr",
+        run_id=run_id,
+        stage=trace.stage,
+        reason=reason,
+        agent=trace.agent,
+        fallbacks=[
+            (str(a.get("agent")), str(a.get("fallback_reason"))) for a in trace.fallback_attempts
+        ],
+        rounds_used=rounds_used,
+        unrun_checks=None
+        if trace.planned_checks is None
+        else [c for c in trace.planned_checks if c not in trace.ran_checks],
+    )
+    try:
+        runs_root = resolve_garden_layout(root, garden_dir=garden_dir).runs_root
+        saved = write_diagnostics(runs_root / run_id, diagnosis)
+    except (ValueError, OSError, GitError):
+        saved = False
+    lines = [marker, heading, "", *body, "", *render_diagnosis_markdown(diagnosis, saved=saved)]
+    _post_pr_comment(pr_number, "\n".join(lines) + "\n", cwd=root, gh_repo=gh_repo)
+    return label_res
+
+
 def _run_pr_fix_round(
     root: Path,
     snapshot: PrSnapshot,
     *,
+    trace: _RoundTrace | None = None,
     round_num: int,
     flow_name: str | None,
     agent_name: str | None,
@@ -2021,6 +2082,7 @@ def _run_pr_fix_round(
     fallback_agents_strict: bool = False,
 ) -> dict[str, Any]:
     """Execute one isolated, sandboxed, commit-before-verify fix round for a PR."""
+    trace = trace or _RoundTrace()
     agent_sec_used = 0.0
     layout = resolve_garden_layout(root, garden_dir=garden_dir)
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
@@ -2028,6 +2090,7 @@ def _run_pr_fix_round(
     round_nonce = secrets.token_hex(4)
     round_dir = layout.runs_root / f"pr-watch-{snapshot.number}-{stamp}-r{round_num}"
     round_dir.mkdir(parents=True, exist_ok=True)
+    trace.run_id = round_dir.name
     wt_root = layout.worktrees_root
     wt_root.mkdir(parents=True, exist_ok=True)
     wt_path = wt_root / f"pr-{target_tag}-{snapshot.number}-{stamp}-r{round_num}-{round_nonce}"
@@ -2168,6 +2231,10 @@ def _run_pr_fix_round(
         )
         agent_cfg = candidate_agents[0]
         eff_delegation = _apply_effective_delegation(flow_cfg.delegation, anchor)
+        trace.planned_checks = [
+            chk.name
+            for chk in _checks_to_verify_before_push(definition, flow_cfg, eff_delegation)
+        ]
 
         if anchor.evaluation_criteria_changed:
             if layout.mode == "external":
@@ -2312,8 +2379,9 @@ def _run_pr_fix_round(
 
         agent_invoked = False
         agent_response: AgentResponse | None = None
-        fallback_attempts: list[dict[str, Any]] = []
+        fallback_attempts = trace.fallback_attempts
         if needs_agent:
+            trace.stage = "agent"
             specs_block: list[dict[str, Any]] = []
             approved_specs_dir: Path | None = None
             if layout.mode == "external" and anchor.approval_commit:
@@ -2520,6 +2588,21 @@ def _run_pr_fix_round(
                         exit_code=attempt_exit_code,
                         step_dir=attempt_dir,
                     )
+                trace.agent = AgentStop(
+                    agent=cand_cfg.name,
+                    adapter=cand_cfg.adapter,
+                    attempt_dir=attempt_dir,
+                    failure=unavailable_reason,
+                    changed_files=len(
+                        {
+                            rel
+                            for rel in set(_list_diff_paths_z(wt_path, actual_head))
+                            | set(snapshot_untracked_files(wt_path))
+                            if rel not in pre_agent_hashes
+                            and rel not in pre_agent_untracked
+                        }
+                    ),
+                )
                 if unavailable_reason is not None and not is_last_candidate:
                     post_diff_paths = set(_list_diff_paths_z(wt_path, actual_head))
                     post_untracked = snapshot_untracked_files(wt_path)
@@ -2588,6 +2671,7 @@ def _run_pr_fix_round(
                     return res_fail
                 break
 
+        trace.stage = "guard"
         remaining_unmerged = _list_unmerged_files(wt_path)
         still_conflicted = [
             rel for rel in remaining_unmerged if _has_conflict_markers(wt_path / rel)
@@ -2636,6 +2720,7 @@ def _run_pr_fix_round(
 
         # 2) Freeze the exact candidate commit BEFORE running checks so checks cannot
         #    mutate or stage files into the commit that gets pushed!
+        trace.stage = "commit"
         paths_to_stage = list(
             dict.fromkeys([*guard_res.changed_files, *remaining_unmerged])
         )
@@ -2737,6 +2822,8 @@ def _run_pr_fix_round(
                     "pushed": False,
                     "agent_invoked": agent_invoked,
                 }
+            trace.stage = f"verify:{chk.name}"
+            trace.ran_checks.append(chk.name)
             res = run_check(
                 chk,
                 worktree=verify_wt_path,
@@ -2765,6 +2852,7 @@ def _run_pr_fix_round(
                 }
 
         # 4) Verify remote PR branch still exists at actual_head before pushing (never recreate deleted branch)
+        trace.stage = "push"
         ls_proc = git_run(
             wt_path, "ls-remote", "origin", f"refs/heads/{snapshot.head_ref_name}"
         )
@@ -3264,8 +3352,16 @@ def watch_pr(
             }
 
         if status == "needs_human":
-            label_res = _set_pr_managed_label(
-                pr_number, "garden:needs-human", cwd=root, gh_repo=gh_repo
+            label_res = _stop_for_person(
+                root,
+                pr_number,
+                reason=str((classification["reasons"] or ["needs_human"])[0]),
+                marker=f"<!-- garden:v1 kind=pr_watch_needs_human pr={pr_number}{hub_marker_attr} -->",
+                heading=f"### [Garden] 人の確認が必要です（PR #{pr_number}）",
+                body=[f"- **理由**: {safe_item(', '.join(classification['reasons']))}"],
+                rounds_used=rounds_used,
+                garden_dir=garden_dir,
+                gh_repo=gh_repo,
             )
             return {
                 "pr_number": pr_number,
@@ -3296,16 +3392,18 @@ def watch_pr(
                     "exit_code": 0,
                 }
             if time.monotonic() >= deadline_mono:
-                label_res = _set_pr_managed_label(
-                    pr_number, "garden:needs-human", cwd=root, gh_repo=gh_repo
-                )
-                _post_pr_comment(
+                label_res = _stop_for_person(
+                    root,
                     pr_number,
-                    f"<!-- garden:v1 kind=pr_watch_timeout pr={pr_number}{hub_marker_attr} -->\n"
-                    f"### [Garden] PR 監視の上限時間に到達しました\n\n"
-                    f"- 状態: `waiting` ({', '.join(classification['reasons'])})\n"
-                    f"- 修正ラウンド: {rounds_used}/{max_rounds}\n",
-                    cwd=root,
+                    reason="max_wait_sec_exceeded",
+                    marker=f"<!-- garden:v1 kind=pr_watch_timeout pr={pr_number}{hub_marker_attr} -->",
+                    heading="### [Garden] PR 監視の上限時間に到達しました",
+                    body=[
+                        f"- 状態: `waiting` ({safe_item(', '.join(classification['reasons']))})",
+                        f"- 修正ラウンド: {rounds_used}/{max_rounds}",
+                    ],
+                    rounds_used=rounds_used,
+                    garden_dir=garden_dir,
                     gh_repo=gh_repo,
                 )
                 return {
@@ -3323,16 +3421,18 @@ def watch_pr(
 
         # Check watch deadline BEFORE starting a new fix round (unless --once)
         if not once and time.monotonic() >= deadline_mono:
-            label_res = _set_pr_managed_label(
-                pr_number, "garden:needs-human", cwd=root, gh_repo=gh_repo
-            )
-            _post_pr_comment(
+            label_res = _stop_for_person(
+                root,
                 pr_number,
-                f"<!-- garden:v1 kind=pr_watch_timeout pr={pr_number}{hub_marker_attr} -->\n"
-                f"### [Garden] PR 監視の上限時間に到達しました\n\n"
-                f"- 残課題: {', '.join(classification['reasons'])}\n"
-                f"- 修正ラウンド: {rounds_used}/{max_rounds}\n",
-                cwd=root,
+                reason="max_wait_sec_exceeded",
+                marker=f"<!-- garden:v1 kind=pr_watch_timeout pr={pr_number}{hub_marker_attr} -->",
+                heading="### [Garden] PR 監視の上限時間に到達しました",
+                body=[
+                    f"- 残課題: {safe_item(', '.join(classification['reasons']))}",
+                    f"- 修正ラウンド: {rounds_used}/{max_rounds}",
+                ],
+                rounds_used=rounds_used,
+                garden_dir=garden_dir,
                 gh_repo=gh_repo,
             )
             return {
@@ -3365,16 +3465,18 @@ def watch_pr(
             and snapshot.findings
             and not unaddressed_findings
         ):
-            label_res = _set_pr_managed_label(
-                pr_number, "garden:needs-human", cwd=root, gh_repo=gh_repo
-            )
-            _post_pr_comment(
+            label_res = _stop_for_person(
+                root,
                 pr_number,
-                f"<!-- garden:v1 kind=pr_watch_awaiting_resolution pr={pr_number}{hub_marker_attr} -->\n"
-                f"### [Garden] 修正反映済み・レビュースレッドの解決待ちです（PR #{pr_number}）\n\n"
-                f"- 失敗している CI はなく、未解決スレッド（{len(snapshot.findings)} 件）の最新版はすべて前回の修正ラウンドで対応済みです。\n"
-                f"- 内容を確認のうえ、スレッドの解決または再レビューをお願いします。\n",
-                cwd=root,
+                reason="awaiting_review_thread_resolution",
+                marker=f"<!-- garden:v1 kind=pr_watch_awaiting_resolution pr={pr_number}{hub_marker_attr} -->",
+                heading=f"### [Garden] 修正反映済み・レビュースレッドの解決待ちです（PR #{pr_number}）",
+                body=[
+                    f"- 失敗している CI はなく、未解決スレッド（{len(snapshot.findings)} 件）の最新版はすべて前回の修正ラウンドで対応済みです。",
+                    "- 内容を確認のうえ、スレッドの解決または再レビューをお願いします。",
+                ],
+                rounds_used=rounds_used,
+                garden_dir=garden_dir,
                 gh_repo=gh_repo,
             )
             return {
@@ -3392,16 +3494,18 @@ def watch_pr(
             }
 
         if rounds_used >= max_rounds:
-            label_res = _set_pr_managed_label(
-                pr_number, "garden:needs-human", cwd=root, gh_repo=gh_repo
-            )
-            _post_pr_comment(
+            label_res = _stop_for_person(
+                root,
                 pr_number,
-                f"<!-- garden:v1 kind=pr_watch_cap_reached pr={pr_number}{hub_marker_attr} -->\n"
-                f"### [Garden] 自動修正の上限回数（{max_rounds} 回）に到達しました\n\n"
-                f"- 残課題: {', '.join(classification['reasons'])}\n"
-                f"- 人の確認・判断をお願いします。\n",
-                cwd=root,
+                reason="max_rounds_exceeded",
+                marker=f"<!-- garden:v1 kind=pr_watch_cap_reached pr={pr_number}{hub_marker_attr} -->",
+                heading=f"### [Garden] 自動修正の上限回数（{max_rounds} 回）に到達しました",
+                body=[
+                    f"- 残課題: {safe_item(', '.join(classification['reasons']))}",
+                    "- 人の確認・判断をお願いします。",
+                ],
+                rounds_used=rounds_used,
+                garden_dir=garden_dir,
                 gh_repo=gh_repo,
             )
             return {
@@ -3418,9 +3522,11 @@ def watch_pr(
         if hold is not None:
             _remove_stale_pr_ready_label(pr_number, hold["reasons"], cwd=root, gh_repo=gh_repo)
         rounds_used += 1
+        trace = _RoundTrace()
         round_res = _run_pr_fix_round(
             root,
             snapshot,
+            trace=trace,
             round_num=rounds_used,
             flow_name=flow_name,
             agent_name=agent_name,
@@ -3513,8 +3619,17 @@ def watch_pr(
             continue
 
         if outcome == "inconclusive":
-            label_res = _set_pr_managed_label(
-                pr_number, "garden:needs-human", cwd=root, gh_repo=gh_repo
+            label_res = _stop_for_person(
+                root,
+                pr_number,
+                reason=str(round_res.get("reason") or "inconclusive"),
+                marker=f"<!-- garden:v1 kind=pr_watch_needs_human pr={pr_number}{hub_marker_attr} -->",
+                heading=f"### [Garden] 自動修正の結果を判定できません（PR #{pr_number}）",
+                body=[f"- **詳細**: {public_detail(round_res.get('detail'))}"],
+                rounds_used=rounds_used,
+                trace=trace,
+                garden_dir=garden_dir,
+                gh_repo=gh_repo,
             )
             return {
                 "pr_number": pr_number,
@@ -3534,17 +3649,20 @@ def watch_pr(
                 "detail": str(round_res.get("detail") or ""),
             }
             if once or rounds_used >= max_rounds:
-                label_res = _set_pr_managed_label(
-                    pr_number, "garden:needs-human", cwd=root, gh_repo=gh_repo
-                )
-                _post_pr_comment(
+                label_res = _stop_for_person(
+                    root,
                     pr_number,
-                    f"<!-- garden:v1 kind=pr_watch_local_failed pr={pr_number} -->\n"
-                    f"### [Garden] PR 自動修正後のローカル検証に失敗しました\n\n"
-                    f"- 理由: `{round_res.get('reason')}`\n"
-                    f"- 詳細: {round_res.get('detail')}\n"
-                    f"- 未検証のコミットは push していません。\n",
-                    cwd=root,
+                    reason=str(round_res.get("reason") or "local_check_failed"),
+                    marker=f"<!-- garden:v1 kind=pr_watch_local_failed pr={pr_number} -->",
+                    heading="### [Garden] PR 自動修正後のローカル検証に失敗しました",
+                    body=[
+                        f"- 理由: `{safe_item(round_res.get('reason'))}`",
+                        f"- 詳細: {public_detail(round_res.get('detail'))}",
+                        "- 未検証のコミットは push していません。",
+                    ],
+                    rounds_used=rounds_used,
+                    trace=trace,
+                    garden_dir=garden_dir,
                     gh_repo=gh_repo,
                 )
                 return {
@@ -3560,28 +3678,32 @@ def watch_pr(
                 }
             continue
 
-        label_res = _set_pr_managed_label(
-            pr_number, "garden:needs-human", cwd=root, gh_repo=gh_repo
-        )
         q = round_res.get("question")
         if isinstance(q, dict) and q.get("prompt"):
             opts = q.get("options") or []
-            opts_md = "\n".join(f"  - {o}" for o in opts) if isinstance(opts, list) and opts else ""
-            body = (
-                f"<!-- garden:v1 kind=pr_watch_spec_question pr={pr_number} -->\n"
-                f"### [Garden] 仕様の判断が必要です（PR #{pr_number}）\n\n"
-                f"- **問い**: {q['prompt']}\n"
-                + (f"- **選択肢**:\n{opts_md}\n" if opts_md else "")
-                + f"- **補足**: {round_res.get('detail') or ''}\n"
-            )
+            kind, heading = "pr_watch_spec_question", "仕様の判断が必要です"
+            body = [f"- **問い**: {public_detail(q['prompt'])}"]
+            if isinstance(opts, list) and opts:
+                body += ["- **選択肢**:", *(f"  - {public_detail(o)}" for o in opts)]
+            body.append(f"- **補足**: {public_detail(round_res.get('detail'))}")
         else:
-            body = (
-                f"<!-- garden:v1 kind=pr_watch_needs_human pr={pr_number} -->\n"
-                f"### [Garden] 人の確認が必要です（PR #{pr_number}）\n\n"
-                f"- **理由**: `{round_res.get('reason')}`\n"
-                f"- **詳細**: {round_res.get('detail') or ''}\n"
-            )
-        _post_pr_comment(pr_number, body, cwd=root, gh_repo=gh_repo)
+            kind, heading = "pr_watch_needs_human", "人の確認が必要です"
+            body = [
+                f"- **理由**: `{safe_item(round_res.get('reason'))}`",
+                f"- **詳細**: {public_detail(round_res.get('detail'))}",
+            ]
+        label_res = _stop_for_person(
+            root,
+            pr_number,
+            reason=str(round_res.get("reason") or "needs_human"),
+            marker=f"<!-- garden:v1 kind={kind} pr={pr_number} -->",
+            heading=f"### [Garden] {heading}（PR #{pr_number}）",
+            body=body,
+            rounds_used=rounds_used,
+            trace=trace,
+            garden_dir=garden_dir,
+            gh_repo=gh_repo,
+        )
         return {
             "pr_number": pr_number,
             "pr_url": snapshot.url,

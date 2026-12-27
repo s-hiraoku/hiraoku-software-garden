@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Collection
+from collections.abc import Collection, Iterable, Sequence
+from dataclasses import dataclass
 import json
 from pathlib import Path
 import re
@@ -10,10 +11,21 @@ import subprocess
 import time
 from typing import Any
 
+from garden.core.adapters import AgentResponse, classify_agent_fallback_reason
+from garden.core.adapters.command import PROCESS_FACTS_FILENAME
+from garden.core.env_sanitize import redact_text, redact_value
+from garden.core.fs_utils import (
+    atomic_write_private_bytes,
+    ensure_no_symlink_subpath,
+    is_finite_number,
+    is_strict_int,
+    read_regular_file_bytes,
+)
 from garden.core.artifacts import (
     KV_RE,
     MARKER_RE,
     _extract_explicit_hub_id,
+    detect_workflow_run_url,
     find_satisfied_marker,
     load_run_data,
     parse_garden_markers,
@@ -898,16 +910,332 @@ def clear_github_running(
     }
 
 
+# Why a run stopped for a person, for Issue runs and PR care. The record holds only numbers,
+# identifiers and fixed sentences: no agent output, check output, prompt or environment value.
+DIAGNOSTICS_FILENAME = "diagnostics.json"
+MAX_DIAGNOSTICS_BYTES = 16 * 1024
+_MAX_ITEM_CHARS = 200
+_MAX_ITEMS = 20
+# Failure classes that are read off the wording of the output, not seen directly.
+_INFERRED_FAILURES = frozenset({"auth_error", "service_overloaded", "rate_limit"})
+# Stops before an agent step could write its record.
+_AGENT_START_REASONS = frozenset(
+    {"duration_limit_exceeded", "harness_requirements_missing", "flow_skill_unavailable"}
+)
+_NEXT_CHECKS: dict[str, str] = {
+    "timeout": "作業が上限時間に収まる大きさかを確かめ、Issue を分けるか `[delegation].max_duration_sec` を見直す。",
+    "agent_unavailable": "実行環境にエージェントの CLI があるかを確かめる（`GARDEN_AGENT_NPM_PACKAGES`、`garden doctor`）。",
+    "auth_error": "エージェントの認証（例: `CLAUDE_CODE_OAUTH_TOKEN`）の有効期限と登録先を確かめる。",
+    "service_overloaded": "提供元の障害情報を確かめてから、ラベルを外してやり直す。",
+    "delegation_violation": "違反したパスを確かめ、Issue の範囲かガーデン定義の許可パスを直す。",
+    "guard_violation": "違反したパスを確かめ、指摘の範囲かガーデン定義の許可パスを直す。",
+    "local_check_failed": "失敗したチェックを手元で実行し、PR に修正を push する。",
+    "unresolved_merge_conflicts": "PR のブランチで競合を手で解消して push する。",
+    "duration_limit_exceeded": "`[delegation].max_duration_sec` と作業の大きさを見直す。",
+    "spec_not_approved": "対象の仕様が承認ブランチで承認済みかを確かめる。",
+    "needs_spec_decision": "問いに答え、必要なら仕様を更新して承認する。",
+    "issue_criteria_missing": "Issue 本文に受け入れ条件の箇条書きを足す。",
+    "max_rounds_exceeded": "残った CI の失敗とレビュー指摘を読み、手で直すか Issue を見直す。",
+    "max_wait_sec_exceeded": "終わっていない CI やレビューの状態を確かめる。",
+    "awaiting_review_thread_resolution": "対応済みのレビュースレッドを確かめて解決する。",
+    "review_required": "PR をレビューする。",
+    "pr_is_draft": "PR を Ready for review にする。",
+    "cross_repository_pr_disallowed": "フォークからの PR は自動で直さないため、手で対応する。",
+    "pr_sandbox_unavailable": "実行環境のサンドボックス（bwrap、`--sandbox-cmd`）を確かめる。",
+}
+_DEFAULT_NEXT_CHECK = "実行ログで、停止した工程の直前の出力を確かめる。"
+
+
+@dataclass(frozen=True)
+class AgentStop:
+    """The agent attempt that a run stopped on."""
+
+    agent: str
+    adapter: str
+    attempt_dir: Path
+    failure: str | None = None  # `classify_agent_fallback_reason`
+    changed_files: int | None = None
+
+
+def safe_item(value: object) -> str:
+    """One line that cannot open a code span or an HTML marker in a comment."""
+    text = " ".join(redact_text(str(value)).split())
+    text = text.replace("`", "'").replace("<", "‹").replace(">", "›")
+    return text if len(text) <= _MAX_ITEM_CHARS else f"{text[: _MAX_ITEM_CHARS - 1]}…"
+
+
+def _read_json_object(path: Path) -> dict[str, Any] | None:
+    try:
+        data = json.loads(read_regular_file_bytes(path).decode("utf-8"))
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _read_process_facts(attempt_dir: Path) -> dict[str, Any] | None:
+    raw = _read_json_object(attempt_dir / PROCESS_FACTS_FILENAME)
+    if raw is None:
+        return None
+    numbers = ("limit_sec", "elapsed_sec", "stdout_bytes", "stderr_bytes")
+    if not all(is_finite_number(raw.get(key)) for key in numbers):
+        return None
+    facts: dict[str, Any] = {key: raw[key] for key in numbers}
+    for key in ("started", "timed_out", "response_file"):
+        facts[key] = raw.get(key) is True
+    facts["exit_code"] = raw["exit_code"] if is_strict_int(raw.get("exit_code")) else None
+    return facts
+
+
+def build_diagnosis(
+    *,
+    source: str,
+    run_id: str | None,
+    stage: str,
+    reason: str,
+    agent: AgentStop | None = None,
+    fallbacks: Iterable[tuple[str, str]] = (),
+    retries_used: int | None = None,
+    rounds_used: int | None = None,
+    unrun_checks: Sequence[str] | None = None,
+) -> dict[str, Any]:
+    """`unrun_checks=None` means the run stopped before it knew which checks it had to run."""
+    observed: list[str] = []
+    inferred: list[str] = []
+    unknown: list[str] = []
+    cause: str | None = None
+    facts = None if agent is None else _read_process_facts(agent.attempt_dir)
+
+    if agent is not None:
+        observed.append(f"エージェント: {safe_item(agent.agent)}（種別 {safe_item(agent.adapter)}）")
+        if facts is None:
+            unknown.append("エージェントのプロセスの記録を取得できず、終了状態と経過時間は不明。")
+    if facts is not None:
+        observed.append(
+            f"上限 {facts['limit_sec']:.0f} 秒に対して経過 {facts['elapsed_sec']:.1f} 秒"
+        )
+        if not facts["started"]:
+            cause = "agent_unavailable"
+            observed.append("終了状態: エージェントのプロセスを起動できなかった")
+        elif facts["timed_out"]:
+            cause = "timeout"
+            observed.append("終了状態: 上限時間に達したため強制終了した")
+        else:
+            observed.append(f"終了状態: 終了コード {facts['exit_code']}")
+        observed.append(
+            f"応答ファイル: {'あり' if facts['response_file'] else 'なし'} / "
+            f"標準出力 {facts['stdout_bytes']} bytes / 標準エラー {facts['stderr_bytes']} bytes"
+        )
+    if agent is not None and agent.changed_files is not None:
+        observed.append(f"停止時点で変更されていたファイル: {agent.changed_files} 件")
+    if agent is not None and agent.failure and cause is None:
+        cause = agent.failure
+        if cause in _INFERRED_FAILURES:
+            inferred.append(f"出力の文言から、原因は {cause} と推定")
+
+    if cause == "timeout" and facts is not None:
+        unknown.append("何の処理で止まったかは不明。")
+        if facts["stdout_bytes"] or facts["stderr_bytes"]:
+            unknown.append(
+                "途中出力はあったが、内容は通知と Artifact に含めないため、ここからは分からない。"
+            )
+        else:
+            unknown.append("途中出力は取得できなかった（0 bytes）。")
+    if agent is not None:
+        unknown.append(
+            "エージェントの出力は実行したホストの実行ディレクトリにだけ残り、クラウドではジョブ終了とともに失われる。"
+        )
+
+    if retries_used is not None:
+        observed.append(f"再試行: {retries_used} 回")
+    if rounds_used is not None:
+        observed.append(f"自動修正ラウンド: {rounds_used} 回")
+    attempts = [f"{safe_item(name)}（{safe_item(why)}）" for name, why in fallbacks][:_MAX_ITEMS]
+    if agent is not None:
+        observed.append(f"代わりのエージェントに切り替えた試行: {', '.join(attempts) or 'なし'}")
+    skipped = None if unrun_checks is None else [safe_item(c) for c in unrun_checks][:_MAX_ITEMS]
+    if skipped is None:
+        unknown.append("後続チェックの一覧を確定できず、未実行のチェックは不明。")
+    else:
+        observed.append(f"未実行の後続チェック: {', '.join(skipped) or 'なし'}")
+
+    code = reason.split(":", 1)[0]
+    return {
+        "schema_version": 1,
+        "source": source,
+        "run_id": run_id,
+        "stage": safe_item(stage),
+        "reason": safe_item(reason),
+        "cause": None if cause is None else safe_item(cause),
+        "agent": None
+        if agent is None
+        else {
+            "agent": safe_item(agent.agent),
+            "adapter": safe_item(agent.adapter),
+            "changed_files": agent.changed_files,
+            "process": facts,
+        },
+        "retries_used": retries_used,
+        "rounds_used": rounds_used,
+        "fallback_attempts": attempts,
+        "unrun_checks": skipped,
+        "observed": observed,
+        "inferred": inferred,
+        "unknown": unknown,
+        "next_checks": [
+            _NEXT_CHECKS.get(cause or "") or _NEXT_CHECKS.get(code) or _DEFAULT_NEXT_CHECK,
+            "対応したら `garden:needs-human` を外す（付いている間は自動で再開しない）。",
+        ],
+        "log_url": detect_workflow_run_url(),
+    }
+
+
+def write_diagnostics(run_dir: Path, diagnosis: dict[str, Any]) -> bool:
+    """Save the record, 0600 and at most `MAX_DIAGNOSTICS_BYTES`. Never raises."""
+
+    def encode(data: dict[str, Any]) -> bytes:
+        return (json.dumps(data, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+
+    try:
+        payload = encode(diagnosis)
+        if len(payload) > MAX_DIAGNOSTICS_BYTES:
+            keep = ("schema_version", "source", "run_id", "stage", "reason", "cause")
+            payload = encode({**{key: diagnosis.get(key) for key in keep}, "truncated": True})
+        run_dir.mkdir(parents=True, exist_ok=True)
+        atomic_write_private_bytes(
+            ensure_no_symlink_subpath(run_dir, DIAGNOSTICS_FILENAME), payload
+        )
+    except (OSError, ValueError, TypeError):
+        return False
+    return True
+
+
+def render_diagnosis_markdown(diagnosis: dict[str, Any], *, saved: bool) -> list[str]:
+    run_id = diagnosis["run_id"]
+    cause = diagnosis["cause"]
+    log_url = diagnosis["log_url"]
+    if run_id is None:
+        record = f"なし（[実行ログ]({log_url})）" if log_url else "なし"
+    elif not saved:
+        record = "保存できませんでした（この通知の内容が残る記録です）"
+        record += f"。[実行ログ]({log_url})" if log_url else ""
+    else:
+        record = f"`runs/{run_id}/{DIAGNOSTICS_FILENAME}`" + (
+            f"（[この実行の Artifact]({log_url})、保持 30 日）"
+            if log_url
+            else "（実行したホスト上。Artifact はありません）"
+        )
+    lines = [
+        "#### 停止の診断",
+        f"- **停止した工程**: `{diagnosis['stage']}`",
+        f"- **構造化された理由**: `{diagnosis['reason']}`" + (f"（原因: `{cause}`）" if cause else ""),
+        f"- **実行 ID**: {f'`{run_id}`' if run_id else 'なし（実行を始めていない）'}",
+        f"- **診断記録**: {record}",
+    ]
+    for title, key in (
+        ("観測した事実", "observed"),
+        ("推定", "inferred"),
+        ("不明な情報", "unknown"),
+        ("次に確認すること", "next_checks"),
+    ):
+        lines.extend(["", f"**{title}**", *(f"- {item}" for item in diagnosis[key] or ["なし"])])
+    return lines
+
+
+def _diagnose_issue_run(
+    run_dir: Path, data: dict[str, Any], planned_checks: Sequence[str] | None
+) -> dict[str, Any]:
+    """Diagnose a stopped run from what the engine left in its run directory."""
+    records: list[tuple[Path, dict[str, Any]]] = []
+    for rel in data.get("steps") or []:
+        path = ensure_no_symlink_subpath(run_dir, str(rel))
+        record = _read_json_object(path)
+        if record is not None:
+            records.append((path.parent, record))
+    step_dir, last = records[-1] if records else (run_dir, {})
+    reason = str(
+        (data.get("escalation") or {}).get("reason")
+        or f"verdict_{str(data.get('verdict')).lower()}"
+    )
+    stage = str(last.get("step_id") or "preflight")
+    agent: AgentStop | None = None
+    attempts: list[dict[str, Any]] = []
+    if reason in _AGENT_START_REASONS:
+        stage = "agent_start" if records else "preflight"
+    elif last.get("type") == "agent":
+        attempts = list(last.get("fallback_attempts") or [])
+        name = str(last.get("agent"))
+        adapter = str(last.get("adapter"))
+        attempt_dir = step_dir / f"fallback-{len(attempts):02d}-{name}" if attempts else step_dir
+        agent = AgentStop(
+            agent=name,
+            adapter=adapter,
+            attempt_dir=attempt_dir,
+            failure=classify_agent_fallback_reason(
+                adapter=adapter,
+                response=AgentResponse(
+                    outcome=str(last.get("outcome")), summary=str(last.get("summary") or "")
+                ),
+                exit_code=last.get("exit_code"),
+                step_dir=attempt_dir,
+            ),
+            changed_files=len(last.get("changed_files") or []),
+        )
+    ran = {record.get("check") for _, record in records if record.get("type") == "check"}
+    return build_diagnosis(
+        source="issue",
+        run_id=str(data.get("run_id")),
+        stage=stage,
+        reason=reason,
+        agent=agent,
+        fallbacks=[(str(a.get("agent")), str(a.get("fallback_reason"))) for a in attempts],
+        retries_used=data.get("retries_used"),
+        unrun_checks=None
+        if planned_checks is None
+        else [name for name in planned_checks if name not in ran],
+    )
+
+
+def _attach_issue_diagnosis(
+    run_dir: Path, data: dict[str, Any], body: str, planned_checks: Sequence[str] | None
+) -> str:
+    """Add the diagnosis to the comment and to the uploaded files. Never stops the notice."""
+    try:
+        diagnosis = _diagnose_issue_run(run_dir, data, planned_checks)
+        saved = write_diagnostics(run_dir, diagnosis)
+        section = render_diagnosis_markdown(diagnosis, saved=saved)
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        return (
+            f"{body}\n#### 停止の診断\n"
+            f"- **実行 ID**: `{safe_item(data.get('run_id'))}`\n"
+            "- 診断情報を取得できませんでした。停止した工程は不明です。実行ログを確認してください。\n"
+        )
+    body = redact_text(body + "\n" + "\n".join(section) + "\n")
+    try:
+        atomic_write_private_bytes(run_dir / "summary.md", body.encode("utf-8"))
+        # run.json is uploaded as well, also where the workflow does not list diagnostics.json.
+        run_json = json.dumps(
+            redact_value({**data, "diagnosis": diagnosis}), ensure_ascii=False, indent=2
+        )
+        atomic_write_private_bytes(run_dir / "run.json", (run_json + "\n").encode("utf-8"))
+    except (OSError, ValueError):
+        pass  # the comment below still carries the diagnosis
+    return body
+
+
 def post_github_report(
     run_dir: Path,
     issue_number: int,
     *,
     cwd: Path | None = None,
     gh_repo: str | None = None,
+    planned_checks: Sequence[str] | None = None,
 ) -> dict[str, Any]:
     data = load_run_data(run_dir)
     body = format_report(run_dir, fmt="md")
     add_labels, remove_labels = label_transition_for(data)
+    if "garden:needs-human" in add_labels and "diagnosis" not in data:
+        body = _attach_issue_diagnosis(run_dir, data, body, planned_checks)
+    body = redact_text(body)
 
     comment_proc = subprocess.run(
         _with_repo(["gh", "issue", "comment", str(issue_number), "--body", body], gh_repo),
