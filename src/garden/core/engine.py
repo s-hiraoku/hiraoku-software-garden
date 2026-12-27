@@ -1199,7 +1199,7 @@ def run_flow(
                     "step_id": agent_step.id,
                     "agent": agent_cfg.name,
                     "skills": find_opened_skills(
-                        agent_cfg.adapter,
+                        agent_cfg,
                         run_id=run_id,
                         step_id=agent_step.id,
                         since=attempt_started_at,

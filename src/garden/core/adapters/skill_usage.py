@@ -4,10 +4,12 @@ from __future__ import annotations
 
 from collections.abc import Iterator
 import json
-import os
 from pathlib import Path
 import re
 from typing import Any
+
+from garden.core.definition import AgentConfig
+from garden.core.env_sanitize import build_allowed_env
 
 
 _SKILL_PATH_RE = re.compile(r"([A-Za-z0-9][A-Za-z0-9._-]*)/SKILL\.md\b")
@@ -15,12 +17,19 @@ _SHELL_READ_RE = re.compile(r"\s*(?:cat|head|sed\s+-n)\s")
 _PROMPT_SEARCH_LINES = 20  # The prompt comes first; later lines may quote another run's prompt.
 
 
-def _conversation_logs(adapter: str) -> Iterator[Path]:
-    home = Path.home()
-    if adapter == "claude":
-        root = Path(os.environ.get("CLAUDE_CONFIG_DIR") or home / ".claude")
+def _conversation_logs(agent: AgentConfig) -> Iterator[Path]:
+    # The agent's own environment decides where its CLI writes.
+    env = build_allowed_env(
+        kind="agent",
+        adapter=agent.adapter,
+        env_allow=agent.env_allow,
+        env_allow_declared=agent.env_allow_declared,
+    )
+    home = Path(env.get("HOME") or Path.home())
+    if agent.adapter == "claude":
+        root = Path(env.get("CLAUDE_CONFIG_DIR") or home / ".claude")
         yield from root.glob("projects/*/*.jsonl")
-    elif adapter == "antigravity":
+    elif agent.adapter == "antigravity":
         yield from home.glob(
             ".gemini/antigravity-cli/brain/*/.system_generated/logs/transcript_full.jsonl"
         )
@@ -80,13 +89,13 @@ def _opened_skills(name: str, args: dict[str, Any]) -> list[str]:
 
 
 def find_opened_skills(
-    adapter: str, *, run_id: str, step_id: str, since: float
+    agent: AgentConfig, *, run_id: str, step_id: str, since: float
 ) -> list[str] | None:
     """Names of the skills the agent opened, in order. None when no log of this step was found."""
     found = False
     skills: dict[str, None] = {}
     try:
-        for log in _conversation_logs(adapter):
+        for log in _conversation_logs(agent):
             if log.stat().st_mtime < since or not _started_by(log, run_id, step_id):
                 continue
             found = True

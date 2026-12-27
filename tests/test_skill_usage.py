@@ -10,6 +10,7 @@ import unittest
 from unittest import mock
 
 from garden.core.adapters.skill_usage import find_opened_skills
+from garden.core.definition import AgentConfig
 from garden.core.engine import run_flow
 from tests.test_agent_fallback import (
     _init_repo_with_claude_and_gemini,
@@ -46,8 +47,17 @@ class FindOpenedSkillsTests(unittest.TestCase):
         path.write_text("".join(json.dumps(e) + "\n" for e in entries), encoding="utf-8")
         return path
 
-    def _find(self, adapter: str, since: float = 0.0) -> list[str] | None:
-        return find_opened_skills(adapter, run_id="run-1", step_id="implement", since=since)
+    def _find(
+        self, adapter: str, since: float = 0.0, env_allow: tuple[str, ...] = ()
+    ) -> list[str] | None:
+        agent = AgentConfig(
+            name=adapter,
+            adapter=adapter,
+            command=(adapter,),
+            env_allow=env_allow,
+            env_allow_declared=bool(env_allow),
+        )
+        return find_opened_skills(agent, run_id="run-1", step_id="implement", since=since)
 
     def test_claude_counts_opened_files_and_the_skill_tool_only(self) -> None:
         log = self._write(
@@ -95,6 +105,15 @@ class FindOpenedSkillsTests(unittest.TestCase):
         self.assertEqual(self._find("claude"), [])
         self.assertIsNone(self._find("claude", since=log.stat().st_mtime + 1))
         self.assertIsNone(self._find("codex"))
+
+    def test_claude_config_dir_counts_only_when_the_agent_receives_it(self) -> None:
+        self._write(".claude/projects/p/s1.jsonl", _claude_prompt())
+        self._write(
+            "custom/projects/p/s1.jsonl", _claude_prompt(), _claude_call("Skill", skill="how")
+        )
+        os.environ["CLAUDE_CONFIG_DIR"] = str(self.home / "custom")
+        self.assertEqual(self._find("claude"), [])
+        self.assertEqual(self._find("claude", env_allow=("CLAUDE_CONFIG_DIR",)), ["how"])
 
     def test_run_json_records_the_skills_of_each_agent_step(self) -> None:
         claude, gemini = self.home / "claude.py", self.home / "gemini.py"
