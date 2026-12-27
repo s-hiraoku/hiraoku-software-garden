@@ -293,6 +293,51 @@ class IssueLabelTests(_Case):
             )
         self.assertEqual((code, self.gh.shown(1)), (0, {"garden:pr-open"}))
 
+    def test_a_resident_worker_recovers_a_leftover_whose_claim_expires_while_it_runs(self) -> None:
+        now = int(time.time())
+        self.gh.issue(1, "garden:ready", "garden:running")
+        self.gh.labeled_at[1] = now - 50
+        self.gh.claim(1, ts=now - 60, expires=now + 600)
+        polls: list[set[str]] = []
+
+        def cycle(*_args, **_kwargs):
+            polls.append(self.gh.shown(1))
+            self.gh.comments[1].clear()
+            self.gh.claim(1, ts=now - 60, expires=now - 1)
+            return {"status": "idle", "targets_checked": ["app"], "skipped_targets": []}
+
+        argv = ["--catalog", str(self.catalog), "--workspace", str(self.root), "worker"]
+        argv += ["--lock-file", str(self.root / "worker.lock"), "--interval", "1"]
+        with (
+            patch("garden.control.worker.LABEL_REFRESH_SEC", 0),
+            patch("garden.control.worker.poll_worker_once", side_effect=cycle),
+            patch(
+                "garden.control.worker._sleep_until_stop",
+                side_effect=lambda stop, _s: len(polls) > 1 and setattr(stop, "requested", True),
+            ),
+            patch("garden.control.worker._fetch_ready_issues", side_effect=self.gh.fetch_labeled),
+            patch(
+                "garden.control.worker._fetch_open_linked_issue_numbers",
+                return_value=(set(), True, None),
+            ),
+            patch("garden.control.worker._fetch_authenticated_gh_login", return_value="owner"),
+            patch(
+                "garden.control.worker._fetch_ready_label_timestamp",
+                side_effect=lambda _t, n, **_k: self.gh.labeled_at.get(n),
+            ),
+            patch("garden.control.worker._run_gh", side_effect=self.gh.run),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            cli.main(argv)
+        self.assertEqual(polls, [{"garden:running"}, set()])
+
+    def test_running_warns_when_the_wait_labels_cannot_be_read(self) -> None:
+        self.gh.issue(1, "garden:ready", "garden:waiting")
+        self.gh.fail_views = True
+        marked = self.report_side(report.mark_github_running, 1)
+        self.assertEqual(marked["added_labels"], ["garden:running"])
+        self.assertEqual(marked["label_warning"], "could not read labels")
+
     def test_pr_handover_replaces_running_and_keeps_a_human_stop(self) -> None:
         self.gh.issue(1, "garden:ready", "garden:running", "garden:waiting")
         self.report_side(report.mark_github_pr_open, 1)
