@@ -27,6 +27,7 @@ from garden.control.schedule_inputs import (
     PlanInputs,
     ScheduleItem,
     existing_issues,
+    fetch_blockers,
     item_ref,
     work_dependencies,
 )
@@ -114,7 +115,7 @@ def estimate_scopes(
             elif stop():
                 result.runs.append({"repo": repo, "ran": False, "error": "stop_requested"})
             else:
-                _ask(result, target, definition, agent_name, base_sha, asked, now)
+                _ask(result, inputs, target, definition, agent_name, base_sha, asked, now)
 
         for item in items:
             entry = result.analysis.get(analysis_key(repo, item.candidate.number))
@@ -124,6 +125,7 @@ def estimate_scopes(
             result.scopes[item_ref(item)] = IssueScope(
                 (tuple(entry["paths"]) or None) if current else None,
                 tuple(entry["depends_on"]),
+                tuple(entry.get("not_needed") or ()) if current else (),
                 entry["digest"] if current else None,
                 (entry.get("regions") or {}) if current else {},
                 entry.get("uses") or (),
@@ -133,6 +135,7 @@ def estimate_scopes(
 
 def _ask(
     result: Estimates,
+    inputs: PlanInputs,
     target: Any,
     definition: GardenDefinition,
     agent_name: str | None,
@@ -154,7 +157,8 @@ def _ask(
         return
     report["ran"] = True
     texts = [_text(item) for item in asked]
-    run = run_analysis(target.root, base_sha, agent, texts)
+    blockers = {item.candidate.number: fetch_blockers(item, inputs) for item in asked}
+    run = run_analysis(target.root, base_sha, agent, texts, blockers)
     report["cost_usd"] = run.usage.cost_usd
     if run.found is None:
         report["error"] = run.error

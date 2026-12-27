@@ -121,6 +121,10 @@ tail -f ~/Library/Logs/garden-worker.out.log ~/Library/Logs/garden-worker.err.lo
 launchctl bootout gui/$(id -u) ~/Library/LaunchAgents/com.hiraoku.garden-worker.plist
 ```
 
+### 複数の Issue を同時に実装する
+
+コントロールプレーンのカタログで `[worker.schedule]` を `mode = "on"`、`analysis = "agent"`、`max_parallel_per_garden` を 2 以上にし、plist から `--max-issues 1` を外します（件数を指定するなら 2 以上）。変えるファイルが重ならない Issue を同時に実装し、一件終わるたびに次へ進みます。Mac の CPU とメモリに合わせて `max_parallel_per_garden` を決めてください。詳しくは [実行計画設計書 §7.6](../design/worker-schedule.md#76-手元と常駐ホスト) にあります。
+
 ### PR の後半をクラウドワーカーに任せる
 
 同じコントロールプレーンでクラウドワーカーも動かしているなら、手元のワーカーは PR を作るところまでにして、CI の失敗やレビュー指摘への対応を任せられます。macOS の隔離の中では動かないチェック（通信するもの、`sandbox-exec` を使うものなど）がある対象で役立ちます。

@@ -207,6 +207,8 @@ class IssueScope:
 
     paths: tuple[str, ...] | None = None
     depends_on: tuple[int, ...] = ()  # Issues of the same repository
+    # "Blocked by" Issues of the same repository that this one can be done without (§4.2).
+    not_needed: tuple[int, ...] = ()
     digest: str | None = None  # `IssueText.digest` of the text it was estimated from
     # Per path, the definitions or sections to be edited, and the names relied on (§5.6).
     regions: Mapping[str, Sequence[str]] = field(default_factory=dict)
@@ -255,6 +257,27 @@ def collect_plan_inputs(
     )
 
 
+def fetch_blockers(item: ScheduleItem, inputs: PlanInputs) -> tuple[IssueText, ...]:
+    """The unfinished "blocked by" Issues of the same repository. Unreadable ones are left out."""
+    target = item.target
+    found: list[IssueText] = []
+    for dep in sorted(inputs.dependencies.get(item_ref(item), ())):
+        if (
+            dep.repo != target.repo_id
+            or dep.number in work_dependencies(item)
+            or inputs.completed.get(dep) is True
+        ):
+            continue
+        try:
+            issue = _get_issue(target, dep.number)
+        except ScheduleInputError:
+            continue
+        found.append(
+            IssueText(dep.number, str(issue.get("title") or ""), str(issue.get("body") or ""))
+        )
+    return tuple(found)
+
+
 def existing_issues(target: _Target, numbers: Collection[int]) -> set[int]:
     """The `numbers` that are Issues of `target`; one that cannot be read counts as existing."""
     found: set[int] = set()
@@ -266,6 +289,12 @@ def existing_issues(target: _Target, numbers: Collection[int]) -> set[int]:
             if "HTTP 404" not in str(error) and "HTTP 410" not in str(error):
                 found.add(number)
     return found
+
+
+def _needless(item: ScheduleItem, scope: IssueScope) -> set[IssueRef]:
+    """The "blocked by" Issues not worth waiting for. A `garden:work` dependency always is."""
+    numbers = {*scope.not_needed} - {*scope.depends_on} - {*work_dependencies(item)}
+    return {IssueRef(item.target.repo_id, number) for number in numbers}
 
 
 def _reaches(start: IssueRef, goal: IssueRef, edges: Mapping[IssueRef, set[IssueRef]]) -> bool:
@@ -284,7 +313,7 @@ def _reaches(start: IssueRef, goal: IssueRef, edges: Mapping[IssueRef, set[Issue
 def _add_estimated_dependencies(
     inputs: PlanInputs, scopes: Mapping[IssueRef, IssueScope]
 ) -> tuple[dict[IssueRef, tuple[int, ...]], dict[IssueRef, set[IssueRef]], dict[IssueRef, bool], list[str]]:
-    """Add the agent's dependencies to the ones people set, which always stay.
+    """Add the agent's dependencies to the declared ones, and drop those it found needless.
 
     An estimate that would close a cycle is left out: it may delay an Issue, not block it for good.
     Returns the estimates used, all edges, the completion states and the warnings.
@@ -293,6 +322,15 @@ def _add_estimated_dependencies(
     completed = dict(inputs.completed)
     used: dict[IssueRef, tuple[int, ...]] = {}
     warnings: list[str] = []
+    for item in inputs.items:
+        ref = item_ref(item)
+        needless = edges[ref] & _needless(item, scopes.get(ref, IssueScope()))
+        edges[ref] -= needless
+        warnings += [
+            f"dependency_not_needed:{ref.repo}#{ref.number}:#{dep.number}"
+            for dep in needless
+            if inputs.completed.get(dep) is not True
+        ]
     for item in sorted(inputs.items, key=item_ref):
         ref = item_ref(item)
         kept: list[int] = []
@@ -327,6 +365,7 @@ def plan_worker_run(
     pr_care_repos: Collection[str] = (),
     allowed_paths: Mapping[str, Sequence[str]] | None = None,
     deferred: Collection[IssueRef] = (),
+    running: Mapping[IssueRef, tuple[str, ...] | None] | None = None,
 ) -> dict[str, Any]:
     """Return the plan as stored in `schedule.plan`."""
     scopes = scopes or {}
@@ -358,6 +397,7 @@ def plan_worker_run(
         allowed_paths=allowed_paths,
         deferred=deferred,
         unreadable_dependencies=inputs.unreadable,
+        running=running,
     )
     planned = plan.to_dict()
     planned["warnings"] = sorted({*planned["warnings"], *warnings})
@@ -374,6 +414,7 @@ def plan_worker_run(
                 "issue": number,
                 "paths": list(scope.paths) if scope.paths else None,
                 "depends_on": list(estimated[IssueRef(lane.repo, number)]),
+                "not_needed": list(scope.not_needed),
                 "digest": scope.digest,
                 "regions": scope.regions,
                 "uses": list(scope.uses),
@@ -402,6 +443,7 @@ def planned_scope(plan: Mapping[str, Any], ref: IssueRef) -> IssueScope:
             return IssueScope(
                 tuple(paths) if paths else None,
                 tuple(entry.get("depends_on") or ()),
+                tuple(entry.get("not_needed") or ()),
                 entry.get("digest"),
                 entry.get("regions") or {},
                 entry.get("uses") or (),
@@ -482,7 +524,9 @@ def recheck_before_launch(
     when a lookup fails.
     """
     target = item.target
-    completed = fetch_issue_dependencies(target, item.candidate.number, garden_ids=garden_ids)
+    needless = _needless(item, scope)
+    linked = fetch_issue_dependencies(target, item.candidate.number, garden_ids=garden_ids)
+    completed = {dep: done for dep, done in linked.items() if dep not in needless}
     issue = _get_issue(target, item.candidate.number)
     body = str(issue.get("body") or "")
     text = IssueText(item.candidate.number, str(issue.get("title") or ""), body)

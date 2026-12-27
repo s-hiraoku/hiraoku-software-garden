@@ -71,11 +71,24 @@ class _LanesFixture(_Fixture):
             'check = ["true"]\nremote = "https://github.com/org/lib.git"\n'
         )
 
-    def agent_says(self, paths: dict, *, deps: dict | None = None, exit_code: int = 0) -> None:
+    def agent_says(
+        self,
+        paths: dict,
+        *,
+        deps: dict | None = None,
+        not_needed: dict | None = None,
+        exit_code: int = 0,
+    ) -> None:
         answer = {
             "schema": ANALYSIS_SCHEMA,
             "issues": [
-                {"number": n, "paths": p, "depends_on": (deps or {}).get(n, []), "reason": "r"}
+                {
+                    "number": n,
+                    "paths": p,
+                    "depends_on": (deps or {}).get(n, []),
+                    "not_needed": (not_needed or {}).get(n, []),
+                    "reason": "r",
+                }
                 for n, p in paths.items()
             ],
         }
@@ -237,7 +250,7 @@ class ScopeEstimateTests(_Case):
         self.fx.plan()
         self.assertEqual(len(self.fx.agent_calls()), 1)
 
-    def test_estimate_adds_dependencies_and_never_removes_one(self) -> None:
+    def test_estimate_adds_dependencies_to_the_declared_ones(self) -> None:
         self.fx.blocked_by = {2: [_dep(9)]}
         self.fx.agent_says({1: ["src/a.py"], 2: ["src/b.py"]}, deps={1: [2, 404], 2: []})
         with mock.patch(
@@ -249,6 +262,39 @@ class ScopeEstimateTests(_Case):
             self._reasons(result), {1: ["waiting_dependency:#2"], 2: ["waiting_dependency:#9"]}
         )
         self.assertEqual(self.fx.section()["analysis"]["app#1"]["depends_on"], [2])
+
+    def test_needless_blocker_is_not_waited_for_and_is_reported(self) -> None:
+        self.fx.blocked_by = {2: [_dep(9)]}
+        self.fx.work_deps = {9: _dep(9) | {"title": "Blocker", "body": "Only comes first"}}
+        self.fx.agent_says({1: ["src/a.py"], 2: ["src/b.py"]}, not_needed={2: [9]})
+        plan = self.fx.plan()
+        self.assertEqual(self._lanes(plan), {"app-1": [1], "app-2": [2]})
+        self.assertIn("dependency_not_needed:app#2:#9", plan["schedule"]["warnings"])
+        self.assertIn("Only comes first", self.fx.agent_calls()[0]["prompt"])
+        self.fx.lane("app-2", plan["plan_id"])  # the check before the launch agrees
+        self.assertEqual(self.fx.started(), [2])
+
+        # A blocker added later was not judged, and an edited Issue has to be judged again.
+        self.fx.blocked_by = {2: [_dep(9), _dep(8)]}
+        self.assertEqual(self._reasons(self.fx.plan())[2], ["waiting_dependency:#8"])
+        self.fx.blocked_by = {2: [_dep(9)]}
+        self.fx.issues[1]["body"] = "It uses the result of #9."
+        self.fx.agent_says({1: ["src/a.py"], 2: ["src/b.py"]})
+        self.assertEqual(self._reasons(self.fx.plan())[2], ["waiting_dependency:#9"])
+
+    def test_only_a_shown_blocker_can_be_needless(self) -> None:
+        self.fx.blocked_by = {2: [_dep(9)], 1: [_dep(9)]}
+        self.fx.agent_says(
+            {1: ["src/a.py"], 2: ["src/b.py"]}, deps={2: [9]}, not_needed={1: [7], 2: [9]}
+        )
+        with mock.patch(
+            "garden.control.schedule_estimates.existing_issues", side_effect=lambda t, n: set(n)
+        ):
+            plan = self.fx.plan()
+        self.assertEqual(
+            self._reasons(plan), {1: ["waiting_dependency:#9"], 2: ["waiting_dependency:#9"]}
+        )
+        self.assertEqual(self.fx.section()["analysis"]["app#1"]["not_needed"], [])
 
     def test_estimated_cycle_does_not_block_both(self) -> None:
         self.fx.agent_says({1: ["src/a.py"], 2: ["src/b.py"]}, deps={1: [2], 2: [1]})
@@ -320,7 +366,8 @@ class ParseAnalysisTests(unittest.TestCase):
             "text",
         )
         self.assertEqual(
-            found, {1: {"paths": ["docs/", "src/a.py"], "depends_on": [4], "reason": ""}}
+            found,
+            {1: {"paths": ["docs/", "src/a.py"], "depends_on": [4], "not_needed": [], "reason": ""}},
         )
 
     def test_one_bad_path_makes_the_scope_unknown(self) -> None:

@@ -110,7 +110,9 @@ class _Fixture:
             self.on_schedule_call(path)
         if path.count("/") == 1 and path.startswith("issues/"):
             number = int(path.split("/")[1])
-            dep = self.work_deps.get(number) or next(i for i in self.issues if i["number"] == number)
+            dep = self.work_deps.get(number) or next(
+                (i for i in self.issues if i["number"] == number), _dep(number)
+            )
             return subprocess.CompletedProcess(["gh"], 0, json.dumps(dep), "")
         if path == "pulls":
             payload: object = self.prs

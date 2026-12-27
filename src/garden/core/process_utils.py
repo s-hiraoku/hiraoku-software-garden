@@ -109,6 +109,16 @@ def terminate_process_tree(proc: subprocess.Popen[str]) -> None:
         pass
 
 
+def terminate_children() -> None:
+    """Ask every descendant of this process to stop, whatever session it is in."""
+    table = _list_processes() or {}
+    me = os.getpid()
+    # Not by group: a shell may have put other commands into the group of this process.
+    known = {me: table[me]} if me in table else {}
+    for pid in _family(table, -1, known).keys() - {me}:
+        _send(os.kill, pid, signal.SIGTERM)
+
+
 def _send(kill: Callable[[int, int], None], target: int, sig: signal.Signals) -> None:
     try:
         kill(target, sig)
