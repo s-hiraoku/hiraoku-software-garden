@@ -3025,7 +3025,8 @@ def run_worker(
     garden to the PR care loop that owns it.
 
     `refresh_labels` is called by a resident worker, under its lock, before its first poll and
-    then every `LABEL_REFRESH_SEC`, with the targets and the result of the previous poll.
+    then every `LABEL_REFRESH_SEC` while no launch is running, with the targets and
+    the result of the previous poll.
     """
     if schedule_preview and not dry_run:
         raise ValueError("schedule_preview requires dry_run")
@@ -3868,7 +3869,9 @@ def run_worker(
                     result = {"skipped_targets": skipped_targets}
                     refresh_at = 0.0
                     while not stop():
-                        if refresh_labels is not None and time.monotonic() >= refresh_at:
+                        # A launch may outlive its claim, and would then look like a leftover.
+                        idle = pool is None or not pool.running
+                        if refresh_labels and idle and time.monotonic() >= refresh_at:
                             refresh_labels(resolved_targets, result)
                             refresh_at = time.monotonic() + LABEL_REFRESH_SEC
                         result = _poll()
