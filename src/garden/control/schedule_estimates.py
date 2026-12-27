@@ -14,6 +14,7 @@ from garden.core.definition import AgentConfig, DefinitionError, GardenDefinitio
 from garden.core.git_utils import GitError
 from garden.control.schedule import IssueRef
 from garden.control.schedule_analysis import (
+    MAX_BODY_CHARS,
     IssueText,
     analysis_key,
     is_current,
@@ -162,7 +163,15 @@ def _ask(
         return
     report["ran"] = True
     texts = [_text(item) for item in asked]
-    blockers = {item.candidate.number: inputs.blockers.get(item_ref(item), ()) for item in asked}
+    # A text too long to be shown whole may hide the reason to wait.
+    blockers = {
+        item.candidate.number: [
+            blocker
+            for blocker in inputs.blockers.get(item_ref(item), ())
+            if max(len(item.candidate.body), len(blocker.body)) <= MAX_BODY_CHARS
+        ]
+        for item in asked
+    }
     run = run_analysis(target.root, base_sha, agent, texts, blockers)
     report["cost_usd"] = run.usage.cost_usd
     if run.found is None:

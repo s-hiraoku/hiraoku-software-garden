@@ -295,6 +295,11 @@ class ScopeEstimateTests(_Case):
         self.assertEqual(self._reasons(self.fx.plan())[2], ["waiting_dependency:#9"])
         self.assertEqual(len(self.fx.agent_calls()), 2)
 
+    def test_blocker_too_long_to_show_whole_is_waited_for(self) -> None:
+        self.fx.blocked_by = {2: [_dep(9) | {"body": "x" * (analysis.MAX_BODY_CHARS + 1)}]}
+        self.fx.agent_says({1: ["src/a.py"], 2: ["src/b.py"]}, not_needed={2: [9]})
+        self.assertEqual(self._reasons(self.fx.plan())[2], ["waiting_dependency:#9"])
+
     def test_only_a_shown_blocker_can_be_needless(self) -> None:
         self.fx.blocked_by = {2: [_dep(9)], 1: [_dep(9)]}
         self.fx.agent_says(

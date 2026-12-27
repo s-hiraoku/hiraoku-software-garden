@@ -123,7 +123,7 @@ launchctl bootout gui/$(id -u) ~/Library/LaunchAgents/com.hiraoku.garden-worker.
 
 ### 複数の Issue を同時に実装する
 
-コントロールプレーンのカタログで `[worker.schedule]` を `mode = "on"`、`analysis = "agent"`、`max_parallel_per_garden` を 2 以上にし、plist から `--max-issues 1` を外します（件数を指定するなら 2 以上）。変えるファイルが重ならない Issue を同時に実装し、一件終わるたびに次へ進みます。Mac の CPU とメモリに合わせて `max_parallel_per_garden` を決めてください。詳しくは [実行計画設計書 §7.6](../design/worker-schedule.md#76-手元と常駐ホスト) にあります。
+手元のワーカーに渡すカタログに `[worker.state]` を用意し（[使い方 §実行計画を見る](usage.md#実行計画を見るgarden-schedule)）、`[worker.schedule]` を `mode = "on"`、`analysis = "agent"`、`max_parallel` と `max_parallel_per_garden` を 2 以上にします。`[worker].runner_id` と環境変数 `GARDEN_RUNNER_ID` は設定しません。設定するとクラウドと同じ動きになり、並列になりません。そのうえで、plist から `--max-issues 1` を外します（件数を指定するなら 2 以上）。変えるファイルが重ならない Issue を同時に実装し、一件終わるたびに次へ進みます。Mac の CPU とメモリに合わせて `max_parallel_per_garden` を決めてください。詳しくは [実行計画設計書 §7.6](../design/worker-schedule.md#76-手元と常駐ホスト) にあります。
 
 ### PR の後半をクラウドワーカーに任せる
 

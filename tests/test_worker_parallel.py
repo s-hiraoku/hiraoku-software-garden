@@ -15,7 +15,6 @@ from unittest import mock
 from garden.control.launch_pool import LaunchPool, LaunchReport
 from garden.control.schedule import IssueRef
 from garden.control.worker import run_worker
-from garden.core.process_utils import terminate_children
 from tests.test_worker_lanes import _LanesFixture
 from tests.test_worker_schedule import _dep, _issue, _pr
 
@@ -215,16 +214,18 @@ class LaunchPoolTests(unittest.TestCase):
             self.assertIn("issue #1 launch_failed", pool.collect().repo_errors[0]["error"])
 
     def test_interrupt_stops_agents_in_their_own_sessions(self) -> None:
+        stubborn = "import signal, time; signal.signal(15, signal.SIG_IGN); print(flush=True); time.sleep(60)"
         child = subprocess.Popen(
-            [sys.executable, "-c", "import time; time.sleep(60)"], start_new_session=True
+            [sys.executable, "-c", stubborn], start_new_session=True, stdout=subprocess.PIPE
         )
         self.addCleanup(child.kill)
+        self.addCleanup(child.stdout.close)
+        child.stdout.readline()  # it ignores SIGTERM from here on
         with self.assertRaises(KeyboardInterrupt):
             with LaunchPool(max_parallel=1, max_parallel_per_garden=1) as pool:
                 pool.start(IssueRef("app", 1), (), lambda report: child.wait(WAIT_SEC))
                 raise KeyboardInterrupt
-        self.assertEqual(child.poll(), -signal.SIGTERM)
-        terminate_children()  # nothing left to stop
+        self.assertEqual(child.poll(), -signal.SIGKILL)
 
 
 if __name__ == "__main__":

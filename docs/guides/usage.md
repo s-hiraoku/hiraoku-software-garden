@@ -367,7 +367,7 @@ start=1 waiting=2
   - merge [my-cli] PR #18 to start [my-cli] #20
 ```
 
-- 依存先は、GitHub の Issue の「Blocked by」と、`garden plan` が作った Issue の `depends_on` から読みます。依存先が完了として閉じるまで待ちます。`analysis = "agent"` では、見積もりのエージェントが「待たなくてよい」と答えた「Blocked by」を待たず、注意に `dependency_not_needed` と出します。必ず待たせたいときは、待つ理由を Issue の本文に書きます。依存先を読めないときも待ちます（`dependencies_unreadable`）。
+- 依存先は、GitHub の Issue の「Blocked by」と、`garden plan` が作った Issue の `depends_on` から読みます。依存先が完了として閉じるまで待ちます。`analysis = "agent"` では、見積もりのエージェントが「待たなくてよい」と答えた「Blocked by」を待たず、注意に `dependency_not_needed` と出します。待つ理由を Issue の本文に書くと、待つほうに判断しやすくなります。必ず待たせたい Issue には、前提が終わるまで `garden:ready` を付けません。依存先を読めないときも待ちます（`dependencies_unreadable`）。
 - 同じガーデンにワーカーの PR が開いている間は、次の Issue を待たせます（`waiting_merge`）。`analysis = "agent"` で変えるファイルを見積もれていて、PR と重ならない Issue は待ちません。`garden schedule` は保存済みの見積もりを使うだけで、エージェントを動かしません。人やほかのボットの PR は待ちません。
 - 計画を作れないか、読めないリポジトリがあれば、終了コード `1` を返します。
 
