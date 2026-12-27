@@ -6,6 +6,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import types
 import unittest
 from unittest import mock
 
@@ -58,6 +59,19 @@ class PartsTests(unittest.TestCase):
         self.assertEqual(done[parts.PART_ERRORS_KEY], [{"part": "hooks", "error": "RuntimeError"}])
         self.assertEqual(parts.warnings(done), ["part hooks failed: RuntimeError"])
         self.assertIn("`hooks`", parts.render_markdown(done))
+
+    def test_a_part_defines_only_the_functions_it_needs(self) -> None:
+        run = parts.FinishedRun(self.fx.catalog, {}, hub_id=None, run_key="r")
+        nothing = types.ModuleType("nothing")
+        reporting = types.ModuleType("reporting")
+        reporting.after_run = lambda run: {"seen": 1}
+        with mock.patch.dict(sys.modules, {HOOKS_MODULE: nothing}):
+            self.assertEqual(parts.after_run(run), {})
+        with mock.patch.dict(sys.modules, {HOOKS_MODULE: reporting}):
+            done = parts.after_run(run)
+            self.assertEqual(done, {"hooks": {"seen": 1}})
+            self.assertEqual((parts.warnings(done), parts.render_markdown(done)), ([], ""))
+            self.assertEqual(parts.workflow_blocks(self.fx.catalog), {})
 
     def test_settings_that_cannot_be_read_are_reported(self) -> None:
         self.fx.catalog.write_text("[hooks", encoding="utf-8")

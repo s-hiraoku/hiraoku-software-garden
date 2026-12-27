@@ -43,6 +43,12 @@ def load_part(name: str) -> ModuleType:
     return importlib.import_module(PARTS[name])
 
 
+def _call(name: str, function: str, argument: Any, absent: Any) -> Any:
+    """Call a function of a part, or return `absent` when the part does not define it."""
+    call = getattr(load_part(name), function, None)
+    return absent if call is None else call(argument)
+
+
 def chosen_parts(catalog_path: Path) -> list[str]:
     """The parts that have a table in the catalog."""
     try:
@@ -61,7 +67,7 @@ def after_run(run: FinishedRun) -> dict[str, Any]:
     errors: list[dict[str, str]] = []
     for name in chosen_parts(run.catalog_path):
         try:
-            report = load_part(name).after_run(run)
+            report = _call(name, "after_run", run, None)
         except Exception as error:
             # The text of an unforeseen error may hold a setting, so only the type is shown.
             errors.append({"part": name, "error": type(error).__name__})
@@ -75,7 +81,7 @@ def warnings(result: Mapping[str, Any]) -> list[str]:
     lines = [f"part {e['part']} failed: {e['error']}" for e in result.get(PART_ERRORS_KEY) or []]
     for name in PARTS:
         if result.get(name):
-            lines += load_part(name).warnings(result[name])
+            lines += _call(name, "warnings", result[name], [])
     return lines
 
 
@@ -86,13 +92,13 @@ def render_markdown(result: Mapping[str, Any]) -> str:
     )
     for name in PARTS:
         if result.get(name):
-            text += load_part(name).render_markdown(result[name])
+            text += _call(name, "render_markdown", result[name], "")
     return text
 
 
 def workflow_blocks(catalog_path: Path) -> dict[str, str]:
     blocks: dict[str, str] = {}
     for name in chosen_parts(catalog_path):
-        for slot, text in load_part(name).workflow_blocks(catalog_path).items():
+        for slot, text in _call(name, "workflow_blocks", catalog_path, {}).items():
             blocks[slot] = blocks.get(slot, "") + text
     return blocks
