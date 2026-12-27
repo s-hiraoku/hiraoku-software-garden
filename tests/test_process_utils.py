@@ -64,6 +64,10 @@ class ProcessTreeTests(unittest.TestCase):
         self.dir = Path(tmp.name)
         self.pid_file = self.dir / "server.pid"
         self.addCleanup(self._kill_leftover)
+        # Most of these commands ignore SIGTERM, so every test waits for the whole period.
+        grace = mock.patch.object(process_utils, "_GRACE_SEC", 1.0)
+        grace.start()
+        self.addCleanup(grace.stop)
 
     def _kill_leftover(self) -> None:
         if self.pid_file.exists() and _is_running(int(self.pid_file.read_text())):
@@ -72,7 +76,7 @@ class ProcessTreeTests(unittest.TestCase):
     def _command(self, on_sigterm: str) -> list[str]:
         return [sys.executable, "-c", _PARENT, _SERVER, str(self.pid_file), on_sigterm]
 
-    def _run(self, command: list[str], timeout: float = 3.0):
+    def _run(self, command: list[str], timeout: float = 2.0):
         return run_captured(command, cwd=self.dir, env=dict(os.environ), timeout=timeout)
 
     def test_check_timeout_stops_a_server_in_another_session(self) -> None:
@@ -80,7 +84,7 @@ class ProcessTreeTests(unittest.TestCase):
             name="ui",
             kind="check",
             command=tuple(self._command("ignore")),
-            timeout_sec=3,
+            timeout_sec=2,
         )
         result = run_check(
             check,
