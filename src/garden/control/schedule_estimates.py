@@ -14,6 +14,7 @@ from garden.core.definition import AgentConfig, DefinitionError, GardenDefinitio
 from garden.core.git_utils import GitError
 from garden.control.schedule import IssueRef
 from garden.control.schedule_analysis import (
+    MAX_BODY_CHARS,
     IssueText,
     analysis_key,
     is_current,
@@ -94,7 +95,13 @@ def estimate_scopes(
 
         def _current(item: ScheduleItem) -> bool:
             entry = result.analysis.get(analysis_key(repo, item.candidate.number))
-            return entry is not None and is_current(entry, _text(item), target.root, base_sha)
+            if entry is None or not is_current(entry, _text(item), target.root, base_sha):
+                return False
+            judged = entry.get("not_needed") or {}
+            return all(
+                judged.get(str(blocker.number), blocker.digest) == blocker.digest
+                for blocker in inputs.blockers.get(item_ref(item), ())
+            )
 
         # An Issue waiting for a `garden:work` dependency has not passed the label check yet.
         outdated = [
@@ -114,7 +121,7 @@ def estimate_scopes(
             elif stop():
                 result.runs.append({"repo": repo, "ran": False, "error": "stop_requested"})
             else:
-                _ask(result, target, definition, agent_name, base_sha, asked, now)
+                _ask(result, inputs, target, definition, agent_name, base_sha, asked, now)
 
         for item in items:
             entry = result.analysis.get(analysis_key(repo, item.candidate.number))
@@ -124,6 +131,7 @@ def estimate_scopes(
             result.scopes[item_ref(item)] = IssueScope(
                 (tuple(entry["paths"]) or None) if current else None,
                 tuple(entry["depends_on"]),
+                (entry.get("not_needed") or {}) if current else {},
                 entry["digest"] if current else None,
                 (entry.get("regions") or {}) if current else {},
                 entry.get("uses") or (),
@@ -133,6 +141,7 @@ def estimate_scopes(
 
 def _ask(
     result: Estimates,
+    inputs: PlanInputs,
     target: Any,
     definition: GardenDefinition,
     agent_name: str | None,
@@ -154,7 +163,16 @@ def _ask(
         return
     report["ran"] = True
     texts = [_text(item) for item in asked]
-    run = run_analysis(target.root, base_sha, agent, texts)
+    # A text too long to be shown whole may hide the reason to wait.
+    blockers = {
+        item.candidate.number: [
+            blocker
+            for blocker in inputs.blockers.get(item_ref(item), ())
+            if max(len(item.candidate.body), len(blocker.body)) <= MAX_BODY_CHARS
+        ]
+        for item in asked
+    }
+    run = run_analysis(target.root, base_sha, agent, texts, blockers)
     report["cost_usd"] = run.usage.cost_usd
     if run.found is None:
         report["error"] = run.error

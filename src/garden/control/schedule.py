@@ -139,6 +139,7 @@ def build_schedule(
     allowed_paths: Mapping[str, Sequence[str]] | None = None,
     deferred: Collection[IssueRef] = (),
     unreadable_dependencies: Collection[IssueRef] = (),
+    running: Mapping[IssueRef, tuple[str, ...] | None] | None = None,
 ) -> SchedulePlan:
     """Choose this run's Issues, explain the waiting ones, and split them into lanes.
 
@@ -146,6 +147,7 @@ def build_schedule(
     completed; a missing entry means its state is unreadable, so it is waited for.
     `deferred` are Issues the previous run passed over; they are ordered last.
     `unreadable_dependencies` are candidates whose dependency list could not be read; they wait.
+    `running` are the Issues being worked on right now, with the paths expected of each.
     """
     completed = completed_dependencies or {}
     by_ref = {c.ref: c for c in candidates}
@@ -222,6 +224,13 @@ def build_schedule(
                 reasons.append(f"waiting_merge:#{pr.number}")
             else:
                 warnings.add(f"overlaps_external_pr:{name}:#{pr.number}")
+
+        reasons.extend(
+            f"waiting_running:#{other.number}"
+            for other, paths in sorted((running or {}).items())
+            if other.repo == ref.repo
+            and paths_overlap(scopes[ref], _scope(paths, settings.overlap_ignore))
+        )
 
         reasons.extend(
             f"overlaps_selected:#{other.number}"

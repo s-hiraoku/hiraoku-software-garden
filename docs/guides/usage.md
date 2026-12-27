@@ -217,7 +217,7 @@ python3 garden.py --workspace "$PWD/../projects" --catalog my-garden.toml check 
 
 ```sh
 # 1. 空のコントロールプレーンリポジトリを初期化（[hub].id・gardens/・hub-watch.yml を生成）
-garden hub init --target . --hub-id personal-hub --nursery-ref v0.14.0
+garden hub init --target . --hub-id personal-hub --nursery-ref v0.15.0
 
 # 2. 対象リポジトリを External（無汚染）モードで登録
 garden hub add https://github.com/you/my-cli.git --type cli
@@ -367,7 +367,7 @@ start=1 waiting=2
   - merge [my-cli] PR #18 to start [my-cli] #20
 ```
 
-- 依存先は、GitHub の Issue の「Blocked by」と、`garden plan` が作った Issue の `depends_on` から読みます。依存先が完了として閉じるまで待ちます。依存先を読めないときも待ちます（`dependencies_unreadable`）。
+- 依存先は、GitHub の Issue の「Blocked by」と、`garden plan` が作った Issue の `depends_on` から読みます。依存先が完了として閉じるまで待ちます。`analysis = "agent"` では、見積もりのエージェントが「待たなくてよい」と答えた「Blocked by」を待たず、注意に `dependency_not_needed` と出します。待つ理由を Issue の本文に書くと、待つほうに判断しやすくなります。必ず待たせたい Issue には、前提が終わるまで `garden:ready` を付けません。依存先を読めないときも待ちます（`dependencies_unreadable`）。
 - 同じガーデンにワーカーの PR が開いている間は、次の Issue を待たせます（`waiting_merge`）。`analysis = "agent"` で変えるファイルを見積もれていて、PR と重ならない Issue は待ちません。`garden schedule` は保存済みの見積もりを使うだけで、エージェントを動かしません。人やほかのボットの PR は待ちません。
 - 計画を作れないか、読めないリポジトリがあれば、終了コード `1` を返します。
 
@@ -378,8 +378,8 @@ start=1 waiting=2
 mode = "shadow"               # off（既定）| shadow | on
 analysis = "none"             # none（既定）| agent（変えるファイルをエージェントに見積もらせる）
 analysis_max_issues = 10      # 1 回の見積もりで見る Issue の上限
-max_parallel = 2              # 同時に動かすレーンの上限（25 まで。クラウドワーカーだけ）
-max_parallel_per_garden = 1   # 一つのガーデンのレーンの上限（5 まで）
+max_parallel = 2              # 同時に動かす Issue の上限（25 まで）
+max_parallel_per_garden = 1   # 一つのガーデンで同時に動かす Issue の上限（5 まで）
 overlap_ignore = []           # 重なりの判定で無視するファイルかディレクトリ
 ```
 
@@ -414,7 +414,7 @@ CI ワークフローの発火条件は次のとおりです。
 - [Nursery CI](../../.github/workflows/ci.yml) は、すべての PR と `main` への push で実行されます。
 - [CodeRabbit Trigger](../../.github/workflows/coderabbit-trigger.yml) は、PR を開いたとき（下書きは解除したとき）に CodeRabbit の「Trigger review」チェックボックスを自動で入れます。無料枠の上限に当たった場合は、枠が戻る時刻まで待って `@coderabbitai review` をコメントします。CodeRabbit は GitHub Actions のボット名義の操作に反応しないため、シークレット `CODERABBIT_TRIGGER_TOKEN`（このリポジトリだけを対象に Pull requests の Read and write を許可した、ユーザーの fine-grained PAT）が必要です。未設定なら警告を出して何もしません。フォークからの PR は対象外です。
 - [Garden Self-Dogfood](../../.github/workflows/garden-dogfood.yml) は、`main` への push、手動実行（`workflow_dispatch`）、および `.garden/**`、`docs/specs/**`、対象ワークフロー、形式検証スキルを変更する PR で実行されます。
-- [Release tag version](../../.github/workflows/version-tag.yml) は、`v*` タグの push 後に、タグ名から先頭の `v` を除いた文字列と `src/garden/__init__.py` の `__version__` を比べます。タグを打つ前に、その値へ合わせたコミットを `main` へマージします。いまの `__version__` は `0.14.0` なので、合わせる前に別バージョンのタグを push すると失敗します。失敗したタグは動かさず、同じ名前では打ち直さず、`--nursery-ref` にも使いません。`__version__` を次の版に合わせたコミットをマージしてから、その版の新しいタグを push します。`v0.12.0` と `v0.12.1` は、`__version__` がまだ一つ前の版（`0.11.0` と `0.12.0`）のコミットに付いて失敗したタグなので使いません。`v0.12.2` 以降を使います。
+- [Release tag version](../../.github/workflows/version-tag.yml) は、`v*` タグの push 後に、タグ名から先頭の `v` を除いた文字列と `src/garden/__init__.py` の `__version__` を比べます。タグを打つ前に、その値へ合わせたコミットを `main` へマージします。いまの `__version__` は `0.15.0` なので、合わせる前に別バージョンのタグを push すると失敗します。失敗したタグは動かさず、同じ名前では打ち直さず、`--nursery-ref` にも使いません。`__version__` を次の版に合わせたコミットをマージしてから、その版の新しいタグを push します。`v0.12.0` と `v0.12.1` は、`__version__` がまだ一つ前の版（`0.11.0` と `0.12.0`）のコミットに付いて失敗したタグなので使いません。`v0.12.2` 以降を使います。
 
 ---
 

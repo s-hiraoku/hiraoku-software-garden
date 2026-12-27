@@ -1759,7 +1759,11 @@ def sync_clean_clone(
                 f"clean clone cache mismatch at {clone_path}: "
                 f"origin is {existing_remote!r}, expected {remote!r}"
             )
-        fetch_proc = git_run(clone_path, "fetch", "--prune", "--no-tags", "origin")
+        # Git can fail while another Issue's worktree is being added or removed, so try again.
+        for _ in range(3):
+            fetch_proc = git_run(clone_path, "fetch", "--prune", "--no-tags", "origin")
+            if fetch_proc.returncode == 0:
+                break
         if fetch_proc.returncode != 0:
             raise GitError(
                 f"git fetch failed for {clone_path}: "

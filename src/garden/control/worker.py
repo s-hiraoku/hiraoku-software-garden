@@ -23,9 +23,10 @@ and labels, the open-PR links, and the authorization of the latest
 from __future__ import annotations
 
 from collections import Counter
-from contextlib import contextmanager, suppress
+from contextlib import contextmanager, nullcontext, suppress
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
+from functools import partial
 import json
 import os
 from pathlib import Path
@@ -74,6 +75,7 @@ from garden.control.issues import (
     fetch_authenticated_gh_login,
     parse_repo_identity,
 )
+from garden.control.launch_pool import LaunchPool, LaunchReport
 from garden.control.loops import (
     RUN_PR_CARE,
     implement_loop,
@@ -2103,6 +2105,7 @@ def poll_worker_once(
     care_only: bool = False,
     care_repo_ids: Collection[str] | None = None,
     open_partial_work: Callable[[str, int], PartialWorkStore] | None = None,
+    pool: LaunchPool | None = None,
 ) -> dict[str, Any]:
     """Execute a single poll cycle across resolved_targets, processing up to max_issues.
 
@@ -2130,6 +2133,9 @@ def poll_worker_once(
 
     `care_only` (a PR care loop) looks at no Issue at all, so it neither starts nor analyzes one.
     `care_repo_ids` limits PR care to these gardens; another loop owns the others.
+
+    With a `pool` the cycle does not wait for the Issues it launches: it reports the launches that
+    finished since the last cycle, and starts as many as there are free slots.
     """
     if runner_id is not None:
         if not isinstance(runner_id, str) or not RUNNER_ID_RE.match(runner_id):
@@ -2162,6 +2168,13 @@ def poll_worker_once(
     if failure_state is None:
         failure_state = {}
     stop_requested = False
+    if pool is not None:
+        finished = pool.collect()
+        processed.extend(finished.processed)
+        skipped_issues.extend(finished.skipped_issues)
+        repo_errors.extend(finished.repo_errors)
+        if any(done.get("usage_limited") for done in finished.processed):
+            max_issues = 0  # the next one would only hit the same limit
 
     pr_care_processed: list[dict[str, Any]] = []
     pr_care_selected: list[dict[str, Any]] = []
@@ -2260,6 +2273,12 @@ def poll_worker_once(
         if only_issues is not None:
             candidates = [cand for cand in candidates if cand.number in only_issues]
             unresolved_deps = set()  # the plan and the check before each launch cover these
+        if pool is not None:
+            candidates = [
+                cand
+                for cand in candidates
+                if IssueRef(target.repo_id, cand.number) not in pool.running
+            ]
         for cand in candidates:
             all_candidates.append({"target": target, "candidate": cand})
         if plan_schedule is not None and unresolved_deps:
@@ -2468,96 +2487,13 @@ def poll_worker_once(
             dry_payload["schedule"] = schedule_result
         return dry_payload
 
-    launched = 0
-    for item in discovered:
-        if launched >= max_issues:
-            break
-        target: WorkerTarget = item["target"]
-        cand: CandidateIssue = item["candidate"]
-        if should_stop is not None and should_stop():
-            stop_requested = True
-            skipped_issues.append(
-                {"repo": target.repo_id, "number": cand.number, "reason": "stop_requested"}
-            )
-            continue
-        # These lookups are slow, so the admission and stop checks below come after them.
-        refusal = (
-            confirm_launch(ScheduleItem(target, cand), launched)
-            if confirm_launch is not None
-            else None
-        )
-        if refusal is not None:
-            refusal_reason, refusal_is_error = refusal
-            skipped_issues.append(
-                {"repo": target.repo_id, "number": cand.number, "reason": refusal_reason}
-            )
-            if refusal_is_error:
-                repo_errors.append(
-                    {"repo": target.repo_id, "error": f"issue #{cand.number} {refusal_reason}"}
-                )
-            continue
-        verified_proposal: dict[str, Any] = {}
-        admit_kwargs: dict[str, Any] = {
-            "ready_label": ready_label,
-            "paused_label": paused_label,
-            "trusted_bots": effective_claim_bots,
-            "trusted_reviewers": trusted_reviewers,
-            "require_authorized_labeler": require_authorized_labeler,
-        }
-        if runner_id is not None:
-            admit_kwargs["runner_id"] = runner_id
-        if disallowed_ready_labelers:
-            admit_kwargs["disallowed_labelers"] = disallowed_ready_labelers
-        if intake_bot_logins:
-            admit_kwargs["intake_catalog_path"] = intake_catalog_path
-            admit_kwargs["intake_bot_logins"] = intake_bot_logins
-            admit_kwargs["approval_branch"] = approval_branch
-            if workspace is not None:
-                admit_kwargs["workspace"] = workspace
-            admit_kwargs["verified_proposal_out"] = verified_proposal
-        admit_kwargs["now"] = clock()
-        admitted, pre_reason, pre_is_error = _admit_issue_for_launch(
-            target,
-            cand.number,
-            **admit_kwargs,
-        )
-        if not admitted:
-            skipped_issues.append(
-                {
-                    "repo": target.repo_id,
-                    "number": cand.number,
-                    "reason": pre_reason,
-                }
-            )
-            if pre_is_error:
-                repo_errors.append(
-                    {
-                        "repo": target.repo_id,
-                        "error": f"issue #{cand.number} {pre_reason}",
-                    }
-                )
-            continue
-        if (
-            target.repo_id in investigate_only_targets
-            and verified_proposal.get("flow") != "investigate"
-        ):
-            # The default flow is unavailable here; only verified investigations may launch.
-            skipped_issues.append(
-                {
-                    "repo": target.repo_id,
-                    "number": cand.number,
-                    "reason": f"flow_unavailable: {investigate_only_targets[target.repo_id]}",
-                }
-            )
-            continue
-        # The admission lookups above can take a while; a stop requested meanwhile
-        # must still prevent this launch.
-        if should_stop is not None and should_stop():
-            stop_requested = True
-            skipped_issues.append(
-                {"repo": target.repo_id, "number": cand.number, "reason": "stop_requested"}
-            )
-            continue
+    def _launch(
+        target: WorkerTarget,
+        cand: CandidateIssue,
+        verified_proposal: dict[str, Any],
+        report: LaunchReport,
+    ) -> bool:
+        """Claim one admitted Issue and work it. Returns False when another claim came first."""
         key = _failure_key(target, cand.number)
         prior_claim_failures = claim_failures_by_key.get(key, 0)
         claim_posted = False
@@ -2566,6 +2502,7 @@ def poll_worker_once(
         claim_release_retry_after: int | None = None
         claim_release_ts: int | None = None
         verified_issue_tmp_dir: Path | None = None
+        launched = False
         try:
             if target.hub_id is not None:
                 claim_start_ts = int(clock())
@@ -2605,14 +2542,14 @@ def poll_worker_once(
                                 trusted_bots=effective_claim_bots,
                             )
                             if enriched_cmts is None:
-                                skipped_issues.append(
+                                report.skipped_issues.append(
                                     {
                                         "repo": target.repo_id,
                                         "number": cand.number,
                                         "reason": "post_claim_typed_comments_fetch_failed",
                                     }
                                 )
-                                continue
+                                return False
                             trusted_bodies = filter_trusted_claim_comments(
                                 enriched_cmts,
                                 trusted_bots=effective_claim_bots,
@@ -2626,18 +2563,18 @@ def poll_worker_once(
                                 now=clock(),
                             )
                             if earlier_hub is not None:
-                                skipped_issues.append(
+                                report.skipped_issues.append(
                                     {
                                         "repo": target.repo_id,
                                         "number": cand.number,
                                         "reason": f"claimed_by_other_hub_race:{earlier_hub}",
                                     }
                                 )
-                                continue
+                                return False
                     except (json.JSONDecodeError, ValueError):
                         pass
 
-            launched += 1
+            launched = True
             work_extra: dict[str, Any] = {}
             if target.garden_dir is not None:
                 work_extra["garden_dir"] = target.garden_dir
@@ -2731,7 +2668,7 @@ def poll_worker_once(
                     with suppress(RuntimeError, OSError):  # a leftover only takes up space
                         partial_work.clear()
             if investigation_close_failed is not None:
-                repo_errors.append(
+                report.repo_errors.append(
                     {
                         "repo": target.repo_id,
                         "error": f"issue #{cand.number} investigation_close_failed: {investigation_close_failed}",
@@ -2760,7 +2697,7 @@ def poll_worker_once(
                 claim_release_retry_after = int(retry_at)
             else:
                 claim_release_outcome = "succeeded"
-            processed.append(
+            report.processed.append(
                 {
                     "repo": target.repo_id,
                     "issue_number": cand.number,
@@ -2792,7 +2729,7 @@ def poll_worker_once(
             claim_release_outcome = "failed"
             claim_release_failures = int(failure_state[key]["failures"])
             claim_release_retry_after = int(retry_at) if retry_at is not None else int(outcome_now + failure_retry_sec)
-            processed.append(
+            report.processed.append(
                 {
                     "repo": target.repo_id,
                     "issue_number": cand.number,
@@ -2826,6 +2763,107 @@ def poll_worker_once(
                     post_github_claim_marker(cand.number, **release_kwargs)
                 except Exception:
                     pass
+        return launched
+
+    launched = 0
+    for item in discovered:
+        if launched >= max_issues:
+            break
+        target: WorkerTarget = item["target"]
+        cand: CandidateIssue = item["candidate"]
+        if should_stop is not None and should_stop():
+            stop_requested = True
+            skipped_issues.append(
+                {"repo": target.repo_id, "number": cand.number, "reason": "stop_requested"}
+            )
+            continue
+        if pool is not None and not pool.has_room(target.repo_id):
+            continue  # the next cycle plans it again
+        # These lookups are slow, so the admission and stop checks below come after them.
+        refusal = (
+            confirm_launch(ScheduleItem(target, cand), pool.started if pool else launched)
+            if confirm_launch is not None
+            else None
+        )
+        if refusal is not None:
+            refusal_reason, refusal_is_error = refusal
+            skipped_issues.append(
+                {"repo": target.repo_id, "number": cand.number, "reason": refusal_reason}
+            )
+            if refusal_is_error:
+                repo_errors.append(
+                    {"repo": target.repo_id, "error": f"issue #{cand.number} {refusal_reason}"}
+                )
+            continue
+        verified_proposal: dict[str, Any] = {}
+        admit_kwargs: dict[str, Any] = {
+            "ready_label": ready_label,
+            "paused_label": paused_label,
+            "trusted_bots": effective_claim_bots,
+            "trusted_reviewers": trusted_reviewers,
+            "require_authorized_labeler": require_authorized_labeler,
+        }
+        if runner_id is not None:
+            admit_kwargs["runner_id"] = runner_id
+        if disallowed_ready_labelers:
+            admit_kwargs["disallowed_labelers"] = disallowed_ready_labelers
+        if intake_bot_logins:
+            admit_kwargs["intake_catalog_path"] = intake_catalog_path
+            admit_kwargs["intake_bot_logins"] = intake_bot_logins
+            admit_kwargs["approval_branch"] = approval_branch
+            if workspace is not None:
+                admit_kwargs["workspace"] = workspace
+            admit_kwargs["verified_proposal_out"] = verified_proposal
+        admit_kwargs["now"] = clock()
+        admitted, pre_reason, pre_is_error = _admit_issue_for_launch(
+            target,
+            cand.number,
+            **admit_kwargs,
+        )
+        if not admitted:
+            skipped_issues.append(
+                {
+                    "repo": target.repo_id,
+                    "number": cand.number,
+                    "reason": pre_reason,
+                }
+            )
+            if pre_is_error:
+                repo_errors.append(
+                    {
+                        "repo": target.repo_id,
+                        "error": f"issue #{cand.number} {pre_reason}",
+                    }
+                )
+            continue
+        if (
+            target.repo_id in investigate_only_targets
+            and verified_proposal.get("flow") != "investigate"
+        ):
+            # The default flow is unavailable here; only verified investigations may launch.
+            skipped_issues.append(
+                {
+                    "repo": target.repo_id,
+                    "number": cand.number,
+                    "reason": f"flow_unavailable: {investigate_only_targets[target.repo_id]}",
+                }
+            )
+            continue
+        # The admission lookups above can take a while; a stop requested meanwhile
+        # must still prevent this launch.
+        if should_stop is not None and should_stop():
+            stop_requested = True
+            skipped_issues.append(
+                {"repo": target.repo_id, "number": cand.number, "reason": "stop_requested"}
+            )
+            continue
+        launch = partial(_launch, target, cand, verified_proposal)
+        if pool is None:
+            launched += launch(LaunchReport(processed, skipped_issues, repo_errors))
+        else:
+            ref = IssueRef(target.repo_id, cand.number)
+            pool.start(ref, planned_scope(schedule_result or {}, ref).paths, launch)
+            launched += 1
 
     has_error = (
         bool(repo_errors)
@@ -2914,6 +2952,18 @@ def _poll_outcome(cycle: dict[str, Any]) -> str:
     ):
         return "skipped"
     return "idle"
+
+
+def _joined_cycles(earlier: dict[str, Any], later: dict[str, Any]) -> dict[str, Any]:
+    """The result of one run that polled more than once: its launches, and the latest view."""
+    processed = [*(earlier.get("processed") or ()), *(later.get("processed") or ())]
+    errors = [*(earlier.get("repo_errors") or ()), *(later.get("repo_errors") or ())]
+    return later | {
+        "status": "processed" if processed else later.get("status"),
+        "processed": processed,
+        "repo_errors": [e for i, e in enumerate(errors) if e not in errors[:i]],
+        "exit_code": max(int(earlier.get("exit_code", 0)), int(later.get("exit_code", 0))),
+    }
 
 
 def run_worker(
@@ -3230,7 +3280,21 @@ def run_worker(
                 ensure_private=lambda: ensure_state_store_private(state_cfg, base_dir=base_dir),
             )
 
-        def _cycle(*, is_dry_run: bool) -> dict[str, Any]:
+        # A cloud run gets its parallelism from lanes; without a plan nothing keeps Issues apart.
+        pool = (
+            LaunchPool(
+                max_parallel=min(worker_cfg.schedule.max_parallel, effective_max_issues),
+                max_parallel_per_garden=worker_cfg.schedule.max_parallel_per_garden,
+            )
+            if not cloud_mode
+            and not dry_run
+            and worker_cfg.schedule.mode == "on"
+            and worker_cfg.schedule.max_parallel_per_garden > 1
+            and effective_max_issues > 1
+            else None
+        )
+
+        def _cycle(*, is_dry_run: bool, max_launches: int = effective_max_issues) -> dict[str, Any]:
             # A one-shot run is bounded from process start, a resident worker per cycle.
             # Refresh `[intake]` from `approval_branch` on every cycle so continuous
             # workers observe updated `bot_logins` and fail closed if `[intake]` breaks.
@@ -3246,16 +3310,19 @@ def run_worker(
                         )
                     )
                 except (ValueError, GitError) as err:
+                    # The launches that finished have to leave the pool in any case.
+                    finished = pool.collect() if pool is not None else LaunchReport()
                     return {
                         "status": "error",
                         "dry_run": is_dry_run,
                         "targets_checked": [t.repo_id for t in resolved_targets],
                         "skipped_targets": [],
                         "eligible_count": 0,
-                        "processed": [],
-                        "skipped_issues": [],
+                        "processed": finished.processed,
+                        "skipped_issues": finished.skipped_issues,
                         "repo_errors": [
-                            {"repo": "*", "error": f"intake_config_reload_failed: {err}"}
+                            *finished.repo_errors,
+                            {"repo": "*", "error": f"intake_config_reload_failed: {err}"},
                         ],
                         "stop_requested": False,
                         "exit_code": 1,
@@ -3386,6 +3453,7 @@ def run_worker(
                         deferred=[
                             IssueRef(d["repo"], d["issue"]) for d in section["replan"]["deferred"]
                         ],
+                        running=pool.running if pool is not None else None,
                     )
                 except ScheduleInputError as error:
                     return {"error": f"schedule_inputs_failed: {error}"}
@@ -3585,7 +3653,7 @@ def run_worker(
                 base_branch=base_branch,
                 approval_branch=approval_branch,
                 max_issues=(
-                    max(len(lane_plan[0]["issues"]), 1) if lane_plan else effective_max_issues
+                    max(len(lane_plan[0]["issues"]), 1) if lane_plan else max_launches
                 ),
                 watch=watch,
                 watch_poll_sec=watch_poll_sec,
@@ -3628,6 +3696,7 @@ def run_worker(
                 open_partial_work=(
                     _open_partial_work if isinstance(remote_state_store, GitBranchStateStore) else None
                 ),
+                pool=pool,
             )
             if loop_cfg is not None:
                 result = result | {"loop": loop_cfg.name, "stale_loops": stale_loops}
@@ -3761,23 +3830,43 @@ def run_worker(
         startup_sec = round(time.monotonic() - started, 6)
         poll_counts: Counter[str] = Counter()
 
-        def _poll() -> dict[str, Any]:
-            cycle = _cycle(is_dry_run=dry_run)
+        def _poll(max_launches: int = effective_max_issues) -> dict[str, Any]:
+            cycle = _cycle(is_dry_run=dry_run, max_launches=max_launches)
             cycle["skipped_targets"] = [*skipped_targets, *(cycle.get("skipped_targets") or [])]
             poll_counts[_poll_outcome(cycle)] += 1
             return cycle
 
+        def _poll_until_done(pool: LaunchPool) -> dict[str, Any]:
+            """Refill free slots until the launches of this run are done and nothing can start."""
+            result = _poll()
+            budget = effective_max_issues
+            while pool.running:
+                if any(done.get("usage_limited") for done in result.get("processed") or ()):
+                    budget = 0  # the next one would only hit the same limit
+                left = max(budget - pool.started, 0)
+                # With a free slot, also look for what a merge or a new label lets start.
+                can_start = left and not pool.full and not stop()
+                pool.wait(interval_sec if can_start else None)
+                result = _joined_cycles(result, _poll(left))
+            return result
+
         if dry_run:
             result = _poll()
         else:
-            with _graceful_stop_handlers(stop):
+            with _graceful_stop_handlers(stop), pool or nullcontext():
                 if once:
-                    result = _poll()
+                    result = _poll() if pool is None else _poll_until_done(pool)
                 else:
                     result = {"skipped_targets": skipped_targets}
                     while not stop():
                         result = _poll()
-                        _sleep_until_stop(stop, interval_sec)
+                        if pool is not None and pool.running and not stop():
+                            pool.wait(interval_sec)
+                        else:
+                            _sleep_until_stop(stop, interval_sec)
+                    while pool is not None and pool.running:
+                        pool.wait()
+                        result = _poll()
                     result = result | {"status": "stopped", "exit_code": 0}
 
         return result | {

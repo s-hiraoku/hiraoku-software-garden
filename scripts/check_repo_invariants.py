@@ -1392,6 +1392,7 @@ MODULE_LAYERS: dict[str, int] = {
     "garden.control.pr_watch": 2,
     "garden.control.worker": 2,
     "garden.control.worker_state": 2,
+    "garden.control.launch_pool": 2,
     "garden.control.loops": 2,
     "garden.control.loop_schedulers": 2,
     "garden.control.change_regions": 2,
