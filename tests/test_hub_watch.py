@@ -111,6 +111,7 @@ class TestHubWatchOrchestrator(unittest.TestCase):
                 "          path: |\n"
                 "            gardens/*/runs/*/run.json\n"
                 "            gardens/*/runs/*/summary.md\n"
+                "            gardens/*/runs/*/diagnostics.json\n"
                 "          if-no-files-found: ignore\n",
                 wf,
             )

@@ -232,7 +232,7 @@ garden --catalog garden.toml hub watch --flow verify --post-commit-status --json
 
 クラウドのワーカーを使う場合は、`garden hub init` に `--with-worker-workflow --state-repository <非公開の owner/repo>` を付けると、PR の世話と実装を分けた運用ループまで設定されます。`worker.yml` が求める版以上の `--nursery-ref` を指定する必要があります（詳しくは[クラウドワーカー運用ガイド](worker-cloud.md)）。
 
-`garden hub init` が生成する `.github/workflows/hub-watch.yml` は、実行の結果（`run.json` と `summary.md`）を Actions Artifact として 30 日間保存します。エージェントとチェックの生の出力（`steps/`）は保存しません。Git にも入りません。ただし、止まった理由や人への問いの短い文は、この二つのファイルに伏せ字にせず残ります。公開リポジトリの Actions Artifact は GitHub にログインした誰でも取得できるため、見せたくない内容が混ざりうる場合は、コントロールプレーンを非公開にしてください。定期実行（`schedule`）での Commit Status 書き戻しは既定で無効ですが、コントロールプレーン側リポジトリ変数 `GARDEN_POST_COMMIT_STATUS=true` と書き込み用トークン `secrets.GARDEN_TARGET_TOKEN` を設定すると定期実行でも書き戻されます。
+`garden hub init` が生成する `.github/workflows/hub-watch.yml` は、実行の結果（`run.json`、`summary.md`、停止の診断の `diagnostics.json`）を Actions Artifact として 30 日間保存します。エージェントとチェックの生の出力（`steps/`）は保存しません。Git にも入りません。ただし、止まった理由や人への問いの短い文は、この保存物に残ります。エージェントが書いた文は、トークンの形の文字列と、名前が秘密を示す環境変数の値を伏せますが、すべての秘密を見分けられるわけではありません（[停止の診断](worker-cloud.md#36-gardenneeds-human-で止まった理由を調べる)）。公開リポジトリの Actions Artifact は GitHub にログインした誰でも取得できるため、見せたくない内容が混ざりうる場合は、コントロールプレーンを非公開にしてください。定期実行（`schedule`）での Commit Status 書き戻しは既定で無効ですが、コントロールプレーン側リポジトリ変数 `GARDEN_POST_COMMIT_STATUS=true` と書き込み用トークン `secrets.GARDEN_TARGET_TOKEN` を設定すると定期実行でも書き戻されます。
 
 個別コマンドも `--garden-dir gardens/<repo-id>` を付けることで、対象リポジトリを汚さずに実行できます（`doctor` / `run` / `spec-diff` / `plan` / `feedback` / `metrics` / `work` / `pr-watch`）。
 

@@ -15,11 +15,11 @@ import tempfile
 from typing import Protocol
 
 from garden.core.definition import DelegationConfig
+from garden.core.env_sanitize import secret_env_values
 from garden.core.git_utils import git_bytes, git_output
 from garden.core.guard import verify_post_agent_guard
 
 
-_SECRET_ENV_NAME_RE = re.compile(r"TOKEN|SECRET|PASSWORD|API_?KEY|PRIVATE_KEY|^GARDEN_HOOK_", re.I)
 _SECRET_CONTENT_RE = re.compile(
     rb"\bgh[pousr]_[A-Za-z0-9]{36}|\bgithub_pat_[A-Za-z0-9_]{50}|\bsk-ant-[A-Za-z0-9_-]{24}"
     rb"|\bAKIA[0-9A-Z]{16}\b|-----BEGIN (?:[A-Z]+ )*PRIVATE KEY-----"
@@ -40,9 +40,7 @@ class PartialWorkRefused(Exception):
 
 def _contains_secret(content: bytes) -> bool:
     return bool(_SECRET_CONTENT_RE.search(content)) or any(
-        os.fsencode(value.strip()) in content
-        for name, value in os.environ.items()
-        if _SECRET_ENV_NAME_RE.search(name) and len(value.strip()) >= 8
+        os.fsencode(value) in content for value in secret_env_values()
     )
 
 
