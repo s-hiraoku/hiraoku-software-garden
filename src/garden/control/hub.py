@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Mapping
 from contextvars import ContextVar
 from dataclasses import dataclass
 import hashlib
@@ -950,7 +950,7 @@ on:
         required: false
         type: boolean
         default: false
-@HOOK_INPUT@
+@PART_INPUTS@
 
 permissions:
   contents: read
@@ -961,7 +961,7 @@ jobs:
   # Decides which Issues start and splits them into lanes (worker-schedule design §7).
   # Without [worker.schedule] mode = "on" there is one lane, "all": an ordinary worker run.
   plan:
-@HOOK_SKIP@
+@PLAN_IF@
     runs-on: ubuntu-latest
     timeout-minutes: 90
     outputs:
@@ -1118,44 +1118,19 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GARDEN_STATE_TOKEN: ${{ secrets.GARDEN_STATE_TOKEN }}
           PLAN_ID: ${{ needs.plan.outputs.plan_id }}
-@HOOK_ENV@
+@FINISH_ENV@
         run: |
           ARGS=(--catalog garden.toml worker "--finish=$RUNNER_TEMP/lane-results" "--plan-id=$PLAN_ID" --runner-id cloud-ci --json)
           if [ -n "$GARDEN_LOOP" ]; then
             ARGS+=("--loop=$GARDEN_LOOP")
           fi
           python3 .garden/nursery-cli/garden.py "${ARGS[@]}"
-@HOOK_TEST@
+@PART_JOBS@
 """
 
-# Added only when garden.toml has [hooks]. `finish` and `hook_test` run no agent, so the
-# addresses and keys of the hooks go to these two jobs and to no other.
-_WORKER_HOOK_PARTS = {
-    "HOOK_INPUT": """\
-      hook_test:
-        description: 'Only send a ping to this hook (a name under [hooks]); the worker does not run'
-        required: false
-        default: ''
-""",
-    "HOOK_SKIP": """\
-    if: ${{ !inputs.hook_test }}
-""",
-    "HOOK_TEST": """\
-
-  hook_test:
-    if: ${{ inputs.hook_test }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    steps:
-@CHECKOUT@
-      - name: Send a ping
-        env:
-          HOOK_NAME: ${{ inputs.hook_test }}
-@HOOK_ENV@
-        run: |
-          python3 .garden/nursery-cli/garden.py --catalog garden.toml hook test "$HOOK_NAME"
-""",
-}
+# Filled by the chosen parts (`garden.control.parts`), empty without them. The jobs `finish` and
+# PART_JOBS run no agent, so only they may get the secrets of a part.
+_PART_SLOTS = ("PART_INPUTS", "PLAN_IF", "FINISH_ENV", "PART_JOBS")
 
 _WORKER_WORKFLOW_PARTS = {
     "CHECKOUT": """\
@@ -1253,7 +1228,7 @@ def _render_hub_worker_workflow(
     hub_id: str,
     nursery_ref: str,
     loops: Mapping[str, Any] | None = None,
-    hook_env: Sequence[str] = (),
+    part_blocks: Mapping[str, str] | None = None,
 ) -> str:
     # `garden.control.loops` reads this module's worker settings.
     from garden.control.loops import worker_workflow_blocks
@@ -1262,11 +1237,8 @@ def _render_hub_worker_workflow(
     text = _WORKER_WORKFLOW.replace("@LOOP_TRIGGERS@\n", triggers).replace(
         "@LOOP_SELECT@\n", select
     )
-    for name, part in _WORKER_HOOK_PARTS.items():
-        text = text.replace(f"@{name}@\n", part if hook_env else "")
-    text = text.replace(
-        "@HOOK_ENV@\n", "".join(f"          {env}: ${{{{ secrets.{env} }}}}\n" for env in hook_env)
-    )
+    for slot in _PART_SLOTS:
+        text = text.replace(f"@{slot}@\n", (part_blocks or {}).get(slot, ""))
     parts = _WORKER_WORKFLOW_PARTS
     # A lane checks only its own target; the lane "all" checks the targets of the run.
     lane_preflight = parts["PREFLIGHT"].replace(
@@ -1482,15 +1454,15 @@ def write_worker_workflow(
     path = root / ".github" / "workflows" / "worker.yml"
     if path.exists() and not force:
         raise ValueError(f"{path.relative_to(root).as_posix()} already exists; pass --force to overwrite")
-    from garden.control.hooks import hook_env_names, read_hooks
     from garden.control.loops import read_loops
+    from garden.control.parts import workflow_blocks
 
     loops = read_loops(catalog)
-    hook_env = hook_env_names(read_hooks(catalog))
+    part_blocks = workflow_blocks(catalog)
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(
         _render_hub_worker_workflow(
-            hub_id=hub_cfg.hub_id, nursery_ref=safe_ref, loops=loops, hook_env=hook_env
+            hub_id=hub_cfg.hub_id, nursery_ref=safe_ref, loops=loops, part_blocks=part_blocks
         ),
         encoding="utf-8",
     )

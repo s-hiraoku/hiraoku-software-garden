@@ -605,11 +605,26 @@ class CanonicalHelperUnitTests(unittest.TestCase):
                 "from garden.core.engine import run_flow\n",
                 encoding="utf-8",
             )
+            # A part, imported by the base, the command line and the part itself (only the last is allowed)
+            (root / "control" / "parts").mkdir()
+            (root / "control" / "parts" / "hooks.py").write_text(
+                "import garden.control.parts.hooks\nfrom garden.control import state_store\n",
+                encoding="utf-8",
+            )
+            (root / "control" / "hub.py").write_text(
+                "from garden.control.parts import hooks\n", encoding="utf-8"
+            )
+            (root / "cli.py").write_text(
+                "from garden.control.parts.hooks import read_hooks\n", encoding="utf-8"
+            )
             # Unclassified new module (forbidden)
             (root / "unregistered_mod.py").write_text("X = 1\n", encoding="utf-8")
 
             errs = _load_invariants_module().check_module_direction(root)
-            self.assertEqual(len(errs), 5, errs)
+            self.assertEqual(len(errs), 7, errs)
+            for importer in ("garden.control.hub", "garden.cli"):
+                found = f"part 'garden.control.parts.hooks' from '{importer}'"
+                self.assertTrue(any(found in e for e in errs), errs)
             self.assertTrue(any("garden.core.guard" in e and "garden.control.worker" in e for e in errs), errs)
             self.assertTrue(any("garden.core.guard" in e and "garden.control.hub" in e for e in errs), errs)
             self.assertTrue(any("garden.core.guard" in e and "'garden.control'" in e for e in errs), errs)

@@ -1336,8 +1336,11 @@ _LAYER_NAMES: dict[int, str] = {
     0: "foundation",
     1: "core",
     2: "adapter",
-    3: "entrypoint",
+    3: "part",
+    4: "entrypoint",
 }
+
+_PART_LAYER = 3
 
 MODULE_LAYERS: dict[str, int] = {
     # 0. Foundation: pure utilities with no execution-platform dependency.
@@ -1386,7 +1389,6 @@ MODULE_LAYERS: dict[str, int] = {
     "garden.control.hub": 2,
     "garden.control.hub_watch": 2,
     "garden.control.wake": 2,
-    "garden.control.hooks": 2,
     "garden.control.state_store": 2,
     "garden.control.partial_work_store": 2,
     "garden.control.work": 2,
@@ -1412,10 +1414,13 @@ MODULE_LAYERS: dict[str, int] = {
     "garden.control.fleet": 2,
     "garden.control.metrics": 2,
     "garden.control.work_metrics": 2,
-    # 3. Entrypoint: CLI wiring.
-    "garden.cli": 3,
-    "garden.cli_parser": 3,
-    "garden.__main__": 3,
+    "garden.control.parts": 2,
+    # 3. Parts: features that settings choose; only the registry loads them (ADR-0002).
+    "garden.control.parts.hooks": 3,
+    # 4. Entrypoint: CLI wiring.
+    "garden.cli": 4,
+    "garden.cli_parser": 4,
+    "garden.__main__": 4,
 }
 
 # Zero core -> adapter legacy edges remain (ADR-0001).
@@ -1468,7 +1473,8 @@ def _iter_garden_imports(tree: ast.AST, current_mod: str, is_package: bool) -> l
 def check_module_direction(src_root: Path = SRC_ROOT) -> list[str]:
     """Enforce one-way module dependency direction across src/garden/ (ADR-0001).
 
-    Allowed direction: entrypoint (3) -> adapter (2) -> core (1) -> foundation (0).
+    No module imports a part, not even another part: the registry loads the chosen ones (ADR-0002).
+    Allowed direction otherwise: entrypoint (4) -> adapter (2) -> core (1) -> foundation (0).
     Every module under src/garden/ must be classified in MODULE_LAYERS.
     """
     errors: list[str] = []
@@ -1489,6 +1495,12 @@ def check_module_direction(src_root: Path = SRC_ROOT) -> list[str]:
             if target == mod or target not in MODULE_LAYERS:
                 continue
             dst_layer = MODULE_LAYERS[target]
+            if dst_layer == _PART_LAYER:
+                errors.append(
+                    f"{rel}:{lineno}: forbidden import of the part '{target}' from '{mod}'; "
+                    "call it through garden.control.parts (ADR-0002)"
+                )
+                continue
             if dst_layer > src_layer:
                 if (mod, target) in ALLOWED_LEGACY_CORE_EDGES:
                     continue

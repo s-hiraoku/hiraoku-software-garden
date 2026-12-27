@@ -50,7 +50,6 @@ from garden.core.definition import DefinitionError, GardenDefinition, ensure_flo
 from garden.core.fs_utils import atomic_write_private_bytes, is_finite_number, is_strict_int
 from garden.core.git_utils import GitError, repo_root
 from garden.control.handoff import parse_proposal_origin_marker
-from garden.control.hooks import added_label, notify
 from garden.control.hub import (
     HUB_ID_RE,
     RUNNER_ID_RE,
@@ -84,6 +83,7 @@ from garden.control.loops import (
     read_loops,
 )
 from garden.control.partial_work_store import GitPartialWorkStore
+from garden.control.parts import FinishedRun, after_run
 from garden.control.planner import parse_work_marker
 from garden.control.pr_watch import (
     DEFAULT_TRUSTED_REVIEW_BOTS,
@@ -155,6 +155,7 @@ from garden.control.worker_state import (
     _record_launch_outcome,
     _save_failure_state,
     _save_pr_care_state,
+    added_state_label,
 )
 
 
@@ -2019,7 +2020,7 @@ def _care_for_open_prs(
                     "rounds_used": int(wres.get("rounds_used", 0)),
                     "round_marker_warning": wres.get("round_marker_warning"),
                     "label_warning": wres.get("label_warning"),
-                    "pr_label": added_label(wres.get("labels")),
+                    "pr_label": added_state_label(wres.get("labels")),
                     "exit_code": int(wres.get("exit_code", 0)),
                     **_pr_ready_removed(pr),
                 }
@@ -2706,8 +2707,8 @@ def poll_worker_once(
                     "pr_url": work_res.get("pr_url"),
                     "pr_number": work_res.get("pr_number"),
                     "watch_status": (work_res.get("watch") or {}).get("status"),
-                    "pr_label": added_label((work_res.get("watch") or {}).get("labels")),
-                    "issue_label": added_label(work_res.get("issue_report")),
+                    "pr_label": added_state_label((work_res.get("watch") or {}).get("labels")),
+                    "issue_label": added_state_label(work_res.get("issue_report")),
                     "ready_label_warning": ready_remove_warn,
                     "reflect_blocked": blocked,
                     "deferred": retry_at is not None,
@@ -3813,18 +3814,18 @@ def run_worker(
                             "exit_code": 1,
                         }
             _leave_lane_result(result)
-            # `--finish` sends the hooks of a run that has lanes.
+            # `--finish` calls the parts for a run that has lanes.
             if catalog_path is not None and not is_dry_run and not plan_only and lane is None:
-                reports = notify(
-                    catalog_path,
-                    result,
-                    hub_id=effective_hub_id,
-                    run_key=uuid.uuid4().hex,
-                    store=remote_state_store,
-                    loop_records=loop_records,
+                result = result | after_run(
+                    FinishedRun(
+                        catalog_path,
+                        result,
+                        hub_id=effective_hub_id,
+                        run_key=uuid.uuid4().hex,
+                        store=remote_state_store,
+                        loop_records=loop_records,
+                    )
                 )
-                if reports:
-                    result = result | {"hooks": reports}
             return result
 
         startup_sec = round(time.monotonic() - started, 6)

@@ -7,6 +7,7 @@ reads the PR or Issue itself, with its own permissions.
 
 from __future__ import annotations
 
+import argparse
 from collections.abc import Callable, Collection, Mapping
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -20,6 +21,7 @@ from pathlib import Path
 import re
 import smtplib
 import ssl
+import sys
 import time
 import tomllib
 from typing import Any
@@ -31,8 +33,9 @@ import uuid
 from garden.control.catalog import read_catalog
 from garden.core.env_sanitize import HOOK_ENV_PREFIX
 from garden.core.fs_utils import is_strict_int
-from garden.control.hub import _require_string_list
+from garden.control.hub import _require_string_list, read_hub_config
 from garden.control.issues import parse_repo_identity
+from garden.control.parts import FinishedRun
 from garden.control.state_store import StateStoreError, update_loop_record
 from garden.control.wake import resolve_wake_repository
 
@@ -170,12 +173,6 @@ def hook_env_names(hooks: Mapping[str, HookConfig]) -> list[str]:
 
 
 # --- Events ---
-
-
-def added_label(change: Mapping[str, Any] | None) -> str | None:
-    """The label with a hook event in what a label change reports as `added_labels`, if any."""
-    added = (change or {}).get("added_labels") or []
-    return next((label for label in added if label in _LABEL_EVENTS), None)
 
 
 def _event_id(*parts: Any) -> str:
@@ -395,34 +392,29 @@ def send_hook(
     raise AssertionError("unreachable")
 
 
-def notify(
-    catalog_path: Path,
-    result: Mapping[str, Any],
-    *,
-    hub_id: str | None,
-    run_key: str,
-    store: Any = None,
-    loop_records: Mapping[str, Mapping[str, Any]] | None = None,
-    send: Callable[[HookConfig, HookEvent], str] = send_hook,
+def after_run(
+    run: FinishedRun, *, send: Callable[[HookConfig, HookEvent], str] = send_hook
 ) -> list[dict[str, Any]]:
     """Tell every hook what this result changed. Failures are reported and never raised."""
     try:
-        hooks = read_hooks(catalog_path)
+        hooks = read_hooks(run.catalog_path)
         if not hooks:
             return []
         events = label_events(
-            result, repositories=read_catalog(catalog_path), hub_id=hub_id, run_key=run_key
+            run.result,
+            repositories=read_catalog(run.catalog_path),
+            hub_id=run.hub_id,
+            run_key=run.run_key,
         )
     except (OSError, ValueError) as error:
         return [{"hook": None, "sent": False, "detail": str(error)}]
-    records = loop_records or {}
-    for loop in result.get("stale_loops") or []:
+    records = run.loop_records or {}
+    hub_root = run.catalog_path.resolve().parent
+    for loop in run.result.get("stale_loops") or []:
         # A loop that never started has not stopped; `garden loop check` reports it.
         started = (records.get(loop) or {}).get("started_ts")
         if started is not None:
-            events.append(
-                loop_stale_event(loop, started, hub_id=hub_id, hub_root=catalog_path.resolve().parent)
-            )
+            events.append(loop_stale_event(loop, started, hub_id=run.hub_id, hub_root=hub_root))
 
     reports: list[dict[str, Any]] = []
     for hook in hooks.values():
@@ -445,10 +437,10 @@ def notify(
                 failed = True
                 report |= {"sent": False, "detail": str(error)}
                 continue
-            if event.loop is not None and store is not None:
+            if event.loop is not None and run.store is not None:
                 try:
                     update_loop_record(
-                        store,
+                        run.store,
                         event.loop,
                         lambda record, name=hook.name, event_id=event.body["id"]: record.setdefault(
                             "stale_told", {}
@@ -459,7 +451,23 @@ def notify(
     return reports
 
 
-def render_hook_markdown(reports: Collection[Mapping[str, Any]]) -> str:
+def warnings(reports: Collection[Mapping[str, Any]]) -> list[str]:
+    lines = []
+    for report in reports:
+        if not report["sent"]:
+            lines.append(
+                f"hook {report['hook'] or '*'} {report.get('event') or ''} "
+                f"not sent: {report['detail']}"
+            )
+        elif "not_recorded" in report:
+            lines.append(
+                f"hook {report['hook']} {report['event']} sent but not recorded, "
+                f"so it may be sent again: {report['not_recorded']}"
+            )
+    return lines
+
+
+def render_markdown(reports: Collection[Mapping[str, Any]]) -> str:
     """The hooks that need attention, for the CI run page."""
     lines = []
     for report in reports:
@@ -476,3 +484,72 @@ def render_hook_markdown(reports: Collection[Mapping[str, Any]]) -> str:
             continue
         lines.append(f"> **注意**: {text}")
     return "\n>\n".join(lines) + "\n\n" if lines else ""
+
+
+# --- `garden hook test` ---
+
+
+def run_command(args: argparse.Namespace, *, hub_root: Path, catalog_path: Path) -> int:
+    """Send a ping to one hook; 1 when it was not accepted, 2 when the settings are wrong."""
+    try:
+        hooks = read_hooks(catalog_path)
+        if args.name not in hooks:
+            raise ValueError(
+                f"no such hook: {args.name} (in {catalog_path}: {', '.join(hooks) or 'none'})"
+            )
+        ping = ping_event(hub_id=read_hub_config(catalog_path).hub_id, hub_root=hub_root)
+    except (OSError, ValueError) as error:
+        print(f"error: {error}", file=sys.stderr)
+        return 2
+    res = {"hook": args.name, "event": ping.name, "id": ping.body["id"]}
+    try:
+        res |= {"sent": True, "detail": send_hook(hooks[args.name], ping)}
+    except HookSendError as error:
+        res |= {"sent": False, "detail": str(error)}
+    if args.as_json:
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+    else:
+        print(f"{res['hook']}: {'accepted' if res['sent'] else 'not sent'} ({res['detail']})")
+    return 0 if res["sent"] else 1
+
+
+# --- worker.yml ---
+
+_WORKFLOW_INPUT = """\
+      hook_test:
+        description: 'Only send a ping to this hook (a name under [hooks]); the worker does not run'
+        required: false
+        default: ''
+"""
+_WORKFLOW_PLAN_IF = """\
+    if: ${{ !inputs.hook_test }}
+"""
+_WORKFLOW_JOB = """\
+
+  hook_test:
+    if: ${{ inputs.hook_test }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+@CHECKOUT@
+      - name: Send a ping
+        env:
+          HOOK_NAME: ${{ inputs.hook_test }}
+@SECRETS@
+        run: |
+          python3 .garden/nursery-cli/garden.py --catalog garden.toml hook test "$HOOK_NAME"
+"""
+
+
+def workflow_blocks(catalog_path: Path) -> dict[str, str]:
+    """The job for `garden hook test`, and the hooks' secrets for the jobs that send."""
+    names = hook_env_names(read_hooks(catalog_path))
+    if not names:
+        return {}
+    secrets = "".join(f"          {name}: ${{{{ secrets.{name} }}}}\n" for name in names)
+    return {
+        "PART_INPUTS": _WORKFLOW_INPUT,
+        "PLAN_IF": _WORKFLOW_PLAN_IF,
+        "FINISH_ENV": secrets,
+        "PART_JOBS": _WORKFLOW_JOB.replace("@SECRETS@\n", secrets),
+    }
