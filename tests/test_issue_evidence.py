@@ -87,7 +87,7 @@ raise SystemExit(0 if fixed else 1)
                     )
                 return real_run(argv, *args, **kwargs)
 
-            with patch("garden.core.publish.subprocess.run", side_effect=capture):
+            with patch("garden.core.publish.run_captured", side_effect=capture):
                 reflect_run(run_dir, execute=True, allow_auto_merge=False)
                 del run["issue"]
                 record.write_text(json.dumps(run))

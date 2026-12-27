@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
+import os
 from pathlib import Path
 import re
 import subprocess
@@ -11,8 +12,11 @@ from typing import Any
 
 from garden.core.artifacts import load_run_data, render_summary_markdown
 from garden.core.git_utils import list_remotes
+from garden.core.process_utils import run_captured
 from garden.core.repo_identity import parse_repo_identity
 from garden.core.spec_diff import sanitize_markdown_inline
+
+_SEND_TIMEOUT_SEC = 300
 
 
 @dataclass(frozen=True)
@@ -394,6 +398,23 @@ def _issue_evidence(decision: ReflectDecision, criteria: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def _send(command: list[str], cwd: Path) -> subprocess.CompletedProcess[str]:
+    """Run a command that signs in to the host. Waiting for a dialog nobody sees must end."""
+    try:
+        return run_captured(
+            command,
+            cwd=cwd,
+            env={**os.environ, "GIT_TERMINAL_PROMPT": "0"},
+            timeout=_SEND_TIMEOUT_SEC,
+        )
+    except subprocess.TimeoutExpired as error:
+        name = " ".join(command[:2])
+        raise RuntimeError(
+            f"{name} did not finish in {_SEND_TIMEOUT_SEC} seconds; "
+            "it may be waiting for a sign-in or keychain dialog on this machine"
+        ) from error
+
+
 def reflect_run(
     run_dir: Path,
     *,
@@ -538,13 +559,7 @@ def reflect_run(
             base_body = f"{criteria_section}\n\n{base_body}"
         if issue_url and issue_url not in base_body:
             base_body = f"Ref: {issue_url}\n\n{base_body}"
-    push_proc = subprocess.run(
-        ["git", "push", "-u", "origin", decision.worktree_branch],
-        cwd=git_root,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    push_proc = _send(["git", "push", "-u", "origin", decision.worktree_branch], git_root)
     if push_proc.returncode != 0:
         raise RuntimeError(
             f"git push failed: {push_proc.stderr.strip() or push_proc.stdout.strip()}"
@@ -553,7 +568,7 @@ def reflect_run(
     with tempfile.TemporaryDirectory() as tmp_dir:
         pr_body_path = Path(tmp_dir) / "pr-body.md"
         pr_body_path.write_text(base_body, encoding="utf-8")
-        pr_proc = subprocess.run(
+        pr_proc = _send(
             [
                 "gh",
                 "pr",
@@ -568,10 +583,7 @@ def reflect_run(
                 str(pr_body_path),
                 *(["-R", gh_repo] if gh_repo else []),
             ],
-            cwd=git_root,
-            capture_output=True,
-            text=True,
-            check=False,
+            git_root,
         )
     if pr_proc.returncode != 0:
         raise RuntimeError(
