@@ -116,6 +116,7 @@ class RequireReviewTests(unittest.TestCase):
                 result = watch_pr(repo, 7, once=True, claim_trusted_bots=frozenset({"garden-bot"}))
         self.fix_rounds = fix_round.call_count
         self.labels = labels
+        self.label_warning = result.get("label_warning")
         return result["status"], result["reasons"]
 
     def _watch_required(self, **kwargs):
@@ -133,6 +134,11 @@ class RequireReviewTests(unittest.TestCase):
         self.assert_waits(self._watch_required())
         self.assert_waits(self._watch_required(comments=[_item(BOT, SKIPPED)]))
         self.assert_waits(self._watch_required(reviewDecision="REVIEW_REQUIRED"))
+
+    def test_a_failed_progress_label_is_reported(self):
+        with patch("garden.control.pr_watch._show_pr_progress", return_value="HTTP 502"):
+            self._watch_required()
+        self.assertEqual(self.label_warning, "HTTP 502")
 
     def test_broken_ci_is_fixed_before_the_review(self):
         self._watch_required(statusCheckRollup=[_check("test", "FAILURE")])

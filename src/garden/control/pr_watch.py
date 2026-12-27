@@ -478,6 +478,12 @@ def _show_pr_progress(
     return None if proc.returncode == 0 else proc.stderr.strip() or "label edit failed"
 
 
+def _add_label_warning(label_res: dict[str, Any], warning: str | None) -> None:
+    label_res["label_warning"] = (
+        "; ".join(w for w in (label_res["label_warning"], warning) if w) or None
+    )
+
+
 def _remove_stale_pr_ready_label(
     pr_number: int, reasons: list[str], *, cwd: Path, gh_repo: str | None
 ) -> dict[str, Any]:
@@ -3363,7 +3369,7 @@ def watch_pr(
             label_res = _remove_stale_pr_ready_label(
                 pr_number, classification["reasons"], cwd=root, gh_repo=gh_repo
             )
-            show(CRITERIA_PENDING_LABEL)
+            _add_label_warning(label_res, show(CRITERIA_PENDING_LABEL))
             marker = (
                 f"<!-- garden:v1 kind=pr_watch_criteria_pending pr={pr_number}{hub_marker_attr} -->"
             )
@@ -3419,7 +3425,7 @@ def watch_pr(
             label_res = _remove_stale_pr_ready_label(
                 pr_number, classification["reasons"], cwd=root, gh_repo=gh_repo
             )
-            show(pr_wait_label(classification["reasons"]))
+            _add_label_warning(label_res, show(pr_wait_label(classification["reasons"])))
             # A person merges the earlier PR, so running out of time is not `garden:needs-human`.
             if once or (hold is not None and time.monotonic() >= deadline_mono):
                 return {

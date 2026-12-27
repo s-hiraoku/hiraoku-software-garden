@@ -960,10 +960,9 @@ def mark_github_running(
             "label_warning": add_proc.stderr.strip() or "add-label failed",
         }
     # Running replaces what the Issue was waiting for.
-    stale = set(ISSUE_WAIT_LABELS) & (
-        _fetch_attached_labels(issue_number, cwd=cwd, gh_repo=gh_repo) or set()
-    )
-    warning = None
+    current = _fetch_attached_labels(issue_number, cwd=cwd, gh_repo=gh_repo)
+    warning = "could not read labels" if current is None else None
+    stale = set(ISSUE_WAIT_LABELS) & (current or set())
     if stale:
         rem_proc = subprocess.run(
             _with_repo(["gh", *label_edit_args(issue_number, [], sorted(stale))], gh_repo),

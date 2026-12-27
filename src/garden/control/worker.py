@@ -2939,6 +2939,10 @@ def _sleep_until_stop(stop: _StopRequest, seconds: float) -> None:
         time.sleep(min(1.0, remaining))
 
 
+# Reading every target's labels costs several API calls, so not on each poll.
+LABEL_REFRESH_SEC = 600
+
+
 def _poll_outcome(cycle: dict[str, Any]) -> str:
     if cycle.get("exit_code") or cycle.get("repo_errors"):
         return "error"
@@ -3005,6 +3009,7 @@ def run_worker(
     plan_id: str | None = None,
     result_file: Path | None = None,
     loop: str | None = None,
+    refresh_labels: Callable[[list[WorkerTarget], dict[str, Any]], None] | None = None,
 ) -> dict[str, Any]:
     """Run the Garden label-polling worker once or continuously until SIGINT/SIGTERM.
 
@@ -3019,6 +3024,10 @@ def run_worker(
     `loop` is the operation loop to run (operation-loops design §5.1). A PR care loop only cares
     for PRs. The implement loop, also the one that runs without a name, leaves the PRs of a
     garden to the PR care loop that owns it.
+
+    `refresh_labels` is called by a resident worker, under its lock, before its first poll and
+    then every `LABEL_REFRESH_SEC` while no launch is running, with the targets and
+    the result of the previous poll.
     """
     if schedule_preview and not dry_run:
         raise ValueError("schedule_preview requires dry_run")
@@ -3859,7 +3868,13 @@ def run_worker(
                     result = _poll() if pool is None else _poll_until_done(pool)
                 else:
                     result = {"skipped_targets": skipped_targets}
+                    refresh_at = 0.0
                     while not stop():
+                        # A launch may outlive its claim, and would then look like a leftover.
+                        idle = pool is None or not pool.running
+                        if refresh_labels and idle and time.monotonic() >= refresh_at:
+                            refresh_labels(resolved_targets, result)
+                            refresh_at = time.monotonic() + LABEL_REFRESH_SEC
                         result = _poll()
                         if pool is not None and pool.running and not stop():
                             pool.wait(interval_sec)

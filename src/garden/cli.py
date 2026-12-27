@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from functools import partial
 import json
 import os
 from pathlib import Path
@@ -362,6 +363,38 @@ def _publish_target_progress(
     return warnings
 
 
+def _publish_targets_progress(
+    args: argparse.Namespace,
+    config: WorkerConfig,
+    targets: list[worker.WorkerTarget],
+    result: dict[str, Any],
+) -> None:
+    """Update the labels of targets that are already resolved under the worker lock."""
+    if args.dry_run:
+        return
+    reviewers = frozenset(config.trusted_reviewers) | frozenset(
+        u.strip().lower() for u in (args.trusted_reviewer or []) if u.strip()
+    )
+    bots = DEFAULT_TRUSTED_REVIEW_BOTS | frozenset(config.trusted_bots)
+    for target in targets:
+        try:
+            login = worker._fetch_authenticated_gh_login(
+                target.root, hostname=target.repo_identity.partition("/")[0]
+            )
+            warnings = _publish_target_progress(
+                target,
+                args,
+                result,
+                schedule_on=config.schedule.mode == "on",
+                trusted_bots=bots | ({login} if login else set()),
+                trusted_reviewers=reviewers,
+            )
+        except Exception as error:  # a label is only a view: the next run repeats the update
+            warnings = [f"{target.repo_id}: {error}"]
+        for warning in warnings:
+            print(f"warning: progress label: {warning}", file=sys.stderr)
+
+
 def _publish_progress_labels(
     args: argparse.Namespace, catalog_path: Path | None, result: dict[str, Any]
 ) -> None:
@@ -392,23 +425,7 @@ def _publish_progress_labels(
                 clean_clone_cache=args.clean_clone_cache,
                 base_branch=args.base,
             )
-            reviewers = frozenset(config.trusted_reviewers) | frozenset(
-                u.strip().lower() for u in (args.trusted_reviewer or []) if u.strip()
-            )
-            for target in targets:
-                login = worker._fetch_authenticated_gh_login(
-                    target.root, hostname=target.repo_identity.partition("/")[0]
-                )
-                bots = DEFAULT_TRUSTED_REVIEW_BOTS | frozenset(config.trusted_bots)
-                for warning in _publish_target_progress(
-                    target,
-                    args,
-                    result,
-                    schedule_on=config.schedule.mode == "on",
-                    trusted_bots=bots | ({login} if login else set()),
-                    trusted_reviewers=reviewers,
-                ):
-                    print(f"warning: progress label: {warning}", file=sys.stderr)
+            _publish_targets_progress(args, config, targets, result)
     except Exception as error:  # a label is only a view: the next run repeats the update
         print(f"warning: progress labels not updated: {error}", file=sys.stderr)
 
@@ -1847,9 +1864,7 @@ def main(argv: list[str] | None = None) -> int:
             if args.finish is not None:
                 return _finish_worker(args)
             worker_catalog = explicit_catalog if args.targets else args.catalog
-            if not args.once:
-                # A resident worker returns only when stopped: show what a restart finds now.
-                _publish_progress_labels(args, worker_catalog, {})
+            worker_cfg = read_worker_config(worker_catalog) if worker_catalog else WorkerConfig()
             worker_res = run_worker(
                 targets=args.targets or None,
                 catalog_path=worker_catalog,
@@ -1884,6 +1899,8 @@ def main(argv: list[str] | None = None) -> int:
                 plan_id=args.plan_id,
                 result_file=args.result_file,
                 loop=args.loop,
+                # A resident worker returns only when stopped, so it updates labels as it runs.
+                refresh_labels=partial(_publish_targets_progress, args, worker_cfg),
             )
             if args.plan_only:
                 _write_lane_outputs(worker_res)

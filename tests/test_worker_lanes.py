@@ -506,6 +506,21 @@ class LaneTests(_Case):
                 self.fx.lane("app-2", plan["plan_id"])
                 self.assertEqual(self.fx.started(), started)
 
+    def test_file_added_by_a_pr_is_not_part_of_an_estimated_directory(self) -> None:
+        self.fx.write_lanes_catalog(analysis="agent", max_parallel_per_garden=2)
+        self.fx.issues = [_issue(1), _issue(2)]
+        self.fx.agent_says({1: ["src/a.py", "tests/"], 2: ["tests/test_new.py"]})
+        self.fx.prs = [_pr(70, "garden/a")]
+        for status, waiting in (("modified", {1, 2}), ("added", {2})):
+            with self.subTest(status=status):
+                self.fx.pr_files = {70: [{"filename": "tests/test_new.py", "status": status}]}
+                held = {
+                    entry["issue"]
+                    for entry in self.fx.plan()["schedule"]["waiting"]
+                    if "waiting_merge:#70" in entry["reasons"]
+                }
+                self.assertEqual(held, waiting)
+
     def test_issue_edited_after_planning_is_passed_over(self) -> None:
         self.fx.write_lanes_catalog(analysis="agent", max_parallel_per_garden=2)
         self.fx.issues = [_issue(1), _issue(2)]
