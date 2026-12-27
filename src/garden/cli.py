@@ -92,7 +92,11 @@ from garden.control.planner import (
     materialize_work_plan,
     validate_work_plan,
 )
-from garden.control.pr_watch import DEFAULT_TRUSTED_REVIEW_BOTS, watch_pr
+from garden.control.pr_watch import (
+    DEFAULT_TRUSTED_REVIEW_BOTS,
+    _show_pr_progress,
+    watch_pr,
+)
 from garden.core.publish import reflect_run
 from garden.core.replay import (
     DEFAULT_INCONCLUSIVE_EXIT_CODES,
@@ -103,20 +107,34 @@ from garden.core.replay import (
 )
 from garden.control.release_gate import run_template_release_gate
 from garden.control.report import (
+    ISSUE_WAIT_LABELS,
+    MANAGED_LABEL_SPECS,
+    NEEDS_HUMAN_LABEL,
+    PR_OPEN_LABEL,
+    RUNNING_LABEL,
+    WAITING_LABEL,
     clear_github_running,
     fetch_github_issue_comments,
+    find_foreign_active_claim,
     format_report,
+    issue_label_change,
+    label_edit_args,
     mark_github_running,
     notify_tracking_issues,
     post_github_commit_status,
     post_github_report,
+    pr_wait_label,
+    running_left_by_own_launch,
+    schedule_wait_reasons,
 )
 from garden.control.schedule import render_schedule_markdown
-from garden.control.schedule_lanes import finish_worker_run
+from garden.control.schedule_lanes import UNPLANNED_LANE, finish_worker_run
 from garden.core.spec import SpecError, verify_trust_anchor
 from garden.core.spec_diff import analyze_spec_diff, render_spec_diff_markdown
 from garden.core.templates import apply_upgrade, init_garden, plan_upgrade
 from garden.control.work import issue_criteria_problem, work_issue
+from garden.control import worker
+from garden.control.hub import WorkerConfig, default_plane_lock_file
 from garden.control.worker import (
     DEFAULT_LOCK_FILE,
     DEFAULT_PAUSED_LABEL,
@@ -164,6 +182,237 @@ def _write_lane_outputs(result: dict[str, Any]) -> None:
             # `--finish` also wakes stopped loops.
             f"needs_finish={'true' if needs_finish else 'false'}\n"
         )
+
+
+def _recover_stale_running(
+    target: worker.WorkerTarget,
+    item: dict[str, Any],
+    *,
+    trusted_bots: frozenset[str],
+    trusted_reviewers: frozenset[str],
+) -> None:
+    """Take `garden:running` off an Issue whose own launch ended without doing so.
+
+    Needs proof: no claim is active, and the label went on while a claim of this Control Plane
+    was open. Anything unreadable leaves the label, and with it the stop, as it is.
+    """
+    number = item.get("number")
+    names = worker._extract_label_names(item.get("labels"))
+    if not target.hub_id or not is_strict_int(number) or RUNNING_LABEL not in names:
+        return
+    comments = worker._fetch_issue_claim_comments(
+        target, number, trusted_bots=trusted_bots, trusted_reviewers=trusted_reviewers
+    )
+    if comments is None or find_foreign_active_claim(comments, own_hub_id=None):
+        return
+    labeled_at = worker._fetch_ready_label_timestamp(target, number, ready_label=RUNNING_LABEL)
+    if labeled_at is None or not running_left_by_own_launch(
+        comments, hub_id=target.hub_id, labeled_at=labeled_at
+    ):
+        return
+    proc = worker._run_gh(
+        label_edit_args(number, [], [RUNNING_LABEL]), cwd=target.root, gh_repo=target.gh_repo
+    )
+    if proc.returncode == 0:
+        item["labels"] = [name for name in names if name != RUNNING_LABEL]
+
+
+def _publish_issue_label(
+    target: worker.WorkerTarget,
+    number: int,
+    labels: set[str],
+    desired: str | None,
+    waits: list[str],
+    *,
+    trusted_bots: frozenset[str],
+    trusted_reviewers: frozenset[str],
+) -> str | None:
+    """Show `desired` on one Issue and say what it waits for. Returns a warning."""
+    add, remove = issue_label_change(labels, desired)
+    waiting = desired == WAITING_LABEL and not labels & {NEEDS_HUMAN_LABEL, RUNNING_LABEL}
+    if not add and not remove and not waiting:
+        return None
+    comments = worker._fetch_issue_claim_comments(
+        target, number, trusted_bots=trusted_bots, trusted_reviewers=trusted_reviewers
+    )
+    if comments is None:
+        return "comments unreadable"
+    if find_foreign_active_claim(comments, own_hub_id=None):
+        return None  # a worker is on this Issue: its labels are that worker's
+    if add or remove:
+        for label in add:
+            color, desc = MANAGED_LABEL_SPECS[label]
+            worker._run_gh(
+                ["label", "create", label, "--color", color, "--description", desc],
+                cwd=target.root,
+                gh_repo=target.gh_repo,
+            )
+        proc = worker._run_gh(
+            label_edit_args(number, add, remove), cwd=target.root, gh_repo=target.gh_repo
+        )
+        if proc.returncode != 0:
+            return proc.stderr.strip() or "label edit failed"
+    if not waiting:
+        return None
+    marker = f"<!-- garden:v1 kind=issue_waiting on={','.join(waits)} -->"
+    posted = [body for body in comments if "kind=issue_waiting " in body]
+    if posted and marker in posted[-1]:
+        return None
+    lines = "\n".join(f"- `{reason}`" for reason in waits)
+    body = f"{marker}\n### [Garden] 依存先・先行 PR を待っています\n\n{lines}\n"
+    proc = worker._run_gh(
+        ["issue", "comment", str(number), "--body", body],
+        cwd=target.root,
+        gh_repo=target.gh_repo,
+    )
+    return None if proc.returncode == 0 else proc.stderr.strip() or "comment failed"
+
+
+def _publish_target_progress(
+    target: worker.WorkerTarget,
+    args: argparse.Namespace,
+    result: dict[str, Any],
+    *,
+    schedule_on: bool,
+    trusted_bots: frozenset[str],
+    trusted_reviewers: frozenset[str],
+) -> list[str]:
+    """Bring the progress labels of one target up to date from what GitHub shows now."""
+    # Listed before the PR scan: an Issue seen with `pr-open` then has its PR in the scan.
+    listed: dict[int, dict[str, Any]] = {}
+    for label in (RUNNING_LABEL, *ISSUE_WAIT_LABELS):
+        items, ok, _ = worker._fetch_ready_issues(target, ready_label=label)
+        for item in items if ok else ():
+            if label in worker._extract_label_names(item.get("labels")):
+                listed[item.get("number")] = item
+    linked, ok, error = worker._fetch_open_linked_issue_numbers(target)
+    if not ok:
+        return [f"{target.repo_id}: {error}"]
+    ready, ok, error = worker._fetch_ready_issues(target, ready_label=args.ready_label)
+    if not ok:
+        return [f"{target.repo_id}: {error}"]
+    listed.update({item.get("number"): item for item in ready})
+    for item in listed.values():
+        _recover_stale_running(
+            target, item, trusted_bots=trusted_bots, trusted_reviewers=trusted_reviewers
+        )
+
+    paused_tracking, unresolved, gate_errors = worker._inspect_work_issue_gates(
+        target, ready, paused_label=args.paused_label
+    )
+    _, skipped = worker.select_candidate_issues(
+        ready,
+        open_pr_issue_numbers=linked,
+        ready_label=args.ready_label,
+        priority_label=args.priority_label,
+        paused_label=args.paused_label,
+        paused_tracking_issues=paused_tracking,
+        unresolved_dependency_issues=unresolved,
+    )
+    reasons = {entry["number"]: entry["reason"] for entry in skipped}
+    schedule = result.get("schedule") or {}
+    schedule_known = not schedule_on or ("schedule" in result and "error" not in schedule)
+    scheduled = {
+        entry["issue"]: schedule_wait_reasons(entry["reasons"])
+        for entry in schedule.get("waiting") or ()
+        if schedule_on and entry["repo"] == target.repo_id
+    }
+
+    warnings: list[str] = []
+    for number, item in listed.items():
+        if not is_strict_int(number):
+            continue
+        labels = set(worker._extract_label_names(item.get("labels")))
+        reason = reasons.get(number, "")
+        desired: str | None = None
+        waits: list[str] = []
+        if number in linked:
+            desired = PR_OPEN_LABEL
+        elif reason.startswith("waiting_on_dependencies:"):
+            if gate_errors:
+                continue  # a dependency could not be read: keep what is shown
+            desired = WAITING_LABEL
+            waits = [f"waiting_dependency:{d}" for d in reason.partition(":")[2].split(",")]
+        elif scheduled.get(number):
+            desired, waits = WAITING_LABEL, scheduled[number]
+        elif not schedule_known and WAITING_LABEL in labels:
+            continue  # without a plan it is unknown whether the Issue still waits
+        warning = _publish_issue_label(
+            target,
+            number,
+            labels,
+            desired,
+            waits,
+            trusted_bots=trusted_bots,
+            trusted_reviewers=trusted_reviewers,
+        )
+        if warning:
+            warnings.append(f"{target.repo_id}#{number}: {warning}")
+
+    # No lane starts for a PR that only waits, so planning is what updates its label.
+    for entry in (result.get("pr_care") or {}).get("skipped") or ():
+        reason = str(entry.get("reason") or "")
+        if entry.get("repo") == target.repo_id and reason.startswith("pr_waiting:"):
+            warning = _show_pr_progress(
+                entry["pr_number"],
+                pr_wait_label(reason.partition(":")[2].split(",")),
+                cwd=target.root,
+                gh_repo=target.gh_repo,
+            )
+            if warning:
+                warnings.append(f"{target.repo_id}#{entry['pr_number']}: {warning}")
+    return warnings
+
+
+def _publish_progress_labels(
+    args: argparse.Namespace, catalog_path: Path | None, result: dict[str, Any]
+) -> None:
+    """Keep GitHub's lists showing where Issues and PRs stand. It never fails the worker run.
+
+    Lanes are left out: their own launches and PR care label what they touch.
+    """
+    if args.dry_run or args.lane not in (None, UNPLANNED_LANE):
+        return
+    try:
+        config = (
+            read_worker_config(catalog_path) if catalog_path is not None else WorkerConfig()
+        )
+        lock_file = args.lock_file or (
+            default_plane_lock_file(catalog_path)
+            if catalog_path is not None and not args.targets
+            else DEFAULT_LOCK_FILE
+        )
+        # Resolving targets resets clean clones, which a running worker may be reading.
+        with worker._acquire_worker_lock(lock_file) as acquired:
+            if not acquired:
+                return
+            targets, _ = worker.resolve_worker_targets(
+                targets=args.targets or None,
+                catalog_path=catalog_path,
+                workspace=args.workspace,
+                repo_ids=result.get("targets_checked") or args.repo_ids or None,
+                clean_clone_cache=args.clean_clone_cache,
+                base_branch=args.base,
+            )
+            reviewers = frozenset(config.trusted_reviewers) | frozenset(
+                u.strip().lower() for u in (args.trusted_reviewer or []) if u.strip()
+            )
+            for target in targets:
+                login = worker._fetch_authenticated_gh_login(
+                    target.root, hostname=target.repo_identity.partition("/")[0]
+                )
+                bots = DEFAULT_TRUSTED_REVIEW_BOTS | frozenset(config.trusted_bots)
+                for warning in _publish_target_progress(
+                    target,
+                    args,
+                    result,
+                    schedule_on=config.schedule.mode == "on",
+                    trusted_bots=bots | ({login} if login else set()),
+                    trusted_reviewers=reviewers,
+                ):
+                    print(f"warning: progress label: {warning}", file=sys.stderr)
+    except Exception as error:  # a label is only a view: the next run repeats the update
+        print(f"warning: progress labels not updated: {error}", file=sys.stderr)
 
 
 def _finish_worker(args: argparse.Namespace) -> int:
@@ -1625,9 +1874,13 @@ def main(argv: list[str] | None = None) -> int:
         try:
             if args.finish is not None:
                 return _finish_worker(args)
+            worker_catalog = explicit_catalog if args.targets else args.catalog
+            if not args.once:
+                # A resident worker returns only when stopped: show what a restart finds now.
+                _publish_progress_labels(args, worker_catalog, {})
             worker_res = run_worker(
                 targets=args.targets or None,
-                catalog_path=explicit_catalog if args.targets else args.catalog,
+                catalog_path=worker_catalog,
                 workspace=args.workspace,
                 repo_ids=args.repo_ids or None,
                 ready_label=args.ready_label,
@@ -1668,6 +1921,7 @@ def main(argv: list[str] | None = None) -> int:
         except RuntimeError as error:
             print(f"error: {error}", file=sys.stderr)
             return 1
+        _publish_progress_labels(args, worker_catalog, worker_res)
         _append_run_summary(worker_res)
         if args.as_json:
             print(json.dumps(worker_res, ensure_ascii=False, indent=2))

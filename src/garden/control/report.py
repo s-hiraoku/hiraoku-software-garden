@@ -36,18 +36,118 @@ from garden.core.artifacts import (
 )
 
 
+# Progress labels show in GitHub's lists where an Issue or PR stands (worker-cloud guide §3.7).
+# A label is only a view: nothing here grants `garden:ready`, and `garden:needs-human`, which
+# also stops the worker, is never removed by a progress update.
+NEEDS_HUMAN_LABEL = "garden:needs-human"
+RUNNING_LABEL = "garden:running"
+PR_OPEN_LABEL = "garden:pr-open"
+WAITING_LABEL = "garden:waiting"
+FIXING_LABEL = "garden:fixing"
+CI_PENDING_LABEL = "garden:ci-pending"
+REVIEW_PENDING_LABEL = "garden:review-pending"
+CRITERIA_PENDING_LABEL = "garden:criteria-pending"
+PR_READY_LABEL = "garden:pr-ready"
+
+# What an Issue update outside a launch may take off. `garden:running` belongs to its launch.
+ISSUE_WAIT_LABELS: tuple[str, ...] = (PR_OPEN_LABEL, WAITING_LABEL)
+# PR labels that are only true until the next look at the PR, in display order.
+PR_TRANSIENT_LABELS: tuple[str, ...] = (
+    FIXING_LABEL,
+    CI_PENDING_LABEL,
+    REVIEW_PENDING_LABEL,
+    WAITING_LABEL,
+    CRITERIA_PENDING_LABEL,
+)
+
+# Schedule reasons that mean "behind other work". The rest (run limits) is plain queueing.
+_SCHEDULE_WAIT_PREFIXES = (
+    "waiting_dependency:",
+    "waiting_merge:",
+    "waiting_running:",
+    "overlaps_selected:",
+    "dependency_cycle:",
+)
+
+
+def schedule_wait_reasons(reasons: Sequence[str]) -> list[str]:
+    return [r for r in reasons if r.startswith(_SCHEDULE_WAIT_PREFIXES)]
+
+
+def pr_wait_label(reasons: Sequence[str]) -> str | None:
+    """The label for a `waiting` PR; None when the reasons name nothing that is known."""
+    found = set()
+    for reason in reasons:
+        if reason.startswith(("pending_checks:", "cancelled_checks:")) or reason in (
+            "mergeable_unknown",
+            "awaiting_refresh_after_push",
+            "max_wait_sec_after_push",
+        ):
+            found.add(CI_PENDING_LABEL)
+        elif reason in ("review_in_progress", "awaiting_review"):
+            found.add(REVIEW_PENDING_LABEL)
+        elif reason.startswith("awaiting_prior_pr:"):
+            found.add(WAITING_LABEL)
+    return next((label for label in PR_TRANSIENT_LABELS if label in found), None)
+
+
+def issue_label_change(
+    current: Collection[str], desired: str | None, *, managed: Collection[str] = ISSUE_WAIT_LABELS
+) -> tuple[list[str], list[str]]:
+    """`(add, remove)` that makes an Issue show `desired` (None: no progress label)."""
+    if NEEDS_HUMAN_LABEL in current or (RUNNING_LABEL in current and RUNNING_LABEL not in managed):
+        desired = None
+    add = [desired] if desired and desired not in current else []
+    remove = [label for label in managed if label in current and label != desired]
+    return add, remove
+
+
+def pr_label_change(current: Collection[str], desired: str | None) -> tuple[list[str], list[str]]:
+    """`(add, remove)` for a PR state other than "needs a person" and "ready to merge".
+
+    `garden:pr-ready` outlasts waits that pass by themselves; a fix round takes it off.
+    """
+    if NEEDS_HUMAN_LABEL in current or (PR_READY_LABEL in current and desired != FIXING_LABEL):
+        desired = None
+    managed = PR_TRANSIENT_LABELS + ((PR_READY_LABEL,) if desired == FIXING_LABEL else ())
+    add = [desired] if desired and desired not in current else []
+    remove = [label for label in managed if label in current and label != desired]
+    return add, remove
+
+
+def label_edit_args(number: int, add: Sequence[str], remove: Sequence[str]) -> list[str]:
+    """One `gh issue edit` for both directions; it serves PRs too."""
+    args = ["issue", "edit", str(number)]
+    for label in add:
+        args.extend(["--add-label", label])
+    for label in remove:
+        args.extend(["--remove-label", label])
+    return args
+
+
 KIND_TO_LABEL = {
     "harvest": "garden:harvest-ready",
     "spec_question": "garden:needs-human",
     "escalation": "garden:needs-human",
 }
-MANAGED_LABELS = ("garden:running", "garden:needs-human", "garden:harvest-ready")
+MANAGED_LABELS = (
+    "garden:running",
+    "garden:needs-human",
+    "garden:harvest-ready",
+    *ISSUE_WAIT_LABELS,
+)
 MANAGED_LABEL_SPECS: dict[str, tuple[str, str]] = {
     "garden:harvest-ready": ("0e8a16", "Software Garden verified all approved criteria"),
     "garden:pr-ready": ("0e8a16", "Software Garden PR is green and ready for human merge"),
     "garden:needs-human": ("d93f0b", "Software Garden requires human review or decision"),
     "garden:running": ("1d76db", "Software Garden verification is in progress"),
     "garden:work": ("5319e7", "Software Garden split work item tied to approved spec criteria"),
+    PR_OPEN_LABEL: ("5319e7", "Software Garden opened a PR for this Issue"),
+    WAITING_LABEL: ("fbca04", "Software Garden waits for a dependency or an earlier PR"),
+    FIXING_LABEL: ("1d76db", "Software Garden is fixing this PR"),
+    CI_PENDING_LABEL: ("fbca04", "Software Garden waits for CI"),
+    REVIEW_PENDING_LABEL: ("fbca04", "Software Garden waits for a review"),
+    CRITERIA_PENDING_LABEL: ("d93f0b", "A person has to check the Issue criteria in the PR body"),
 }
 CLAIM_MARKER_RE = re.compile(r"<!--\s*garden:claim\s+v1\s+([^>]+?)\s*-->")
 HUB_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,62}$")
@@ -853,13 +953,81 @@ def mark_github_running(
         text=True,
         check=False,
     )
-    if add_proc.returncode == 0:
-        return {"issue": issue_number, "added_labels": [lbl], "label_warning": None}
-    return {
-        "issue": issue_number,
-        "added_labels": [],
-        "label_warning": add_proc.stderr.strip() or "add-label failed",
-    }
+    if add_proc.returncode != 0:
+        return {
+            "issue": issue_number,
+            "added_labels": [],
+            "label_warning": add_proc.stderr.strip() or "add-label failed",
+        }
+    # Running replaces what the Issue was waiting for.
+    stale = set(ISSUE_WAIT_LABELS) & (
+        _fetch_attached_labels(issue_number, cwd=cwd, gh_repo=gh_repo) or set()
+    )
+    warning = None
+    if stale:
+        rem_proc = subprocess.run(
+            _with_repo(["gh", *label_edit_args(issue_number, [], sorted(stale))], gh_repo),
+            cwd=cwd,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if rem_proc.returncode != 0:
+            warning = rem_proc.stderr.strip() or "remove-label failed"
+    return {"issue": issue_number, "added_labels": [lbl], "label_warning": warning}
+
+
+def mark_github_pr_open(
+    issue_number: int, *, cwd: Path | None = None, gh_repo: str | None = None
+) -> dict[str, Any]:
+    """Replace `garden:running` with `garden:pr-open` after this launch handed over its PR."""
+    result: dict[str, Any] = {"issue": issue_number, "added_labels": [], "label_warning": None}
+    current = _fetch_attached_labels(issue_number, cwd=cwd, gh_repo=gh_repo)
+    if current is None:
+        return result | {"label_warning": "could not read labels"}
+    add, remove = issue_label_change(
+        current, PR_OPEN_LABEL, managed=(RUNNING_LABEL, *ISSUE_WAIT_LABELS)
+    )
+    if not add and not remove:
+        return result
+    for lbl in add:
+        _ensure_managed_label(lbl, cwd=cwd, gh_repo=gh_repo)
+    proc = subprocess.run(
+        _with_repo(["gh", *label_edit_args(issue_number, add, remove)], gh_repo),
+        cwd=cwd,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        return result | {"label_warning": proc.stderr.strip() or "label edit failed"}
+    return result | {"added_labels": add}
+
+
+def running_left_by_own_launch(comments: list[str], *, hub_id: str, labeled_at: float) -> bool:
+    """True when `garden:running` was put on while a claim of `hub_id` was open.
+
+    Only then is it known to be a leftover of this Control Plane, and not another worker's
+    or a person's. The caller first checks that no claim of another owner is active.
+    """
+    windows: list[tuple[float, float]] = []
+    open_claims: dict[tuple[str, str | None], tuple[float, float]] = {}
+    for body in comments:
+        for marker in parse_claim_markers(body):
+            owner = _claim_owner_key(marker)
+            raw_ts = marker.get("ts", "").strip()
+            if owner is None or owner[0] != hub_id or not raw_ts.isdigit():
+                continue
+            if marker.get("status", "active").strip() == "released":
+                started = open_claims.pop(owner, None)
+                if started is not None:
+                    windows.append((started[0], float(raw_ts)))
+            else:
+                raw_exp = marker.get("expires", "").strip()
+                end = int(raw_exp) if raw_exp.isdigit() else int(raw_ts) + DEFAULT_CLAIM_TTL_SEC
+                open_claims[owner] = (float(raw_ts), float(end))
+    windows.extend(open_claims.values())
+    return any(start <= labeled_at <= end for start, end in windows)
 
 
 def apply_needs_human_label(

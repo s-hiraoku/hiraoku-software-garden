@@ -92,7 +92,7 @@ class CancelledCheckTests(unittest.TestCase):
                 self.assertEqual(result["reasons"], ["cancelled_checks:test"])
                 self.assertEqual(result["rounds_used"], 0)
                 fix_round.assert_not_called()
-                self.assertEqual(added, [])
+                self.assertEqual(added, ["garden:ci-pending"])
 
     def test_later_success_of_same_check_supersedes_cancellation(self):
         older = _run("test", "CANCELLED")
@@ -111,7 +111,7 @@ class CancelledCheckTests(unittest.TestCase):
             ]
         )
         self.assertEqual(result["status"], "waiting")
-        self.assertEqual(added, [])
+        self.assertEqual(added, ["garden:ci-pending"])
 
     def test_success_in_another_workflow_does_not_supersede(self):
         result, _, _ = self._watch(
@@ -123,9 +123,10 @@ class CancelledCheckTests(unittest.TestCase):
         self.assertEqual(result["status"], "waiting")
 
     def test_real_failure_is_fixed_without_cancelled_checks(self):
-        result, fix_round, _ = self._watch(
+        result, fix_round, added = self._watch(
             [_run("lint", "FAILURE"), _run("test", "CANCELLED")]
         )
+        self.assertEqual(added, ["garden:fixing"])
         fix_round.assert_called_once()
         snapshot = fix_round.call_args.args[1]
         self.assertEqual([c.name for c in snapshot.checks if c.status == "failed"], ["lint"])
@@ -144,7 +145,7 @@ class CancelledCheckTests(unittest.TestCase):
     def test_check_named_wake_in_another_workflow_still_counts(self):
         result, _, added = self._watch([_run("wake", "CANCELLED")])
         self.assertEqual(result["reasons"], ["cancelled_checks:wake"])
-        self.assertEqual(added, [])
+        self.assertEqual(added, ["garden:ci-pending"])
 
     def test_unstable_without_ignored_checks_still_needs_human(self):
         result, _, _ = self._watch([_run("test", "SUCCESS")])
