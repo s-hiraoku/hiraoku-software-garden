@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 import json
 from pathlib import Path
 from typing import Any
@@ -140,3 +141,13 @@ def _save_pr_care_state(path: Path, state: dict[str, float]) -> None:
         indent=2,
     )
     atomic_write_private_bytes(path, (payload + "\n").encode("utf-8"))
+
+
+# The labels that hand a PR or an Issue to a person.
+_HANDOVER_LABELS = ("garden:pr-ready", "garden:needs-human")
+
+
+def added_state_label(change: Mapping[str, Any] | None) -> str | None:
+    """The handover label in what a label change reports as `added_labels`, if any."""
+    added = (change or {}).get("added_labels") or []
+    return next((label for label in added if label in _HANDOVER_LABELS), None)

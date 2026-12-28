@@ -11,3 +11,4 @@
 | 番号 | タイトル | 状態 | 日付 |
 | --- | --- | --- | --- |
 | [0001](0001-nursery-as-core-asset-and-self-improvement.md) | ナーサリーを唯一の恒久資産とし、確率論から決定論への自己改善ループを中核に据える | Accepted | 2026-12-25 |
+| [0002](0002-control-as-base-and-parts.md) | `garden.control` を土台と、設定で選ぶ部品に分ける | Accepted | 2026-12-27 |

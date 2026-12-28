@@ -23,6 +23,7 @@ packages = [
   "garden.core.adapters",
   "garden.control",
   "garden.control.handoff",
+  "garden.control.parts",
   "garden._nursery.templates",
   "garden._nursery.harnesses",
   "garden._nursery.skills",
