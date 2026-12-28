@@ -25,6 +25,7 @@
 | Attractor / `goal_gate` | StrongDM の公開仕様。Graphviz DOT で工程と遷移を定義し、`goal_gate` で重要工程の結果を終了時に確認する。 | 参考。 | [strongdm.md](cases/strongdm.md) |
 | Factories-as-code（`factory.yaml`） | Warp の考え方。ワークフロー、スキル、MCP、モデル選択などをコードとしてバージョン管理する。 | 参考。対象リポジトリの `.garden/garden.toml`（ガーデン定義）と発想が近い。 | [warp.md](cases/warp.md) |
 | Spec Kit / `converge` | GitHub の仕様駆動開発ツール。仕様を計画、タスク、コードにつなげ、`converge` で実装と仕様の整合を確かめる。 | 参考。 | [specification.md](methods/specification.md) |
+| knowledge-compiler | 資料や作業の記録を、相互にリンクした Markdown のノートにまとめる Google Cloud のツール。書式の検査（`vault-lint`）と検索（`vault-query`）を備え、スキルの改善案が評価に落ちたときは、案を戻しても理由は残す。 | 参考（未採用）。「だめだった案と理由を残し、次の案を作る前に読む」という考え方だけを借りる。ノートが少ないうちは普通の Markdown とファイル検索で足り、導入すると専用の書式とフォルダの決まりが増えるため採用しない。ノートが増えて、ファイル検索では見つけにくくなったら見直す。2026-12-28 に v1.4.7（コミット `006bede`）を4件のノートで試し、検査に通り、日本語でも検索できた。 | [knowledge-compiler](https://github.com/GoogleCloudPlatform/knowledge-compiler) |
 | DORA 指標 | 変更リードタイム、デプロイ頻度、復旧時間、変更失敗率、デプロイの手戻り率の五つ。 | 参考。将来の測定候補。 | [release-and-improvement.md](methods/release-and-improvement.md) |
 | 自作自演のオールグリーン | AI が実装とテストの両方を作り、同じ思い違いが両方に入ったままテストが通ってしまう問題。 | 検証を人の承認済み仕様（Trust Anchor）から組み立てる理由。 | [specification-and-formal-verification.md](specification-and-formal-verification.md) |
 | 決定的なチェック（品質ゲート） | 型、lint、静的解析、テストのように、制約に違反すると毎回同じように失敗するチェック。 | 文書のルールや人のレビューより先に整える。「決定論的」とも書かれる。 | [software-factory-foundations.md](software-factory-foundations.md) |
