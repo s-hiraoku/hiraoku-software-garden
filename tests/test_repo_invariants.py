@@ -137,6 +137,9 @@ class RepoInvariantsTests(unittest.TestCase):
     def test_single_source_helper_check_fails_on_rewritten_variants(self) -> None:
         cases = {
             'T = name + str(os.getpid()) + ".tmp"\n': "atomic_write_private_bytes",
+            'T: str = f".x.{os.getpid()}.tmp"\n': "atomic_write_private_bytes",
+            'with open(f".x.{os.getpid()}.tmp", "wb") as f:\n    f.write(b)\n': "atomic_write_private_bytes",
+            'T = ".x.{}.tmp".format(os.getpid())\n': "atomic_write_private_bytes",
             "def save(p, b):\n"
             "    fd, n = tempfile.mkstemp()\n"
             "    os.write(fd, b)\n"

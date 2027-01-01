@@ -474,13 +474,17 @@ def _own_atomic_writes(tree: ast.Module) -> list[tuple[int, str]]:
     """Find PID-named temp files, and functions that write a temp file and rename it into place."""
     found: list[tuple[int, str]] = []
     for node in ast.walk(tree):
-        if isinstance(node, (ast.Assign, ast.Return, ast.Expr)):
+        if isinstance(node, (ast.JoinedStr, ast.BinOp)) or (
+            isinstance(node, ast.Call) and _call_attr(node) == "format"
+        ):
             parts = list(ast.walk(node))
             if any(isinstance(p, ast.Call) and _call_attr(p) == "getpid" for p in parts) and any(
                 isinstance(p, ast.Constant) and isinstance(p.value, str) and p.value.endswith(".tmp")
                 for p in parts
             ):
-                found.append((node.lineno, "predictable PID temp file write"))
+                hit = (node.lineno, "predictable PID temp file write")
+                if hit not in found:  # a + b + c is two nested expressions
+                    found.append(hit)
         elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
             calls = [c for c in ast.walk(node) if isinstance(c, ast.Call)]
             renames = [c for c in calls if ast.unparse(c.func) in ("os.replace", "os.rename")]
