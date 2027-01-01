@@ -1500,6 +1500,128 @@ def check_module_direction(src_root: Path = SRC_ROOT) -> list[str]:
     return errors
 
 
+_MD_LINK_RE = re.compile(r"!?\[[^\]]*\]\(([^)]+)\)")
+_ADR_REF_RE = re.compile(r"\bADR-(\d{4})\b")
+_ADR_FILE_RE = re.compile(r"^(\d{4})-.+\.md$")
+_SKIP_DIR_NAMES = {".git", "__pycache__", ".venv", "node_modules"}
+
+
+def _iter_markdown_files(repo_root: Path) -> list[Path]:
+    files: list[Path] = []
+    for path in repo_root.rglob("*.md"):
+        if any(part in _SKIP_DIR_NAMES for part in path.parts):
+            continue
+        files.append(path)
+    return sorted(files)
+
+
+def _markdown_without_code(text: str) -> str:
+    """Replace fenced and inline code with spaces so line numbers stay aligned."""
+    chars = list(text)
+    i = 0
+    n = len(chars)
+    while i < n:
+        if chars[i] == "`":
+            fence = 1
+            while i + fence < n and chars[i + fence] == "`":
+                fence += 1
+            if fence >= 3:
+                end = text.find("`" * fence, i + fence)
+                stop = n if end < 0 else end + fence
+                for j in range(i, stop):
+                    if chars[j] != "\n":
+                        chars[j] = " "
+                i = stop
+                continue
+            end = text.find("`", i + 1)
+            stop = n if end < 0 else end + 1
+            for j in range(i, stop):
+                if chars[j] != "\n":
+                    chars[j] = " "
+            i = stop
+            continue
+        i += 1
+    return "".join(chars)
+
+
+def _link_target_path(href: str) -> str | None:
+    raw = href.strip()
+    if not raw or raw.startswith("#"):
+        return None
+    if raw.startswith("<") and ">" in raw:
+        raw = raw[1 : raw.index(">")]
+    else:
+        raw = raw.split()[0]
+    if re.match(r"^[a-zA-Z][a-zA-Z0-9+.-]*:", raw):
+        return None
+    path_part = raw.split("#", 1)[0]
+    return path_part or None
+
+
+def check_doc_references(repo_root: Path = REPO_ROOT) -> list[str]:
+    """Fail when Markdown links or ADR-NNNN mentions point at missing files.
+
+    Relative links must resolve inside the repository. Every ADR-NNNN mention
+    in Markdown must match docs/adr/NNNN-*.md, and every such ADR file must be
+    linked from docs/adr/README.md.
+    """
+    errors: list[str] = []
+    adr_dir = repo_root / "docs" / "adr"
+    adr_files: dict[str, Path] = {}
+    if adr_dir.is_dir():
+        for path in sorted(adr_dir.glob("*.md")):
+            match = _ADR_FILE_RE.match(path.name)
+            if match:
+                adr_files[match.group(1)] = path
+
+    readme = adr_dir / "README.md"
+    readme_text = readme.read_text(encoding="utf-8") if readme.is_file() else ""
+    for number, path in adr_files.items():
+        rel = path.relative_to(repo_root).as_posix()
+        if path.name not in readme_text:
+            errors.append(
+                f"docs/adr/README.md: ADR-{number} file {rel} is not listed; "
+                f"add a link to {path.name} in the ADR index"
+            )
+
+    repo_root_resolved = repo_root.resolve()
+    for path in _iter_markdown_files(repo_root):
+        rel = path.relative_to(repo_root).as_posix()
+        original = path.read_text(encoding="utf-8")
+        scanned = _markdown_without_code(original)
+        for match in _MD_LINK_RE.finditer(scanned):
+            href = match.group(1)
+            target_rel = _link_target_path(href)
+            if target_rel is None:
+                continue
+            resolved = (path.parent / target_rel).resolve()
+            lineno = _line_of(original, match.start())
+            try:
+                resolved.relative_to(repo_root_resolved)
+            except ValueError:
+                errors.append(
+                    f"{rel}:{lineno}: relative link {href!r} escapes the repository; "
+                    "point it at a path inside the tree"
+                )
+                continue
+            if not resolved.exists():
+                errors.append(
+                    f"{rel}:{lineno}: relative link {href!r} does not exist; "
+                    "fix the path or add the missing file"
+                )
+        for match in _ADR_REF_RE.finditer(scanned):
+            number = match.group(1)
+            if number in adr_files:
+                continue
+            lineno = _line_of(original, match.start())
+            errors.append(
+                f"{rel}:{lineno}: ADR-{number} is referenced but "
+                f"docs/adr/{number}-*.md is missing; add the ADR file or "
+                "point at an existing decision"
+            )
+    return errors
+
+
 def run_all_checks(repo_root: Path = REPO_ROOT) -> list[str]:
     src_root = repo_root / "src" / "garden"
     return [
@@ -1510,6 +1632,7 @@ def run_all_checks(repo_root: Path = REPO_ROOT) -> list[str]:
         *check_catalog_hub_resolution(repo_root),
         *check_worker_version_alignment(repo_root),
         *check_current_doc_version_pins(repo_root),
+        *check_doc_references(repo_root),
         *check_pyproject_packages(repo_root),
         *check_module_direction(src_root),
     ]

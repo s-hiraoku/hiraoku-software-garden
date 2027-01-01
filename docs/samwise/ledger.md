@@ -11,6 +11,7 @@
 | no-runtime-deps | 1 | 実行時の依存パッケージが 0 個のまま | `python3 -c 'import tomllib;exit(tomllib.load(open("pyproject.toml","rb"))["project"]["dependencies"]!=[])'` | pass |  |
 | module-direction | 1 | src/garden のモジュールの依存の向きを決めた規則が CI で動く | `grep -hvE '^ *(#\|(- )?name:\|(- )?(run: *)?echo )' .github/workflows/*.yml \| grep -qE '\b(lint-imports\|import-linter\|tach check)\b' \|\| grep -qE '^ +\*check_(import\|module)_(direction\|boundar)' scripts/check_repo_invariants.py` | pass | ADR-0001 Phase 1 で `check_module_direction` を追加。 |
 | repo-invariants | 2 | リポジトリ固有の静的検査（bool の混入、呼び出しの引数、重複ヘルパーなど）が通り、CI でも動く | `python3 scripts/check_repo_invariants.py && grep -hvE '^ *(#\|(- )?name:\|(- )?(run: *)?echo )' .github/workflows/*.yml \| grep -qE 'run: python3 scripts/check_repo_invariants\.py'` | pass |  |
+| doc-references | 2 | Markdown の相対リンクと ADR 参照が実在し、ADR 一覧と一致する | `python3 -c 'import runpy,pathlib; m=runpy.run_path("scripts/check_repo_invariants.py"); raise SystemExit(bool(m["check_doc_references"](pathlib.Path("."))))'` | pass | `#174` の旧パスリンクと `#208` の存在しない ADR 参照を止める。 |
 | type-check-ci | 2 | Python の型検査が CI で動く | `grep -hvE '^ *(#\|(- )?name:\|(- )?(run: *)?echo )' .github/workflows/*.yml \| grep -qE '\b(mypy\|pyright\|basedpyright\|ty check)\b'` | fail | src/garden には `# type: ignore` があるが、読む道具が動いていない。 |
 | lint-ci | 2 | Python の一般的な lint と未使用コードの検出が CI で動く | `grep -hvE '^ *(#\|(- )?name:\|(- )?(run: *)?echo )' .github/workflows/*.yml \| grep -qE '\b(ruff\|flake8\|pylint)\b'` | fail |  |
 | tests-ci | 3 | カタログの互換テストと tests/ 全体が CI で動く | `grep -hvE '^ *(#\|(- )?name:\|(- )?(run: *)?echo )' .github/workflows/*.yml \| grep -qE 'run: python3 -m unittest test_garden\.py' && grep -hvE '^ *(#\|(- )?name:\|(- )?(run: *)?echo )' .github/workflows/*.yml \| grep -qE 'run: python3 -m unittest discover -s tests'` | pass |  |
@@ -32,3 +33,4 @@
 ## 調査の記録
 
 - 2026-12-23: 初回の調査。20 行を追加した（pass 6、fail 13、manual 1）。すべての check を 2 回ずつ実行した。pass の行は、写しの中で安全策を外すと fail になることを、fail の行は、写しの中で安全策を足すと pass になることを確かめた。
+- 2027-01-01: `doc-references` を追加した。`#174` 直前の木では相対リンク 2 件が落ち、`#208` の木では存在しない ADR 参照と一覧漏れが落ちる。現行 HEAD では通る。

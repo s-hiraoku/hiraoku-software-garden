@@ -467,6 +467,71 @@ class RepoInvariantsTests(unittest.TestCase):
         self.assertIn("最新版は `v0.9.2`", blob)
         self.assertIn("最新リリースは `v0.9.2`", blob)
 
+    def test_doc_references_fail_on_missing_link_and_adr(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "docs" / "adr").mkdir(parents=True)
+            (root / "docs" / "adr" / "README.md").write_text(
+                "| [0001](0001-example.md) | Example | Accepted | 2026-12-25 |\n",
+                encoding="utf-8",
+            )
+            (root / "docs" / "adr" / "0001-example.md").write_text(
+                "# ADR-0001\nSee [missing](no-such.md) and ADR-0002.\n",
+                encoding="utf-8",
+            )
+            (root / "docs" / "guide.md").write_text(
+                "Broken [old](../src/garden/issue_criteria.py).\n"
+                "Code sample `[ignored](also-missing.md)` stays quiet.\n",
+                encoding="utf-8",
+            )
+            errors = self.chk.check_doc_references(root)
+        blob = "\n".join(errors)
+        self.assertIn("docs/adr/0001-example.md:2: relative link 'no-such.md'", blob)
+        self.assertIn("ADR-0002 is referenced", blob)
+        self.assertIn("docs/guide.md:1: relative link '../src/garden/issue_criteria.py'", blob)
+        self.assertNotIn("also-missing.md", blob)
+
+    def test_doc_references_fail_on_pr174_parent_tree(self) -> None:
+        rev = "613fc757baa6c7859d9aaf712dd0e5da0e70ee8c"
+        errors = self._doc_reference_errors_at(rev)
+        blob = "\n".join(errors)
+        self.assertTrue(errors, blob)
+        self.assertIn("src/garden/issue_criteria.py", blob)
+        self.assertIn("src/garden/adapters/base.py", blob)
+        self.assertIn("relative link", blob)
+
+    def test_doc_references_fail_on_pr208_tree(self) -> None:
+        rev = "2bc322f5965999c8dc486e4432e0e26c480d1010"
+        errors = self._doc_reference_errors_at(rev)
+        blob = "\n".join(errors)
+        self.assertTrue(errors, blob)
+        self.assertIn("ADR-0002 is referenced", blob)
+        self.assertIn("docs/adr/0003-reliable-agent-lessons.md", blob)
+        self.assertIn("0003-reliable-agent-lessons.md is not listed", blob)
+
+    def _doc_reference_errors_at(self, rev: str) -> list[str]:
+        probe = subprocess.run(
+            ["git", "cat-file", "-e", f"{rev}^{{commit}}"],
+            cwd=REPO_ROOT,
+            capture_output=True,
+            text=True,
+        )
+        if probe.returncode != 0:
+            self.skipTest(f"{rev} is not in this clone")
+        with tempfile.TemporaryDirectory() as tmp:
+            archive = subprocess.run(
+                ["git", "archive", rev],
+                cwd=REPO_ROOT,
+                capture_output=True,
+                check=True,
+            )
+            subprocess.run(
+                ["tar", "-x", "-C", tmp],
+                input=archive.stdout,
+                check=True,
+            )
+            return self.chk.check_doc_references(Path(tmp))
+
 
 class CanonicalHelperUnitTests(unittest.TestCase):
     def test_strict_numeric_helpers_reject_bool_and_non_finite(self) -> None:
