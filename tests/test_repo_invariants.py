@@ -499,6 +499,61 @@ class RepoInvariantsTests(unittest.TestCase):
         self.assertNotIn("also-missing.md", blob)
         self.assertNotIn("double-missing.md", blob)
 
+    def test_doc_references_accept_valid_markdown_forms(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "docs" / "adr").mkdir(parents=True)
+            (root / "docs" / "adr" / "README.md").write_text(
+                "| [0001](0001-example.md) | Example | Accepted | 2026-12-25 |\n",
+                encoding="utf-8",
+            )
+            (root / "docs" / "adr" / "0001-example.md").write_text(
+                "# ADR-0001\n",
+                encoding="utf-8",
+            )
+            (root / "docs" / "file(one).md").write_text("ok\n", encoding="utf-8")
+            (root / "docs" / "file one.md").write_text("ok\n", encoding="utf-8")
+            (root / "docs" / "exists.md").write_text("ok\n", encoding="utf-8")
+            (root / "docs" / "guide.md").write_text(
+                "[paren](file(one).md)\n"
+                "[angle](<file(one).md>)\n"
+                "[space](file%20one.md)\n"
+                "[query](exists.md?plain=1)\n"
+                "[cdn](//example.com/file)\n"
+                "~~~\n[x](missing.md) ADR-9999\n~~~\n"
+                "```\n```not-a-close\n[x](also-missing.md)\n```\n"
+                "start ` unmatched\n"
+                "still [later](still-missing.md)\n"
+                "\n"
+                "later `code`\n",
+                encoding="utf-8",
+            )
+            errors = self.chk.check_doc_references(root)
+        blob = "\n".join(errors)
+        self.assertIn("docs/guide.md:14: relative link 'still-missing.md'", blob)
+        self.assertNotIn("missing.md", blob.replace("still-missing.md", ""))
+        self.assertNotIn("also-missing.md", blob)
+        self.assertNotIn("ADR-9999", blob)
+        self.assertNotIn("file(one)", blob)
+        self.assertNotIn("file%20one.md", blob)
+        self.assertNotIn("exists.md?plain=1", blob)
+        self.assertNotIn("example.com", blob)
+
+    def test_doc_references_require_index_links_and_unique_adr_numbers(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "docs" / "adr").mkdir(parents=True)
+            (root / "docs" / "adr" / "README.md").write_text(
+                "see `0001-a.md`\n| [0001](0001-b.md) |\n",
+                encoding="utf-8",
+            )
+            (root / "docs" / "adr" / "0001-a.md").write_text("# a\n", encoding="utf-8")
+            (root / "docs" / "adr" / "0001-b.md").write_text("# b\n", encoding="utf-8")
+            errors = self.chk.check_doc_references(root)
+        blob = "\n".join(errors)
+        self.assertIn("0001-a.md is not listed", blob)
+        self.assertIn("ADR-0001 is already used by 0001-a.md", blob)
+
     def test_doc_references_fail_on_pr174_parent_tree(self) -> None:
         rev = "613fc757baa6c7859d9aaf712dd0e5da0e70ee8c"
         errors = self._doc_reference_errors_at(rev)

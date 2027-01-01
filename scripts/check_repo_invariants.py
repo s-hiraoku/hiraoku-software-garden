@@ -14,6 +14,7 @@ from pathlib import Path
 import re
 import sys
 from typing import Iterable
+from urllib.parse import unquote, urlsplit
 
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -1500,8 +1501,9 @@ def check_module_direction(src_root: Path = SRC_ROOT) -> list[str]:
     return errors
 
 
-_MD_LINK_RE = re.compile(r"!?\[[^\]]*\]\(([^)]+)\)")
-_MD_REF_DEF_RE = re.compile(r"(?m)^[ ]{0,3}\[[^\]]+\]:\s*(\S+)")
+_MD_REF_DEF_RE = re.compile(r"(?m)^[ ]{0,3}\[[^\]]+\]:\s*(<[^>\n]+>|\S+)")
+_MD_FENCE_OPEN_RE = re.compile(r"^( {0,3})(`{3,}|~{3,})(.*)$")
+_MD_FENCE_CLOSE_RE = re.compile(r"^( {0,3})(`{3,}|~{3,})[ \t]*$")
 _ADR_REF_RE = re.compile(r"\bADR-(\d{4})\b")
 _ADR_FILE_RE = re.compile(r"^(\d{4})-.+\.md$")
 _SKIP_DIR_NAMES = {".git", "__pycache__", ".venv", "node_modules"}
@@ -1524,23 +1526,66 @@ def _backtick_run(text: str, start: int) -> int:
     return run
 
 
-def _find_closing_backticks(text: str, start: int, fence: int) -> int:
-    """Return the index of a closing run, or -1 when the opener is unmatched.
+def _blank_non_newlines(chars: list[str], start: int, stop: int) -> None:
+    for j in range(start, stop):
+        if chars[j] != "\n":
+            chars[j] = " "
 
-    Inline spans close on a run of exactly `fence` backticks. Fenced blocks
-    close on a run of at least `fence` backticks.
-    """
+
+def _line_body(line: str) -> str:
+    if line.endswith("\n"):
+        line = line[:-1]
+    if line.endswith("\r"):
+        line = line[:-1]
+    return line
+
+
+def _fence_line_indexes(text: str) -> set[int]:
+    lines = text.splitlines(keepends=True)
+    fenced: set[int] = set()
+    opener: tuple[str, int] | None = None
+    for idx, line in enumerate(lines):
+        body = _line_body(line)
+        if opener is None:
+            match = _MD_FENCE_OPEN_RE.match(body)
+            if match is None:
+                continue
+            marker = match.group(2)
+            info = match.group(3)
+            if marker[0] == "`" and "`" in info:
+                continue
+            opener = (marker[0], len(marker))
+            fenced.add(idx)
+            continue
+        fenced.add(idx)
+        match = _MD_FENCE_CLOSE_RE.match(body)
+        if (
+            match is not None
+            and match.group(2)[0] == opener[0]
+            and len(match.group(2)) >= opener[1]
+        ):
+            opener = None
+    return fenced
+
+
+def _find_inline_closer(text: str, start: int, fence: int) -> int:
+    """Return the closer index, or -1 if the opener is unmatched in this paragraph."""
     i = start
     n = len(text)
     while i < n:
+        if text[i] == "\n":
+            j = i + 1
+            while j < n and text[j] in " \t":
+                j += 1
+            if j < n and text[j] == "\n":
+                return -1
+            i += 1
+            continue
         if text[i] != "`":
             i += 1
             continue
         run = _backtick_run(text, i)
-        if fence >= 3:
-            if run >= fence:
-                return i
-        elif run == fence:
+        if run == fence:
             return i
         i += run
     return -1
@@ -1549,40 +1594,87 @@ def _find_closing_backticks(text: str, start: int, fence: int) -> int:
 def _markdown_without_code(text: str) -> str:
     """Replace fenced and inline code with spaces so line numbers stay aligned."""
     chars = list(text)
+    lines = text.splitlines(keepends=True)
+    offset = 0
+    fenced = _fence_line_indexes(text)
+    for idx, line in enumerate(lines):
+        if idx in fenced:
+            _blank_non_newlines(chars, offset, offset + len(line))
+        offset += len(line)
+
+    scanned = "".join(chars)
     i = 0
-    n = len(chars)
+    n = len(scanned)
     while i < n:
-        if chars[i] != "`":
+        if scanned[i] != "`":
             i += 1
             continue
-        fence = _backtick_run(text, i)
-        end = _find_closing_backticks(text, i + fence, fence)
+        fence = _backtick_run(scanned, i)
+        end = _find_inline_closer(scanned, i + fence, fence)
         if end < 0:
-            if fence >= 3:
-                stop = n
-            else:
-                i += fence
-                continue
-        else:
-            stop = end + (fence if fence < 3 else _backtick_run(text, end))
-        for j in range(i, stop):
-            if chars[j] != "\n":
-                chars[j] = " "
+            i += fence
+            continue
+        stop = end + fence
+        _blank_non_newlines(chars, i, stop)
+        scanned = "".join(chars)
         i = stop
     return "".join(chars)
 
 
+def _iter_inline_destinations(text: str) -> list[tuple[int, str]]:
+    found: list[tuple[int, str]] = []
+    i = 0
+    n = len(text)
+    while i < n:
+        marker = text.find("](", i)
+        if marker < 0:
+            break
+        dest_start = marker + 2
+        if dest_start >= n:
+            break
+        if text[dest_start] == "<":
+            end = text.find(">", dest_start + 1)
+            if end < 0:
+                i = dest_start
+                continue
+            found.append((marker, text[dest_start : end + 1]))
+            i = end + 1
+            continue
+        depth = 0
+        j = dest_start
+        while j < n:
+            ch = text[j]
+            if ch in " \t\n":
+                break
+            if ch == "(":
+                depth += 1
+            elif ch == ")":
+                if depth == 0:
+                    break
+                depth -= 1
+            j += 1
+        found.append((marker, text[dest_start:j]))
+        i = j + 1 if j < n else n
+    return found
+
+
+def _iter_markdown_destinations(text: str) -> list[tuple[int, str]]:
+    found = _iter_inline_destinations(text)
+    for match in _MD_REF_DEF_RE.finditer(text):
+        found.append((match.start(), match.group(1)))
+    return found
+
+
 def _link_target_path(href: str) -> str | None:
     raw = href.strip()
-    if not raw or raw.startswith("#"):
+    if raw.startswith("<") and raw.endswith(">"):
+        raw = raw[1:-1].strip()
+    if not raw or raw.startswith("#") or raw.startswith("//"):
         return None
-    if raw.startswith("<") and ">" in raw:
-        raw = raw[1 : raw.index(">")]
-    else:
-        raw = raw.split()[0]
-    if re.match(r"^[a-zA-Z][a-zA-Z0-9+.-]*:", raw):
+    parts = urlsplit(raw)
+    if parts.scheme or parts.netloc:
         return None
-    path_part = raw.split("#", 1)[0]
+    path_part = unquote(parts.path)
     return path_part or None
 
 
@@ -1596,17 +1688,37 @@ def check_doc_references(repo_root: Path = REPO_ROOT) -> list[str]:
     errors: list[str] = []
     adr_dir = repo_root / "docs" / "adr"
     adr_files: dict[str, Path] = {}
+    adr_paths: list[Path] = []
     if adr_dir.is_dir():
         for path in sorted(adr_dir.glob("*.md")):
             match = _ADR_FILE_RE.match(path.name)
-            if match:
-                adr_files[match.group(1)] = path
+            if not match:
+                continue
+            number = match.group(1)
+            adr_paths.append(path)
+            previous = adr_files.get(number)
+            if previous is not None:
+                errors.append(
+                    f"docs/adr/{path.name}: ADR-{number} is already used by "
+                    f"{previous.name}; keep one file per ADR number"
+                )
+                continue
+            adr_files[number] = path
 
     readme = adr_dir / "README.md"
     readme_text = readme.read_text(encoding="utf-8") if readme.is_file() else ""
-    for number, path in adr_files.items():
+    indexed: set[Path] = set()
+    if readme.is_file():
+        readme_scanned = _markdown_without_code(readme_text)
+        for _start, href in _iter_markdown_destinations(readme_scanned):
+            target_rel = _link_target_path(href)
+            if target_rel is None:
+                continue
+            indexed.add((readme.parent / target_rel).resolve())
+    for path in adr_paths:
         rel = path.relative_to(repo_root).as_posix()
-        if path.name not in readme_text:
+        number = path.name[:4]
+        if path.resolve() not in indexed:
             errors.append(
                 f"docs/adr/README.md: ADR-{number} file {rel} is not listed; "
                 f"add a link to {path.name} in the ADR index"
@@ -1617,15 +1729,12 @@ def check_doc_references(repo_root: Path = REPO_ROOT) -> list[str]:
         rel = path.relative_to(repo_root).as_posix()
         original = path.read_text(encoding="utf-8")
         scanned = _markdown_without_code(original)
-        for match in list(_MD_LINK_RE.finditer(scanned)) + list(
-            _MD_REF_DEF_RE.finditer(scanned)
-        ):
-            href = match.group(1)
+        for start, href in _iter_markdown_destinations(scanned):
             target_rel = _link_target_path(href)
             if target_rel is None:
                 continue
             resolved = (path.parent / target_rel).resolve()
-            lineno = _line_of(original, match.start())
+            lineno = _line_of(original, start)
             try:
                 resolved.relative_to(repo_root_resolved)
             except ValueError:
