@@ -458,8 +458,72 @@ def check_cross_module_call_signatures(src_root: Path = SRC_ROOT) -> list[str]:
 
 
 _VIEWER_LOGIN_RE = re.compile(r"viewer\s*\{\s*login\s*\}")
-_PID_TMP_RE = re.compile(r"os\.getpid\(\)\}\.tmp")
 _GITHUB_URL_REGEX_RE = re.compile(r"github\\\.com")
+
+
+_REF_NAME_RE = re.compile(r"(?:^|_)(?:branch|ref)(?:_name)?$")
+_REF_RULE_TOKENS = ("..", "@{", "//", "~", "^", ":")
+
+
+def _direct_strings(node: ast.List | ast.Tuple | ast.Call) -> set[str]:
+    items = node.args if isinstance(node, ast.Call) else node.elts
+    return {i.value for i in items if isinstance(i, ast.Constant) and isinstance(i.value, str)}
+
+
+def _own_atomic_writes(tree: ast.Module) -> list[tuple[int, str]]:
+    """Find PID-named temp files, and functions that write a temp file and rename it into place."""
+    found: list[tuple[int, str]] = []
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.JoinedStr, ast.BinOp)) or (
+            isinstance(node, ast.Call) and _call_attr(node) == "format"
+        ):
+            parts = list(ast.walk(node))
+            if any(isinstance(p, ast.Call) and _call_attr(p) == "getpid" for p in parts) and any(
+                isinstance(p, ast.Constant) and isinstance(p.value, str) and p.value.endswith(".tmp")
+                for p in parts
+            ):
+                hit = (node.lineno, "predictable PID temp file write")
+                if hit not in found:  # a + b + c is two nested expressions
+                    found.append(hit)
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            calls = [c for c in ast.walk(node) if isinstance(c, ast.Call)]
+            renames = [c for c in calls if ast.unparse(c.func) in ("os.replace", "os.rename")]
+            writes = {"mkstemp", "NamedTemporaryFile", "write_text", "write_bytes"}
+            if renames and any(_call_attr(c) in writes for c in calls):
+                found.append((renames[0].lineno, "hand-rolled temp file and rename"))
+    return found
+
+
+def _own_ref_checks(tree: ast.Module) -> list[tuple[int, str]]:
+    """Find `".." in branch` and `ref.startswith("-")` outside `is_valid_git_ref_name`."""
+
+    def ref_name(expr: ast.AST) -> str | None:
+        while isinstance(expr, ast.Call) and _call_attr(expr) == "strip":
+            expr = expr.func.value  # type: ignore[union-attr]
+        name = expr.id if isinstance(expr, ast.Name) else getattr(expr, "attr", "")
+        return name if _REF_NAME_RE.search(name) else None
+
+    found: list[tuple[int, str]] = []
+    for node in ast.walk(tree):
+        target: str | None = None
+        if (
+            isinstance(node, ast.Compare)
+            and isinstance(node.ops[0], (ast.In, ast.NotIn))
+            and isinstance(node.left, ast.Constant)
+            and node.left.value in _REF_RULE_TOKENS
+        ):
+            target = ref_name(node.comparators[0])
+        elif (
+            isinstance(node, ast.Call)
+            and _call_attr(node) == "startswith"
+            and node.args
+            and isinstance(node.args[0], ast.Constant)
+            and node.args[0].value == "-"
+        ):
+            target = ref_name(node.func.value)  # type: ignore[union-attr]
+        if target is not None:
+            found.append((node.lineno, target))
+    return found
 
 
 def check_single_source_helpers(src_root: Path = SRC_ROOT) -> list[str]:
@@ -474,16 +538,32 @@ def check_single_source_helpers(src_root: Path = SRC_ROOT) -> list[str]:
                     f"{rel_disp}:{lineno}: duplicate gh viewer login query; "
                     "use garden.control.issues.fetch_authenticated_gh_login instead"
                 )
-            if _PID_TMP_RE.search(line):
-                errors.append(
-                    f"{rel_disp}:{lineno}: predictable PID temp file write; "
-                    "use garden.core.fs_utils.atomic_write_private_bytes instead"
-                )
             if rel_to_src not in ("control/issues.py", "core/repo_identity.py") and _GITHUB_URL_REGEX_RE.search(line):
                 errors.append(
                     f"{rel_disp}:{lineno}: hand-rolled github.com remote regex; "
                     "use garden.core.repo_identity.parse_repo_identity or garden.control.issues.parse_github_owner_repo instead"
                 )
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        if rel_to_src != "core/fs_utils.py":
+            errors.extend(
+                f"{rel_disp}:{lineno}: {kind}; "
+                "use garden.core.fs_utils.atomic_write_private_bytes instead"
+                for lineno, kind in _own_atomic_writes(tree)
+            )
+        if rel_to_src != "control/issues.py":
+            errors.extend(
+                f"{rel_disp}:{node.lineno}: duplicate `gh api user` login query; "
+                "use garden.control.issues.fetch_authenticated_gh_login instead"
+                for node in ast.walk(tree)
+                if isinstance(node, (ast.List, ast.Tuple, ast.Call))
+                and {"api", "user"} <= _direct_strings(node)
+            )
+        errors.extend(
+            f"{rel_disp}:{lineno}: hand-rolled Git ref check on `{target}`; "
+            "use garden.core.git_utils.is_valid_git_ref_name instead "
+            "(a parameter that accepts revisions such as HEAD~1 is a `revision`, not a ref)"
+            for lineno, target in _own_ref_checks(tree)
+        )
     return errors
 
 
@@ -781,6 +861,14 @@ class _CatalogResolutionVisitor(ast.NodeVisitor):
         self.generic_visit(node)
 
 
+def _is_raw_option_value(expr: ast.AST) -> bool:
+    if isinstance(expr, ast.Call):  # getattr(args, "option", None)
+        return isinstance(expr.func, ast.Name) and expr.func.id == "getattr"
+    return isinstance(expr, (ast.Name, ast.Attribute)) or (
+        isinstance(expr, ast.Constant) and expr.value is None
+    )
+
+
 def check_catalog_hub_resolution_source(
     source: str,
     filename: str = "src/garden/cli.py",
@@ -909,6 +997,13 @@ def check_catalog_hub_resolution_source(
                 f"{filename}:{call.lineno}: call to {_RESOLVER_NAME} passes per-command flags "
                 f"({rendered}); call {_RESOLVER_NAME} with the raw option values only"
             )
+        for arg in call.args:
+            if not _is_raw_option_value(arg):
+                errors.append(
+                    f"{filename}:{call.lineno}: call to {_RESOLVER_NAME} passes the computed value "
+                    f"`{ast.unparse(arg)}`; pass the raw option value and keep the policy "
+                    f"inside {_RESOLVER_NAME}"
+                )
     if len(set(shapes)) > 1:
         rendered = " vs ".join(
             f"{count} args [{', '.join(f'{name}={value}' for name, value in kws)}]"

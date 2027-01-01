@@ -315,6 +315,26 @@ check = "slow"
             self.assertEqual(proc.returncode, 3)
             self.assertEqual(json.loads(proc.stdout)["verdict"], "INCONCLUSIVE")
 
+    def test_criterion_no_check_executed_keeps_the_run_inconclusive(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = _build_fixture_repo(
+                Path(tmp) / "target",
+                extra_flows_toml="""
+[flows.unit_only]
+scope = "all_specs"
+
+[[flows.unit_only.steps]]
+id = "s_unit"
+type = "check"
+check = "unit"
+""",
+            )
+            res = run_cli("run", "unit_only", "--target", str(repo), "--json")
+            data = json.loads(res.stdout)
+            self.assertEqual(data["run"]["criteria_results"]["AC-001"]["verdict"], "satisfied")
+            self.assertEqual(data["run"]["criteria_results"]["AC-002"]["verdict"], "inconclusive")
+            self.assertEqual((res.returncode, data["verdict"]), (3, "INCONCLUSIVE"))
+
     def test_mvp1_unapproved_spec_returns_needs_human_exit_4(self):
         with tempfile.TemporaryDirectory() as tmp:
             repo = _build_fixture_repo(Path(tmp) / "repo", spec_status="draft")

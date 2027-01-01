@@ -18,7 +18,8 @@ from garden.core.fs_utils import (
     is_finite_number,
     is_strict_int,
 )
-from garden.core.git_utils import is_valid_git_ref_name
+from garden.core.git_utils import GitError, is_valid_git_ref_name, resolve_branch_commit
+from garden.core.publish import _resolve_base_ref
 from garden.control.issues import fetch_authenticated_gh_login, parse_github_owner_repo
 
 
@@ -127,6 +128,53 @@ class RepoInvariantsTests(unittest.TestCase):
             self.assertIn("parse_github_owner_repo", joined)
             self.assertIn("fetch_authenticated_gh_login", joined)
             self.assertIn("atomic_write_private_bytes", joined)
+
+    def _single_source_errors(self, source: str) -> list[str]:
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "other.py").write_text(source, encoding="utf-8")
+            return self.chk.check_single_source_helpers(Path(tmp))
+
+    def test_single_source_helper_check_fails_on_rewritten_variants(self) -> None:
+        cases = {
+            'T = name + str(os.getpid()) + ".tmp"\n': "atomic_write_private_bytes",
+            'T: str = f".x.{os.getpid()}.tmp"\n': "atomic_write_private_bytes",
+            'with open(f".x.{os.getpid()}.tmp", "wb") as f:\n    f.write(b)\n': "atomic_write_private_bytes",
+            'T = ".x.{}.tmp".format(os.getpid())\n': "atomic_write_private_bytes",
+            "def save(p, b):\n"
+            "    fd, n = tempfile.mkstemp()\n"
+            "    os.write(fd, b)\n"
+            "    os.replace(n, p)\n": "atomic_write_private_bytes",
+            'ARGS = ["gh", "api", "user", "--jq", ".login"]\n': "fetch_authenticated_gh_login",
+            'def ok(branch):\n    return ".." not in branch\n': "is_valid_git_ref_name",
+            'def ok(a):\n    return a.base_ref.strip().startswith("-")\n': "is_valid_git_ref_name",
+        }
+        for source, fix in cases.items():
+            with self.subTest(source=source):
+                errors = self._single_source_errors(source)
+                self.assertEqual(len(errors), 1, errors)
+                self.assertIn(fix, errors[0])
+
+    def test_single_source_helper_check_allows_unrelated_code(self) -> None:
+        self.assertEqual(
+            self._single_source_errors(
+                "def claim(src, dst):\n    os.replace(src, dst)\n"
+                'def inside(rel):\n    return ".." not in rel.parts\n'
+                'def is_option(remote):\n    return remote.startswith("-")\n'
+            ),
+            [],
+        )
+
+    def test_branch_lookup_rejects_revision_expressions(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            git = ["git", "-C", tmp, "-c", "user.name=t", "-c", "user.email=t@example.com"]
+            subprocess.run([*git, "init", "-q", "-b", "main"], check=True)
+            for message in ("one", "two"):
+                subprocess.run([*git, "commit", "-q", "--allow-empty", "-m", message], check=True)
+            self.assertEqual(resolve_branch_commit(root, "main")[0], "refs/heads/main")
+            with self.assertRaises(GitError):
+                resolve_branch_commit(root, "main~1")
+            self.assertIsNone(_resolve_base_ref(root, "main~1"))
 
     def test_control_plane_workflow_check_fails_on_persisted_creds_and_token_fallback(self) -> None:
         bad_wf = (
@@ -237,6 +285,15 @@ class RepoInvariantsTests(unittest.TestCase):
         self.assertIn("Path.cwd()", blob)
         self.assertIn("garden.toml", blob)
 
+    def test_catalog_resolution_check_fails_when_a_caller_computes_the_option(self) -> None:
+        source = (REPO_ROOT / "src/garden/cli.py").read_text(encoding="utf-8")
+        raw = "_resolve_hub_target(args.hub, explicit_catalog, None)"
+        self.assertIn(raw, source)
+        errors = self.chk.check_catalog_hub_resolution_source(
+            source.replace(raw, raw.replace("args.hub", "args.hub or Path.cwd()")),
+            parser_source=(REPO_ROOT / "src/garden/cli_parser.py").read_text(encoding="utf-8"),
+        )
+        self.assertTrue(any("pass the raw option value" in e for e in errors), errors)
 
     def test_worker_version_alignment_names_the_fix_for_a_lagging_floor(self) -> None:
         version = '"""doc"""\n__version__ = "0.6.1"\n'
@@ -499,6 +556,7 @@ class CanonicalHelperUnitTests(unittest.TestCase):
         self.assertFalse(is_valid_git_ref_name("bad..branch"))
         self.assertFalse(is_valid_git_ref_name("-flag"))
         self.assertFalse(is_valid_git_ref_name("ref.lock"))
+        self.assertTrue(is_valid_git_ref_name("release]"))
 
         self.assertEqual(
             parse_github_owner_repo("https://github.com/org/garden.state.git"),
