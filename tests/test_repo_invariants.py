@@ -481,7 +481,12 @@ class RepoInvariantsTests(unittest.TestCase):
             )
             (root / "docs" / "guide.md").write_text(
                 "Broken [old](../src/garden/issue_criteria.py).\n"
-                "Code sample `[ignored](also-missing.md)` stays quiet.\n",
+                "Code sample `[ignored](also-missing.md)` stays quiet.\n"
+                "Double ticks ``[also-ignored](double-missing.md)`` stay quiet.\n"
+                "A stray ` tick must not hide [later](still-missing.md).\n"
+                "See [broken][target].\n"
+                "\n"
+                "[target]: ref-missing.md\n",
                 encoding="utf-8",
             )
             errors = self.chk.check_doc_references(root)
@@ -489,7 +494,10 @@ class RepoInvariantsTests(unittest.TestCase):
         self.assertIn("docs/adr/0001-example.md:2: relative link 'no-such.md'", blob)
         self.assertIn("ADR-0002 is referenced", blob)
         self.assertIn("docs/guide.md:1: relative link '../src/garden/issue_criteria.py'", blob)
+        self.assertIn("docs/guide.md:4: relative link 'still-missing.md'", blob)
+        self.assertIn("docs/guide.md:7: relative link 'ref-missing.md'", blob)
         self.assertNotIn("also-missing.md", blob)
+        self.assertNotIn("double-missing.md", blob)
 
     def test_doc_references_fail_on_pr174_parent_tree(self) -> None:
         rev = "613fc757baa6c7859d9aaf712dd0e5da0e70ee8c"

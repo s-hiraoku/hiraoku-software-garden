@@ -1501,6 +1501,7 @@ def check_module_direction(src_root: Path = SRC_ROOT) -> list[str]:
 
 
 _MD_LINK_RE = re.compile(r"!?\[[^\]]*\]\(([^)]+)\)")
+_MD_REF_DEF_RE = re.compile(r"(?m)^[ ]{0,3}\[[^\]]+\]:\s*(\S+)")
 _ADR_REF_RE = re.compile(r"\bADR-(\d{4})\b")
 _ADR_FILE_RE = re.compile(r"^(\d{4})-.+\.md$")
 _SKIP_DIR_NAMES = {".git", "__pycache__", ".venv", "node_modules"}
@@ -1515,32 +1516,59 @@ def _iter_markdown_files(repo_root: Path) -> list[Path]:
     return sorted(files)
 
 
+def _backtick_run(text: str, start: int) -> int:
+    run = 0
+    n = len(text)
+    while start + run < n and text[start + run] == "`":
+        run += 1
+    return run
+
+
+def _find_closing_backticks(text: str, start: int, fence: int) -> int:
+    """Return the index of a closing run, or -1 when the opener is unmatched.
+
+    Inline spans close on a run of exactly `fence` backticks. Fenced blocks
+    close on a run of at least `fence` backticks.
+    """
+    i = start
+    n = len(text)
+    while i < n:
+        if text[i] != "`":
+            i += 1
+            continue
+        run = _backtick_run(text, i)
+        if fence >= 3:
+            if run >= fence:
+                return i
+        elif run == fence:
+            return i
+        i += run
+    return -1
+
+
 def _markdown_without_code(text: str) -> str:
     """Replace fenced and inline code with spaces so line numbers stay aligned."""
     chars = list(text)
     i = 0
     n = len(chars)
     while i < n:
-        if chars[i] == "`":
-            fence = 1
-            while i + fence < n and chars[i + fence] == "`":
-                fence += 1
-            if fence >= 3:
-                end = text.find("`" * fence, i + fence)
-                stop = n if end < 0 else end + fence
-                for j in range(i, stop):
-                    if chars[j] != "\n":
-                        chars[j] = " "
-                i = stop
-                continue
-            end = text.find("`", i + 1)
-            stop = n if end < 0 else end + 1
-            for j in range(i, stop):
-                if chars[j] != "\n":
-                    chars[j] = " "
-            i = stop
+        if chars[i] != "`":
+            i += 1
             continue
-        i += 1
+        fence = _backtick_run(text, i)
+        end = _find_closing_backticks(text, i + fence, fence)
+        if end < 0:
+            if fence >= 3:
+                stop = n
+            else:
+                i += fence
+                continue
+        else:
+            stop = end + (fence if fence < 3 else _backtick_run(text, end))
+        for j in range(i, stop):
+            if chars[j] != "\n":
+                chars[j] = " "
+        i = stop
     return "".join(chars)
 
 
@@ -1589,7 +1617,9 @@ def check_doc_references(repo_root: Path = REPO_ROOT) -> list[str]:
         rel = path.relative_to(repo_root).as_posix()
         original = path.read_text(encoding="utf-8")
         scanned = _markdown_without_code(original)
-        for match in _MD_LINK_RE.finditer(scanned):
+        for match in list(_MD_LINK_RE.finditer(scanned)) + list(
+            _MD_REF_DEF_RE.finditer(scanned)
+        ):
             href = match.group(1)
             target_rel = _link_target_path(href)
             if target_rel is None:
