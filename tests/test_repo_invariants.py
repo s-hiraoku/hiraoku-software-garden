@@ -553,6 +553,7 @@ class CanonicalHelperUnitTests(unittest.TestCase):
         self.assertFalse(is_valid_git_ref_name("bad..branch"))
         self.assertFalse(is_valid_git_ref_name("-flag"))
         self.assertFalse(is_valid_git_ref_name("ref.lock"))
+        self.assertTrue(is_valid_git_ref_name("release]"))
 
         self.assertEqual(
             parse_github_owner_repo("https://github.com/org/garden.state.git"),

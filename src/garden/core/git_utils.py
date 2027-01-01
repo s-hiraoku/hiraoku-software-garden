@@ -21,7 +21,7 @@ def is_valid_git_ref_name(name: str) -> bool:
         return False
     if ".." in name or "@{" in name or "//" in name:
         return False
-    forbidden_chars = set(" ~^:?*[]\\")
+    forbidden_chars = set(" ~^:?*[\\")
     if any(ch in forbidden_chars or ord(ch) < 32 or ord(ch) == 127 for ch in name):
         return False
     for component in name.split("/"):
