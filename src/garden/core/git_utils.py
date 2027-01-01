@@ -21,7 +21,7 @@ def is_valid_git_ref_name(name: str) -> bool:
         return False
     if ".." in name or "@{" in name or "//" in name:
         return False
-    forbidden_chars = set(" ~^:?*[]\\")
+    forbidden_chars = set(" ~^:?*[\\")
     if any(ch in forbidden_chars or ord(ch) < 32 or ord(ch) == 127 for ch in name):
         return False
     for component in name.split("/"):
@@ -97,11 +97,9 @@ def resolve_branch_commit(
     so a stale local branch cannot override a freshly fetched remote approval branch.
     """
     if (
-        not branch
+        not is_valid_git_ref_name(branch)
         or branch == "HEAD"
         or branch.startswith("refs/")
-        or ".." in branch
-        or any(ch.isspace() for ch in branch)
     ):
         raise GitError(f"invalid approval branch name '{branch}'")
     candidates = (

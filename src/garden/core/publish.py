@@ -11,7 +11,7 @@ import tempfile
 from typing import Any
 
 from garden.core.artifacts import load_run_data, render_summary_markdown
-from garden.core.git_utils import list_remotes
+from garden.core.git_utils import is_valid_git_ref_name, list_remotes
 from garden.core.process_utils import run_captured
 from garden.core.repo_identity import parse_repo_identity
 from garden.core.spec_diff import sanitize_markdown_inline
@@ -197,7 +197,7 @@ def _find_git_root(path: Path) -> Path | None:
 
 
 def _resolve_base_ref(git_root: Path, base_branch: str) -> str | None:
-    if not base_branch or base_branch.startswith("-") or ".." in base_branch:
+    if not is_valid_git_ref_name(base_branch):
         return None
     for candidate in (f"refs/heads/{base_branch}", f"refs/remotes/origin/{base_branch}"):
         proc = subprocess.run(
