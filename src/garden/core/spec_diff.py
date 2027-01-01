@@ -17,19 +17,19 @@ from garden.core.layout import resolve_garden_layout, resolve_spec_rel_path
 from garden.core.spec import SpecDocument, parse_spec_markdown
 
 
-def _resolve_commit_ref(root: Path, ref: str) -> str:
+def _resolve_commit_ref(root: Path, revision: str) -> str:
     """Resolve a branch name or explicit Git commit/ref to a full commit SHA."""
-    if not ref or ref.startswith("-"):
-        raise GitError(f"invalid git ref: {ref!r}")
+    if not revision or revision.startswith("-"):
+        raise GitError(f"invalid git ref: {revision!r}")
     try:
-        _, branch_sha = resolve_branch_commit(root, ref)
+        _, branch_sha = resolve_branch_commit(root, revision)
         return branch_sha
     except GitError:
         pass
-    proc = git_run(root, "rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}")
+    proc = git_run(root, "rev-parse", "--verify", "--quiet", f"{revision}^{{commit}}")
     if proc.returncode == 0 and proc.stdout.strip():
         return proc.stdout.strip()
-    raise GitError(f"unable to resolve git ref '{ref}'")
+    raise GitError(f"unable to resolve git ref '{revision}'")
 
 
 def _criteria_map(doc: SpecDocument | None) -> dict[str, str]:

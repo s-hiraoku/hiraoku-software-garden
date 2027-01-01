@@ -97,11 +97,9 @@ def resolve_branch_commit(
     so a stale local branch cannot override a freshly fetched remote approval branch.
     """
     if (
-        not branch
+        not is_valid_git_ref_name(branch)
         or branch == "HEAD"
         or branch.startswith("refs/")
-        or ".." in branch
-        or any(ch.isspace() for ch in branch)
     ):
         raise GitError(f"invalid approval branch name '{branch}'")
     candidates = (

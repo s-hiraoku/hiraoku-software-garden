@@ -93,7 +93,7 @@
 
 | プラクティス | 現在の対応 | 状況 |
 | --- | --- | --- |
-| 仕組みで強制する | ナーサリーの `AGENTS.md` のルールと強制手段の表で、各ルールに自動検証（テスト、`scripts/check_repo_invariants.py`、形式検証）を一つずつ対応させている | 対応済み |
+| 仕組みで強制する | ナーサリーの決まりは、テスト、`scripts/check_repo_invariants.py`、形式検証が持つ。`AGENTS.md` には書き写さず、検査で決められない判断だけを残す | 対応済み |
 | 独自ルールを構文木で書く | `scripts/check_repo_invariants.py` が AST で数値型チェックや呼び出しシグネチャを検証する | 対応済み（ナーサリー自身） |
 | AGENTS.md を案内板にする | ナーサリーの `AGENTS.md` は30 行に満たず、詳細はガイド、設計書、用語集へ案内している | 対応済み |
 | 設定を守る | `.garden/garden.toml` の `forbidden_paths` で `.garden/**`・承認済み仕様・`.github/workflows/**` への変更を禁じ、エージェント終了後にも機械検査する | 対応済み（終了後の検査） |

@@ -1749,7 +1749,7 @@ def sync_clean_clone(
     remote = remote_url.strip()
     if not remote or remote.startswith("-"):
         raise ValueError(f"invalid remote URL for clean clone: {remote_url!r}")
-    if branch is not None and (not branch.strip() or branch.strip().startswith("-")):
+    if branch is not None and not is_valid_git_ref_name(branch.strip()):
         raise ValueError(f"invalid branch for clean clone: {branch!r}")
 
     cache_root = cache_dir.expanduser().resolve()

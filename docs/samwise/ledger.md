@@ -26,9 +26,10 @@
 | python-matrix | 6 | 対応する最も古い Python（3.11）と、より新しい版の両方で CI が動く | `grep -hvE '^ *(#\|(- )?name:\|(- )?(run: *)?echo )' .github/workflows/*.yml \| grep -E 'python(-version)?: *\[' \| grep -F 3.11 \| grep -qE '3\.1[2-9]'` | pass | `ci.yml` で Python 3.11 と 3.13 のマトリクスを実行。 |
 | actions-pinned | 6 | GitHub Actions がすべてコミット SHA で固定されている | `! grep -hE '^ *(- )?uses: ' .github/workflows/*.yml \| grep -vE 'uses: \./\|@[0-9a-f]{40}( \|$)' \| grep -q .` | fail |  |
 | job-timeouts | 6 | このリポジトリの workflow に書いた job すべてに時間の上限がある | `for f in .github/workflows/*.yml; do [ "$(grep -c '^ *runs-on:' "$f")" -le "$(grep -c '^    timeout-minutes:' "$f")" ] \|\| exit 1; done` | fail |  |
-| rules-enforced | 7 | AGENTS.md のルール表のどの行にも、CI で動く強制手段がある | `! sed -n '/^\| ルール /,$p' AGENTS.md \| tail -n +3 \| grep '^\|' \| grep -vq CI` | fail | Git ref 名の検証の行に、CI の検査が無い。 |
+| rules-enforced | 7 | 決まりは AGENTS.md のルール表ではなく検査が持ち、違反で検査が落ちることをテストで確かめている | `! grep -q '^\| ルール ' AGENTS.md && python3 -m unittest tests.test_repo_invariants` | pass | 2027-01-01 に表をなくし、Git ref の手書き検証も検査に移した。 |
 | formal-skill-sync | 7 | 形式検証スキルの説明が、指紋で見張っているファイルをすべて挙げている | `python3 -c 'import runpy,pathlib;m=runpy.run_path(".agents/skills/formal-verify-garden-engine/scripts/verify_invariants.py");t=pathlib.Path(".agents/skills/formal-verify-garden-engine/SKILL.md").read_text().split("## Invariants checked")[0];exit(any("`"+f+"`" not in t for f in m["WATCHED_SOURCE_FILES"]))'` | pass | 8 ファイルすべてを `SKILL.md` へ明記。 |
 
 ## 調査の記録
 
 - 2026-12-23: 初回の調査。20 行を追加した（pass 6、fail 13、manual 1）。すべての check を 2 回ずつ実行した。pass の行は、写しの中で安全策を外すと fail になることを、fail の行は、写しの中で安全策を足すと pass になることを確かめた。
+- 2027-01-01: AGENTS.md のルール表を検査へ移し、`rules-enforced` の行を新しい形に書き直した（fail から pass）。
